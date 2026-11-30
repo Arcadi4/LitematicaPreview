@@ -3,6 +3,7 @@ node_modules/
 /xtask/target/
 /dist/
 artifacts/
+/perf/.out/
 /result
 .idea/
 /test/

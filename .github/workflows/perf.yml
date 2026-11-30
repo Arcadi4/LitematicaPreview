@@ -1,0 +1,62 @@
+name: Performance
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: perf-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  load:
+    name: Load performance
+    if: >
+      contains(github.event.pull_request.labels.*.name, 'perf') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: [self-hosted, perf]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Compare
+        shell: bash
+        run: |
+          mkdir -p perf/.out
+          set +e
+          bunx @hona/strobe bench perf/load.bench.ts \
+            --base "${{ github.event.pull_request.base.sha }}" --head . \
+            --pairs 8 --require-verdict --json > perf/.out/result.json
+          status=$?
+          set -e
+          test -s perf/.out/result.json || exit "$status"
+
+      - name: Render comment
+        shell: bash
+        run: |
+          id=$(bun -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).id)' \
+            < perf/.out/result.json)
+          bun perf/comment.ts perf/.out/result.json > perf/.out/comment.md
+          if bunx @hona/strobe report experiment "$id" --format pr --out perf/.out/full.md; then
+            {
+              printf '\n<details>\n<summary>Full report</summary>\n\n'
+              cat perf/.out/full.md
+              printf '\n</details>\n'
+            } >> perf/.out/comment.md
+          fi
+
+      - uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: strobe-load
+          path: perf/.out/comment.md

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/anomalyco/strobe/main/schema/strobe.v1.json",
+  "build": {
+    "command": "cargo build --release --locked -p litematica-preview --bin perf-load",
+    "output": {
+      "windows": "target/release/perf-load.exe",
+      "macos": "target/release/perf-load",
+      "linux": "target/release/perf-load"
+    }
+  }
+}

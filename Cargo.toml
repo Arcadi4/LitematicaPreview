@@ -25,9 +25,12 @@ strip = "symbols"
 
 # Rune's native backends require the patches from the same revision as its crates.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6a68ed75ff14e740eac156d9c2ab5455136d5a37" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "6a68ed75ff14e740eac156d9c2ab5455136d5a37" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6a68ed75ff14e740eac156d9c2ab5455136d5a37" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6a68ed75ff14e740eac156d9c2ab5455136d5a37" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6a68ed75ff14e740eac156d9c2ab5455136d5a37" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "6a68ed75ff14e740eac156d9c2ab5455136d5a37" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }

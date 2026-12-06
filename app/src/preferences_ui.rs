@@ -4,9 +4,9 @@
 //! The window's sidebar lists the [`PreferencesSection`]s and the main pane shows the selected
 //! one. List sections use [`group`]s of [`setting`] rows.
 //!
-//! Key recording uses two paths. The recorder control captures keys focus navigation or button
-//! activation would take first, and `recording_key` records everything else from the window's
-//! logical key event so typed characters follow the active keyboard layout.
+//! Key recording reads [`PhysicalInput`]: a key that typed text records that text, and one
+//! without text (modifiers, navigation, function keys) records its physical chord. Text a host
+//! delivers with no key behind it still arrives as a logical [`KeyEvent`].
 
 use rune::{
     Align, Anim, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput, PhysicalKeyCode,
@@ -600,8 +600,9 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
     } else {
         keys.join(" / ")
     };
+    let record_key = format!("record-{}", action.key());
     let control = row()
-        .key(format!("record-{}", action.key()))
+        .key(record_key.clone())
         .role("button")
         .label(action.title())
         .a11y_value(value)
@@ -644,7 +645,14 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
                 );
             }
         })
-        .on_physical_input(move |s: &mut App, input, tx| record_physical_input(s, input, tx));
+        .on_physical_input(move |s: &mut App, input, tx| record_physical_input(s, input, tx))
+        .on_layout_tx(move |s: &mut App, _, tx| {
+            // Recording owns the keyboard, so physical keys reach `record_physical_input`
+            // before key handlers, and focus navigation cannot take the key being recorded.
+            if s.recording == Some(action) && tx.focused() != Some(record_key.as_str()) {
+                tx.focus(record_key.clone(), false);
+            }
+        });
     let control = control.child(
         if recording {
             text("Press a key…")
@@ -713,7 +721,8 @@ fn keycap(k: &Kit, label: &str) -> El {
 }
 
 /// Keys focus navigation or button activation would take before the app's key handler, plus
-/// modifiers. Typed characters are left to [`recording_key`] so the active layout decides them.
+/// modifiers. These record their physical chord even when the layout also types text (Space is
+/// "space", not the character a non-Latin layout types).
 fn needs_physical_capture(key: PhysicalKeyCode) -> bool {
     use PhysicalKeyCode::*;
     matches!(
@@ -757,7 +766,9 @@ pub fn record_physical_input(s: &mut App, input: &PhysicalInput, tx: &mut Tx) ->
         mods,
         pressed,
         repeat,
-    } = *input
+        text,
+        ..
+    } = input
     else {
         if matches!(input, PhysicalInput::FocusLost) {
             s.recording = None;
@@ -766,45 +777,50 @@ pub fn record_physical_input(s: &mut App, input: &PhysicalInput, tx: &mut Tx) ->
         }
         return true;
     };
-    if !pressed || repeat {
+    if !*pressed || *repeat {
         return true;
     }
-    if key == PhysicalKeyCode::Escape && mods == Mods::default() {
+    if *key == PhysicalKeyCode::Escape && *mods == Mods::default() {
         cancel(s, action, tx);
         return true;
     }
-    if key == PhysicalKeyCode::Backspace && mods == Mods::default() {
+    if *key == PhysicalKeyCode::Backspace && *mods == Mods::default() {
         clear(s, action, tx);
         return true;
     }
-    if !needs_physical_capture(key) {
-        return false;
-    }
-    let Some(key) = key_chord_from_physical(key, mods) else {
+    if !needs_physical_capture(*key)
+        && let Some(text) = text
+            .as_deref()
+            .filter(|text| !text.chars().any(char::is_control))
+    {
+        let event = KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: *mods,
+        };
+        if let Some(key) = key_chord(&event) {
+            assign(s, action, key, tx);
+        }
         return true;
-    };
-    assign(s, action, key, tx);
+    }
+    if let Some(key) = key_chord_from_physical(*key, *mods) {
+        assign(s, action, key, tx);
+    }
     true
 }
 
-/// Records a typed key from the window's key handler, using its layout-dependent character.
-/// Physical capture handles the keys focus navigation takes before this handler runs.
+/// Records text a host delivered with no key behind it (Windows' `WM_CHAR` and `VK_PACKET`, the
+/// emoji panel, voice typing). Every physical key is recorded by [`record_physical_input`]
+/// before its logical event is delivered.
 pub fn recording_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(action) = s.recording else {
         return false;
     };
-    if matches!(&event.key, Key::Escape) && event.mods == Mods::default() {
-        cancel(s, action, tx);
-        return true;
-    }
-    if matches!(&event.key, Key::Backspace) && event.mods == Mods::default() {
-        clear(s, action, tx);
-        return true;
-    }
     if tx.key_repeat() {
         return true;
     }
-    if let Some(key) = key_chord(event) {
+    if matches!(&event.key, Key::Text(_))
+        && let Some(key) = key_chord(event)
+    {
         assign(s, action, key, tx);
     }
     true
@@ -1345,22 +1361,58 @@ mod tests {
         let mut app = test_app();
         app.recording = Some(Action::FlyForward);
         let mut tx = Tx::default();
-        let w = PhysicalInput::Key {
+        // Colemak types `,` where QWERTY types `w`.
+        let colemak_w = PhysicalInput::Key {
             key: PhysicalKeyCode::KeyW,
             mods: Mods::default(),
             pressed: true,
             repeat: false,
+            text: Some(",".into()),
+            consumed_mods: Mods::default(),
         };
-        assert!(!record_physical_input(&mut app, &w, &mut tx));
-        assert_eq!(app.recording, Some(Action::FlyForward));
-
-        // Colemak types `,` where QWERTY types `w`.
-        let colemak_w = key_event(Key::Text(",".into()));
-        assert!(recording_key(&mut app, &colemak_w, &mut tx));
+        assert!(record_physical_input(&mut app, &colemak_w, &mut tx));
+        assert_eq!(app.recording, None);
 
         let binding = app.preferences.binding(Action::FlyForward);
-        assert!(binding.matches(&colemak_w, &tx));
+        assert!(binding.matches(&key_event(Key::Text(",".into())), &tx));
         assert!(!binding.matches(&key_event(Key::Text("w".into())), &tx));
+    }
+
+    #[test]
+    fn a_key_without_text_records_its_physical_chord() {
+        let mut app = test_app();
+        app.recording = Some(Action::Fit);
+        let mut tx = Tx::default();
+        let f5 = PhysicalInput::Key {
+            key: PhysicalKeyCode::F5,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        };
+        assert!(record_physical_input(&mut app, &f5, &mut tx));
+        assert_eq!(app.recording, None);
+        assert!(
+            app.preferences
+                .binding(Action::Fit)
+                .matches(&key_event(Key::Function(5)), &tx)
+        );
+    }
+
+    #[test]
+    fn host_text_without_a_physical_key_records() {
+        let mut app = test_app();
+        app.recording = Some(Action::FlyForward);
+        let mut tx = Tx::default();
+        let composed = key_event(Key::Text("é".into()));
+        assert!(recording_key(&mut app, &composed, &mut tx));
+        assert_eq!(app.recording, None);
+        assert!(
+            app.preferences
+                .binding(Action::FlyForward)
+                .matches(&composed, &tx)
+        );
     }
 
     #[test]
@@ -1373,6 +1425,8 @@ mod tests {
             mods: Mods::default(),
             pressed: true,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         };
         assert!(record_physical_input(&mut app, &tab, &mut tx));
         assert_eq!(app.recording, None);
@@ -1388,6 +1442,8 @@ mod tests {
             mods: Mods::default(),
             pressed: true,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         };
         assert!(record_physical_input(&mut app, &shift, &mut tx));
         assert_eq!(app.recording, None);
@@ -1398,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_recorder_records_the_logical_key_the_runtime_delivers() {
+    fn a_focused_recorder_records_the_layout_text_of_the_physical_key() {
         use rune::{Env, Runtime};
 
         use crate::app::Page;
@@ -1409,11 +1465,11 @@ mod tests {
         app.recording = Some(Action::FlyForward);
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
-        runtime.on_key = Some(App::key);
         runtime.frame(0.0);
         let (x, y) = runtime
             .find("record-flyForward")
             .expect("recorder is in view");
+        runtime.pointer_move(x, y);
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
@@ -1423,8 +1479,9 @@ mod tests {
             mods: Mods::default(),
             pressed: true,
             repeat: false,
+            text: Some(",".into()),
+            consumed_mods: Mods::default(),
         });
-        runtime.key(key_event(Key::Text(",".into())));
         runtime.frame(0.0);
 
         assert_eq!(runtime.state.recording, None);

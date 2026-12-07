@@ -1,5 +1,6 @@
 use rune::compose::Frame;
-use wgpu::util::DeviceExt;
+use rune::wgpu;
+use rune::wgpu::util::DeviceExt;
 
 use super::SlotPipeline;
 use crate::app::App;

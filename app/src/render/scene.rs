@@ -4,6 +4,7 @@ use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
 use litematica_preview_core::{MeshBatch, PreviewInfo};
+use rune::wgpu;
 
 /// One uploaded texture: a repeating or clamping texture view slot that part
 /// bind groups reference (`repeat` selects the material sampler; the atlas

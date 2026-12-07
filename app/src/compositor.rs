@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rune::compose::{Compositor, DeviceKey, Frame};
+use rune::wgpu;
 
 use crate::app::{App, GpuResources, Preview, VIEWPORT};
 use crate::preferences_ui::SKY;

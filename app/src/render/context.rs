@@ -19,6 +19,7 @@ use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::Scene;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use litematica_preview_core::{MeshBatch, PreviewInfo};
+use rune::wgpu;
 use std::sync::Arc;
 
 /// Opaque backdrop for browser thumbnails, which never expose transparency.

@@ -1,4 +1,5 @@
 use litematica_preview::render;
+use rune::wgpu;
 
 use litematica_preview_core::{MeshBatch, MeshPart, PreviewInfo, Texture};
 use render::camera::FrameCamera;

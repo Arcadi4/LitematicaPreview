@@ -10,6 +10,7 @@
 
 use crate::render::camera::FrameCamera;
 use crate::render::lighting::{FrameLighting, LIGHT_UNIFORM_BYTES};
+use rune::wgpu;
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
 /// 16-aligned `vec3<f32>` offset.

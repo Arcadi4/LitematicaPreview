@@ -3,9 +3,10 @@ mod sky;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use rune::compose::{Compositor, DeviceKey, Frame};
 
-use crate::app::{App, Preview, VIEWPORT};
+use crate::app::{App, GpuResources, Preview, VIEWPORT};
 use crate::preferences_ui::SKY;
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
 
@@ -14,10 +15,18 @@ pub(crate) struct ViewerCompositor {
     device: Option<DeviceKey>,
     blit: Option<Blit>,
     sky: Option<sky::Sky>,
+    gpu: Option<Arc<Mutex<GpuResources>>>,
 }
 
 impl Compositor<App> for ViewerCompositor {
     fn render(&mut self, frame: &mut Frame<'_, App>) {
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|slot| !Arc::ptr_eq(slot, &frame.rt.state.gpu))
+        {
+            self.gpu = Some(frame.rt.state.gpu.clone());
+        }
         let device_key = frame.device_key();
         if self.device != Some(device_key) {
             self.device = Some(device_key);
@@ -53,7 +62,7 @@ impl Compositor<App> for ViewerCompositor {
             (height * scale).round() as u32,
         );
         let s = &mut frame.rt.state;
-        let Some(scene) = s.scene.as_ref().map(Arc::clone) else {
+        let Some(scene) = s.gpu.lock().scene() else {
             self.blit = None;
             frame.draw_ui();
             return;
@@ -76,7 +85,7 @@ impl Compositor<App> for ViewerCompositor {
             Ok(encoded) => encoded,
             Err(error) => {
                 drop(scene);
-                s.scene = None;
+                s.gpu.lock().set_scene(None);
                 s.preview = Preview::Failed(error.to_string());
                 s.request_frame();
                 frame.draw_ui();
@@ -107,6 +116,15 @@ impl Compositor<App> for ViewerCompositor {
 
     fn partial_frames(&self) -> bool {
         true
+    }
+
+    fn release_gpu(&mut self) {
+        self.device = None;
+        self.blit = None;
+        self.sky = None;
+        if let Some(gpu) = &self.gpu {
+            *gpu.lock() = GpuResources::default();
+        }
     }
 
     fn animating(&self) -> bool {
@@ -285,5 +303,41 @@ impl SlotPipeline {
                 cache: None,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::context::LiveScene;
+
+    #[test]
+    fn release_gpu_clears_the_shared_device_resources() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let slot = Arc::new(Mutex::new(GpuResources::default()));
+        let mut compositor = ViewerCompositor {
+            gpu: Some(Arc::clone(&slot)),
+            ..ViewerCompositor::default()
+        };
+        slot.lock().install(
+            &gpu.device,
+            &gpu.queue,
+            LiveScene::new(&gpu.device, &gpu.queue),
+        );
+        let scene = slot
+            .lock()
+            .factory()
+            .map(LiveScene::fork)
+            .expect("the factory was installed");
+        slot.lock().set_scene(Some(Arc::new(Mutex::new(scene))));
+
+        compositor.release_gpu();
+
+        assert!(slot.lock().device_queue().is_none());
+        assert!(slot.lock().scene().is_none());
+        assert!(compositor.blit.is_none());
+        assert!(compositor.sky.is_none());
     }
 }

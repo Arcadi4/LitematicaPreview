@@ -36,6 +36,48 @@ const NOTICE_SECONDS: f64 = 5.0;
 
 type Handler = Box<dyn FnOnce(&mut App, &mut Tx) -> bool + Send>;
 
+/// Everything the window owns on Rune's GPU device, shared with the compositor so a device
+/// release drops it before Rune makes a replacement device.
+#[derive(Default)]
+pub(crate) struct GpuResources {
+    handles: Option<(wgpu::Device, wgpu::Queue)>,
+    factory: Option<LiveScene>,
+    scene: Option<Arc<Mutex<LiveScene>>>,
+}
+
+impl GpuResources {
+    pub(crate) fn install(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        factory: LiveScene,
+    ) {
+        self.handles = Some((device.clone(), queue.clone()));
+        self.factory = Some(factory);
+        self.scene = None;
+    }
+
+    pub(crate) fn device_queue(&self) -> Option<(wgpu::Device, wgpu::Queue)> {
+        self.handles.clone()
+    }
+
+    pub(crate) fn factory(&self) -> Option<&LiveScene> {
+        self.factory.as_ref()
+    }
+
+    pub(crate) fn factory_mut(&mut self) -> Option<&mut LiveScene> {
+        self.factory.as_mut()
+    }
+
+    pub(crate) fn scene(&self) -> Option<Arc<Mutex<LiveScene>>> {
+        self.scene.clone()
+    }
+
+    pub(crate) fn set_scene(&mut self, scene: Option<Arc<Mutex<LiveScene>>>) {
+        self.scene = scene;
+    }
+}
+
 #[derive(Clone)]
 struct Dispatch {
     send: Sender<Handler>,
@@ -114,7 +156,6 @@ pub(crate) struct App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
-    pub(crate) scene: Option<Arc<Mutex<LiveScene>>>,
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
@@ -127,8 +168,7 @@ pub(crate) struct App {
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) demos: Vec<PathBuf>,
     pub(crate) thumbnails: HashMap<PathBuf, rune::Image>,
-    gpu: Option<(wgpu::Device, wgpu::Queue)>,
-    scene_factory: Option<LiveScene>,
+    pub(crate) gpu: Arc<Mutex<GpuResources>>,
     loader: Loader,
     thumbnail_loader: Loader,
     images: Option<rune::ImageCache>,
@@ -190,7 +230,6 @@ impl App {
             tabs: Vec::new(),
             active: None,
             preview: Preview::None,
-            scene: None,
             scene_size: None,
             preferences_section: preferences_ui::PreferencesSection::default(),
             sidebar: rune_kit::shell::PaneState::new(216.0).range(176.0, 320.0),
@@ -205,9 +244,8 @@ impl App {
             look_previous: None,
             demos: Vec::new(),
             thumbnails: HashMap::new(),
-            gpu: None,
+            gpu: Arc::new(Mutex::new(GpuResources::default())),
             loader: Loader::new(),
-            scene_factory: None,
             thumbnail_loader: Loader::new(),
             images: None,
             logo: None,
@@ -354,10 +392,9 @@ impl App {
     }
 
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.gpu = Some((device.clone(), queue.clone()));
-        let mut scene = LiveScene::new(device, queue);
-        scene.set_lighting(self.preferences.lighting.frame());
-        self.scene_factory = Some(scene);
+        let mut factory = LiveScene::new(device, queue);
+        factory.set_lighting(self.preferences.lighting.frame());
+        self.gpu.lock().install(device, queue, factory);
         if self.active.is_some() {
             self.begin_preview();
         }
@@ -613,7 +650,7 @@ impl App {
         self.thumbnail_loader.cancel();
         self.stop_flying();
         self.load_id += 1;
-        self.scene = None;
+        self.gpu.lock().set_scene(None);
         self.scene_size = None;
         self.capture = None;
         self.preview = Preview::None;
@@ -621,7 +658,8 @@ impl App {
             return;
         };
         self.preview = Preview::Loading("Opening schematic", 0, 0);
-        let (Some(factory), Some(dispatch)) = (&self.scene_factory, self.dispatch.clone()) else {
+        let forked = self.gpu.lock().factory().map(LiveScene::fork);
+        let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
             return;
         };
         let layers = match self.pack_library.layers() {
@@ -632,7 +670,7 @@ impl App {
             }
         };
         let load_id = self.load_id;
-        let scene = Arc::new(Mutex::new(factory.fork()));
+        let scene = Arc::new(Mutex::new(forked));
         let options = self.preferences.preview_options();
         let (max_texture_side, upload) = {
             let scene = scene.lock();
@@ -641,7 +679,7 @@ impl App {
                 scene.upload_window(usize::from(options.thread_count.unwrap_or(1))),
             )
         };
-        self.scene = Some(Arc::clone(&scene));
+        self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
         self.loader.submit(move |packs, current| {
             let check = || current();
             let request = PreviewRequest {
@@ -726,7 +764,7 @@ impl App {
                         s.queue_thumbnails();
                     }
                     Err(error) => {
-                        s.scene = None;
+                        s.gpu.lock().set_scene(None);
                         s.preview = Preview::Failed(error);
                     }
                 }
@@ -747,7 +785,8 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let (Some((device, queue)), Some(dispatch)) = (self.gpu.clone(), self.dispatch.clone())
+        let (Some((device, queue)), Some(dispatch)) =
+            (self.gpu.lock().device_queue(), self.dispatch.clone())
         else {
             return;
         };
@@ -918,10 +957,11 @@ impl App {
 
     fn lighting_changed(&mut self) {
         let lighting = self.preferences.lighting.frame();
-        if let Some(scene) = &self.scene {
+        let scene = self.gpu.lock().scene();
+        if let Some(scene) = scene {
             scene.lock().set_lighting(lighting);
         }
-        if let Some(factory) = self.scene_factory.as_mut() {
+        if let Some(factory) = self.gpu.lock().factory_mut() {
             factory.set_lighting(lighting);
         }
         self.save_preferences();

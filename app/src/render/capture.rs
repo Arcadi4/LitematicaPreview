@@ -6,6 +6,7 @@
 
 use crate::preview_image::PreviewImage;
 use crate::render::context::RenderError;
+use rune::wgpu;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

@@ -3,6 +3,7 @@
 //! callback release.
 
 use litematica_preview::render::upload;
+use rune::wgpu;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};

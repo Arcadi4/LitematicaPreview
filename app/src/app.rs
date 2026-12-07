@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use parking_lot::Mutex;
-use rune::{Key, KeyEvent, Tx, Waker};
+use rune::{Key, KeyEvent, Tx, Waker, wgpu};
 
 use crate::browse::{self, BrowseSelection};
 use crate::browse_thumbnail::{ThumbnailCache, ThumbnailSource};

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rune::compose::{Compositor, DeviceKey, Frame};
+use rune::wgpu;
 
 use crate::app::{App, Preview, VIEWPORT};
 use crate::preferences_ui::SKY;

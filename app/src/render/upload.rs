@@ -2,6 +2,7 @@
 //! Each reservation also accounts for its staging bytes; only the GPU callback
 //! or dropping an unused permit returns them.
 
+use rune::wgpu;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 

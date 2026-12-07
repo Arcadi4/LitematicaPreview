@@ -276,13 +276,13 @@ impl LiveScene {
     ///
     /// If the size, both camera frames, grid visibility and [`Self::revision`]
     /// all match the last encoded frame, no commands are recorded and the
-    /// previous view is returned unchanged.
+    /// previous view is returned unchanged; the second item is then `false`.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         size: (u32, u32),
         camera: &Camera,
-    ) -> Result<&wgpu::TextureView, RenderError> {
+    ) -> Result<(&wgpu::TextureView, bool), RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         let size = backing_size(size, self.max_texture_side());
         let grid = camera.frame_camera(true);
@@ -301,11 +301,14 @@ impl LiveScene {
                     && last.lighting == self.lighting
             });
         if unchanged {
-            return Ok(&self
-                .presentation
-                .as_ref()
-                .expect("an unchanged frame has a presentation target")
-                .view);
+            return Ok((
+                &self
+                    .presentation
+                    .as_ref()
+                    .expect("an unchanged frame has a presentation target")
+                    .view,
+                false,
+            ));
         }
         self.ensure_presentation(size);
         if self.has_visible_batch && self.depth_view.is_none() {
@@ -333,11 +336,14 @@ impl LiveScene {
             lighting: self.lighting,
             revision: self.revision,
         });
-        Ok(&self
-            .presentation
-            .as_ref()
-            .expect("the presentation target was just ensured")
-            .view)
+        Ok((
+            &self
+                .presentation
+                .as_ref()
+                .expect("the presentation target was just ensured")
+                .view,
+            true,
+        ))
     }
 
     /// Renders the scene into a one-shot capture target and submits the copy.

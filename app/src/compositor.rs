@@ -72,8 +72,8 @@ impl Compositor<App> for ViewerCompositor {
         let mut scene = scene.lock();
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
         let rendered = scene.encode(frame.encoder, size, &tab.camera);
-        let texture = match rendered {
-            Ok(texture) => texture,
+        let (texture, changed) = match rendered {
+            Ok(encoded) => encoded,
             Err(error) => {
                 drop(scene);
                 s.scene = None;
@@ -95,11 +95,18 @@ impl Compositor<App> for ViewerCompositor {
                 }
             }
         }
+        if !changed {
+            frame.effects_unchanged();
+        }
         blit.slot.draw(
             frame,
             &blit.binding.as_ref().expect("bound preview texture").1,
             |mark| (mark == SCENE_EFFECT).then_some(0),
         );
+    }
+
+    fn partial_frames(&self) -> bool {
+        true
     }
 
     fn animating(&self) -> bool {

@@ -16,6 +16,18 @@ pub(super) struct Sky {
     horizon: Option<Horizon>,
     aim: [f32; 2],
     pub(super) moving: bool,
+    inputs: Option<SkyInputs>,
+}
+
+/// What the sky paints when it holds still; equal inputs draw the same pixels.
+#[derive(Clone, Copy, PartialEq)]
+struct SkyInputs {
+    window: [f32; 2],
+    night: bool,
+    pane: [f32; 4],
+    dock: [f32; 4],
+    selection: [f32; 4],
+    nav: [f32; 4],
 }
 
 struct Horizon {
@@ -136,6 +148,7 @@ impl Sky {
             horizon: None,
             aim: [0.0; 2],
             moving: false,
+            inputs: None,
         }
     }
 
@@ -168,40 +181,54 @@ impl Sky {
         } else {
             self.aim = [0.0; 2];
         }
-        let uniforms = [
-            [
-                frame.size.0 as f32 / scale,
-                frame.size.1 as f32 / scale,
-                f32::from(night),
-                if self.moving { rt.t as f32 } else { 0.0 },
-            ],
+        let inputs = SkyInputs {
+            window: [frame.size.0 as f32 / scale, frame.size.1 as f32 / scale],
+            night,
             pane,
-            rect(THEME_DOCK),
-            rect("theme-dock/indicator"),
-            rect("section-Appearance"),
-            [self.aim[0], self.aim[1], 0.0, 0.0],
-        ];
-        let bytes = uniforms.map(|v| v.map(f32::to_ne_bytes));
-        frame.write_buffer(&self.uniforms, 0, bytes.as_flattened().as_flattened());
-        let size = [
-            pane[2].ceil().max(1.0) as u32,
-            (pane[3] * 0.375).ceil().max(1.0) as u32,
-        ];
-        if self.horizon.as_ref().is_none_or(|h| h.size != size) {
-            self.horizon = Some(self.horizon_target(frame.device, size));
+            dock: rect(THEME_DOCK),
+            selection: rect("theme-dock/indicator"),
+            nav: rect("section-Appearance"),
+        };
+        if !self.moving && self.inputs == Some(inputs) {
+            frame.effects_unchanged();
+        } else {
+            self.inputs = (!self.moving).then_some(inputs);
+            let uniforms = [
+                [
+                    inputs.window[0],
+                    inputs.window[1],
+                    f32::from(night),
+                    if self.moving { rt.t as f32 } else { 0.0 },
+                ],
+                pane,
+                inputs.dock,
+                inputs.selection,
+                inputs.nav,
+                [self.aim[0], self.aim[1], 0.0, 0.0],
+            ];
+            let bytes = uniforms.map(|v| v.map(f32::to_ne_bytes));
+            frame.write_buffer(&self.uniforms, 0, bytes.as_flattened().as_flattened());
+            let size = [
+                pane[2].ceil().max(1.0) as u32,
+                (pane[3] * 0.375).ceil().max(1.0) as u32,
+            ];
+            if self.horizon.as_ref().is_none_or(|h| h.size != size) {
+                self.horizon = Some(self.horizon_target(frame.device, size));
+            }
+            let horizon = self.horizon.as_mut().unwrap();
+            if horizon.night.replace(night) != Some(night) {
+                let mut pass = frame
+                    .encoder
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("overworld horizon"),
+                        timestamp_writes: None,
+                    });
+                pass.set_pipeline(&self.bake);
+                pass.set_bind_group(0, &horizon.write, &[]);
+                pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            }
         }
-        let horizon = self.horizon.as_mut().unwrap();
-        if horizon.night.replace(night) != Some(night) {
-            let mut pass = frame
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("overworld horizon"),
-                    timestamp_writes: None,
-                });
-            pass.set_pipeline(&self.bake);
-            pass.set_bind_group(0, &horizon.write, &[]);
-            pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-        }
+        let horizon = self.horizon.as_ref().expect("the horizon target exists");
         self.slot.draw(frame, &horizon.read, |mark| match mark {
             SKY_EFFECT => Some(0),
             SKY_LIGHT_EFFECT => Some(1),

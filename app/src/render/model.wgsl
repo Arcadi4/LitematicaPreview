@@ -100,14 +100,18 @@ fn fragment_scene(
     // block on the opposite side of its outward normal. Faces inside a cell
     // (slabs, stairs) keep the cell regardless of their normal.
     if camera.section.z > 0.5 {
-        let cell = floor(input.block_y + 0.5);
+        let y = input.block_y;
+        let cell = floor(y + 0.5);
         var layer = cell;
-        let at_boundary = fract(input.block_y + 0.5) < 0.001;
-        if at_boundary {
+        // Quantized positions can land just either side of a half-layer
+        // boundary, so test both sides before snapping to the plane.
+        let f = fract(y + 0.5);
+        if f < 0.01 || f > 0.99 {
+            let plane = floor(y) + 0.5;
             if input.normal.y > 0.5 {
-                layer = cell - 1.0;
+                layer = floor(plane);
             } else if input.normal.y < -0.5 {
-                layer = cell;
+                layer = floor(plane) + 1.0;
             }
         }
         if layer < camera.section.x || layer > camera.section.y {

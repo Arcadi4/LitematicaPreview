@@ -1255,6 +1255,19 @@ impl App {
                 let Some(section_drag) = self.section_drag else {
                     return;
                 };
+                // A one-layer band has no span to preserve. Keep the grab
+                // offset from the layer centre in pixels so the handle follows
+                // the pointer instead of stepping from the pointer's layer.
+                if section_drag.start_low == section_drag.start_high {
+                    let anchor =
+                        section::edge_y(section_drag.start_low, bounds, section_drag.rail_h);
+                    let offset = section_drag.start_y - anchor;
+                    let layer = section::layer_at(y - offset, bounds, section_drag.rail_h)
+                        .clamp(bounds.min, bounds.max);
+                    self.set_section(layer, layer);
+                    tx.instant();
+                    return;
+                }
                 let (low, high) = if section_drag.absolute {
                     let layer = section::layer_at(y, bounds, section_drag.rail_h);
                     match section_drag.kind {
@@ -1908,6 +1921,11 @@ mod tests {
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.frame(0.0);
+        assert_eq!(
+            rt.state.section(),
+            Some([37, 37]),
+            "pointer down keeps the layer"
+        );
         rt.pointer_move(x, y + rail[3] * 0.2);
         rt.frame(0.0);
         assert!(

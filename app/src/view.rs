@@ -599,10 +599,11 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
         section::edge_y(centre, bounds, section::RAIL_HEIGHT),
         section::RAIL_HEIGHT,
     );
+    let width = section::ruler_width(&rows);
     let mut picker = col()
         .key("section-ruler")
-        .absolute(0.0, top)
-        .w(section::ruler_width(&rows))
+        .absolute(section::ruler_left(width), top)
+        .w(width)
         .h(section::RULER_HEIGHT)
         .padding(8.0)
         .radius(6.0)
@@ -649,6 +650,9 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
                 .on_press(move |s: &mut App| s.set_section(layer, layer));
         }
         picker = picker.child(item);
+    }
+    if !interactive {
+        picker = picker.inert();
     }
     picker
 }

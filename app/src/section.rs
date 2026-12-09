@@ -151,6 +151,11 @@ pub(crate) fn ruler_top(centre_y: f32, rail_h: f32) -> f32 {
     (centre_y - RULER_HEIGHT * 0.5).clamp(0.0, (rail_h - RULER_HEIGHT).max(0.0))
 }
 
+/// Ruler panel left so it hugs the rail's left edge, with a gap before the handle.
+pub(crate) fn ruler_left(width: f32) -> f32 {
+    (TRACK_X - CAP_WIDTH * 0.5 - 10.0 - width).max(0.0)
+}
+
 /// Panel width for the widest visible layer number, so single-digit layers do
 /// not leave a mostly empty row.
 pub(crate) fn ruler_width(rows: &[Option<i32>; RULER_ROWS]) -> f32 {
@@ -243,6 +248,13 @@ mod tests {
         assert_eq!(rows[4], Some(BOUNDS.max));
         assert_eq!(rows[0], None);
         assert_eq!(rows[8], Some(BOUNDS.max - 4));
+    }
+
+    #[test]
+    fn ruler_hugs_the_rail_with_a_gap() {
+        let left = ruler_left(40.0);
+        assert_eq!(left, 79.0);
+        assert_eq!(left + 40.0, TRACK_X - CAP_WIDTH * 0.5 - 10.0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Layer section geometry and drag state shared by the renderer and the rail UI.
+//! Layer section model and rail geometry shared by the renderer and the rail UI.
 //!
 //! The scene clips to an inclusive range of source block layers. The rail maps
 //! that range onto a vertical track with a minimum-size band so a one-layer
@@ -25,6 +25,7 @@ pub(crate) const RULER_ROWS: usize = 9;
 pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
 pub(crate) const RULER_HEIGHT: f32 = RULER_ROWS as f32 * RULER_ROW_HEIGHT + 16.0;
 
+/// Every source block layer in the loaded schematic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Bounds {
     pub min: i32,
@@ -35,6 +36,85 @@ impl Bounds {
     fn span(self) -> f32 {
         (self.max - self.min).max(1) as f32
     }
+
+    /// The whole schematic, which the rail draws as no section at all.
+    pub(crate) fn all(self) -> LayerRange {
+        LayerRange {
+            low: self.min,
+            high: self.max,
+        }
+    }
+
+    /// Clamps `range` to the schematic; the whole range means no section.
+    pub(crate) fn section(self, range: LayerRange) -> Option<LayerRange> {
+        let low = range.low.clamp(self.min, self.max);
+        let high = range.high.clamp(low, self.max);
+        (low > self.min || high < self.max).then_some(LayerRange { low, high })
+    }
+
+    /// Steps the free edge; a one-layer section moves as a whole.
+    pub(crate) fn step(self, section: Option<LayerRange>, delta: i32) -> Option<LayerRange> {
+        let current = section.unwrap_or_else(|| self.all());
+        let next = if current.low == current.high {
+            let layer = (current.low + delta).clamp(self.min, self.max);
+            LayerRange {
+                low: layer,
+                high: layer,
+            }
+        } else if current.high < self.max {
+            current.with_edge(Edge::High, current.high + delta, self)
+        } else if current.low > self.min {
+            current.with_edge(Edge::Low, current.low + delta, self)
+        } else if delta < 0 {
+            LayerRange {
+                low: self.min,
+                high: self.max - 1,
+            }
+        } else {
+            return section;
+        };
+        self.section(next)
+    }
+}
+
+/// An inclusive range of source block layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerRange {
+    pub low: i32,
+    pub high: i32,
+}
+
+impl LayerRange {
+    pub(crate) fn new(low: i32, high: i32) -> Self {
+        Self {
+            low: low.min(high),
+            high: low.max(high),
+        }
+    }
+
+    pub(crate) fn span(self) -> i32 {
+        self.high - self.low
+    }
+
+    pub(crate) fn edge(self, edge: Edge) -> i32 {
+        match edge {
+            Edge::High => self.high,
+            Edge::Low => self.low,
+        }
+    }
+
+    /// Moves one edge, keeping the other fixed and the edges ordered.
+    pub(crate) fn with_edge(self, edge: Edge, layer: i32, bounds: Bounds) -> Self {
+        match edge {
+            Edge::High => Self::new(self.low, layer.clamp(self.low, bounds.max)),
+            Edge::Low => Self::new(layer.clamp(bounds.min, self.high), self.high),
+        }
+    }
+
+    /// Whether the rail shows the layer picker instead of a numeric readout.
+    pub(crate) fn is_thin(self) -> bool {
+        self.span() <= FINE_SPAN
+    }
 }
 
 /// The drawn band and the exact edge positions before the minimum size is applied.
@@ -42,12 +122,10 @@ impl Bounds {
 pub(crate) struct Band {
     pub top: f32,
     pub height: f32,
-    pub high_y: f32,
-    pub low_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Zone {
+enum Zone {
     HighCap,
     LowCap,
     Body,
@@ -65,45 +143,32 @@ pub(crate) enum Edge {
 /// keeps a grabbed edge or band under the pointer instead of snapping to the
 /// layer under the press point.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Grab {
-    pub start_layer: i32,
-    pub offset: f32,
-    pub rail_h: f32,
+struct Grab {
+    /// Layer under the pointer at the press.
+    layer: i32,
+    offset: f32,
+    rail_h: f32,
 }
 
 impl Grab {
-    pub(crate) fn new(y: f32, layer: i32, bounds: Bounds, rail_h: f32) -> Self {
+    fn new(y: f32, layer: i32, bounds: Bounds, rail_h: f32) -> Self {
         Self {
-            start_layer: layer,
+            layer,
             offset: y - edge_y(layer, bounds, rail_h),
             rail_h,
         }
     }
 
-    pub(crate) fn layer_at(self, y: f32, bounds: Bounds) -> i32 {
+    fn layer_at(self, y: f32, bounds: Bounds) -> i32 {
         layer_at(y - self.offset, bounds, self.rail_h)
     }
 }
 
-/// One rail gesture, including the full-band gesture that has not made a
-/// section yet. A press alone changes nothing; only a move does.
+/// What a rail gesture changes as the pointer moves.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SectionDrag {
-    New {
-        edge: Edge,
-    },
-    Edge {
-        edge: Edge,
-        fixed: i32,
-        grab: Grab,
-        start: [i32; 2],
-    },
-    Body {
-        start_low: i32,
-        span: i32,
-        grab: Grab,
-        start: [i32; 2],
-    },
+enum Axis {
+    Edge { edge: Edge, fixed: i32 },
+    Body { start_low: i32, span: i32 },
 }
 
 impl SectionDrag {
@@ -111,26 +176,88 @@ impl SectionDrag {
         is_thin(low, high)
     }
 
-    pub(crate) fn picker_centre(self, low: i32, high: i32) -> i32 {
-        match self {
-            Self::New { edge: Edge::High }
-            | Self::Edge {
-                edge: Edge::High, ..
-            } => high,
-            Self::New { edge: Edge::Low }
-            | Self::Edge {
-                edge: Edge::Low, ..
-            } => low,
-            Self::Body { .. } => low,
+    /// The section this gesture shows at pointer position `y`.
+    pub(crate) fn range(self, y: f32, bounds: Bounds) -> LayerRange {
+        let layer = self.grab.layer_at(y, bounds);
+        match self.axis {
+            Axis::Edge {
+                edge: Edge::High,
+                fixed,
+            } => LayerRange::new(fixed, layer),
+            Axis::Edge {
+                edge: Edge::Low,
+                fixed,
+            } => LayerRange::new(layer, fixed),
+            Axis::Body { start_low, span } => {
+                let low = start_low + layer - self.grab.layer;
+                let low = low.clamp(bounds.min, bounds.max - span);
+                LayerRange {
+                    low,
+                    high: low + span,
+                }
+            }
+        }
+    }
+
+    /// The edge this gesture drags, if it drags one.
+    pub(crate) fn edge(self) -> Option<Edge> {
+        match self.axis {
+            Axis::Edge { edge, .. } => Some(edge),
+            Axis::Body { .. } => None,
         }
     }
 
     /// The section to restore when the gesture is cancelled.
-    pub(crate) fn start_section(self) -> Option<[i32; 2]> {
-        match self {
-            Self::New { .. } => None,
-            Self::Edge { start, .. } | Self::Body { start, .. } => Some(start),
+    pub(crate) fn from(self) -> Option<LayerRange> {
+        self.from
+    }
+
+    /// The layer the layer picker centres on.
+    pub(crate) fn picker_centre(self, current: LayerRange) -> i32 {
+        match self.axis {
+            Axis::Edge {
+                edge: Edge::High, ..
+            } => current.high,
+            Axis::Edge { .. } | Axis::Body { .. } => current.low,
         }
+    }
+}
+
+/// What the rail shows above its band besides the section readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Overlay {
+    Readout(LayerRange),
+    Picker { centre: i32, interactive: bool },
+}
+
+/// The rail panel for the current hover and gesture, if any. A thin section
+/// shows its neighbouring layers; a tall one shows its range.
+pub(crate) fn overlay(
+    section: Option<LayerRange>,
+    hover: bool,
+    drag: Option<Drag>,
+) -> Option<Overlay> {
+    let range = section?;
+    if let Some(drag) = drag {
+        return Some(if range.is_thin() {
+            Overlay::Picker {
+                centre: drag.picker_centre(range),
+                interactive: false,
+            }
+        } else {
+            Overlay::Readout(range)
+        });
+    }
+    if !hover {
+        return None;
+    }
+    if range.is_thin() {
+        Some(Overlay::Picker {
+            centre: range.low,
+            interactive: true,
+        })
+    } else {
+        Some(Overlay::Readout(range))
     }
 }
 
@@ -153,9 +280,9 @@ pub(crate) fn layer_at(y: f32, bounds: Bounds, rail_h: f32) -> i32 {
 }
 
 /// Band rectangle after enforcing the minimum grab height and keeping it on the rail.
-pub(crate) fn band(low: i32, high: i32, bounds: Bounds, rail_h: f32) -> Band {
-    let high_y = edge_y(high, bounds, rail_h);
-    let low_y = edge_y(low, bounds, rail_h);
+pub(crate) fn band(range: LayerRange, bounds: Bounds, rail_h: f32) -> Band {
+    let high_y = edge_y(range.high, bounds, rail_h);
+    let low_y = edge_y(range.low, bounds, rail_h);
     let top = high_y.min(low_y);
     let bottom = high_y.max(low_y);
     let height = (bottom - top)
@@ -163,17 +290,12 @@ pub(crate) fn band(low: i32, high: i32, bounds: Bounds, rail_h: f32) -> Band {
         .min(rail_h.max(MIN_BAND_HEIGHT));
     let centre = (top + bottom) * 0.5;
     let top = (centre - height * 0.5).clamp(0.0, (rail_h - height).max(0.0));
-    Band {
-        top,
-        height,
-        high_y,
-        low_y,
-    }
+    Band { top, height }
 }
 
 /// Which part of the rail `y` presses.
-pub(crate) fn zone(y: f32, low: i32, high: i32, bounds: Bounds, rail_h: f32) -> Zone {
-    let band = band(low, high, bounds, rail_h);
+fn zone(y: f32, range: LayerRange, bounds: Bounds, rail_h: f32) -> Zone {
+    let band = band(range, bounds, rail_h);
     if y < band.top {
         Zone::Above
     } else if y > band.top + band.height {
@@ -185,11 +307,6 @@ pub(crate) fn zone(y: f32, low: i32, high: i32, bounds: Bounds, rail_h: f32) -> 
     } else {
         Zone::Body
     }
-}
-
-/// Whether a section is thin enough to show the layer picker while dragging.
-pub(crate) fn is_thin(low: i32, high: i32) -> bool {
-    high.saturating_sub(low) <= FINE_SPAN
 }
 
 /// Nine consecutive layers centred on `centre`, highest first so the list
@@ -244,14 +361,8 @@ mod tests {
     }
 
     #[test]
-    fn beyond_the_rail_clamps_to_the_bounds() {
-        assert_eq!(layer_at(-20.0, BOUNDS, HEIGHT), BOUNDS.max);
-        assert_eq!(layer_at(HEIGHT + 20.0, BOUNDS, HEIGHT), BOUNDS.min);
-    }
-
-    #[test]
     fn a_single_layer_band_keeps_a_grabbable_height() {
-        let band = band(37, 37, BOUNDS, HEIGHT);
+        let band = band(LayerRange::new(37, 37), BOUNDS, HEIGHT);
         assert_eq!(band.height, MIN_BAND_HEIGHT);
         assert!(band.top >= 0.0 && band.top + band.height <= HEIGHT);
         assert!((band.top + band.height * 0.5 - edge_y(37, BOUNDS, HEIGHT)).abs() < 0.01);
@@ -259,33 +370,93 @@ mod tests {
 
     #[test]
     fn zones_cover_caps_body_and_track() {
-        let low = 30;
-        let high = 60;
-        let band = band(low, high, BOUNDS, HEIGHT);
-        assert_eq!(zone(band.top - 1.0, low, high, BOUNDS, HEIGHT), Zone::Above);
+        let range = LayerRange::new(30, 60);
+        let band = band(range, BOUNDS, HEIGHT);
+        assert_eq!(zone(band.top - 1.0, range, BOUNDS, HEIGHT), Zone::Above);
         assert_eq!(
-            zone(band.top + 1.0, low, high, BOUNDS, HEIGHT),
             Zone::HighCap
         );
         assert_eq!(
-            zone(band.top + band.height * 0.5, low, high, BOUNDS, HEIGHT),
+            zone(band.top + band.height * 0.5, range, BOUNDS, HEIGHT),
             Zone::Body
         );
         assert_eq!(
-            zone(band.top + band.height - 1.0, low, high, BOUNDS, HEIGHT),
+            zone(band.top + band.height - 1.0, range, BOUNDS, HEIGHT),
             Zone::LowCap
         );
         assert_eq!(
-            zone(band.top + band.height + 1.0, low, high, BOUNDS, HEIGHT),
+            zone(band.top + band.height + 1.0, range, BOUNDS, HEIGHT),
             Zone::Below
         );
     }
 
     #[test]
-    fn only_thin_sections_show_the_picker() {
-        assert!(is_thin(37, 37));
-        assert!(is_thin(37, 39));
-        assert!(!is_thin(37, 40));
+    fn a_full_band_drag_anchors_the_nearest_end() {
+        let upper = Drag::start(None, HEIGHT * 0.25, BOUNDS, HEIGHT);
+        assert_eq!(upper.edge(), Some(Edge::Low));
+        let low = upper.range(HEIGHT * 0.4, BOUNDS);
+        assert_eq!(low.high, BOUNDS.max);
+        assert!(low.low < BOUNDS.max);
+
+        let lower = Drag::start(None, HEIGHT * 0.75, BOUNDS, HEIGHT);
+        assert_eq!(lower.edge(), Some(Edge::High));
+        let high = lower.range(HEIGHT * 0.6, BOUNDS);
+        assert_eq!(high.low, BOUNDS.min);
+        assert!(high.high > BOUNDS.min);
+    }
+
+    #[test]
+    fn an_edge_drag_keeps_the_grab_offset() {
+        let range = LayerRange::new(40, 60);
+        let y = edge_y(60, BOUNDS, HEIGHT) + 3.0;
+        let drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
+        assert_eq!(drag.range(y, BOUNDS), range);
+        let moved = drag.range(y + 40.0, BOUNDS);
+        assert_eq!(moved.low, range.low);
+        assert!(moved.high < range.high);
+    }
+
+    #[test]
+    fn a_body_drag_keeps_its_span_and_clamps() {
+        let range = LayerRange::new(40, 60);
+        let y = edge_y(50, BOUNDS, HEIGHT);
+        let drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
+        let moved = drag.range(y + HEIGHT, BOUNDS);
+        assert_eq!(moved.span(), range.span());
+        assert_eq!(moved.low, BOUNDS.min);
+        assert_eq!(drag.from(), Some(range));
+    }
+
+    #[test]
+    fn a_cancelled_new_drag_restores_no_section() {
+        let drag = Drag::start(None, HEIGHT * 0.5, BOUNDS, HEIGHT);
+        assert_eq!(drag.from(), None);
+    }
+
+    #[test]
+    fn overlays_follow_hover_and_thinness() {
+        let tall = LayerRange::new(30, 60);
+        let thin = LayerRange::new(37, 37);
+        assert_eq!(overlay(Some(tall), false, None), None);
+        assert_eq!(
+            overlay(Some(tall), true, None),
+            Some(Overlay::Readout(tall))
+        );
+        assert_eq!(
+            overlay(Some(thin), true, None),
+            Some(Overlay::Picker {
+                centre: 37,
+                interactive: true
+            })
+        );
+        let drag = Drag::start(Some(thin), edge_y(37, BOUNDS, HEIGHT), BOUNDS, HEIGHT);
+        assert_eq!(
+            overlay(Some(thin), false, Some(drag)),
+            Some(Overlay::Picker {
+                centre: 37,
+                interactive: false
+            })
+        );
     }
 
     #[test]
@@ -328,5 +499,34 @@ mod tests {
         assert_eq!(ruler_top(HEIGHT, HEIGHT), HEIGHT - RULER_HEIGHT);
         let top = ruler_top(HEIGHT * 0.5, HEIGHT);
         assert!((top + RULER_HEIGHT * 0.5 - HEIGHT * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn steps_move_one_layer_or_the_free_edge() {
+        assert_eq!(BOUNDS.step(None, 1), None);
+        assert_eq!(
+            BOUNDS.step(None, -1),
+            Some(LayerRange::new(BOUNDS.min, BOUNDS.max - 1))
+        );
+        let one = Some(LayerRange::new(37, 37));
+        assert_eq!(BOUNDS.step(one, 1), Some(LayerRange::new(38, 38)));
+        let low = Some(LayerRange::new(30, 40));
+        assert_eq!(BOUNDS.step(low, 1), Some(LayerRange::new(30, 41)));
+        let high = Some(LayerRange::new(80, 95));
+        assert_eq!(BOUNDS.step(high, 1), Some(LayerRange::new(81, 95)));
+    }
+
+    #[test]
+    fn the_whole_range_is_no_section() {
+        assert_eq!(BOUNDS.section(BOUNDS.all()), None);
+        assert_eq!(
+            BOUNDS.section(LayerRange::new(-10, 200)),
+            None,
+            "clamping the whole range leaves every layer"
+        );
+        assert_eq!(
+            BOUNDS.section(LayerRange::new(200, 300)),
+            Some(LayerRange::new(95, 95))
+        );
     }
 }

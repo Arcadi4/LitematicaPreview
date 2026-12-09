@@ -16,7 +16,7 @@ use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::{LiveScene, ThumbnailRenderer};
-use crate::section::{self, Bounds, Edge, Grab, SectionDrag, Zone};
+use crate::section::{self, Bounds, Edge, LayerRange};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::{file_dialog, formats, preferences_ui, preview_image, resources, update};
 
@@ -108,10 +108,6 @@ pub(crate) struct Tab {
     pub interacted: bool,
     /// Inclusive source block layers in the loaded schematic.
     pub layers: Option<(i32, i32)>,
-    /// The current scene keeps hidden faces, so section cuts show solid caps.
-    pub solid: bool,
-    /// A solid scene is being built; do not start another.
-    pub solid_pending: bool,
     nearby: Arc<Nearby>,
     nearby_index: usize,
 }
@@ -171,7 +167,7 @@ pub(crate) struct App {
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
     pub(crate) grid: bool,
-    pub(crate) section_drag: Option<SectionDrag>,
+    pub(crate) section_drag: Option<section::Drag>,
     pub(crate) section_hover: bool,
     /// The rail's drawn rect, read by drag handlers for a stable y mapping.
     pub(crate) section_rail: Live<[f32; 4]>,
@@ -578,8 +574,6 @@ impl App {
             camera,
             interacted: false,
             layers: None,
-            solid: false,
-            solid_pending: false,
             nearby,
             nearby_index: index,
         });
@@ -678,12 +672,10 @@ impl App {
         self.section_wheel_accum = 0.0;
         if let Some(tab) = self.active_tab_mut() {
             tab.layers = None;
-            tab.solid_pending = false;
         }
         let Some(path) = self.active_tab().map(|tab| tab.path.clone()) else {
             return;
         };
-        let solid = self.active_tab().is_some_and(|tab| tab.solid);
         self.preview = Preview::Loading("Opening schematic", 0, 0);
         let forked = self.gpu.lock().factory().map(LiveScene::fork);
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
@@ -714,7 +706,7 @@ impl App {
                 layers: &layers,
                 options,
                 max_texture_side,
-                solid,
+                solid: true,
             };
             let mut first_visible = true;
             let result = preview::decode(
@@ -783,15 +775,12 @@ impl App {
                     Ok(metadata) => {
                         if let Some(tab) = s.active_tab_mut() {
                             tab.layers = Some((metadata.min_layer, metadata.max_layer));
-                            if let Some([low, high]) = tab.camera.section() {
-                                let low = low.clamp(metadata.min_layer, metadata.max_layer);
-                                let high = high.clamp(low, metadata.max_layer);
-                                if low == metadata.min_layer && high == metadata.max_layer {
-                                    tab.camera.clear_section();
-                                } else {
-                                    tab.camera.set_section(low, high);
-                                }
-                            }
+                            let bounds = Bounds {
+                                min: metadata.min_layer,
+                                max: metadata.max_layer,
+                            };
+                            let section = tab.camera.section().unwrap_or_else(|| bounds.all());
+                            tab.camera.set_section(bounds.section(section));
                             if tab.interacted {
                                 tab.camera.update_model_bounds(metadata.min, metadata.max);
                             } else {
@@ -799,7 +788,6 @@ impl App {
                             }
                         }
                         s.preview = Preview::Ready(metadata);
-                        s.ensure_solid_scene();
                         s.queue_thumbnails();
                     }
                     Err(error) => {
@@ -951,187 +939,53 @@ impl App {
         (min <= max).then_some(Bounds { min, max })
     }
 
-    pub(crate) fn section(&self) -> Option<[i32; 2]> {
+    pub(crate) fn section(&self) -> Option<LayerRange> {
         self.active_tab()?.camera.section()
     }
 
-    pub(crate) fn set_section(&mut self, low: i32, high: i32) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let (low, high) = (low.min(high), low.max(high));
-        let low = low.clamp(bounds.min, bounds.max);
-        let high = high.clamp(low, bounds.max);
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        if low <= bounds.min && high >= bounds.max {
-            tab.camera.clear_section();
-        } else {
-            tab.camera.set_section(low, high);
-        }
-        let active = tab.camera.section().is_some();
-        if active {
-            self.ensure_solid_scene();
+    fn apply_section(&mut self, section: Option<LayerRange>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.camera.set_section(section);
         }
     }
 
-    /// Rebuilds the scene with hidden faces kept, so the shader's section clip
-    /// exposes solid cut surfaces instead of the hollow shell left by culling.
-    /// The displayed scene stays live until the replacement finishes.
-    fn ensure_solid_scene(&mut self) {
-        if !matches!(self.preview, Preview::Ready(_)) {
-            return;
-        }
-        let Some(tab) = self.active_tab() else {
+    pub(crate) fn set_section(&mut self, range: LayerRange) {
+        let Some(bounds) = self.section_bounds() else {
             return;
         };
-        if tab.solid || tab.solid_pending || tab.camera.section().is_none() {
-            return;
-        }
-        let Some(layers) = self.pack_library.layers().ok() else {
-            return;
-        };
-        let (tab_id, path, options, load_id) = (
-            tab.id,
-            tab.path.clone(),
-            self.preferences.preview_options(),
-            self.load_id,
-        );
-        let Some(forked) = self.gpu.lock().factory().map(LiveScene::fork) else {
-            return;
-        };
-        if self.gpu.lock().scene().is_none() {
-            return;
-        }
-        let Some(dispatch) = self.dispatch.clone() else {
-            return;
-        };
-        if let Some(tab) = self.active_tab_mut() {
-            tab.solid_pending = true;
-        }
-        let scene = Arc::new(Mutex::new(forked));
-        let (max_texture_side, upload) = {
-            let scene = scene.lock();
-            (
-                scene.max_texture_side(),
-                scene.upload_window(usize::from(options.thread_count.unwrap_or(1))),
-            )
-        };
-        self.loader.submit(move |packs, current| {
-            let check = || current();
-            let request = PreviewRequest {
-                path: &path,
-                layers: &layers,
-                options,
-                max_texture_side,
-                solid: true,
-            };
-            let result = preview::decode(
-                request,
-                packs,
-                check,
-                |min, max| {
-                    scene.lock().prepare(min, max);
-                    Ok(())
-                },
-                |batch| {
-                    let bytes = batch
-                        .textures
-                        .iter()
-                        .fold(batch.geometry.len(), |size, texture| {
-                            size.saturating_add(texture.pixels.len())
-                        });
-                    let permit = upload.acquire(bytes, &check)?;
-                    check()?;
-                    scene
-                        .lock()
-                        .attach(&batch, permit)
-                        .map_err(|error| error.to_string())?;
-                    Ok(())
-                },
-                |_, _, _| {},
-            )
-            .and_then(|metadata| {
-                upload.drain(&check)?;
-                scene.lock().finish(&metadata.info());
-                Ok(metadata)
-            });
-            if check().is_err() {
-                return;
-            }
-            let swap = Arc::clone(&scene);
-            dispatch.update(move |s, _| {
-                if s.load_id != load_id || s.active != Some(tab_id) {
-                    return false;
-                }
-                match result {
-                    Ok(metadata) => {
-                        s.gpu.lock().set_scene(Some(swap));
-                        if let Some(tab) = s.active_tab_mut() {
-                            tab.solid = true;
-                            tab.solid_pending = false;
-                            tab.layers = Some((metadata.min_layer, metadata.max_layer));
-                        }
-                        s.preview = Preview::Ready(metadata);
-                    }
-                    Err(error) => {
-                        if let Some(tab) = s.active_tab_mut() {
-                            tab.solid_pending = false;
-                        }
-                        s.notice = Some(format!("Could not build solid layer sections: {error}"));
-                    }
-                }
-                true
-            });
-        });
+        self.apply_section(bounds.section(range));
     }
 
     pub(crate) fn reset_section(&mut self) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.camera.clear_section();
-        }
+        self.apply_section(None);
         self.section_drag = None;
     }
 
-    pub(crate) fn adjust_section_edge(&mut self, high: bool, delta: i32) {
+    pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
+        self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
+    }
+
+    pub(crate) fn limit_section_edge(&mut self, edge: Edge, to_max: bool) {
+        self.move_section_edge(edge, |current, bounds| match (edge, to_max) {
+            (Edge::High, true) => bounds.max,
+            (Edge::High, false) => current.low,
+            (Edge::Low, true) => current.high,
+            (Edge::Low, false) => bounds.min,
+        });
+    }
+
+    pub(crate) fn set_section_edge(&mut self, edge: Edge, value: i32) {
+        self.move_section_edge(edge, |_, _| value);
+    }
+
+    fn move_section_edge(&mut self, edge: Edge, target: impl FnOnce(LayerRange, Bounds) -> i32) {
         let Some(bounds) = self.section_bounds() else {
             return;
         };
-        let [low, top] = self.section().unwrap_or([bounds.min, bounds.max]);
-        if high {
-            self.set_section(low, (top + delta).clamp(low, bounds.max));
-        } else {
-            self.set_section((low + delta).clamp(bounds.min, top), top);
-        }
+        let current = self.section().unwrap_or_else(|| bounds.all());
+        self.set_section(current.with_edge(edge, target(current, bounds), bounds));
     }
 
-    pub(crate) fn limit_section_edge(&mut self, high: bool, to_max: bool) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let [low, top] = self.section().unwrap_or([bounds.min, bounds.max]);
-        if high {
-            self.set_section(low, if to_max { bounds.max } else { low });
-        } else {
-            self.set_section(if to_max { top } else { bounds.min }, top);
-        }
-    }
-
-    pub(crate) fn set_section_edge(&mut self, high: bool, value: i32) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let [low, top] = self.section().unwrap_or([bounds.min, bounds.max]);
-        if high {
-            self.set_section(low, value.clamp(low, bounds.max));
-        } else {
-            self.set_section(value.clamp(bounds.min, top), top);
-        }
-    }
-
-    /// Steps the free edge of the section by `delta` layers. A one-layer
-    /// section moves as a whole; at a bound the other edge takes over.
     pub(crate) fn step_section(&mut self, delta: i32) {
         if delta == 0 {
             return;
@@ -1139,20 +993,7 @@ impl App {
         let Some(bounds) = self.section_bounds() else {
             return;
         };
-        let [low, high] = self.section().unwrap_or([bounds.min, bounds.max]);
-        let step = if low == high {
-            let layer = (low + delta).clamp(bounds.min, bounds.max);
-            [layer, layer]
-        } else if high < bounds.max {
-            [low, (high + delta).clamp(low, bounds.max)]
-        } else if low > bounds.min {
-            [(low + delta).clamp(bounds.min, high), high]
-        } else if delta < 0 {
-            [bounds.min, bounds.max - 1]
-        } else {
-            return;
-        };
-        self.set_section(step[0], step[1]);
+        self.apply_section(bounds.step(self.section(), delta));
     }
 
     pub(crate) fn section_drag(&mut self, drag: &mut Drag, tx: &mut Tx) {
@@ -1164,24 +1005,10 @@ impl App {
             return;
         }
         let y = (drag.window_point()[1] - rail_y).clamp(0.0, rail_h);
-        let [current_low, current_high] = self.section().unwrap_or([bounds.min, bounds.max]);
         match drag.phase {
             Phase::Down => {
                 if drag.clicks == 2 {
                     self.reset_section();
-                    tx.instant();
-                    return;
-                }
-                let full = self.section().is_none();
-                let zone = section::zone(y, current_low, current_high, bounds, rail_h);
-                let state = if full {
-                    match zone {
-                        Zone::HighCap => SectionDrag::New { edge: Edge::High },
-                        Zone::LowCap => SectionDrag::New { edge: Edge::Low },
-                        Zone::Body if y <= rail_h * 0.5 => SectionDrag::New { edge: Edge::Low },
-                        Zone::Body => SectionDrag::New { edge: Edge::High },
-                        Zone::Above | Zone::Below => SectionDrag::New { edge: Edge::High },
-                    }
                 } else {
                     match zone {
                         Zone::HighCap => SectionDrag::Edge {
@@ -1230,90 +1057,47 @@ impl App {
                             }
                         }
                     }
-                };
-                let key = match state {
-                    SectionDrag::New { edge: Edge::High }
-                    | SectionDrag::Edge {
-                        edge: Edge::High, ..
-                    } => "section-high",
-                    _ => "section-low",
-                };
-                tx.focus(key, false);
-                self.section_drag = Some(state);
+                    self.section_drag = Some(state);
+                }
             }
             Phase::Move => {
-                let Some(state) = self.section_drag else {
-                    return;
-                };
-                let (low, high) = match state {
-                    SectionDrag::New { edge } => {
-                        let layer = section::layer_at(y, bounds, rail_h);
-                        match edge {
-                            Edge::High => (bounds.min, layer.clamp(bounds.min, bounds.max)),
-                            Edge::Low => (layer.clamp(bounds.min, bounds.max), bounds.max),
-                        }
-                    }
-                    SectionDrag::Edge {
-                        edge, fixed, grab, ..
-                    } => {
-                        let layer = grab.layer_at(y, bounds);
-                        match edge {
-                            Edge::High => (fixed, layer.clamp(fixed, bounds.max)),
-                            Edge::Low => (layer.clamp(bounds.min, fixed), fixed),
-                        }
-                    }
-                    SectionDrag::Body {
-                        start_low,
-                        span,
-                        grab,
-                        ..
-                    } => {
-                        let layer = grab.layer_at(y, bounds);
-                        let low = (start_low + layer - grab.start_layer)
-                            .clamp(bounds.min, bounds.max - span);
-                        (low, low + span)
-                    }
-                };
-                self.set_section(low, high);
-                tx.instant();
+                if let Some(state) = self.section_drag {
+                    self.set_section(state.range(y, bounds));
+                }
             }
             Phase::Up => {
-                if drag.cancelled() {
-                    if let Some(state) = self.section_drag.take() {
-                        match state.start_section() {
-                            Some([low, high]) => self.set_section(low, high),
-                            None => self.reset_section(),
-                        }
-                    }
-                } else {
-                    self.section_drag = None;
+                let cancelled = drag.cancelled();
+                let restored = self.section_drag.and_then(section::Drag::from);
+                self.section_drag = None;
+                if cancelled {
+                    self.apply_section(restored);
                 }
-                tx.instant();
             }
         }
+        tx.instant();
     }
 
     pub(crate) fn section_wheel(&mut self, wheel: &WheelEvent) -> bool {
-        if self.section_bounds().is_none() || wheel.momentum {
-            return wheel.momentum && self.section_bounds().is_some();
+        if self.section_bounds().is_none() {
+            return false;
+        }
+        if wheel.momentum {
+            return true;
         }
         let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
         if dy == 0.0 {
             return false;
         }
-        let magnitude = if wheel.mods.shift { 8 } else { 1 };
         let steps = if let Some(ticks) = wheel.ticks {
             (-ticks).round() as i32
         } else {
             self.section_wheel_accum += dy;
             let steps = (self.section_wheel_accum / 24.0).trunc() as i32;
-            if steps != 0 {
-                self.section_wheel_accum -= steps as f32 * 24.0;
-            }
+            self.section_wheel_accum -= steps as f32 * 24.0;
             -steps
         };
         if steps != 0 {
-            self.step_section(steps * magnitude);
+            self.step_section(steps * if wheel.mods.shift { 8 } else { 1 });
         }
         true
     }
@@ -1656,8 +1440,8 @@ pub(crate) fn title(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::thumbnail_range;
     use super::*;
+    use rune::{Env, Runtime};
 
     fn app_with_layers(min: i32, max: i32) -> App {
         let mut app = App::new();
@@ -1672,13 +1456,34 @@ mod tests {
             camera,
             interacted: false,
             layers: Some((min, max)),
-            solid: false,
-            solid_pending: false,
             nearby,
             nearby_index: 0,
         });
         app.active = Some(0);
         app
+    }
+
+    fn ready_app(section: Option<LayerRange>) -> App {
+        let mut app = app_with_layers(0, 63);
+        app.tabs[0].camera.set_section(section);
+        app.preview = Preview::Ready(Metadata {
+            block_count: 64,
+            block_entity_count: 0,
+            triangle_count: 128,
+            min: [-0.5; 3],
+            max: [15.5; 3],
+            min_layer: 0,
+            max_layer: 63,
+            geometry_byte_length: 0,
+            byte_length: 0,
+            texture_count: 1,
+            part_count: 1,
+        });
+        app
+    }
+
+    fn runtime(app: App) -> Runtime<App> {
+        Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0))
     }
 
     #[test]
@@ -1694,12 +1499,12 @@ mod tests {
     #[test]
     fn section_clamps_to_the_schematic_and_full_range_is_none() {
         let mut app = app_with_layers(10, 20);
-        app.set_section(-5, 30);
+        app.set_section(LayerRange::new(-5, 30));
         assert_eq!(app.section(), None);
-        app.set_section(15, 12);
-        assert_eq!(app.section(), Some([12, 15]));
-        app.set_section(30, 40);
-        assert_eq!(app.section(), Some([20, 20]));
+        app.set_section(LayerRange::new(15, 12));
+        assert_eq!(app.section(), Some(LayerRange::new(12, 15)));
+        app.set_section(LayerRange::new(30, 40));
+        assert_eq!(app.section(), Some(LayerRange::new(20, 20)));
         app.reset_section();
         assert_eq!(app.section(), None);
     }
@@ -1710,61 +1515,45 @@ mod tests {
         app.step_section(1);
         assert_eq!(app.section(), None);
         app.step_section(-1);
-        assert_eq!(app.section(), Some([10, 19]));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 19)));
         app.step_section(-20);
-        assert_eq!(app.section(), Some([10, 10]));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 10)));
         app.step_section(-1);
-        assert_eq!(app.section(), Some([10, 10]));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 10)));
         app.step_section(1);
-        assert_eq!(app.section(), Some([11, 11]));
+        assert_eq!(app.section(), Some(LayerRange::new(11, 11)));
     }
 
     #[test]
     fn stepping_prefers_the_free_edge() {
         let mut app = app_with_layers(10, 20);
-        app.set_section(10, 15);
+        app.set_section(LayerRange::new(10, 15));
         app.step_section(1);
-        assert_eq!(app.section(), Some([10, 16]));
-        app.set_section(15, 20);
+        assert_eq!(app.section(), Some(LayerRange::new(10, 16)));
+        app.set_section(LayerRange::new(15, 20));
         app.step_section(1);
-        assert_eq!(app.section(), Some([16, 20]));
+        assert_eq!(app.section(), Some(LayerRange::new(16, 20)));
         app.step_section(-1);
-        assert_eq!(app.section(), Some([15, 20]));
+        assert_eq!(app.section(), Some(LayerRange::new(15, 20)));
     }
 
     #[test]
     fn handle_steps_and_limits_stay_ordered() {
         let mut app = app_with_layers(10, 20);
-        app.set_section(12, 18);
-        app.adjust_section_edge(true, -5);
-        assert_eq!(app.section(), Some([12, 13]));
-        app.adjust_section_edge(false, 5);
-        assert_eq!(app.section(), Some([13, 13]));
-        app.set_section_edge(true, 20);
-        assert_eq!(app.section(), Some([13, 20]));
-        app.limit_section_edge(false, false);
+        app.set_section(LayerRange::new(12, 18));
+        app.adjust_section_edge(Edge::High, -5);
+        assert_eq!(app.section(), Some(LayerRange::new(12, 13)));
+        app.adjust_section_edge(Edge::Low, 5);
+        assert_eq!(app.section(), Some(LayerRange::new(13, 13)));
+        app.set_section_edge(Edge::High, 20);
+        assert_eq!(app.section(), Some(LayerRange::new(13, 20)));
+        app.limit_section_edge(Edge::Low, false);
         assert_eq!(app.section(), None);
     }
 
     #[test]
     fn dragging_the_top_handle_cuts_the_preview() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(None));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let (handle, _) = rt
@@ -1788,24 +1577,7 @@ mod tests {
 
     #[test]
     fn a_thin_section_shows_the_picker_during_drag() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(37, 38);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 38))));
         rt.frame(0.0);
         let (handle, _) = rt
             .presented("section-high")
@@ -1832,23 +1604,7 @@ mod tests {
 
     #[test]
     fn clicking_the_full_band_leaves_the_section_unchanged() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(None));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let x = rail[0] + rail[2] * 0.5;
@@ -1863,24 +1619,7 @@ mod tests {
 
     #[test]
     fn dragging_a_single_layer_edge_splits_the_range() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(37, 37);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let (handle, _) = rt
@@ -1902,24 +1641,7 @@ mod tests {
 
     #[test]
     fn dragging_a_single_layer_moves_it_with_the_pointer() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(37, 37);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let (band, _) = rt
@@ -1932,7 +1654,7 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(
             rt.state.section(),
-            Some([37, 37]),
+            Some(LayerRange::new(37, 37)),
             "pointer down keeps the layer"
         );
         rt.pointer_move(x, y + rail[3] * 0.2);
@@ -1951,23 +1673,7 @@ mod tests {
 
     #[test]
     fn wheeling_over_the_rail_steps_the_section() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(None));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let x = rail[0] + rail[2] * 0.5;
@@ -1979,29 +1685,12 @@ mod tests {
                 .phase(rune::GesturePhase::Moved),
         );
         rt.frame(0.0);
-        assert_eq!(rt.state.section(), Some([0, 62]));
+        assert_eq!(rt.state.section(), Some(LayerRange::new(0, 62)));
     }
 
     #[test]
     fn a_two_layer_hover_opens_the_picker() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(37, 38);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 38))));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         rt.pointer_move(rail[0] + rail[2] * 0.5, rail[1] + rail[3] * 0.5);
@@ -2014,24 +1703,7 @@ mod tests {
 
     #[test]
     fn a_single_layer_hover_picker_selects_another_layer() {
-        use rune::{Env, Runtime};
-
-        let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(37, 37);
-        app.preview = Preview::Ready(Metadata {
-            block_count: 64,
-            block_entity_count: 0,
-            triangle_count: 128,
-            min: [-0.5; 3],
-            max: [15.5; 3],
-            min_layer: 0,
-            max_layer: 63,
-            geometry_byte_length: 0,
-            byte_length: 0,
-            texture_count: 1,
-            part_count: 1,
-        });
-        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let x = rail[0] + rail[2] * 0.5;
@@ -2053,7 +1725,7 @@ mod tests {
         rt.pointer_down(row_x, row_y);
         rt.pointer_up(row_x, row_y);
         rt.frame(0.0);
-        assert_eq!(rt.state.section(), Some([35, 35]));
+        assert_eq!(rt.state.section(), Some(LayerRange::new(35, 35)));
 
         rt.pointer_move(10.0, 10.0);
         rt.frame(0.0);
@@ -2064,18 +1736,18 @@ mod tests {
     #[test]
     fn wheel_steps_one_layer_and_shift_steps_eight() {
         let mut app = app_with_layers(10, 20);
-        app.set_section(10, 15);
+        app.set_section(LayerRange::new(10, 15));
 
         let mut wheel = WheelEvent::new(0.0, -24.0);
         wheel.ticks = None;
         assert!(app.section_wheel(&wheel));
-        assert_eq!(app.section(), Some([10, 16]));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 16)));
 
-        app.set_section(10, 19);
+        app.set_section(LayerRange::new(10, 19));
         let mut wheel = WheelEvent::new(0.0, 24.0);
         wheel.ticks = Some(1.0);
         wheel.mods.shift = true;
         assert!(app.section_wheel(&wheel));
-        assert_eq!(app.section(), Some([10, 11]));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 11)));
     }
 }

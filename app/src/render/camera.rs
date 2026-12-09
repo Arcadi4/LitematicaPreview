@@ -4,6 +4,7 @@
 use crate::render::math::{
     self, Mat4, UP, Vec3, add3, cross3, dot3, mul3, normalize3, scale_and_add3, sub3,
 };
+use crate::section::LayerRange;
 
 /// Default vertical field of view in degrees.
 const DEFAULT_FOV_DEGREES: f32 = 28.0;
@@ -109,7 +110,7 @@ pub struct Camera {
     look_sensitivity: f32,
     grid_visible: bool,
     /// Inclusive source block layers visible in the scene; `None` shows all.
-    section: Option<[i32; 2]>,
+    section: Option<LayerRange>,
     motion: Option<Motion>,
     has_model: bool,
 }
@@ -445,23 +446,19 @@ impl Camera {
     }
 
     /// Inclusive source block layers visible in this view, if limited.
-    pub fn section(&self) -> Option<[i32; 2]> {
+    pub(crate) fn section(&self) -> Option<LayerRange> {
         self.section
     }
 
-    /// Limits drawing to source block layers `low..=high`.
-    pub fn set_section(&mut self, low: i32, high: i32) {
-        self.section = Some([low.min(high), low.max(high)]);
-    }
-
-    /// Shows every source block layer.
-    pub fn clear_section(&mut self) {
-        self.section = None;
+    /// Limits drawing to `section`, or shows every layer for `None`.
+    pub(crate) fn set_section(&mut self, section: Option<LayerRange>) {
+        self.section = section;
     }
 
     fn section_uniform(&self) -> [f32; 4] {
-        self.section
-            .map_or([0.0; 4], |[low, high]| [low as f32, high as f32, 1.0, 0.0])
+        self.section.map_or([0.0; 4], |range| {
+            [range.low as f32, range.high as f32, 1.0, 0.0]
+        })
     }
 
     /// Camera uniforms; non-grid frames offset the model by `-centre`.
@@ -597,8 +594,8 @@ mod tests {
         assert_eq!(camera.section(), None);
         assert_eq!(camera.frame_camera(false).section, [0.0; 4]);
 
-        camera.set_section(12, 7);
-        assert_eq!(camera.section(), Some([7, 12]));
+        camera.set_section(Some(LayerRange::new(12, 7)));
+        assert_eq!(camera.section(), Some(LayerRange::new(7, 12)));
         let frame = camera.frame_camera(false);
         assert_eq!(frame.section, [7.0, 12.0, 1.0, 0.0]);
         let bytes = frame.encode();
@@ -609,7 +606,7 @@ mod tests {
         }
         assert_eq!(section, [7.0, 12.0, 1.0, 0.0]);
 
-        camera.clear_section();
+        camera.set_section(None);
         assert_eq!(camera.section(), None);
         assert_eq!(camera.frame_camera(false).section, [0.0; 4]);
     }
@@ -645,9 +642,9 @@ mod tests {
         assert!(!camera.grid_visible(), "the grid starts off");
         camera.set_grid(true);
         assert!(camera.grid_visible());
-        camera.set_section(4, 8);
+        camera.set_section(Some(LayerRange::new(4, 8)));
         assert!(!camera.grid_visible());
-        camera.clear_section();
+        camera.set_section(None);
         assert!(camera.grid_visible());
         camera.set_grid(false);
         assert!(!camera.grid_visible());

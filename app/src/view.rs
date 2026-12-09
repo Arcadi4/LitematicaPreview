@@ -15,7 +15,7 @@ use crate::app::{App, Capture, Page, Preview, VIEWPORT, title};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
-use crate::section::{self, Bounds};
+use crate::section::{self, Bounds, LayerRange, Overlay};
 use crate::{preferences_ui, preview, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
@@ -564,15 +564,11 @@ fn stage(s: &App, kit: &Kit) -> El {
     preview
 }
 
-fn section_handle(
-    kit: &Kit,
-    key: &'static str,
-    label: &'static str,
-    top: f32,
-    value: i32,
-    range: Bounds,
-    is_high: bool,
-) -> El {
+fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
+    let (key, label) = match edge {
+        section::Edge::High => ("section-high", "Top visible layer"),
+        section::Edge::Low => ("section-low", "Bottom visible layer"),
+    };
     el().key(key)
         .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, top)
         .size(section::CAP_WIDTH, section::CAP_HEIGHT)
@@ -587,9 +583,9 @@ fn section_handle(
         .a11y_value(format!("{value}"))
         .focusable(true)
         .focus_ring(3.0, 2.0, kit.c.border_focus)
-        .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(is_high, steps))
-        .on_step_limit(move |s: &mut App, to_max, _| s.limit_section_edge(is_high, to_max))
-        .on_set_value(move |s: &mut App, value, _| s.set_section_edge(is_high, value as i32))
+        .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(edge, steps))
+        .on_step_limit(move |s: &mut App, to_max, _| s.limit_section_edge(edge, to_max))
+        .on_set_value(move |s: &mut App, value, _| s.set_section_edge(edge, value as i32))
         .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
 }
 
@@ -647,7 +643,7 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
                 .cursor(Cursor::Pointer)
                 .role("button")
                 .label(format!("Show layer {layer}"))
-                .on_press(move |s: &mut App| s.set_section(layer, layer));
+                .on_press(move |s: &mut App| s.set_section(LayerRange::new(layer, layer)));
         }
         picker = picker.child(item);
     }
@@ -655,6 +651,31 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
         picker = picker.inert();
     }
     picker
+}
+
+fn section_readout(kit: &Kit, range: LayerRange, band: section::Band) -> El {
+    let top = (band.top + band.height * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
+    col()
+        .key("section-readout")
+        .absolute(0.0, top)
+        .w(112.0)
+        .h(26.0)
+        .center()
+        .radius(6.0)
+        .fill(kit.c.bg_base)
+        .border(1.0, kit.c.border_base)
+        .inert()
+        .child(
+            text(format!("{}–{}", range.low, range.high))
+                .w_full()
+                .align(rune::Align::Center)
+                .font(TextStyle {
+                    line_height: 16.0,
+                    ..kit.ty.small
+                })
+                .color(kit.c.text_base)
+                .a11y_hidden(),
+        )
 }
 
 fn section_rail(s: &App, kit: &Kit) -> Option<El> {
@@ -665,9 +686,8 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     let (min, max) = tab.layers?;
     let bounds = Bounds { min, max };
     let section = tab.camera.section();
-    let active = section.is_some();
-    let [low, high] = section.unwrap_or([min, max]);
-    let band = section::band(low, high, bounds, section::RAIL_HEIGHT);
+    let range = section.unwrap_or_else(|| bounds.all());
+    let band = section::band(range, bounds, section::RAIL_HEIGHT);
     let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
 
     let mut rail = row()
@@ -684,77 +704,72 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
         .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
 
-    if !active {
-        rail = rail.child(
-            el().key("section-band-all")
-                .absolute(band_x, 0.0)
-                .w(section::KNOB_WIDTH)
-                .h(section::RAIL_HEIGHT)
-                .radius(section::KNOB_WIDTH * 0.5)
-                .fill(kit.alpha(kit.c.layer_03, 0.5))
-                .group_opacity(0.75, 1.0)
-                .hover(kit.alpha(kit.c.text_base, 0.14))
-                .cursor(Cursor::Grab)
-                .on_hover_change_any(|_, _| {}),
-        );
-    }
-
-    rail = rail.child(
-        el().key("section-track")
-            .absolute(section::TRACK_X - section::TRACK_WIDTH * 0.5, 0.0)
-            .w(section::TRACK_WIDTH)
-            .h(section::RAIL_HEIGHT)
-            .radius(section::TRACK_WIDTH * 0.5)
-            .fill(kit.c.layer_03)
-            .group_opacity(0.8, 1.0)
-            .inert(),
-    );
-
-    if active {
-        rail = rail.child(
+    let full = section.is_none();
+    rail = rail
+        .child(
             el().key("section-band")
-                .absolute(band_x, band.top)
+                .absolute(band_x, if full { 0.0 } else { band.top })
                 .w(section::KNOB_WIDTH)
-                .h(band.height)
+                .h(if full {
+                    section::RAIL_HEIGHT
+                } else {
+                    band.height
+                })
                 .radius(section::KNOB_WIDTH * 0.5)
-                .fill(kit.alpha(kit.c.bg_accent, 0.22))
+                .fill(if full {
+                    kit.alpha(kit.c.layer_03, 0.5)
+                } else {
+                    kit.alpha(kit.c.bg_accent, 0.22)
+                })
                 .group_opacity(0.75, 1.0)
                 .hover(kit.alpha(kit.c.text_base, 0.14))
                 .cursor(Cursor::Grab)
                 .on_hover_change_any(|_, _| {}),
+        )
+        .child(
+            el().key("section-track")
+                .absolute(section::TRACK_X - section::TRACK_WIDTH * 0.5, 0.0)
+                .w(section::TRACK_WIDTH)
+                .h(section::RAIL_HEIGHT)
+                .radius(section::TRACK_WIDTH * 0.5)
+                .fill(kit.c.layer_03)
+                .group_opacity(0.8, 1.0)
+                .inert(),
         );
-        if high == low {
-            rail = rail.child(
-                el().key("section-layer-line")
-                    .absolute(
-                        section::TRACK_X - section::CAP_WIDTH * 0.5,
-                        band.top + band.height * 0.5 - 0.5,
-                    )
-                    .w(section::CAP_WIDTH)
-                    .h(1.0)
-                    .fill(kit.c.bg_accent),
-            );
-        }
+
+    if !full && range.low == range.high {
+        rail = rail.child(
+            el().key("section-layer-line")
+                .absolute(
+                    section::TRACK_X - section::CAP_WIDTH * 0.5,
+                    band.top + band.height * 0.5 - 0.5,
+                )
+                .w(section::CAP_WIDTH)
+                .h(1.0)
+                .fill(kit.c.bg_accent),
+        );
     }
 
     rail = rail
         .child(section_handle(
             kit,
-            "section-high",
-            "Top visible layer",
+            section::Edge::High,
             band.top,
-            high,
-            Bounds { min: low, max },
-            true,
+            range.high,
+            LayerRange {
+                low: range.low,
+                high: max,
+            },
         ))
         .child(section_handle(
             kit,
-            "section-low",
-            "Bottom visible layer",
+            section::Edge::Low,
             band.top + band.height - section::CAP_HEIGHT,
-            low,
-            Bounds { min, max: high },
-            false,
+            range.low,
+            LayerRange {
+                low: min,
+                high: range.high,
+            },
         ))
         .child(
             text(format!("{max}"))
@@ -781,42 +796,17 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    let drag_picker = s
-        .section_drag
-        .filter(|drag| active && drag.picker_visible(low, high));
-    let hover_picker =
-        active && section::is_thin(low, high) && s.section_drag.is_none() && s.section_hover;
-    if let Some(drag) = drag_picker {
-        let centre = drag.picker_centre(low, high);
-        rail = rail.child(section_picker(kit, bounds, centre, false));
-    } else if hover_picker {
-        rail = rail.child(section_picker(kit, bounds, low, true));
-    } else if active && (s.section_hover || s.section_drag.is_some()) {
-        let label = format!("{low}–{high}");
-        let top = (band.top + band.height * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
-        rail = rail.child(
-            col()
-                .key("section-readout")
-                .absolute(0.0, top)
-                .w(112.0)
-                .h(26.0)
-                .center()
-                .radius(6.0)
-                .fill(kit.c.bg_base)
-                .border(1.0, kit.c.border_base)
-                .inert()
-                .child(
-                    text(label)
-                        .w_full()
-                        .align(rune::Align::Center)
-                        .font(TextStyle {
-                            line_height: 16.0,
-                            ..kit.ty.small
-                        })
-                        .color(kit.c.text_base)
-                        .a11y_hidden(),
-                ),
-        );
+    match section::overlay(section, s.section_hover, s.section_drag) {
+        Some(Overlay::Picker {
+            centre,
+            interactive,
+        }) => {
+            rail = rail.child(section_picker(kit, bounds, centre, interactive));
+        }
+        Some(Overlay::Readout(range)) => {
+            rail = rail.child(section_readout(kit, range, band));
+        }
+        None => {}
     }
 
     Some(
@@ -1007,16 +997,10 @@ fn export_controls(s: &App, kit: &Kit) -> El {
 
 fn preview_metadata(s: &App, kit: &Kit) -> El {
     let counts = match &s.preview {
-        Preview::Ready(data) => {
-            let mut counts = format!(
-                "{} blocks  ·  {} triangles",
-                data.block_count, data.triangle_count
-            );
-            if s.active_tab().is_some_and(|tab| tab.solid_pending) {
-                counts.push_str("  ·  building solid sections…");
-            }
-            counts
-        }
+        Preview::Ready(data) => format!(
+            "{} blocks  ·  {} triangles",
+            data.block_count, data.triangle_count
+        ),
         Preview::Loading(..) => "Loading…".into(),
         Preview::Failed(_) => "Preview unavailable".into(),
         Preview::None => "Preparing preview…".into(),

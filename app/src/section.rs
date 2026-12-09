@@ -19,9 +19,7 @@ pub(crate) const CAP_WIDTH: f32 = 22.0;
 pub(crate) const CAP_HEIGHT: f32 = 10.0;
 /// The band never draws shorter than this, even for one layer.
 pub(crate) const MIN_BAND_HEIGHT: f32 = 30.0;
-/// Vertical pointer travel per layer while a thin section is dragged.
-pub(crate) const FINE_STEP: f32 = 16.0;
-/// Sections up to this many extra layers use the fine ruler.
+/// Sections up to this many extra layers show the layer picker while dragging.
 pub(crate) const FINE_SPAN: i32 = 2;
 pub(crate) const RULER_ROWS: usize = 9;
 pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
@@ -58,24 +56,82 @@ pub(crate) enum Zone {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DragKind {
-    Low,
+pub(crate) enum Edge {
     High,
-    Move,
+    Low,
 }
 
-/// An in-flight rail gesture. `absolute` maps the pointer straight to a layer;
-/// otherwise `fine` maps it at [`FINE_STEP`] points and a coarse move preserves
-/// the grabbed band span.
+/// The pointer's held point relative to a layer's rail position. Preserving it
+/// keeps a grabbed edge or band under the pointer instead of snapping to the
+/// layer under the press point.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SectionDrag {
-    pub kind: DragKind,
-    pub fine: bool,
-    pub absolute: bool,
-    pub start_low: i32,
-    pub start_high: i32,
-    pub start_y: f32,
+pub(crate) struct Grab {
+    pub start_layer: i32,
+    pub offset: f32,
     pub rail_h: f32,
+}
+
+impl Grab {
+    pub(crate) fn new(y: f32, layer: i32, bounds: Bounds, rail_h: f32) -> Self {
+        Self {
+            start_layer: layer,
+            offset: y - edge_y(layer, bounds, rail_h),
+            rail_h,
+        }
+    }
+
+    pub(crate) fn layer_at(self, y: f32, bounds: Bounds) -> i32 {
+        layer_at(y - self.offset, bounds, self.rail_h)
+    }
+}
+
+/// One rail gesture, including the full-band gesture that has not made a
+/// section yet. A press alone changes nothing; only a move does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SectionDrag {
+    New {
+        edge: Edge,
+    },
+    Edge {
+        edge: Edge,
+        fixed: i32,
+        grab: Grab,
+        start: [i32; 2],
+    },
+    Body {
+        start_low: i32,
+        span: i32,
+        grab: Grab,
+        start: [i32; 2],
+    },
+}
+
+impl SectionDrag {
+    pub(crate) fn picker_visible(self, low: i32, high: i32) -> bool {
+        is_thin(low, high)
+    }
+
+    pub(crate) fn picker_centre(self, low: i32, high: i32) -> i32 {
+        match self {
+            Self::New { edge: Edge::High }
+            | Self::Edge {
+                edge: Edge::High, ..
+            } => high,
+            Self::New { edge: Edge::Low }
+            | Self::Edge {
+                edge: Edge::Low, ..
+            } => low,
+            Self::Body { .. } => low,
+        }
+    }
+
+    /// The section to restore when the gesture is cancelled.
+    pub(crate) fn start_section(self) -> Option<[i32; 2]> {
+        match self {
+            Self::New { .. } => None,
+            Self::Edge { start, .. } | Self::Body { start, .. } => Some(start),
+        }
+    }
 }
 
 /// Vertical position of `layer` on the rail, top layer at zero.
@@ -131,8 +187,8 @@ pub(crate) fn zone(y: f32, low: i32, high: i32, bounds: Bounds, rail_h: f32) -> 
     }
 }
 
-/// Whether a section is thin enough that dragging uses the fine ruler.
-pub(crate) fn is_fine(low: i32, high: i32) -> bool {
+/// Whether a section is thin enough to show the layer picker while dragging.
+pub(crate) fn is_thin(low: i32, high: i32) -> bool {
     high.saturating_sub(low) <= FINE_SPAN
 }
 
@@ -226,10 +282,10 @@ mod tests {
     }
 
     #[test]
-    fn only_thin_sections_use_fine_dragging() {
-        assert!(is_fine(37, 37));
-        assert!(is_fine(37, 39));
-        assert!(!is_fine(37, 40));
+    fn only_thin_sections_show_the_picker() {
+        assert!(is_thin(37, 37));
+        assert!(is_thin(37, 39));
+        assert!(!is_thin(37, 40));
     }
 
     #[test]

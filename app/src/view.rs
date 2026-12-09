@@ -783,13 +783,11 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
 
     let drag_picker = s
         .section_drag
-        .filter(|drag| active && (drag.fine || low == high));
-    let hover_picker = active && low == high && s.section_drag.is_none() && s.section_hover;
+        .filter(|drag| active && drag.picker_visible(low, high));
+    let hover_picker =
+        active && section::is_thin(low, high) && s.section_drag.is_none() && s.section_hover;
     if let Some(drag) = drag_picker {
-        let centre = match drag.kind {
-            section::DragKind::Low => low,
-            section::DragKind::High | section::DragKind::Move => high,
-        };
+        let centre = drag.picker_centre(low, high);
         rail = rail.child(section_picker(kit, bounds, centre, false));
     } else if hover_picker {
         rail = rail.child(section_picker(kit, bounds, low, true));

@@ -16,7 +16,7 @@ use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::{LiveScene, ThumbnailRenderer};
-use crate::section::{self, Bounds, DragKind, SectionDrag, Zone};
+use crate::section::{self, Bounds, Edge, Grab, SectionDrag, Zone};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::{file_dialog, formats, preferences_ui, preview_image, resources, update};
 
@@ -1173,162 +1173,117 @@ impl App {
                     return;
                 }
                 let full = self.section().is_none();
-                let (kind, mut fine, mut absolute, mut start_low, mut start_high) = if full {
-                    match section::zone(y, bounds.min, bounds.max, bounds, rail_h) {
-                        Zone::HighCap => (DragKind::High, false, true, bounds.min, bounds.max),
-                        Zone::LowCap => (DragKind::Low, false, true, bounds.min, bounds.max),
-                        Zone::Body if y <= rail_h * 0.5 => {
-                            (DragKind::Low, false, true, bounds.min, bounds.max)
-                        }
-                        Zone::Body => (DragKind::High, false, true, bounds.min, bounds.max),
-                        Zone::Above | Zone::Below => {
-                            (DragKind::High, false, true, bounds.min, bounds.max)
-                        }
+                let zone = section::zone(y, current_low, current_high, bounds, rail_h);
+                let state = if full {
+                    match zone {
+                        Zone::HighCap => SectionDrag::New { edge: Edge::High },
+                        Zone::LowCap => SectionDrag::New { edge: Edge::Low },
+                        Zone::Body if y <= rail_h * 0.5 => SectionDrag::New { edge: Edge::Low },
+                        Zone::Body => SectionDrag::New { edge: Edge::High },
+                        Zone::Above | Zone::Below => SectionDrag::New { edge: Edge::High },
                     }
                 } else {
-                    match section::zone(y, current_low, current_high, bounds, rail_h) {
-                        Zone::HighCap => (
-                            DragKind::High,
-                            section::is_fine(current_low, current_high),
-                            !section::is_fine(current_low, current_high),
-                            current_low,
-                            current_high,
-                        ),
-                        Zone::LowCap => (
-                            DragKind::Low,
-                            section::is_fine(current_low, current_high),
-                            !section::is_fine(current_low, current_high),
-                            current_low,
-                            current_high,
-                        ),
-                        Zone::Body => (
-                            DragKind::Move,
-                            section::is_fine(current_low, current_high),
-                            false,
-                            current_low,
-                            current_high,
-                        ),
+                    match zone {
+                        Zone::HighCap => SectionDrag::Edge {
+                            edge: Edge::High,
+                            fixed: current_low,
+                            grab: Grab::new(y, current_high, bounds, rail_h),
+                            start: [current_low, current_high],
+                        },
+                        Zone::LowCap => SectionDrag::Edge {
+                            edge: Edge::Low,
+                            fixed: current_high,
+                            grab: Grab::new(y, current_low, bounds, rail_h),
+                            start: [current_low, current_high],
+                        },
+                        Zone::Body => SectionDrag::Body {
+                            start_low: current_low,
+                            span: current_high - current_low,
+                            grab: Grab::new(
+                                y,
+                                section::layer_at(y, bounds, rail_h),
+                                bounds,
+                                rail_h,
+                            ),
+                            start: [current_low, current_high],
+                        },
                         Zone::Above => {
                             let layer = section::layer_at(y, bounds, rail_h);
-                            self.set_section(current_low.min(layer), current_high.max(layer));
-                            (DragKind::High, false, true, current_low, current_high)
+                            let fixed = current_low.min(layer);
+                            self.set_section(fixed, current_high.max(layer));
+                            SectionDrag::Edge {
+                                edge: Edge::High,
+                                fixed,
+                                grab: Grab::new(y, layer, bounds, rail_h),
+                                start: [current_low, current_high],
+                            }
                         }
                         Zone::Below => {
                             let layer = section::layer_at(y, bounds, rail_h);
-                            self.set_section(current_low.min(layer), current_high.max(layer));
-                            (DragKind::Low, false, true, current_low, current_high)
+                            let fixed = current_high.max(layer);
+                            self.set_section(current_low.min(layer), fixed);
+                            SectionDrag::Edge {
+                                edge: Edge::Low,
+                                fixed,
+                                grab: Grab::new(y, layer, bounds, rail_h),
+                                start: [current_low, current_high],
+                            }
                         }
                     }
                 };
-                // On a one-layer section an edge drag splits the range; the
-                // bar itself moves it. Both use the pointer's layer directly.
-                if !full
-                    && current_low == current_high
-                    && !matches!(
-                        section::zone(y, current_low, current_high, bounds, rail_h),
-                        section::Zone::Above | section::Zone::Below
-                    )
-                {
-                    if matches!(kind, DragKind::High | DragKind::Low) {
-                        fine = false;
-                        absolute = true;
-                    } else {
-                        fine = false;
-                        absolute = false;
-                    }
-                    start_low = current_low;
-                    start_high = current_high;
-                }
-                let key = match kind {
-                    DragKind::High => "section-high",
-                    DragKind::Low => "section-low",
-                    DragKind::Move => "section-low",
+                let key = match state {
+                    SectionDrag::New { edge: Edge::High }
+                    | SectionDrag::Edge {
+                        edge: Edge::High, ..
+                    } => "section-high",
+                    _ => "section-low",
                 };
                 tx.focus(key, false);
-                self.section_drag = Some(SectionDrag {
-                    kind,
-                    fine,
-                    absolute,
-                    start_low,
-                    start_high,
-                    start_y: y,
-                    rail_h,
-                });
+                self.section_drag = Some(state);
             }
             Phase::Move => {
-                let Some(section_drag) = self.section_drag else {
+                let Some(state) = self.section_drag else {
                     return;
                 };
-                // A one-layer band has no span to preserve. Keep the grab
-                // offset from the layer centre in pixels so the handle follows
-                // the pointer instead of stepping from the pointer's layer.
-                if section_drag.kind == DragKind::Move
-                    && section_drag.start_low == section_drag.start_high
-                {
-                    let anchor =
-                        section::edge_y(section_drag.start_low, bounds, section_drag.rail_h);
-                    let offset = section_drag.start_y - anchor;
-                    let layer = section::layer_at(y - offset, bounds, section_drag.rail_h)
-                        .clamp(bounds.min, bounds.max);
-                    self.set_section(layer, layer);
-                    tx.instant();
-                    return;
-                }
-                let (low, high) = if section_drag.absolute {
-                    let layer = if section_drag.start_low == section_drag.start_high {
-                        let anchor =
-                            section::edge_y(section_drag.start_low, bounds, section_drag.rail_h);
-                        let offset = section_drag.start_y - anchor;
-                        section::layer_at(y - offset, bounds, section_drag.rail_h)
-                    } else {
-                        section::layer_at(y, bounds, section_drag.rail_h)
-                    };
-                    match section_drag.kind {
-                        DragKind::High => (
-                            section_drag.start_low,
-                            layer.clamp(section_drag.start_low, bounds.max),
-                        ),
-                        DragKind::Low => (
-                            layer.clamp(bounds.min, section_drag.start_high),
-                            section_drag.start_high,
-                        ),
-                        DragKind::Move => (layer, layer),
-                    }
-                } else if section_drag.fine {
-                    let delta = ((section_drag.start_y - y) / section::FINE_STEP).round() as i32;
-                    match section_drag.kind {
-                        DragKind::High => (
-                            section_drag.start_low,
-                            (section_drag.start_high + delta)
-                                .clamp(section_drag.start_low, bounds.max),
-                        ),
-                        DragKind::Low => (
-                            (section_drag.start_low + delta)
-                                .clamp(bounds.min, section_drag.start_high),
-                            section_drag.start_high,
-                        ),
-                        DragKind::Move => {
-                            let span = section_drag.start_high - section_drag.start_low;
-                            let low = (section_drag.start_low + delta)
-                                .clamp(bounds.min, bounds.max - span);
-                            (low, low + span)
+                let (low, high) = match state {
+                    SectionDrag::New { edge } => {
+                        let layer = section::layer_at(y, bounds, rail_h);
+                        match edge {
+                            Edge::High => (bounds.min, layer.clamp(bounds.min, bounds.max)),
+                            Edge::Low => (layer.clamp(bounds.min, bounds.max), bounds.max),
                         }
                     }
-                } else {
-                    let anchor =
-                        section::layer_at(section_drag.start_y, bounds, section_drag.rail_h);
-                    let delta = section::layer_at(y, bounds, section_drag.rail_h) - anchor;
-                    let span = section_drag.start_high - section_drag.start_low;
-                    let low = (section_drag.start_low + delta).clamp(bounds.min, bounds.max - span);
-                    (low, low + span)
+                    SectionDrag::Edge {
+                        edge, fixed, grab, ..
+                    } => {
+                        let layer = grab.layer_at(y, bounds);
+                        match edge {
+                            Edge::High => (fixed, layer.clamp(fixed, bounds.max)),
+                            Edge::Low => (layer.clamp(bounds.min, fixed), fixed),
+                        }
+                    }
+                    SectionDrag::Body {
+                        start_low,
+                        span,
+                        grab,
+                        ..
+                    } => {
+                        let layer = grab.layer_at(y, bounds);
+                        let low = (start_low + layer - grab.start_layer)
+                            .clamp(bounds.min, bounds.max - span);
+                        (low, low + span)
+                    }
                 };
                 self.set_section(low, high);
                 tx.instant();
             }
             Phase::Up => {
                 if drag.cancelled() {
-                    if let Some(section_drag) = self.section_drag.take() {
-                        self.set_section(section_drag.start_low, section_drag.start_high);
+                    if let Some(state) = self.section_drag.take() {
+                        match state.start_section() {
+                            Some([low, high]) => self.set_section(low, high),
+                            None => self.reset_section(),
+                        }
                     }
                 } else {
                     self.section_drag = None;
@@ -1832,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thin_section_opens_the_fine_ruler() {
+    fn a_thin_section_shows_the_picker_during_drag() {
         use rune::{Env, Runtime};
 
         let mut app = app_with_layers(0, 63);
@@ -1866,7 +1821,9 @@ mod tests {
         );
         rt.pointer_move(x, y - 16.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.section(), Some([37, 39]));
+        let [low, high] = rt.state.section().expect("the edge drag keeps a section");
+        assert_eq!(low, 37);
+        assert!(high > 38, "the top edge follows the pointer: {high}");
         rt.pointer_up(x, y - 16.0);
         rt.frame(0.0);
         assert!(rt.presented("section-ruler").is_none());
@@ -2023,6 +1980,36 @@ mod tests {
         );
         rt.frame(0.0);
         assert_eq!(rt.state.section(), Some([0, 62]));
+    }
+
+    #[test]
+    fn a_two_layer_hover_opens_the_picker() {
+        use rune::{Env, Runtime};
+
+        let mut app = app_with_layers(0, 63);
+        app.tabs[0].camera.set_section(37, 38);
+        app.preview = Preview::Ready(Metadata {
+            block_count: 64,
+            block_entity_count: 0,
+            triangle_count: 128,
+            min: [-0.5; 3],
+            max: [15.5; 3],
+            min_layer: 0,
+            max_layer: 63,
+            geometry_byte_length: 0,
+            byte_length: 0,
+            texture_count: 1,
+            part_count: 1,
+        });
+        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        rt.pointer_move(rail[0] + rail[2] * 0.5, rail[1] + rail[3] * 0.5);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("section-ruler").is_some(),
+            "a two-layer section shows its neighbours on hover"
+        );
     }
 
     #[test]

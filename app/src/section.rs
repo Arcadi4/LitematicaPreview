@@ -137,11 +137,12 @@ pub(crate) fn is_fine(low: i32, high: i32) -> bool {
     high.saturating_sub(low) <= FINE_SPAN
 }
 
-/// Nine consecutive layers centred on `centre`; `None` outside the schematic.
+/// Nine consecutive layers centred on `centre`, highest first so the list
+/// reads in the same direction as the rail. `None` outside the schematic.
 pub(crate) fn ruler_rows(centre: i32, bounds: Bounds) -> [Option<i32>; RULER_ROWS] {
-    let start = centre - RULER_ROWS as i32 / 2;
+    let start = centre + RULER_ROWS as i32 / 2;
     std::array::from_fn(|index| {
-        let layer = start + index as i32;
+        let layer = start - index as i32;
         (layer >= bounds.min && layer <= bounds.max).then_some(layer)
     })
 }
@@ -219,16 +220,18 @@ mod tests {
     fn ruler_rows_centre_and_clip_at_the_ends() {
         let rows = ruler_rows(37, BOUNDS);
         assert_eq!(rows[4], Some(37));
-        assert_eq!(rows[0], Some(33));
-        assert_eq!(rows[8], Some(41));
+        assert_eq!(rows[0], Some(41));
+        assert_eq!(rows[8], Some(33));
 
         let rows = ruler_rows(BOUNDS.min, BOUNDS);
         assert_eq!(rows[4], Some(BOUNDS.min));
-        assert_eq!(rows[0], None);
+        assert_eq!(rows[8], None);
+        assert_eq!(rows[0], Some(BOUNDS.min + 4));
 
         let rows = ruler_rows(BOUNDS.max, BOUNDS);
         assert_eq!(rows[4], Some(BOUNDS.max));
-        assert_eq!(rows[8], None);
+        assert_eq!(rows[0], None);
+        assert_eq!(rows[8], Some(BOUNDS.max - 4));
     }
 
     #[test]

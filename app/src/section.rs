@@ -171,9 +171,46 @@ enum Axis {
     Body { start_low: i32, span: i32 },
 }
 
-impl SectionDrag {
-    pub(crate) fn picker_visible(self, low: i32, high: i32) -> bool {
-        is_thin(low, high)
+/// One rail gesture, from press to release. A press alone changes nothing; only
+/// a move does, so a click on the full band leaves the section untouched.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Drag {
+    axis: Axis,
+    grab: Grab,
+    /// The section to restore when the gesture is cancelled; `None` when it
+    /// started from every layer.
+    from: Option<LayerRange>,
+}
+
+impl Drag {
+    /// The gesture a press at `y` starts. Inside the full band a press anchors
+    /// the end nearest to the pointer, so dragging opens a section from there.
+    pub(crate) fn start(section: Option<LayerRange>, y: f32, bounds: Bounds, rail_h: f32) -> Self {
+        let current = section.unwrap_or_else(|| bounds.all());
+        let layer = layer_at(y, bounds, rail_h);
+        let edge = |edge, fixed, seed| Self {
+            axis: Axis::Edge { edge, fixed },
+            grab: Grab::new(y, seed, bounds, rail_h),
+            from: section,
+        };
+        match zone(y, current, bounds, rail_h) {
+            Zone::HighCap => edge(Edge::High, current.low, current.high),
+            Zone::LowCap => edge(Edge::Low, current.high, current.low),
+            Zone::Body if section.is_none() && y <= rail_h * 0.5 => {
+                edge(Edge::Low, bounds.max, layer)
+            }
+            Zone::Body if section.is_none() => edge(Edge::High, bounds.min, layer),
+            Zone::Body => Self {
+                axis: Axis::Body {
+                    start_low: current.low,
+                    span: current.span(),
+                },
+                grab: Grab::new(y, layer, bounds, rail_h),
+                from: section,
+            },
+            Zone::Above => edge(Edge::High, current.low.min(layer), layer),
+            Zone::Below => edge(Edge::Low, current.high.max(layer), layer),
+        }
     }
 
     /// The section this gesture shows at pointer position `y`.
@@ -373,9 +410,7 @@ mod tests {
         let range = LayerRange::new(30, 60);
         let band = band(range, BOUNDS, HEIGHT);
         assert_eq!(zone(band.top - 1.0, range, BOUNDS, HEIGHT), Zone::Above);
-        assert_eq!(
-            Zone::HighCap
-        );
+        assert_eq!(zone(band.top + 1.0, range, BOUNDS, HEIGHT), Zone::HighCap);
         assert_eq!(
             zone(band.top + band.height * 0.5, range, BOUNDS, HEIGHT),
             Zone::Body

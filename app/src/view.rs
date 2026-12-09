@@ -579,7 +579,11 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .role("slider")
         .label(label)
         .help(label)
-        .range_value(f64::from(value), f64::from(range.min), f64::from(range.max))
+        .range_value(
+            f64::from(value),
+            f64::from(range.low),
+            f64::from(range.high),
+        )
         .a11y_value(format!("{value}"))
         .focusable(true)
         .focus_ring(3.0, 2.0, kit.c.border_focus)

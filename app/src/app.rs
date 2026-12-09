@@ -1010,52 +1010,15 @@ impl App {
                 if drag.clicks == 2 {
                     self.reset_section();
                 } else {
-                    match zone {
-                        Zone::HighCap => SectionDrag::Edge {
-                            edge: Edge::High,
-                            fixed: current_low,
-                            grab: Grab::new(y, current_high, bounds, rail_h),
-                            start: [current_low, current_high],
-                        },
-                        Zone::LowCap => SectionDrag::Edge {
-                            edge: Edge::Low,
-                            fixed: current_high,
-                            grab: Grab::new(y, current_low, bounds, rail_h),
-                            start: [current_low, current_high],
-                        },
-                        Zone::Body => SectionDrag::Body {
-                            start_low: current_low,
-                            span: current_high - current_low,
-                            grab: Grab::new(
-                                y,
-                                section::layer_at(y, bounds, rail_h),
-                                bounds,
-                                rail_h,
-                            ),
-                            start: [current_low, current_high],
-                        },
-                        Zone::Above => {
-                            let layer = section::layer_at(y, bounds, rail_h);
-                            let fixed = current_low.min(layer);
-                            self.set_section(fixed, current_high.max(layer));
-                            SectionDrag::Edge {
-                                edge: Edge::High,
-                                fixed,
-                                grab: Grab::new(y, layer, bounds, rail_h),
-                                start: [current_low, current_high],
-                            }
-                        }
-                        Zone::Below => {
-                            let layer = section::layer_at(y, bounds, rail_h);
-                            let fixed = current_high.max(layer);
-                            self.set_section(current_low.min(layer), fixed);
-                            SectionDrag::Edge {
-                                edge: Edge::Low,
-                                fixed,
-                                grab: Grab::new(y, layer, bounds, rail_h),
-                                start: [current_low, current_high],
-                            }
-                        }
+                    let state = section::Drag::start(self.section(), y, bounds, rail_h);
+                    if let Some(edge) = state.edge() {
+                        tx.focus(
+                            match edge {
+                                Edge::High => "section-high",
+                                Edge::Low => "section-low",
+                            },
+                            false,
+                        );
                     }
                     self.section_drag = Some(state);
                 }
@@ -1569,9 +1532,13 @@ mod tests {
         rt.pointer_up(x, y + rail[3] * 0.25);
         rt.frame(0.0);
 
-        let [low, high] = rt.state.section().expect("the drag makes a section");
-        assert_eq!(low, 0);
-        assert!(high > 0 && high < 63, "high={high}");
+        let section = rt.state.section().expect("the drag makes a section");
+        assert_eq!(section.low, 0);
+        assert!(
+            section.high > 0 && section.high < 63,
+            "high={}",
+            section.high
+        );
         assert!(rt.presented("section-readout").is_some());
     }
 
@@ -1593,9 +1560,13 @@ mod tests {
         );
         rt.pointer_move(x, y - 16.0);
         rt.frame(0.0);
-        let [low, high] = rt.state.section().expect("the edge drag keeps a section");
-        assert_eq!(low, 37);
-        assert!(high > 38, "the top edge follows the pointer: {high}");
+        let section = rt.state.section().expect("the edge drag keeps a section");
+        assert_eq!(section.low, 37);
+        assert!(
+            section.high > 38,
+            "the top edge follows the pointer: {:?}",
+            section
+        );
         rt.pointer_up(x, y - 16.0);
         rt.frame(0.0);
         assert!(rt.presented("section-ruler").is_none());
@@ -1634,9 +1605,13 @@ mod tests {
         rt.frame(0.0);
         rt.pointer_up(x, y - rail[3] * 0.1);
         rt.frame(0.0);
-        let [low, high] = rt.state.section().expect("the drag keeps a section");
-        assert_eq!(low, 37);
-        assert!(high > 37, "the top edge must split upward: {high}");
+        let section = rt.state.section().expect("the drag keeps a section");
+        assert_eq!(section.low, 37);
+        assert!(
+            section.high > 37,
+            "the top edge must split upward: {:?}",
+            section
+        );
     }
 
     #[test]
@@ -1665,9 +1640,15 @@ mod tests {
         );
         rt.pointer_up(x, y + rail[3] * 0.2);
         rt.frame(0.0);
-        let [low, high] = rt.state.section().expect("the drag keeps a section");
-        assert_eq!(low, high, "a one-layer section stays one layer");
-        assert!(low < 37, "the layer follows the pointer down: {low}");
+        let section = rt.state.section().expect("the drag keeps a section");
+        assert_eq!(
+            section.low, section.high,
+            "a one-layer section stays one layer"
+        );
+        assert!(
+            section.low < 37,
+            "the layer follows the pointer down: {section:?}"
+        );
         assert!(rt.presented("section-ruler").is_some());
     }
 

@@ -9,7 +9,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
@@ -130,7 +130,8 @@ fn version_command(args: &[OsString]) -> Result<()> {
                 println!(
                     "usage: cargo xtask version [major|minor|patch|X.Y.Z]\n\n\
                      With no argument, prints the app version. With an argument, writes it to\n\
-                     app/Cargo.toml and regenerates the app lockfile entry."
+                     app/Cargo.toml, regenerates the app lockfile entry, then commits both files\n\
+                     and creates an annotated vX.Y.Z tag at that commit."
                 );
                 return Ok(());
             }
@@ -147,12 +148,85 @@ fn version_command(args: &[OsString]) -> Result<()> {
                 other => Version::parse(other.strip_prefix('v').unwrap_or(other))
                     .with_context(|| format!("invalid semantic version: {other}"))?,
             };
+            let tag = format!("v{next}");
+            ensure_release_ready(&tag)?;
             write_version(&manifest, &package.version, &next)?;
             regenerate_lock(&manifest, &package.name)?;
+            commit_release(&tag)?;
             println!("{next}");
             Ok(())
         }
         _ => bail!("usage: cargo xtask version [major|minor|patch|X.Y.Z]"),
+    }
+}
+
+fn ensure_release_ready(tag: &str) -> Result<()> {
+    let output = git_output(&["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")])?;
+    match output.status.code() {
+        Some(0) => bail!("tag `{tag}` already exists"),
+        Some(1) => {}
+        Some(code) => bail!("git rev-parse failed ({code}): {}", git_error(&output)),
+        None => bail!("git rev-parse was terminated by a signal"),
+    }
+
+    let status = git_output(&[
+        "status",
+        "--porcelain",
+        "--",
+        "app/Cargo.toml",
+        "Cargo.lock",
+    ])?;
+    ensure!(
+        status.status.success(),
+        "git status failed: {}",
+        git_error(&status)
+    );
+    ensure!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "commit or stash changes to app/Cargo.toml and Cargo.lock before bumping the version"
+    );
+    Ok(())
+}
+
+fn commit_release(tag: &str) -> Result<()> {
+    git(&[
+        "commit",
+        "--only",
+        "-m",
+        &format!("chore: bump to {tag}"),
+        "--",
+        "app/Cargo.toml",
+        "Cargo.lock",
+    ])?;
+    git(&["tag", "-a", tag, "-m", tag])
+}
+
+fn git(args: &[&str]) -> Result<()> {
+    let output = git_output(args)?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args[0],
+        git_error(&output)
+    );
+    Ok(())
+}
+
+fn git_output(args: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .args(args)
+        .current_dir(root())
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))
+}
+
+fn git_error(output: &Output) -> String {
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    if detail.is_empty() {
+        "no error output".to_owned()
+    } else {
+        detail.to_owned()
     }
 }
 

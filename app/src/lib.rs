@@ -17,6 +17,7 @@ mod compositor;
 mod document_open;
 mod icons;
 mod preferences_ui;
+mod section;
 mod view;
 
 use std::path::PathBuf;

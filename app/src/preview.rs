@@ -52,6 +52,9 @@ pub struct Metadata {
     pub triangle_count: u64,
     pub min: [f32; 3],
     pub max: [f32; 3],
+    /// Inclusive source layers occupied by blocks, for the section rail.
+    pub min_layer: i32,
+    pub max_layer: i32,
     pub geometry_byte_length: usize,
     pub byte_length: usize,
     pub texture_count: u32,
@@ -89,6 +92,8 @@ pub struct PreviewRequest<'a> {
     pub layers: &'a [PackLayer],
     pub options: PreviewOptions,
     pub max_texture_side: u32,
+    /// Keep faces between blocks so a layer section shows solid cut surfaces.
+    pub solid: bool,
 }
 
 /// Parses the vanilla pack embedded in the executable. No adjacent asset is
@@ -236,6 +241,7 @@ pub fn decode(
         layers,
         options,
         max_texture_side,
+        solid,
     } = request;
     let result = catch_unwind(AssertUnwindSafe(|| {
         options.validate()?;
@@ -267,10 +273,14 @@ pub fn decode(
         ];
         prepared(min, max)?;
         let atlas_side = max_texture_side.min(MAX_ATLAS_SIDE);
+        let mut config = litematica_preview_core::mesh_config().with_atlas_max_size(atlas_side);
+        if solid {
+            config = config.with_culling(false).with_cull_occluded_blocks(false);
+        }
         let mut stream = MeshStream::new(
             &source,
             pack,
-            &litematica_preview_core::mesh_config().with_atlas_max_size(atlas_side),
+            &config,
             usize::from(options.thread_count.unwrap_or(1)),
             &current,
         )
@@ -290,6 +300,8 @@ pub fn decode(
             triangle_count: 0,
             min: [f32::INFINITY; 3],
             max: [f32::NEG_INFINITY; 3],
+            min_layer: origin.1,
+            max_layer: origin.1 + dimensions.1.max(1) - 1,
             geometry_byte_length: 0,
             byte_length: 0,
             texture_count: 0,
@@ -449,6 +461,7 @@ mod tests {
                     ..PreviewOptions::default()
                 },
                 max_texture_side: MAX_ATLAS_SIDE,
+                solid: false,
             },
             &mut packs,
             || Ok(()),
@@ -462,6 +475,43 @@ mod tests {
         .expect("preview with the texture pack stack");
         assert!(batches > 0);
         assert!(metadata.part_count > 0);
+    }
+
+    #[test]
+    fn solid_meshing_keeps_hidden_faces_for_section_caps() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let schematic = root.join("../fixtures/demos/Cottage.litematic");
+        let run = |solid| {
+            let mut packs = PackCache::default();
+            decode(
+                PreviewRequest {
+                    path: &schematic,
+                    layers: &[],
+                    options: PreviewOptions {
+                        chunk_size: Some(32),
+                        thread_count: Some(2),
+                        ..PreviewOptions::default()
+                    },
+                    max_texture_side: MAX_ATLAS_SIDE,
+                    solid,
+                },
+                &mut packs,
+                || Ok(()),
+                |_, _| Ok(()),
+                |_| Ok(()),
+                |_, _, _| {},
+            )
+            .expect("a decodable fixture")
+        };
+        let culled = run(false);
+        let solid = run(true);
+        assert!(
+            solid.triangle_count > culled.triangle_count,
+            "solid {} vs culled {}",
+            solid.triangle_count,
+            culled.triangle_count
+        );
+        assert!(solid.geometry_byte_length > culled.geometry_byte_length);
     }
 
     #[test]

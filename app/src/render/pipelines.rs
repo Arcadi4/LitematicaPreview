@@ -14,7 +14,7 @@ use rune::wgpu;
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
 /// 16-aligned `vec3<f32>` offset.
-pub const CAMERA_UNIFORM_BYTES: u64 = 80;
+pub const CAMERA_UNIFORM_BYTES: u64 = 96;
 /// Uniform byte length of the shader `Part` struct: two `vec3<f32>` plus an
 /// `f32`, padded to the struct's 16-byte alignment.
 pub const PART_UNIFORM_BYTES: u64 = 32;
@@ -134,7 +134,7 @@ impl Pipelines {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,

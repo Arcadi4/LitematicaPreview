@@ -107,6 +107,7 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, -0.75, -0.6, 0.25, 1.0,
         ],
         offset: origin.map(|value| -value),
+        section: [0.0; 4],
     };
     (batch, camera)
 }

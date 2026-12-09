@@ -94,17 +94,22 @@ fn fragment_scene(
     input: VertexOutput,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    // A face on a block boundary belongs to the block on the normal's side.
-    // Biasing the boundary samples keeps the top face of the highest visible
-    // layer and the bottom face of the lowest one, instead of discarding both.
+    // Block centers sit on integer source layers and block cells span half a
+    // layer either side. A fragment belongs to the cell containing it, except
+    // on a horizontal cell boundary: the face of a full block belongs to the
+    // block on the opposite side of its outward normal. Faces inside a cell
+    // (slabs, stairs) keep the cell regardless of their normal.
     if camera.section.z > 0.5 {
-        var bias = 0.0;
-        if input.normal.y > 0.5 {
-            bias = -0.001;
-        } else if input.normal.y < -0.5 {
-            bias = 0.001;
+        let cell = floor(input.block_y + 0.5);
+        var layer = cell;
+        let at_boundary = fract(input.block_y + 0.5) < 0.001;
+        if at_boundary {
+            if input.normal.y > 0.5 {
+                layer = cell - 1.0;
+            } else if input.normal.y < -0.5 {
+                layer = cell;
+            }
         }
-        let layer = floor(input.block_y + bias);
         if layer < camera.section.x || layer > camera.section.y {
             discard;
         }

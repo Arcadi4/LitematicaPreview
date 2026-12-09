@@ -1,6 +1,6 @@
 use rune::{
-    Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle, Transition,
-    Tx, col, el, icon, row, text,
+    Cursor, Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
+    Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{
     Page as ShellPage, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, TabItem,
@@ -578,6 +578,8 @@ fn section_handle(
         .size(section::CAP_WIDTH, section::CAP_HEIGHT)
         .radius(section::CAP_HEIGHT * 0.5)
         .fill(kit.c.bg_accent)
+        .hover(kit.alpha(kit.c.text_base, 0.18))
+        .cursor(Cursor::ResizeRow)
         .role("slider")
         .label(label)
         .help(label)
@@ -639,6 +641,8 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
             && interactive
         {
             item = item
+                .hover(kit.alpha(kit.c.bg_accent, 0.14))
+                .cursor(Cursor::Pointer)
                 .role("button")
                 .label(format!("Show layer {layer}"))
                 .on_press(move |s: &mut App| s.set_section(layer, layer));
@@ -665,6 +669,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .key("section-rail")
         .size(section::RAIL_WIDTH, section::RAIL_HEIGHT)
         .drawn_rect_into(&s.section_rail)
+        .hover_group()
         .role("group")
         .label("Layer section")
         .help(
@@ -682,6 +687,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .h(section::RAIL_HEIGHT)
                 .radius(section::KNOB_WIDTH * 0.5)
                 .fill(kit.alpha(kit.c.layer_03, 0.5))
+                .group_opacity(0.75, 1.0)
                 .inert(),
         );
     }
@@ -693,6 +699,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             .h(section::RAIL_HEIGHT)
             .radius(section::TRACK_WIDTH * 0.5)
             .fill(kit.c.layer_03)
+            .group_opacity(0.8, 1.0)
             .inert(),
     );
 
@@ -704,6 +711,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .h(band.height)
                 .radius(section::KNOB_WIDTH * 0.5)
                 .fill(kit.alpha(kit.c.bg_accent, 0.22))
+                .group_opacity(0.75, 1.0)
                 .inert(),
         );
         if high == low {
@@ -748,6 +756,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                     ..kit.ty.small
                 })
                 .color(kit.c.text_faint)
+                .group_opacity(0.6, 1.0)
                 .a11y_hidden(),
         )
         .child(
@@ -759,6 +768,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                     ..kit.ty.small
                 })
                 .color(kit.c.text_faint)
+                .group_opacity(0.6, 1.0)
                 .a11y_hidden(),
         );
 

@@ -594,6 +594,7 @@ fn section_handle(
 }
 
 fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> El {
+    let rows = section::ruler_rows(centre, bounds);
     let top = section::ruler_top(
         section::edge_y(centre, bounds, section::RAIL_HEIGHT),
         section::RAIL_HEIGHT,
@@ -601,13 +602,13 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
     let mut picker = col()
         .key("section-ruler")
         .absolute(0.0, top)
-        .w(section::RULER_WIDTH)
+        .w(section::ruler_width(&rows))
         .h(section::RULER_HEIGHT)
         .padding(8.0)
         .radius(6.0)
         .fill(kit.c.bg_base)
         .border(1.0, kit.c.border_base);
-    for (index, layer) in section::ruler_rows(centre, bounds).into_iter().enumerate() {
+    for (index, layer) in rows.into_iter().enumerate() {
         let current = layer == Some(centre);
         let key = layer.map_or_else(
             || format!("section-row-{index}"),
@@ -776,9 +777,11 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    let fine_drag = s.section_drag.filter(|drag| drag.fine && active);
+    let drag_picker = s
+        .section_drag
+        .filter(|drag| active && (drag.fine || low == high));
     let hover_picker = active && low == high && s.section_drag.is_none() && s.section_hover;
-    if let Some(drag) = fine_drag {
+    if let Some(drag) = drag_picker {
         let centre = match drag.kind {
             section::DragKind::Low => low,
             section::DragKind::High | section::DragKind::Move => high,

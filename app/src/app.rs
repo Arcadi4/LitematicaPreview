@@ -1178,15 +1178,9 @@ impl App {
                         Zone::HighCap => (DragKind::High, false, true, bounds.min, bounds.max),
                         Zone::LowCap => (DragKind::Low, false, true, bounds.min, bounds.max),
                         Zone::Body if y <= rail_h * 0.5 => {
-                            let layer = section::layer_at(y, bounds, rail_h);
-                            self.set_section(layer, bounds.max);
-                            (DragKind::Low, false, true, layer, bounds.max)
+                            (DragKind::Low, false, true, bounds.min, bounds.max)
                         }
-                        Zone::Body => {
-                            let layer = section::layer_at(y, bounds, rail_h);
-                            self.set_section(bounds.min, layer);
-                            (DragKind::High, false, true, bounds.min, layer)
-                        }
+                        Zone::Body => (DragKind::High, false, true, bounds.min, bounds.max),
                         Zone::Above | Zone::Below => {
                             (DragKind::High, false, true, bounds.min, bounds.max)
                         }
@@ -1854,6 +1848,37 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_full_band_leaves_the_section_unchanged() {
+        use rune::{Env, Runtime};
+
+        let mut app = app_with_layers(0, 63);
+        app.preview = Preview::Ready(Metadata {
+            block_count: 64,
+            block_entity_count: 0,
+            triangle_count: 128,
+            min: [-0.5; 3],
+            max: [15.5; 3],
+            min_layer: 0,
+            max_layer: 63,
+            geometry_byte_length: 0,
+            byte_length: 0,
+            texture_count: 1,
+            part_count: 1,
+        });
+        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let x = rail[0] + rail[2] * 0.5;
+        let y = rail[1] + rail[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), None);
+    }
+
+    #[test]
     fn dragging_a_single_layer_moves_it_with_the_pointer() {
         use rune::{Env, Runtime};
 
@@ -1885,6 +1910,10 @@ mod tests {
         rt.frame(0.0);
         rt.pointer_move(x, y + rail[3] * 0.2);
         rt.frame(0.0);
+        assert!(
+            rt.presented("section-ruler").is_some(),
+            "the layer list stays visible while a one-layer section drags"
+        );
         rt.pointer_up(x, y + rail[3] * 0.2);
         rt.frame(0.0);
         let [low, high] = rt.state.section().expect("the drag keeps a section");

@@ -26,7 +26,6 @@ pub(crate) const FINE_SPAN: i32 = 2;
 pub(crate) const RULER_ROWS: usize = 9;
 pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
 pub(crate) const RULER_HEIGHT: f32 = RULER_ROWS as f32 * RULER_ROW_HEIGHT + 16.0;
-pub(crate) const RULER_WIDTH: f32 = 130.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Bounds {
@@ -152,6 +151,18 @@ pub(crate) fn ruler_top(centre_y: f32, rail_h: f32) -> f32 {
     (centre_y - RULER_HEIGHT * 0.5).clamp(0.0, (rail_h - RULER_HEIGHT).max(0.0))
 }
 
+/// Panel width for the widest visible layer number, so single-digit layers do
+/// not leave a mostly empty row.
+pub(crate) fn ruler_width(rows: &[Option<i32>; RULER_ROWS]) -> f32 {
+    let digits = rows
+        .iter()
+        .flatten()
+        .map(|layer| layer.to_string().len())
+        .max()
+        .unwrap_or(1);
+    (24.0 + digits as f32 * 8.0).max(32.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +243,15 @@ mod tests {
         assert_eq!(rows[4], Some(BOUNDS.max));
         assert_eq!(rows[0], None);
         assert_eq!(rows[8], Some(BOUNDS.max - 4));
+    }
+
+    #[test]
+    fn ruler_width_follows_the_widest_number() {
+        let one = std::array::from_fn(|_| Some(7));
+        let two = std::array::from_fn(|_| Some(42));
+        let three = std::array::from_fn(|_| Some(128));
+        assert!(ruler_width(&one) < ruler_width(&two));
+        assert!(ruler_width(&two) < ruler_width(&three));
     }
 
     #[test]

@@ -441,7 +441,7 @@ impl Camera {
     }
 
     pub fn grid_visible(&self) -> bool {
-        self.grid_visible
+        self.grid_visible && self.section.is_none()
     }
 
     /// Inclusive source block layers visible in this view, if limited.
@@ -637,6 +637,18 @@ mod tests {
                 "{left:?} != {right:?}"
             );
         }
+    }
+
+    #[test]
+    fn sectioning_hides_the_centre_grid() {
+        let mut camera = Camera::new();
+        assert!(camera.grid_visible());
+        camera.set_section(4, 8);
+        assert!(!camera.grid_visible());
+        camera.clear_section();
+        assert!(camera.grid_visible());
+        camera.set_grid(false);
+        assert!(!camera.grid_visible());
     }
 
     #[test]

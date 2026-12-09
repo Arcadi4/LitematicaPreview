@@ -584,7 +584,7 @@ fn section_handle(
         .label(label)
         .help(label)
         .range_value(f64::from(value), f64::from(range.min), f64::from(range.max))
-        .a11y_value(format!("Y {value}"))
+        .a11y_value(format!("{value}"))
         .focusable(true)
         .focus_ring(3.0, 2.0, kit.c.border_focus)
         .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(is_high, steps))
@@ -625,7 +625,7 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
                 kit.c.bg_base
             })
             .child(
-                text(layer.map_or_else(String::new, |layer| format!("Y {layer}")))
+                text(layer.map_or_else(String::new, |layer| format!("{layer}")))
                     .font(TextStyle {
                         line_height: 16.0,
                         ..kit.ty.small
@@ -688,7 +688,9 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .radius(section::KNOB_WIDTH * 0.5)
                 .fill(kit.alpha(kit.c.layer_03, 0.5))
                 .group_opacity(0.75, 1.0)
-                .inert(),
+                .hover(kit.alpha(kit.c.text_base, 0.14))
+                .cursor(Cursor::Grab)
+                .on_hover_change_any(|_, _| {}),
         );
     }
 
@@ -712,14 +714,16 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .radius(section::KNOB_WIDTH * 0.5)
                 .fill(kit.alpha(kit.c.bg_accent, 0.22))
                 .group_opacity(0.75, 1.0)
-                .inert(),
+                .hover(kit.alpha(kit.c.text_base, 0.14))
+                .cursor(Cursor::Grab)
+                .on_hover_change_any(|_, _| {}),
         );
         if high == low {
             rail = rail.child(
                 el().key("section-layer-line")
                     .absolute(
                         section::TRACK_X - section::CAP_WIDTH * 0.5,
-                        section::edge_y(low, bounds, section::RAIL_HEIGHT),
+                        band.top + band.height * 0.5 - 0.5,
                     )
                     .w(section::CAP_WIDTH)
                     .h(1.0)
@@ -748,9 +752,9 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             false,
         ))
         .child(
-            text(format!("Y {max}"))
+            text(format!("{max}"))
                 .key("section-max-label")
-                .absolute(section::TRACK_X + 10.0, 0.0)
+                .absolute(section::TRACK_X + 16.0, 0.0)
                 .font(TextStyle {
                     line_height: 14.0,
                     ..kit.ty.small
@@ -760,9 +764,9 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         )
         .child(
-            text(format!("Y {min}"))
+            text(format!("{min}"))
                 .key("section-min-label")
-                .absolute(section::TRACK_X + 10.0, section::RAIL_HEIGHT - 14.0)
+                .absolute(section::TRACK_X + 16.0, section::RAIL_HEIGHT - 14.0)
                 .font(TextStyle {
                     line_height: 14.0,
                     ..kit.ty.small
@@ -783,7 +787,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     } else if hover_picker {
         rail = rail.child(section_picker(kit, bounds, low, true));
     } else if active && (s.section_hover || s.section_drag.is_some()) {
-        let label = format!("Y {low}–{high}");
+        let label = format!("{low}–{high}");
         let top = (band.top + band.height * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
         rail = rail.child(
             col()

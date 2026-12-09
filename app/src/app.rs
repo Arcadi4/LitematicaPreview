@@ -1173,7 +1173,7 @@ impl App {
                     return;
                 }
                 let full = self.section().is_none();
-                let (kind, fine, absolute, start_low, start_high) = if full {
+                let (mut kind, mut fine, mut absolute, mut start_low, mut start_high) = if full {
                     match section::zone(y, bounds.min, bounds.max, bounds, rail_h) {
                         Zone::HighCap => (DragKind::High, false, true, bounds.min, bounds.max),
                         Zone::LowCap => (DragKind::Low, false, true, bounds.min, bounds.max),
@@ -1226,6 +1226,21 @@ impl App {
                         }
                     }
                 };
+                // A one-layer section has nothing to resize: dragging either
+                // edge or the bar moves the layer with the pointer.
+                if !full
+                    && current_low == current_high
+                    && !matches!(
+                        section::zone(y, current_low, current_high, bounds, rail_h),
+                        section::Zone::Above | section::Zone::Below
+                    )
+                {
+                    kind = DragKind::Move;
+                    fine = false;
+                    absolute = false;
+                    start_low = current_low;
+                    start_high = current_high;
+                }
                 let key = match kind {
                     DragKind::High => "section-high",
                     DragKind::Low => "section-low",
@@ -1801,7 +1816,7 @@ mod tests {
         use rune::{Env, Runtime};
 
         let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(37, 37);
+        app.tabs[0].camera.set_section(37, 38);
         app.preview = Preview::Ready(Metadata {
             block_count: 64,
             block_entity_count: 0,
@@ -1831,11 +1846,51 @@ mod tests {
         );
         rt.pointer_move(x, y - 16.0);
         rt.frame(0.0);
-        assert_eq!(rt.state.section(), Some([37, 38]));
+        assert_eq!(rt.state.section(), Some([37, 39]));
         rt.pointer_up(x, y - 16.0);
         rt.frame(0.0);
         assert!(rt.presented("section-ruler").is_none());
         assert!(rt.presented("section-readout").is_some());
+    }
+
+    #[test]
+    fn dragging_a_single_layer_moves_it_with_the_pointer() {
+        use rune::{Env, Runtime};
+
+        let mut app = app_with_layers(0, 63);
+        app.tabs[0].camera.set_section(37, 37);
+        app.preview = Preview::Ready(Metadata {
+            block_count: 64,
+            block_entity_count: 0,
+            triangle_count: 128,
+            min: [-0.5; 3],
+            max: [15.5; 3],
+            min_layer: 0,
+            max_layer: 63,
+            geometry_byte_length: 0,
+            byte_length: 0,
+            texture_count: 1,
+            part_count: 1,
+        });
+        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let (handle, _) = rt
+            .presented("section-high")
+            .expect("the top handle is drawn");
+        let x = handle[0] + handle[2] * 0.5;
+        let y = handle[1] + handle[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x, y + rail[3] * 0.2);
+        rt.frame(0.0);
+        rt.pointer_up(x, y + rail[3] * 0.2);
+        rt.frame(0.0);
+        let [low, high] = rt.state.section().expect("the drag keeps a section");
+        assert_eq!(low, high, "a one-layer section stays one layer");
+        assert!(low < 37, "the layer follows the pointer down: {low}");
+        assert!(rt.presented("section-ruler").is_some());
     }
 
     #[test]

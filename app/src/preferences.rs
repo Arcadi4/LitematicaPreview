@@ -178,6 +178,10 @@ pub enum Action {
     OrbitRight,
     OrbitUp,
     OrbitDown,
+    /// Raise the section's upper cut.
+    LayerUp,
+    /// Lower the section's upper cut.
+    LayerDown,
     /// Leave spectator mode.
     FlyExit,
     FlyForward,
@@ -197,6 +201,8 @@ pub const PREVIEW_ACTIONS: &[Action] = &[
     Action::OrbitRight,
     Action::OrbitUp,
     Action::OrbitDown,
+    Action::LayerUp,
+    Action::LayerDown,
 ];
 
 pub const SPECTATOR_ACTIONS: &[Action] = &[
@@ -218,6 +224,8 @@ pub const ALL_ACTIONS: &[Action] = &[
     Action::OrbitRight,
     Action::OrbitUp,
     Action::OrbitDown,
+    Action::LayerUp,
+    Action::LayerDown,
     Action::FlyExit,
     Action::FlyForward,
     Action::FlyBackward,
@@ -244,7 +252,9 @@ impl Action {
             | Action::OrbitLeft
             | Action::OrbitRight
             | Action::OrbitUp
-            | Action::OrbitDown => Mode::Preview,
+            | Action::OrbitDown
+            | Action::LayerUp
+            | Action::LayerDown => Mode::Preview,
             Action::FlyExit
             | Action::FlyForward
             | Action::FlyBackward
@@ -266,6 +276,8 @@ impl Action {
             Action::OrbitRight => "orbitRight",
             Action::OrbitUp => "orbitUp",
             Action::OrbitDown => "orbitDown",
+            Action::LayerUp => "layerUp",
+            Action::LayerDown => "layerDown",
             Action::FlyExit => "flyExit",
             Action::FlyForward => "flyForward",
             Action::FlyBackward => "flyBackward",
@@ -286,6 +298,8 @@ impl Action {
             Action::OrbitRight => "Orbit right",
             Action::OrbitUp => "Orbit up",
             Action::OrbitDown => "Orbit down",
+            Action::LayerUp => "Raise layer cut",
+            Action::LayerDown => "Lower layer cut",
             Action::FlyExit => "Leave spectator",
             Action::FlyForward => "Fly forward",
             Action::FlyBackward => "Fly back",
@@ -856,6 +870,8 @@ fn default_binding(action: Action) -> Binding {
         Action::OrbitRight => "right",
         Action::OrbitUp => "up",
         Action::OrbitDown => "down",
+        Action::LayerUp => "pageup",
+        Action::LayerDown => "pagedown",
         Action::FlyExit => "escape",
         Action::FlyForward => "w",
         Action::FlyBackward => "s",

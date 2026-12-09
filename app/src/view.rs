@@ -1,6 +1,6 @@
 use rune::{
-    Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, Transition, Tx, col,
-    el, icon, row, text,
+    Cursor, Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
+    Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{
     Page as ShellPage, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, TabItem,
@@ -15,6 +15,7 @@ use crate::app::{App, Capture, Page, Preview, VIEWPORT, title};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
+use crate::section::{self, Bounds, LayerRange, Overlay};
 use crate::{preferences_ui, preview, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
@@ -542,7 +543,7 @@ fn stage(s: &App, kit: &Kit) -> El {
             }
             true
         });
-    col()
+    let mut preview = col()
         .key("preview")
         .w_full()
         .h_full()
@@ -556,7 +557,272 @@ fn stage(s: &App, kit: &Kit) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(view_controls(s, kit)),
+        );
+    if let Some(rail) = section_rail(s, kit) {
+        preview = preview.child(rail);
+    }
+    preview
+}
+
+fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
+    let (key, label) = match edge {
+        section::Edge::High => ("section-high", "Top visible layer"),
+        section::Edge::Low => ("section-low", "Bottom visible layer"),
+    };
+    el().key(key)
+        .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, top)
+        .size(section::CAP_WIDTH, section::CAP_HEIGHT)
+        .radius(section::CAP_HEIGHT * 0.5)
+        .fill(kit.c.bg_accent)
+        .hover(kit.alpha(kit.c.text_base, 0.18))
+        .cursor(Cursor::ResizeRow)
+        .role("slider")
+        .label(label)
+        .help(label)
+        .range_value(
+            f64::from(value),
+            f64::from(range.low),
+            f64::from(range.high),
         )
+        .a11y_value(format!("{value}"))
+        .focusable(true)
+        .focus_ring(3.0, 2.0, kit.c.border_focus)
+        .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(edge, steps))
+        .on_step_limit(move |s: &mut App, to_max, _| s.limit_section_edge(edge, to_max))
+        .on_set_value(move |s: &mut App, value, _| s.set_section_edge(edge, value as i32))
+        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
+}
+
+fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> El {
+    let rows = section::ruler_rows(centre, bounds);
+    let top = section::ruler_top(
+        section::edge_y(centre, bounds, section::RAIL_HEIGHT),
+        section::RAIL_HEIGHT,
+    );
+    let width = section::ruler_width(&rows);
+    let mut picker = col()
+        .key("section-ruler")
+        .absolute(section::ruler_left(width), top)
+        .w(width)
+        .h(section::RULER_HEIGHT)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(kit.c.bg_base)
+        .border(1.0, kit.c.border_base);
+    for (index, layer) in rows.into_iter().enumerate() {
+        let current = layer == Some(centre);
+        let key = layer.map_or_else(
+            || format!("section-row-{index}"),
+            |layer| format!("section-pick-{layer}"),
+        );
+        let mut item = row()
+            .key(key)
+            .h(section::RULER_ROW_HEIGHT)
+            .w_full()
+            .items_center()
+            .radius(4.0)
+            .fill(if current {
+                kit.alpha(kit.c.bg_accent, 0.16)
+            } else {
+                kit.c.bg_base
+            })
+            .child(
+                text(layer.map_or_else(String::new, |layer| format!("{layer}")))
+                    .font(TextStyle {
+                        line_height: 16.0,
+                        ..kit.ty.small
+                    })
+                    .color(if current {
+                        kit.c.text_base
+                    } else {
+                        kit.c.text_muted
+                    })
+                    .a11y_hidden(),
+            );
+        if let Some(layer) = layer
+            && interactive
+        {
+            item = item
+                .hover(kit.alpha(kit.c.bg_accent, 0.14))
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(format!("Show layer {layer}"))
+                .on_press(move |s: &mut App| s.set_section(LayerRange::new(layer, layer)));
+        }
+        picker = picker.child(item);
+    }
+    if !interactive {
+        picker = picker.inert();
+    }
+    picker
+}
+
+fn section_readout(kit: &Kit, range: LayerRange, band: section::Band) -> El {
+    let top = (band.top + band.height * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
+    col()
+        .key("section-readout")
+        .absolute(0.0, top)
+        .w(112.0)
+        .h(26.0)
+        .center()
+        .radius(6.0)
+        .fill(kit.c.bg_base)
+        .border(1.0, kit.c.border_base)
+        .inert()
+        .child(
+            text(format!("{}–{}", range.low, range.high))
+                .w_full()
+                .align(rune::Align::Center)
+                .font(TextStyle {
+                    line_height: 16.0,
+                    ..kit.ty.small
+                })
+                .color(kit.c.text_base)
+                .a11y_hidden(),
+        )
+}
+
+fn section_rail(s: &App, kit: &Kit) -> Option<El> {
+    if !matches!(s.preview, Preview::Ready(_)) {
+        return None;
+    }
+    let tab = s.active_tab()?;
+    let (min, max) = tab.layers?;
+    let bounds = Bounds { min, max };
+    let section = tab.camera.section();
+    let range = section.unwrap_or_else(|| bounds.all());
+    let band = section::band(range, bounds, section::RAIL_HEIGHT);
+    let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
+
+    let mut rail = row()
+        .key("section-rail")
+        .size(section::RAIL_WIDTH, section::RAIL_HEIGHT)
+        .drawn_rect_into(&s.section_rail)
+        .hover_group()
+        .role("group")
+        .label("Layer section")
+        .help(
+            "Drag the top or bottom edge to show a layer range. Scroll to step. Double-click to show every layer.",
+        )
+        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
+        .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
+        .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
+
+    let full = section.is_none();
+    rail = rail
+        .child(
+            el().key("section-band")
+                .absolute(band_x, if full { 0.0 } else { band.top })
+                .w(section::KNOB_WIDTH)
+                .h(if full {
+                    section::RAIL_HEIGHT
+                } else {
+                    band.height
+                })
+                .radius(section::KNOB_WIDTH * 0.5)
+                .fill(if full {
+                    kit.alpha(kit.c.layer_03, 0.5)
+                } else {
+                    kit.alpha(kit.c.bg_accent, 0.22)
+                })
+                .group_opacity(0.75, 1.0)
+                .hover(kit.alpha(kit.c.text_base, 0.14))
+                .cursor(Cursor::Grab)
+                .on_hover_change_any(|_, _| {}),
+        )
+        .child(
+            el().key("section-track")
+                .absolute(section::TRACK_X - section::TRACK_WIDTH * 0.5, 0.0)
+                .w(section::TRACK_WIDTH)
+                .h(section::RAIL_HEIGHT)
+                .radius(section::TRACK_WIDTH * 0.5)
+                .fill(kit.c.layer_03)
+                .group_opacity(0.8, 1.0)
+                .inert(),
+        );
+
+    if !full && range.low == range.high {
+        rail = rail.child(
+            el().key("section-layer-line")
+                .absolute(
+                    section::TRACK_X - section::CAP_WIDTH * 0.5,
+                    band.top + band.height * 0.5 - 0.5,
+                )
+                .w(section::CAP_WIDTH)
+                .h(1.0)
+                .fill(kit.c.bg_accent),
+        );
+    }
+
+    rail = rail
+        .child(section_handle(
+            kit,
+            section::Edge::High,
+            band.top,
+            range.high,
+            LayerRange {
+                low: range.low,
+                high: max,
+            },
+        ))
+        .child(section_handle(
+            kit,
+            section::Edge::Low,
+            band.top + band.height - section::CAP_HEIGHT,
+            range.low,
+            LayerRange {
+                low: min,
+                high: range.high,
+            },
+        ))
+        .child(
+            text(format!("{max}"))
+                .key("section-max-label")
+                .absolute(section::TRACK_X + 16.0, 0.0)
+                .font(TextStyle {
+                    line_height: 14.0,
+                    ..kit.ty.small
+                })
+                .color(kit.c.text_faint)
+                .group_opacity(0.6, 1.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(format!("{min}"))
+                .key("section-min-label")
+                .absolute(section::TRACK_X + 16.0, section::RAIL_HEIGHT - 14.0)
+                .font(TextStyle {
+                    line_height: 14.0,
+                    ..kit.ty.small
+                })
+                .color(kit.c.text_faint)
+                .group_opacity(0.6, 1.0)
+                .a11y_hidden(),
+        );
+
+    match section::overlay(section, s.section_hover, s.section_drag) {
+        Some(Overlay::Picker {
+            centre,
+            interactive,
+        }) => {
+            rail = rail.child(section_picker(kit, bounds, centre, interactive));
+        }
+        Some(Overlay::Readout(range)) => {
+            rail = rail.child(section_readout(kit, range, band));
+        }
+        None => {}
+    }
+
+    Some(
+        row()
+            .key("section-rail-layer")
+            .pin(None, Some(0.0), Some(0.0), Some(0.0))
+            .w(section::RAIL_WIDTH + 12.0)
+            .pr(12.0)
+            .items_center()
+            .justify_end()
+            .child(rail),
+    )
 }
 
 fn stage_caption(s: &App, kit: &Kit) -> Option<El> {

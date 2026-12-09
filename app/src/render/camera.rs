@@ -4,6 +4,7 @@
 use crate::render::math::{
     self, Mat4, UP, Vec3, add3, cross3, dot3, mul3, normalize3, scale_and_add3, sub3,
 };
+use crate::section::LayerRange;
 
 /// Default vertical field of view in degrees.
 const DEFAULT_FOV_DEGREES: f32 = 28.0;
@@ -55,23 +56,29 @@ struct Motion {
 }
 
 /// Per-frame camera uniforms. `offset` centres the model; the grid uses zero.
+/// `section` holds `[low, high, enabled, 0]` in source block layers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameCamera {
     pub view_projection: Mat4,
     pub offset: Vec3,
+    pub section: [f32; 4],
 }
 
 impl FrameCamera {
-    /// Packed uniform bytes: 64 bytes of matrix, 12 bytes of offset, 4 bytes
-    /// of tail padding (WGSL pads the `vec3` to 16).
-    pub fn encode(&self) -> [u8; 80] {
-        let mut bytes = [0u8; 80];
+    /// Packed uniform bytes: 64 bytes of matrix, 12 bytes of offset and 4 bytes
+    /// of padding before the 16-aligned section vector, 96 in total.
+    pub fn encode(&self) -> [u8; 96] {
+        let mut bytes = [0u8; 96];
         for (index, value) in self.view_projection.iter().enumerate() {
             bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
         }
         for (axis, value) in self.offset.iter().enumerate() {
             let at = 64 + axis * 4;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, value) in self.section.iter().enumerate() {
+            let at = 80 + index * 4;
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         bytes
@@ -102,6 +109,8 @@ pub struct Camera {
     /// Spectator look multiplier applied to free-flight mouse deltas.
     look_sensitivity: f32,
     grid_visible: bool,
+    /// Inclusive source block layers visible in the scene; `None` shows all.
+    section: Option<LayerRange>,
     motion: Option<Motion>,
     has_model: bool,
 }
@@ -121,7 +130,8 @@ impl Camera {
             viewport_height: 1.0,
             fov_degrees: DEFAULT_FOV_DEGREES,
             look_sensitivity: 1.0,
-            grid_visible: true,
+            grid_visible: false,
+            section: None,
             motion: None,
             has_model: false,
         }
@@ -432,7 +442,23 @@ impl Camera {
     }
 
     pub fn grid_visible(&self) -> bool {
-        self.grid_visible
+        self.grid_visible && self.section.is_none()
+    }
+
+    /// Inclusive source block layers visible in this view, if limited.
+    pub(crate) fn section(&self) -> Option<LayerRange> {
+        self.section
+    }
+
+    /// Limits drawing to `section`, or shows every layer for `None`.
+    pub(crate) fn set_section(&mut self, section: Option<LayerRange>) {
+        self.section = section;
+    }
+
+    fn section_uniform(&self) -> [f32; 4] {
+        self.section.map_or([0.0; 4], |range| {
+            [range.low as f32, range.high as f32, 1.0, 0.0]
+        })
     }
 
     /// Camera uniforms; non-grid frames offset the model by `-centre`.
@@ -470,6 +496,7 @@ impl Camera {
             } else {
                 [-self.centre[0], -self.centre[1], -self.centre[2]]
             },
+            section: self.section_uniform(),
         }
     }
 
@@ -561,6 +588,29 @@ mod tests {
         camera
     }
 
+    #[test]
+    fn section_uniform_is_disabled_until_set_and_ordered() {
+        let mut camera = Camera::new();
+        assert_eq!(camera.section(), None);
+        assert_eq!(camera.frame_camera(false).section, [0.0; 4]);
+
+        camera.set_section(Some(LayerRange::new(12, 7)));
+        assert_eq!(camera.section(), Some(LayerRange::new(7, 12)));
+        let frame = camera.frame_camera(false);
+        assert_eq!(frame.section, [7.0, 12.0, 1.0, 0.0]);
+        let bytes = frame.encode();
+        let mut section = [0.0f32; 4];
+        for (index, value) in section.iter_mut().enumerate() {
+            let at = 80 + index * 4;
+            *value = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        }
+        assert_eq!(section, [7.0, 12.0, 1.0, 0.0]);
+
+        camera.set_section(None);
+        assert_eq!(camera.section(), None);
+        assert_eq!(camera.frame_camera(false).section, [0.0; 4]);
+    }
+
     fn project(camera: &Camera, point: Vec3) -> Vec3 {
         let frame = camera.frame_camera(false);
         let point = add3(point, frame.offset);
@@ -584,6 +634,20 @@ mod tests {
                 "{left:?} != {right:?}"
             );
         }
+    }
+
+    #[test]
+    fn sectioning_hides_the_centre_grid() {
+        let mut camera = Camera::new();
+        assert!(!camera.grid_visible(), "the grid starts off");
+        camera.set_grid(true);
+        assert!(camera.grid_visible());
+        camera.set_section(Some(LayerRange::new(4, 8)));
+        assert!(!camera.grid_visible());
+        camera.set_section(None);
+        assert!(camera.grid_visible());
+        camera.set_grid(false);
+        assert!(!camera.grid_visible());
     }
 
     #[test]

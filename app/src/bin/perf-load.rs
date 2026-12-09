@@ -111,6 +111,7 @@ fn measure(
             layers: &[],
             options,
             max_texture_side: MAX_ATLAS_SIDE,
+            solid: false,
         },
         packs,
         || Ok(()),

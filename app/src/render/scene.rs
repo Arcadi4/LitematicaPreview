@@ -260,25 +260,28 @@ impl Scene {
         Ok(())
     }
 
-    /// Builds the ground-grid geometry from the completed model bounds,
-    /// mirroring renderer.ts's `buildGrid`.
+    /// Builds the ground-grid geometry from the completed model bounds.
+    /// Keeps it within a block of the model footprint so the plane cannot
+    /// stretch behind a cutoff and read as part of the section.
     pub fn finish(&mut self, metadata: &PreviewInfo) {
-        // Same numeric steps as `buildGrid`: a 15%-padded extent, a step that
-        // keeps the line count bounded, and a floor half a block below the
-        // model's centre line.
-        let extent =
-            (metadata.max[0] - metadata.min[0]).max(metadata.max[2] - metadata.min[2]) * 1.15;
-        let extent = extent.max(16.0);
+        let half_x = (metadata.max[0] - metadata.min[0]).max(0.0) * 0.5 + 1.0;
+        let half_z = (metadata.max[2] - metadata.min[2]).max(0.0) * 0.5 + 1.0;
+        let extent = half_x.max(half_z) * 2.0;
         let step = (extent / 128.0).ceil().max(1.0);
-        let half_steps = (extent / (2.0 * step)).ceil() as i32;
-        let edge = half_steps as f32 * step;
+        let x_steps = (half_x / step).ceil() as i32;
+        let z_steps = (half_z / step).ceil() as i32;
+        let x_edge = x_steps as f32 * step;
+        let z_edge = z_steps as f32 * step;
         let y = (metadata.min[1] - metadata.max[1]) * 0.5 - 0.02;
-        let mut lines = Vec::with_capacity((half_steps * 2 + 1) as usize * 6);
-        for line in -half_steps..=half_steps {
+        let mut lines =
+            Vec::with_capacity(((z_steps * 2 + 1) * 6 + (x_steps * 2 + 1) * 6) as usize);
+        for line in -z_steps..=z_steps {
             let offset = line as f32 * step;
-            lines.extend_from_slice(&[
-                offset, y, -edge, offset, y, edge, -edge, y, offset, edge, y, offset,
-            ]);
+            lines.extend_from_slice(&[-x_edge, y, offset, x_edge, y, offset]);
+        }
+        for line in -x_steps..=x_steps {
+            let offset = line as f32 * step;
+            lines.extend_from_slice(&[offset, y, -z_edge, offset, y, z_edge]);
         }
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ground grid"),

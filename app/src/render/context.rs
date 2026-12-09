@@ -927,7 +927,7 @@ fn padded_stride(width: u32) -> Option<u32> {
 
 /// Matches the camera buffer size to `FrameCamera::encode`.
 const _: () = {
-    assert!(CAMERA_UNIFORM_BYTES == 80, "camera uniform layout drifted");
+    assert!(CAMERA_UNIFORM_BYTES == 96, "camera uniform layout drifted");
 };
 
 #[cfg(test)]

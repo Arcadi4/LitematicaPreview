@@ -107,6 +107,7 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, -0.75, -0.6, 0.25, 1.0,
         ],
         offset: origin.map(|value| -value),
+        section: [0.0; 4],
     };
     (batch, camera)
 }
@@ -425,4 +426,250 @@ fn dx12_uploaded_meshes_render_with_wgsl_part_layout() {
     }
     let error = pollster::block_on(errors.pop());
     assert!(error.is_none(), "Scene rendering validation: {error:?}");
+}
+
+/// A vertical quad covering source layers -1 through 2, mapped so world y
+/// projects to `screen_y = 32 - 16 * y`. Its layer is read from fragments, so
+/// a section of [1, 1] must keep exactly y in [0.5, 1.5].
+fn section_quad() -> (MeshBatch, FrameCamera) {
+    let origin = [-1.0, -0.5, 0.0];
+    let extent = [2.0, 3.0, 0.0];
+    let mut geometry = Vec::new();
+    for [x, y] in [
+        [0u16, 0u16],
+        [u16::MAX, 0],
+        [u16::MAX, u16::MAX],
+        [0, u16::MAX],
+    ] {
+        for value in [x, y, 0, 0] {
+            geometry.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0.5f32, 0.5] {
+            geometry.extend_from_slice(&value.to_le_bytes());
+        }
+        geometry.extend_from_slice(&[0, 0, 127, 0]);
+        geometry.extend_from_slice(&[255; 4]);
+    }
+    let index_offset = geometry.len();
+    for index in [0u16, 1, 2, 0, 2, 3] {
+        geometry.extend_from_slice(&index.to_le_bytes());
+    }
+    let info = PreviewInfo {
+        block_count: 1,
+        triangle_count: 2,
+        part_count: 1,
+        texture_count: 1,
+        min: origin,
+        max: [origin[0] + extent[0], origin[1] + extent[1], 0.0],
+        ..PreviewInfo::default()
+    };
+    let batch = MeshBatch {
+        geometry,
+        vertex_stride: 24,
+        parts: vec![MeshPart {
+            vertex_offset: 0,
+            index_offset,
+            vertex_count: 4,
+            index_count: 6,
+            index_size: 2,
+            alpha_mode: 0,
+            texture_index: 0,
+            min: info.min,
+            max: info.max,
+        }],
+        textures: vec![Texture {
+            index: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+            repeat: false,
+        }],
+        origin,
+        extent,
+        source_min: info.min,
+        source_max: info.max,
+        chunk_coord: None,
+        vertex_count: 4,
+        index_count: 6,
+        info,
+    };
+    let camera = FrameCamera {
+        view_projection: [
+            0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        offset: [0.0; 3],
+        section: [1.0, 1.0, 1.0, 0.0],
+    };
+    (batch, camera)
+}
+
+#[test]
+fn section_clip_uses_block_cells_not_shifted_integers() {
+    let Some(gpu) = rune::Gpu::test_headless() else {
+        return;
+    };
+    let pipelines = Pipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        1,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Depth24Plus,
+    );
+    let uploads = Arc::new(UploadWindow::with_device(
+        DeviceStatus::new(gpu.device.clone()),
+        1,
+    ));
+    let (batch, camera) = section_quad();
+    let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+    let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
+    scene.attach_batch(&pipelines, &batch, permit).unwrap();
+    drop(batch);
+    uploads.drain(&|| Ok(())).unwrap();
+    let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera);
+    let pixel = |x: u32, y: u32| {
+        let at = (y * ROW_BYTES + x * 4) as usize;
+        &image[at..at + 4]
+    };
+    // World y = 1.25 (row 12) is inside the selected cell [0.5, 1.5].
+    assert!(pixel(32, 12)[3] > 0, "the middle of layer 1 must stay");
+    // World y = 0.75 (row 20) is still layer 1: floor(y) would drop it.
+    assert!(pixel(32, 20)[3] > 0, "the lower half of layer 1 must stay");
+    // World y = 1.75 (row 4) is layer 2: floor(y) would keep it.
+    assert_eq!(
+        pixel(32, 4),
+        &[0; 4],
+        "the bottom face of the block above must be discarded"
+    );
+}
+
+/// Two horizontal quads at the same cut: the top face of layer 2, and the
+/// bottom face of layer 3 quantized just below the boundary. Both use the
+/// no-cull cutout pipeline, so only the section classifier can reject the
+/// upper block's bottom face.
+fn boundary_quads() -> (MeshBatch, FrameCamera) {
+    let origin = [-1.0, 2.4999, -0.5];
+    let extent = [2.0, 0.0001, 1.0];
+    let mut geometry = Vec::new();
+    for (normal_y, y, corners) in [
+        (
+            127u8,
+            2.5f32,
+            [[-1.0, -0.5], [-0.2, -0.5], [-0.2, 0.5], [-1.0, 0.5]],
+        ),
+        (
+            129,
+            2.4999,
+            [[0.2, -0.5], [1.0, -0.5], [1.0, 0.5], [0.2, 0.5]],
+        ),
+    ] {
+        for [x, z] in corners {
+            let norm = |value: f32, origin: f32, extent: f32| {
+                ((value - origin) / extent * 65535.0).round() as u16
+            };
+            for value in [
+                norm(x, origin[0], extent[0]),
+                norm(y, origin[1], extent[1]),
+                norm(z, origin[2], extent[2]),
+                0,
+            ] {
+                geometry.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in [0.5f32, 0.5] {
+                geometry.extend_from_slice(&value.to_le_bytes());
+            }
+            geometry.extend_from_slice(&[0, normal_y, 0, 0]);
+            geometry.extend_from_slice(&[255; 4]);
+        }
+    }
+    let index_offset = geometry.len();
+    for base in [0u16, 4] {
+        for index in [0u16, 1, 2, 0, 2, 3] {
+            geometry.extend_from_slice(&(base + index).to_le_bytes());
+        }
+    }
+    let info = PreviewInfo {
+        block_count: 2,
+        triangle_count: 4,
+        part_count: 1,
+        texture_count: 1,
+        min: origin,
+        max: [1.0, 2.5, 0.5],
+        ..PreviewInfo::default()
+    };
+    let batch = MeshBatch {
+        geometry,
+        vertex_stride: 24,
+        parts: vec![MeshPart {
+            vertex_offset: 0,
+            index_offset,
+            vertex_count: 8,
+            index_count: 12,
+            index_size: 2,
+            alpha_mode: 1,
+            texture_index: 0,
+            min: info.min,
+            max: info.max,
+        }],
+        textures: vec![Texture {
+            index: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+            repeat: false,
+        }],
+        origin,
+        extent,
+        source_min: info.min,
+        source_max: info.max,
+        chunk_coord: None,
+        vertex_count: 8,
+        index_count: 12,
+        info,
+    };
+    let camera = FrameCamera {
+        view_projection: [
+            0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        offset: [0.0; 3],
+        section: [2.0, 2.0, 1.0, 0.0],
+    };
+    (batch, camera)
+}
+
+#[test]
+fn quantized_upper_bottom_face_is_not_kept_at_the_cut() {
+    let Some(gpu) = rune::Gpu::test_headless() else {
+        return;
+    };
+    let pipelines = Pipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        1,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Depth24Plus,
+    );
+    let uploads = Arc::new(UploadWindow::with_device(
+        DeviceStatus::new(gpu.device.clone()),
+        1,
+    ));
+    let (batch, camera) = boundary_quads();
+    let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+    let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
+    scene.attach_batch(&pipelines, &batch, permit).unwrap();
+    drop(batch);
+    uploads.drain(&|| Ok(())).unwrap();
+    let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera);
+    let pixel = |x: u32, y: u32| {
+        let at = (y * ROW_BYTES + x * 4) as usize;
+        &image[at..at + 4]
+    };
+    assert!(
+        pixel(22, 32)[3] > 0,
+        "the top face of the highest visible layer must stay"
+    );
+    assert_eq!(
+        pixel(42, 32),
+        &[0; 4],
+        "the bottom face of the block above the cut must be discarded"
+    );
 }

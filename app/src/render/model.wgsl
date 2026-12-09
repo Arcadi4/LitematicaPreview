@@ -15,6 +15,8 @@ struct Camera {
     // renderer.ts applied this to the scene pass only; the grid pass used a
     // zero offset, which lives in its own uniform buffer.
     offset: vec3<f32>,
+    // Inclusive source block layers, as `[low, high, enabled, 0]`.
+    section: vec4<f32>,
 };
 
 struct Part {
@@ -43,6 +45,8 @@ struct VertexOutput {
     @location(0) tex_uv: vec2<f32>,
     @location(1) normal: vec4<f32>,
     @location(2) tint: vec4<f32>,
+    // Source block space y before the camera's centring offset.
+    @location(3) block_y: f32,
 };
 
 // 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -55,11 +59,13 @@ fn vertex_compact(
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
     var output: VertexOutput;
-    let world = part.origin + packed_position.xyz * part.extent + camera.offset;
+    let local = part.origin + packed_position.xyz * part.extent;
+    let world = local + camera.offset;
     output.position = camera.view_projection * vec4<f32>(world, 1.0);
     output.tex_uv = tex_uv;
     output.normal = normal;
     output.tint = tint;
+    output.block_y = local.y;
     return output;
 }
 
@@ -73,11 +79,13 @@ fn vertex_float(
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
     var output: VertexOutput;
-    let world = part.origin + position * part.extent + camera.offset;
+    let local = part.origin + position * part.extent;
+    let world = local + camera.offset;
     output.position = camera.view_projection * vec4<f32>(world, 1.0);
     output.tex_uv = tex_uv;
     output.normal = normal;
     output.tint = tint;
+    output.block_y = local.y;
     return output;
 }
 
@@ -86,6 +94,30 @@ fn fragment_scene(
     input: VertexOutput,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
+    // Block centers sit on integer source layers and block cells span half a
+    // layer either side. A fragment belongs to the cell containing it, except
+    // on a horizontal cell boundary: the face of a full block belongs to the
+    // block on the opposite side of its outward normal. Faces inside a cell
+    // (slabs, stairs) keep the cell regardless of their normal.
+    if camera.section.z > 0.5 {
+        let y = input.block_y;
+        let cell = floor(y + 0.5);
+        var layer = cell;
+        // Quantized positions can land just either side of a half-layer
+        // boundary, so test both sides before snapping to the plane.
+        let f = fract(y + 0.5);
+        if f < 0.01 || f > 0.99 {
+            let plane = floor(y) + 0.5;
+            if input.normal.y > 0.5 {
+                layer = floor(plane);
+            } else if input.normal.y < -0.5 {
+                layer = floor(plane) + 1.0;
+            }
+        }
+        if layer < camera.section.x || layer > camera.section.y {
+            discard;
+        }
+    }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
     if (part.alpha_mode == 1.0 && base.a < 0.5) {
         discard;

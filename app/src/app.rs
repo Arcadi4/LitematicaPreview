@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use parking_lot::Mutex;
-use rune::{Key, KeyEvent, Tx, Waker, wgpu};
+use rune::{Drag, Key, KeyEvent, Live, Phase, Tx, Waker, WheelEvent, wgpu};
 
 use crate::browse::{self, BrowseSelection};
 use crate::browse_thumbnail::{ThumbnailCache, ThumbnailSource};
@@ -16,6 +16,7 @@ use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::{LiveScene, ThumbnailRenderer};
+use crate::section::{self, Bounds, Edge, LayerRange};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::{file_dialog, formats, preferences_ui, preview_image, resources, update};
 
@@ -105,6 +106,8 @@ pub(crate) struct Tab {
     pub path: PathBuf,
     pub camera: Camera,
     pub interacted: bool,
+    /// Inclusive source block layers in the loaded schematic.
+    pub layers: Option<(i32, i32)>,
     nearby: Arc<Nearby>,
     nearby_index: usize,
 }
@@ -164,6 +167,11 @@ pub(crate) struct App {
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
     pub(crate) grid: bool,
+    pub(crate) section_drag: Option<section::Drag>,
+    pub(crate) section_hover: bool,
+    /// The rail's drawn rect, read by drag handlers for a stable y mapping.
+    pub(crate) section_rail: Live<[f32; 4]>,
+    section_wheel_accum: f32,
     pub(crate) drag_previous: [f32; 2],
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) demos: Vec<PathBuf>,
@@ -239,7 +247,11 @@ impl App {
             choosing: false,
             dropping: false,
             spectator: false,
-            grid: true,
+            grid: false,
+            section_drag: None,
+            section_hover: false,
+            section_rail: Live::new([0.0; 4]),
+            section_wheel_accum: 0.0,
             drag_previous: [0.0; 2],
             look_previous: None,
             demos: Vec::new(),
@@ -561,6 +573,7 @@ impl App {
             path: path.clone(),
             camera,
             interacted: false,
+            layers: None,
             nearby,
             nearby_index: index,
         });
@@ -654,6 +667,12 @@ impl App {
         self.scene_size = None;
         self.capture = None;
         self.preview = Preview::None;
+        self.section_drag = None;
+        self.section_hover = false;
+        self.section_wheel_accum = 0.0;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.layers = None;
+        }
         let Some(path) = self.active_tab().map(|tab| tab.path.clone()) else {
             return;
         };
@@ -687,6 +706,7 @@ impl App {
                 layers: &layers,
                 options,
                 max_texture_side,
+                solid: true,
             };
             let mut first_visible = true;
             let result = preview::decode(
@@ -754,6 +774,13 @@ impl App {
                 match result {
                     Ok(metadata) => {
                         if let Some(tab) = s.active_tab_mut() {
+                            tab.layers = Some((metadata.min_layer, metadata.max_layer));
+                            let bounds = Bounds {
+                                min: metadata.min_layer,
+                                max: metadata.max_layer,
+                            };
+                            let section = tab.camera.section().unwrap_or_else(|| bounds.all());
+                            tab.camera.set_section(bounds.section(section));
                             if tab.interacted {
                                 tab.camera.update_model_bounds(metadata.min, metadata.max);
                             } else {
@@ -905,6 +932,137 @@ impl App {
         for tab in &mut self.tabs {
             tab.camera.set_grid(self.grid);
         }
+    }
+
+    fn section_bounds(&self) -> Option<Bounds> {
+        let (min, max) = self.active_tab()?.layers?;
+        (min <= max).then_some(Bounds { min, max })
+    }
+
+    pub(crate) fn section(&self) -> Option<LayerRange> {
+        self.active_tab()?.camera.section()
+    }
+
+    fn apply_section(&mut self, section: Option<LayerRange>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.camera.set_section(section);
+        }
+    }
+
+    pub(crate) fn set_section(&mut self, range: LayerRange) {
+        let Some(bounds) = self.section_bounds() else {
+            return;
+        };
+        self.apply_section(bounds.section(range));
+    }
+
+    pub(crate) fn reset_section(&mut self) {
+        self.apply_section(None);
+        self.section_drag = None;
+    }
+
+    pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
+        self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
+    }
+
+    pub(crate) fn limit_section_edge(&mut self, edge: Edge, to_max: bool) {
+        self.move_section_edge(edge, |current, bounds| match (edge, to_max) {
+            (Edge::High, true) => bounds.max,
+            (Edge::High, false) => current.low,
+            (Edge::Low, true) => current.high,
+            (Edge::Low, false) => bounds.min,
+        });
+    }
+
+    pub(crate) fn set_section_edge(&mut self, edge: Edge, value: i32) {
+        self.move_section_edge(edge, |_, _| value);
+    }
+
+    fn move_section_edge(&mut self, edge: Edge, target: impl FnOnce(LayerRange, Bounds) -> i32) {
+        let Some(bounds) = self.section_bounds() else {
+            return;
+        };
+        let current = self.section().unwrap_or_else(|| bounds.all());
+        self.set_section(current.with_edge(edge, target(current, bounds), bounds));
+    }
+
+    pub(crate) fn step_section(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let Some(bounds) = self.section_bounds() else {
+            return;
+        };
+        self.apply_section(bounds.step(self.section(), delta));
+    }
+
+    pub(crate) fn section_drag(&mut self, drag: &mut Drag, tx: &mut Tx) {
+        let Some(bounds) = self.section_bounds() else {
+            return;
+        };
+        let [_, rail_y, _, rail_h] = self.section_rail.get();
+        if rail_h <= 0.0 {
+            return;
+        }
+        let y = (drag.window_point()[1] - rail_y).clamp(0.0, rail_h);
+        match drag.phase {
+            Phase::Down => {
+                if drag.clicks == 2 {
+                    self.reset_section();
+                } else {
+                    let state = section::Drag::start(self.section(), y, bounds, rail_h);
+                    if let Some(edge) = state.edge() {
+                        tx.focus(
+                            match edge {
+                                Edge::High => "section-high",
+                                Edge::Low => "section-low",
+                            },
+                            false,
+                        );
+                    }
+                    self.section_drag = Some(state);
+                }
+            }
+            Phase::Move => {
+                if let Some(state) = self.section_drag {
+                    self.set_section(state.range(y, bounds));
+                }
+            }
+            Phase::Up => {
+                let cancelled = drag.cancelled();
+                let restored = self.section_drag.and_then(section::Drag::from);
+                self.section_drag = None;
+                if cancelled {
+                    self.apply_section(restored);
+                }
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn section_wheel(&mut self, wheel: &WheelEvent) -> bool {
+        if self.section_bounds().is_none() {
+            return false;
+        }
+        if wheel.momentum {
+            return true;
+        }
+        let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
+        if dy == 0.0 {
+            return false;
+        }
+        let steps = if let Some(ticks) = wheel.ticks {
+            (-ticks).round() as i32
+        } else {
+            self.section_wheel_accum += dy;
+            let steps = (self.section_wheel_accum / 24.0).trunc() as i32;
+            self.section_wheel_accum -= steps as f32 * 24.0;
+            -steps
+        };
+        if steps != 0 {
+            self.step_section(steps * if wheel.mods.shift { 8 } else { 1 });
+        }
+        true
     }
 
     pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
@@ -1151,6 +1309,11 @@ impl App {
         if tx.focused().is_some_and(|key| key != VIEWPORT) {
             return false;
         }
+        if bound(LayerUp) || bound(LayerDown) {
+            let step = if event.mods.shift { 8 } else { 1 };
+            self.step_section(if bound(LayerUp) { step } else { -step });
+            return true;
+        }
         if !event.mods.shift && !event.mods.alt && !event.mods.cmd && !event.mods.ctrl {
             if matches!(event.key, Key::Left) && self.browse_step(-1, tx) {
                 return true;
@@ -1201,6 +1364,7 @@ fn thumbnail(
         layers: &[],
         options: Default::default(),
         max_texture_side,
+        solid: false,
     };
     let metadata = preview::decode(
         request,
@@ -1239,7 +1403,51 @@ pub(crate) fn title(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::thumbnail_range;
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn app_with_layers(min: i32, max: i32) -> App {
+        let mut app = App::new();
+        let path = PathBuf::from("/tmp/section-test.schematic");
+        let nearby = Arc::new(Nearby::new(vec![path.clone()]));
+        let mut camera = Camera::new();
+        camera.set_model_bounds([-0.5; 3], [15.5; 3]);
+        app.tabs.push(Tab {
+            id: 0,
+            tab_token: "0".into(),
+            path,
+            camera,
+            interacted: false,
+            layers: Some((min, max)),
+            nearby,
+            nearby_index: 0,
+        });
+        app.active = Some(0);
+        app
+    }
+
+    fn ready_app(section: Option<LayerRange>) -> App {
+        let mut app = app_with_layers(0, 63);
+        app.tabs[0].camera.set_section(section);
+        app.preview = Preview::Ready(Metadata {
+            block_count: 64,
+            block_entity_count: 0,
+            triangle_count: 128,
+            min: [-0.5; 3],
+            max: [15.5; 3],
+            min_layer: 0,
+            max_layer: 63,
+            geometry_byte_length: 0,
+            byte_length: 0,
+            texture_count: 1,
+            part_count: 1,
+        });
+        app
+    }
+
+    fn runtime(app: App) -> Runtime<App> {
+        Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0))
+    }
 
     #[test]
     fn thumbnail_range_keeps_its_width_at_both_ends() {
@@ -1249,5 +1457,278 @@ mod tests {
         assert_eq!(thumbnail_range(20, 0), 0..9);
         assert_eq!(thumbnail_range(20, 10), 6..15);
         assert_eq!(thumbnail_range(20, 19), 11..20);
+    }
+
+    #[test]
+    fn section_clamps_to_the_schematic_and_full_range_is_none() {
+        let mut app = app_with_layers(10, 20);
+        app.set_section(LayerRange::new(-5, 30));
+        assert_eq!(app.section(), None);
+        app.set_section(LayerRange::new(15, 12));
+        assert_eq!(app.section(), Some(LayerRange::new(12, 15)));
+        app.set_section(LayerRange::new(30, 40));
+        assert_eq!(app.section(), Some(LayerRange::new(20, 20)));
+        app.reset_section();
+        assert_eq!(app.section(), None);
+    }
+
+    #[test]
+    fn stepping_from_full_starts_a_below_section_then_moves_one_layer() {
+        let mut app = app_with_layers(10, 20);
+        app.step_section(1);
+        assert_eq!(app.section(), None);
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(10, 19)));
+        app.step_section(-20);
+        assert_eq!(app.section(), Some(LayerRange::new(10, 10)));
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(10, 10)));
+        app.step_section(1);
+        assert_eq!(app.section(), Some(LayerRange::new(11, 11)));
+    }
+
+    #[test]
+    fn stepping_prefers_the_free_edge() {
+        let mut app = app_with_layers(10, 20);
+        app.set_section(LayerRange::new(10, 15));
+        app.step_section(1);
+        assert_eq!(app.section(), Some(LayerRange::new(10, 16)));
+        app.set_section(LayerRange::new(15, 20));
+        app.step_section(1);
+        assert_eq!(app.section(), Some(LayerRange::new(16, 20)));
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(15, 20)));
+    }
+
+    #[test]
+    fn handle_steps_and_limits_stay_ordered() {
+        let mut app = app_with_layers(10, 20);
+        app.set_section(LayerRange::new(12, 18));
+        app.adjust_section_edge(Edge::High, -5);
+        assert_eq!(app.section(), Some(LayerRange::new(12, 13)));
+        app.adjust_section_edge(Edge::Low, 5);
+        assert_eq!(app.section(), Some(LayerRange::new(13, 13)));
+        app.set_section_edge(Edge::High, 20);
+        assert_eq!(app.section(), Some(LayerRange::new(13, 20)));
+        app.limit_section_edge(Edge::Low, false);
+        assert_eq!(app.section(), None);
+    }
+
+    #[test]
+    fn dragging_the_top_handle_cuts_the_preview() {
+        let mut rt = runtime(ready_app(None));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let (handle, _) = rt
+            .presented("section-high")
+            .expect("the top handle is drawn");
+        let x = handle[0] + handle[2] * 0.5;
+        let y = handle[1] + handle[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x, y + rail[3] * 0.25);
+        rt.frame(0.0);
+        rt.pointer_up(x, y + rail[3] * 0.25);
+        rt.frame(0.0);
+
+        let section = rt.state.section().expect("the drag makes a section");
+        assert_eq!(section.low, 0);
+        assert!(
+            section.high > 0 && section.high < 63,
+            "high={}",
+            section.high
+        );
+        assert!(rt.presented("section-readout").is_some());
+    }
+
+    #[test]
+    fn a_thin_section_shows_the_picker_during_drag() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 38))));
+        rt.frame(0.0);
+        let (handle, _) = rt
+            .presented("section-high")
+            .expect("the top handle is drawn");
+        let x = handle[0] + handle[2] * 0.5;
+        let y = handle[1] + handle[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("section-ruler").is_some(),
+            "a thin section drag opens the local ruler"
+        );
+        rt.pointer_move(x, y - 16.0);
+        rt.frame(0.0);
+        let section = rt.state.section().expect("the edge drag keeps a section");
+        assert_eq!(section.low, 37);
+        assert!(
+            section.high > 38,
+            "the top edge follows the pointer: {:?}",
+            section
+        );
+        rt.pointer_up(x, y - 16.0);
+        rt.frame(0.0);
+        assert!(rt.presented("section-ruler").is_none());
+        assert!(rt.presented("section-readout").is_some());
+    }
+
+    #[test]
+    fn clicking_the_full_band_leaves_the_section_unchanged() {
+        let mut rt = runtime(ready_app(None));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let x = rail[0] + rail[2] * 0.5;
+        let y = rail[1] + rail[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), None);
+    }
+
+    #[test]
+    fn dragging_a_single_layer_edge_splits_the_range() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let (handle, _) = rt
+            .presented("section-high")
+            .expect("the top handle is drawn");
+        let x = handle[0] + handle[2] * 0.5;
+        let y = handle[1] + handle[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x, y - rail[3] * 0.1);
+        rt.frame(0.0);
+        rt.pointer_up(x, y - rail[3] * 0.1);
+        rt.frame(0.0);
+        let section = rt.state.section().expect("the drag keeps a section");
+        assert_eq!(section.low, 37);
+        assert!(
+            section.high > 37,
+            "the top edge must split upward: {:?}",
+            section
+        );
+    }
+
+    #[test]
+    fn dragging_a_single_layer_moves_it_with_the_pointer() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let (band, _) = rt
+            .presented("section-band")
+            .expect("the one-layer band is drawn");
+        let x = band[0] + band[2] * 0.5;
+        let y = band[1] + band[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.section(),
+            Some(LayerRange::new(37, 37)),
+            "pointer down keeps the layer"
+        );
+        rt.pointer_move(x, y + rail[3] * 0.2);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("section-ruler").is_some(),
+            "the layer list stays visible while a one-layer section drags"
+        );
+        rt.pointer_up(x, y + rail[3] * 0.2);
+        rt.frame(0.0);
+        let section = rt.state.section().expect("the drag keeps a section");
+        assert_eq!(
+            section.low, section.high,
+            "a one-layer section stays one layer"
+        );
+        assert!(
+            section.low < 37,
+            "the layer follows the pointer down: {section:?}"
+        );
+        assert!(rt.presented("section-ruler").is_some());
+    }
+
+    #[test]
+    fn wheeling_over_the_rail_steps_the_section() {
+        let mut rt = runtime(ready_app(None));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let x = rail[0] + rail[2] * 0.5;
+        let y = rail[1] + rail[3] * 0.5;
+
+        rt.wheel_event(
+            WheelEvent::new(0.0, 24.0)
+                .at(x, y)
+                .phase(rune::GesturePhase::Moved),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(0, 62)));
+    }
+
+    #[test]
+    fn a_two_layer_hover_opens_the_picker() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 38))));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        rt.pointer_move(rail[0] + rail[2] * 0.5, rail[1] + rail[3] * 0.5);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("section-ruler").is_some(),
+            "a two-layer section shows its neighbours on hover"
+        );
+    }
+
+    #[test]
+    fn a_single_layer_hover_picker_selects_another_layer() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let x = rail[0] + rail[2] * 0.5;
+        let y = rail[1] + rail[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("section-ruler").is_some(),
+            "a single layer shows its neighbours on hover"
+        );
+
+        let (row, _) = rt
+            .presented("section-pick-35")
+            .expect("the neighbour row is drawn");
+        let row_x = row[0] + row[2] * 0.5;
+        let row_y = row[1] + row[3] * 0.5;
+        rt.pointer_move(row_x, row_y);
+        rt.frame(0.0);
+        rt.pointer_down(row_x, row_y);
+        rt.pointer_up(row_x, row_y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(35, 35)));
+
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(0.0);
+        assert!(rt.presented("section-ruler").is_none());
+        assert!(rt.presented("section-readout").is_none());
+    }
+
+    #[test]
+    fn wheel_steps_one_layer_and_shift_steps_eight() {
+        let mut app = app_with_layers(10, 20);
+        app.set_section(LayerRange::new(10, 15));
+
+        let mut wheel = WheelEvent::new(0.0, -24.0);
+        wheel.ticks = None;
+        assert!(app.section_wheel(&wheel));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 16)));
+
+        app.set_section(LayerRange::new(10, 19));
+        let mut wheel = WheelEvent::new(0.0, 24.0);
+        wheel.ticks = Some(1.0);
+        wheel.mods.shift = true;
+        assert!(app.section_wheel(&wheel));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 11)));
     }
 }

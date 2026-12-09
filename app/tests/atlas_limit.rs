@@ -16,6 +16,7 @@ fn texture_atlas_grows_within_device_limit() {
                     layers: &[],
                     options: PreviewOptions::default(),
                     max_texture_side: limit,
+                    solid: false,
                 },
                 packs,
                 || Ok(()),

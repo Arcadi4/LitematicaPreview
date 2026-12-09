@@ -251,7 +251,7 @@ impl App {
             choosing: false,
             dropping: false,
             spectator: false,
-            grid: true,
+            grid: false,
             section_drag: None,
             section_hover: false,
             section_rail: Live::new([0.0; 4]),
@@ -1173,7 +1173,7 @@ impl App {
                     return;
                 }
                 let full = self.section().is_none();
-                let (mut kind, mut fine, mut absolute, mut start_low, mut start_high) = if full {
+                let (kind, mut fine, mut absolute, mut start_low, mut start_high) = if full {
                     match section::zone(y, bounds.min, bounds.max, bounds, rail_h) {
                         Zone::HighCap => (DragKind::High, false, true, bounds.min, bounds.max),
                         Zone::LowCap => (DragKind::Low, false, true, bounds.min, bounds.max),
@@ -1220,8 +1220,8 @@ impl App {
                         }
                     }
                 };
-                // A one-layer section has nothing to resize: dragging either
-                // edge or the bar moves the layer with the pointer.
+                // On a one-layer section an edge drag splits the range; the
+                // bar itself moves it. Both use the pointer's layer directly.
                 if !full
                     && current_low == current_high
                     && !matches!(
@@ -1229,9 +1229,13 @@ impl App {
                         section::Zone::Above | section::Zone::Below
                     )
                 {
-                    kind = DragKind::Move;
-                    fine = false;
-                    absolute = false;
+                    if matches!(kind, DragKind::High | DragKind::Low) {
+                        fine = false;
+                        absolute = true;
+                    } else {
+                        fine = false;
+                        absolute = false;
+                    }
                     start_low = current_low;
                     start_high = current_high;
                 }
@@ -1258,7 +1262,9 @@ impl App {
                 // A one-layer band has no span to preserve. Keep the grab
                 // offset from the layer centre in pixels so the handle follows
                 // the pointer instead of stepping from the pointer's layer.
-                if section_drag.start_low == section_drag.start_high {
+                if section_drag.kind == DragKind::Move
+                    && section_drag.start_low == section_drag.start_high
+                {
                     let anchor =
                         section::edge_y(section_drag.start_low, bounds, section_drag.rail_h);
                     let offset = section_drag.start_y - anchor;
@@ -1269,7 +1275,14 @@ impl App {
                     return;
                 }
                 let (low, high) = if section_drag.absolute {
-                    let layer = section::layer_at(y, bounds, section_drag.rail_h);
+                    let layer = if section_drag.start_low == section_drag.start_high {
+                        let anchor =
+                            section::edge_y(section_drag.start_low, bounds, section_drag.rail_h);
+                        let offset = section_drag.start_y - anchor;
+                        section::layer_at(y - offset, bounds, section_drag.rail_h)
+                    } else {
+                        section::layer_at(y, bounds, section_drag.rail_h)
+                    };
                     match section_drag.kind {
                         DragKind::High => (
                             section_drag.start_low,
@@ -1892,7 +1905,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_single_layer_moves_it_with_the_pointer() {
+    fn dragging_a_single_layer_edge_splits_the_range() {
         use rune::{Env, Runtime};
 
         let mut app = app_with_layers(0, 63);
@@ -1918,6 +1931,45 @@ mod tests {
             .expect("the top handle is drawn");
         let x = handle[0] + handle[2] * 0.5;
         let y = handle[1] + handle[3] * 0.5;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x, y - rail[3] * 0.1);
+        rt.frame(0.0);
+        rt.pointer_up(x, y - rail[3] * 0.1);
+        rt.frame(0.0);
+        let [low, high] = rt.state.section().expect("the drag keeps a section");
+        assert_eq!(low, 37);
+        assert!(high > 37, "the top edge must split upward: {high}");
+    }
+
+    #[test]
+    fn dragging_a_single_layer_moves_it_with_the_pointer() {
+        use rune::{Env, Runtime};
+
+        let mut app = app_with_layers(0, 63);
+        app.tabs[0].camera.set_section(37, 37);
+        app.preview = Preview::Ready(Metadata {
+            block_count: 64,
+            block_entity_count: 0,
+            triangle_count: 128,
+            min: [-0.5; 3],
+            max: [15.5; 3],
+            min_layer: 0,
+            max_layer: 63,
+            geometry_byte_length: 0,
+            byte_length: 0,
+            texture_count: 1,
+            part_count: 1,
+        });
+        let mut rt = Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let (band, _) = rt
+            .presented("section-band")
+            .expect("the one-layer band is drawn");
+        let x = band[0] + band[2] * 0.5;
+        let y = band[1] + band[3] * 0.5;
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.frame(0.0);

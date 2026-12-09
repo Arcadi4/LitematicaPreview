@@ -129,7 +129,7 @@ impl Camera {
             viewport_height: 1.0,
             fov_degrees: DEFAULT_FOV_DEGREES,
             look_sensitivity: 1.0,
-            grid_visible: true,
+            grid_visible: false,
             section: None,
             motion: None,
             has_model: false,
@@ -642,6 +642,8 @@ mod tests {
     #[test]
     fn sectioning_hides_the_centre_grid() {
         let mut camera = Camera::new();
+        assert!(!camera.grid_visible(), "the grid starts off");
+        camera.set_grid(true);
         assert!(camera.grid_visible());
         camera.set_section(4, 8);
         assert!(!camera.grid_visible());

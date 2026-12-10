@@ -28,6 +28,11 @@ use compositor::ViewerCompositor;
 
 static NON_UNICODE_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 const APP_ID: &str = "dev.litematica.preview";
+/// One bind group per mesh part makes the preview's view descriptors scale with material
+/// diversity, and the browser adds a thumbnail scene on the same device. Rune's UI-sized
+/// 16,384 default is exhausted by large schematics, and wgpu answers the failed allocation by
+/// losing the device, so request headroom up front.
+const VIEW_HEAP: u32 = 131_072;
 
 fn path_argument(arg: &str) -> Option<PathBuf> {
     if arg.starts_with("file://") {
@@ -108,6 +113,11 @@ pub fn run() -> Result<(), String> {
     {
         return Ok(());
     }
+    // Rune applies this to every device it creates, including prewarming, so install it before
+    // building the app.
+    rune::set_gpu_limits(|_, limits| {
+        limits.max_non_sampler_bindings = VIEW_HEAP;
+    });
     let spec = rune::AppSpec {
         min_size: Some((680.0, 480.0)),
         setup: Some(App::setup),

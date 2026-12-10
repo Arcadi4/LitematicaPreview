@@ -641,6 +641,8 @@ pub struct Preferences {
     pub sensitivity: f32,
     /// Vertical field of view in degrees.
     pub fov: f32,
+    /// Reverses both axes of mouse orbit, pan, and spectator look.
+    pub invert_mouse: bool,
     pub auto_update: bool,
     pub update_source: crate::update::Source,
     pub preview: PreviewSettings,
@@ -659,6 +661,7 @@ impl Default for Preferences {
             theme: Theme::System,
             sensitivity: DEFAULT_SENSITIVITY,
             fov: DEFAULT_FOV_DEGREES,
+            invert_mouse: false,
             auto_update: true,
             update_source: crate::update::Source::default(),
             preview: PreviewSettings::default(),
@@ -778,6 +781,10 @@ impl Preferences {
         if degrees.is_finite() {
             self.fov = degrees.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
         }
+    }
+
+    pub fn set_invert_mouse(&mut self, enabled: bool) {
+        self.invert_mouse = enabled;
     }
 
     pub fn set_auto_update(&mut self, enabled: bool) {
@@ -1154,6 +1161,12 @@ mod tests {
     fn an_old_preferences_file_gets_the_shipped_lighting() {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(loaded.lighting, LightingSettings::default());
+    }
+
+    #[test]
+    fn an_old_preferences_file_keeps_mouse_input_uninverted() {
+        let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(!loaded.invert_mouse);
     }
 
     #[test]

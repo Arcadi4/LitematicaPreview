@@ -497,14 +497,8 @@ fn stage(s: &App, kit: &Kit) -> El {
                     let [dx, dy] = [now[0] - s.drag_previous[0], now[1] - s.drag_previous[1]];
                     s.drag_previous = now;
                     let pan = tx.button() == PointerButton::Middle || tx.mods().shift;
-                    if !s.spectator
-                        && let Some(camera) = s.camera_mut()
-                    {
-                        if pan {
-                            camera.pan(dx, dy);
-                        } else {
-                            camera.orbit(dx, dy);
-                        }
+                    if !s.spectator {
+                        s.drag_camera(dx, dy, pan);
                     }
                 }
                 Phase::Up => s.drag_previous = [0.0; 2],
@@ -517,12 +511,10 @@ fn stage(s: &App, kit: &Kit) -> El {
             let now = [point.x, point.y];
             if let Some(last) = s.look_previous.replace(now) {
                 let sensitivity = s.preferences.sensitivity;
-                if let Some(camera) = s.camera_mut() {
-                    camera.fly_look(
-                        (now[0] - last[0]) * sensitivity,
-                        (now[1] - last[1]) * sensitivity,
-                    );
-                }
+                s.look_camera(
+                    (now[0] - last[0]) * sensitivity,
+                    (now[1] - last[1]) * sensitivity,
+                );
             }
         })
         .on_wheel(|s: &mut App, wheel, _| {

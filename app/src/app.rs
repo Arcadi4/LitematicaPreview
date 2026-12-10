@@ -426,6 +426,35 @@ impl App {
         Some(&mut tab.camera)
     }
 
+    /// Drag the active camera by a mouse delta; `panning` moves the model instead of orbiting.
+    pub(crate) fn drag_camera(&mut self, dx: f32, dy: f32, panning: bool) {
+        let sign = self.mouse_sign();
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if panning {
+            camera.pan(dx * sign, dy * sign);
+        } else {
+            camera.orbit(dx * sign, dy * sign);
+        }
+    }
+
+    /// Turn the active spectator camera by a mouse-look delta in pixels.
+    pub(crate) fn look_camera(&mut self, dx: f32, dy: f32) {
+        let sign = self.mouse_sign();
+        if let Some(camera) = self.camera_mut() {
+            camera.fly_look(dx * sign, dy * sign);
+        }
+    }
+
+    fn mouse_sign(&self) -> f32 {
+        if self.preferences.invert_mouse {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
     pub(crate) fn fit_camera(&mut self, tx: &mut Tx) {
         let reduced = self.reduced_motion.get();
         let Some(camera) = self.camera_mut() else {
@@ -1447,6 +1476,57 @@ mod tests {
 
     fn runtime(app: App) -> Runtime<App> {
         Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0))
+    }
+
+    fn camera_projection(app: &App) -> [f32; 16] {
+        app.active_tab()
+            .expect("a tab is active")
+            .camera
+            .frame_camera(false)
+            .view_projection
+    }
+
+    fn projections_match(a: [f32; 16], b: [f32; 16]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn inverted_mouse_input_reverses_orbit_pan_and_look() {
+        for panning in [false, true] {
+            let mut plain = ready_app(None);
+            plain.drag_camera(40.0, 25.0, panning);
+            let mut inverted = ready_app(None);
+            inverted.preferences.set_invert_mouse(true);
+            inverted.drag_camera(40.0, 25.0, panning);
+            let mut opposite = ready_app(None);
+            opposite.drag_camera(-40.0, -25.0, panning);
+
+            assert!(projections_match(
+                camera_projection(&inverted),
+                camera_projection(&opposite)
+            ));
+            assert!(!projections_match(
+                camera_projection(&plain),
+                camera_projection(&inverted)
+            ));
+        }
+
+        let mut plain = ready_app(None);
+        plain.look_camera(30.0, 20.0);
+        let mut inverted = ready_app(None);
+        inverted.preferences.set_invert_mouse(true);
+        inverted.look_camera(30.0, 20.0);
+        let mut opposite = ready_app(None);
+        opposite.look_camera(-30.0, -20.0);
+
+        assert!(projections_match(
+            camera_projection(&inverted),
+            camera_projection(&opposite)
+        ));
+        assert!(!projections_match(
+            camera_projection(&plain),
+            camera_projection(&inverted)
+        ));
     }
 
     #[test]

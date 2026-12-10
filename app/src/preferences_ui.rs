@@ -518,11 +518,25 @@ fn controls(s: &App, k: &Kit) -> Vec<El> {
 fn camera(s: &App, k: &Kit) -> El {
     let sensitivity = s.preferences.sensitivity;
     let fov = s.preferences.fov;
+    let invert_mouse = toggle_setting(
+        k,
+        "invert-mouse",
+        "Invert mouse input",
+        "Reverse the direction of mouse drag and spectator control.",
+        s.preferences.invert_mouse,
+        false,
+        |s: &mut App| {
+            let enabled = !s.preferences.invert_mouse;
+            s.preferences.set_invert_mouse(enabled);
+            s.save_preferences();
+        },
+    );
     group(
         k,
         "controls-camera",
         Some("Camera feel"),
         vec![
+            invert_mouse,
             slider_setting(
                 k,
                 Slider {
@@ -1485,6 +1499,35 @@ mod tests {
                 .binding(Action::FlyForward)
                 .matches(&colemak_w, &Tx::default())
         );
+    }
+
+    #[test]
+    fn the_controls_section_toggles_invert_mouse() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Controls;
+        app.preferences_path = std::env::temp_dir().join(format!(
+            "litematica-preview-invert-mouse-{}.json",
+            std::process::id()
+        ));
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let control = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("Invert mouse input"))
+            .expect("the invert mouse control is drawn");
+        let x = control.rect[0] + control.rect[2] * 0.5;
+        let y = control.rect[1] + control.rect[3] * 0.5;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert!(runtime.state.preferences.invert_mouse);
     }
 
     #[test]

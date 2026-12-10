@@ -1530,6 +1530,46 @@ mod tests {
     }
 
     #[test]
+    fn right_drag_pans_the_camera_like_the_middle_button() {
+        use rune::PointerButton;
+
+        fn projection_after(button: PointerButton) -> [f32; 16] {
+            let mut rt = runtime(ready_app(None));
+            rt.frame(0.0);
+            let (x, y) = rt.find(VIEWPORT).expect("the viewport is drawn");
+            rt.pointer_move(x, y);
+            if button == PointerButton::Secondary {
+                rt.secondary_down(x, y);
+            } else {
+                rt.button_down(x, y, button);
+            }
+            rt.frame(0.0);
+            rt.pointer_move(x + 40.0, y + 25.0);
+            rt.frame(0.0);
+            let projection = camera_projection(&rt.state);
+            if button == PointerButton::Secondary {
+                rt.secondary_up(x + 40.0, y + 25.0);
+            } else {
+                rt.button_up(x + 40.0, y + 25.0, button);
+            }
+            rt.frame(0.0);
+            projection
+        }
+
+        let orbit = projection_after(PointerButton::Primary);
+        let middle = projection_after(PointerButton::Middle);
+        let right = projection_after(PointerButton::Secondary);
+        assert!(
+            projections_match(middle, right),
+            "a right drag must pan like the middle button"
+        );
+        assert!(
+            !projections_match(orbit, middle),
+            "panning must move the camera differently than orbiting"
+        );
+    }
+
+    #[test]
     fn thumbnail_range_keeps_its_width_at_both_ends() {
         assert_eq!(thumbnail_range(0, 0), 0..0);
         assert_eq!(thumbnail_range(7, 0), 0..7);

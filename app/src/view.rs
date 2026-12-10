@@ -485,7 +485,7 @@ fn stage(s: &App, kit: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .pointer_buttons([PointerButton::Middle])
+        .pointer_buttons([PointerButton::Middle, PointerButton::Secondary])
         .on_drag(|s: &mut App, drag, tx| {
             let now = [drag.dx, drag.dy];
             match drag.phase {
@@ -496,7 +496,9 @@ fn stage(s: &App, kit: &Kit) -> El {
                 Phase::Move => {
                     let [dx, dy] = [now[0] - s.drag_previous[0], now[1] - s.drag_previous[1]];
                     s.drag_previous = now;
-                    let pan = tx.button() == PointerButton::Middle || tx.mods().shift;
+                    let pan = tx.button() == PointerButton::Middle
+                        || tx.button() == PointerButton::Secondary
+                        || tx.mods().shift;
                     if !s.spectator {
                         s.drag_camera(dx, dy, pan);
                     }

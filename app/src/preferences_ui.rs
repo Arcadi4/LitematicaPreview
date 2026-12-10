@@ -510,15 +510,7 @@ fn lighting(s: &App, k: &Kit) -> Vec<El> {
 fn controls(s: &App, k: &Kit) -> Vec<El> {
     vec![
         camera(s, k),
-        bindings(
-            s,
-            k,
-            Mode::Preview,
-            Some(note(
-                k,
-                "Click a shortcut, then press any key or modifier. Escape cancels; Backspace clears the binding.",
-            )),
-        ),
+        bindings(s, k, Mode::Preview, None),
         bindings(s, k, Mode::Spectator, None),
     ]
 }

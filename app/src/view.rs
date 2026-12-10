@@ -485,7 +485,7 @@ fn stage(s: &App, kit: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .pointer_buttons([PointerButton::Middle])
+        .pointer_buttons([PointerButton::Middle, PointerButton::Secondary])
         .on_drag(|s: &mut App, drag, tx| {
             let now = [drag.dx, drag.dy];
             match drag.phase {
@@ -496,15 +496,11 @@ fn stage(s: &App, kit: &Kit) -> El {
                 Phase::Move => {
                     let [dx, dy] = [now[0] - s.drag_previous[0], now[1] - s.drag_previous[1]];
                     s.drag_previous = now;
-                    let pan = tx.button() == PointerButton::Middle || tx.mods().shift;
-                    if !s.spectator
-                        && let Some(camera) = s.camera_mut()
-                    {
-                        if pan {
-                            camera.pan(dx, dy);
-                        } else {
-                            camera.orbit(dx, dy);
-                        }
+                    let pan = tx.button() == PointerButton::Middle
+                        || tx.button() == PointerButton::Secondary
+                        || tx.mods().shift;
+                    if !s.spectator {
+                        s.drag_camera(dx, dy, pan);
                     }
                 }
                 Phase::Up => s.drag_previous = [0.0; 2],
@@ -517,21 +513,17 @@ fn stage(s: &App, kit: &Kit) -> El {
             let now = [point.x, point.y];
             if let Some(last) = s.look_previous.replace(now) {
                 let sensitivity = s.preferences.sensitivity;
-                if let Some(camera) = s.camera_mut() {
-                    camera.fly_look(
-                        (now[0] - last[0]) * sensitivity,
-                        (now[1] - last[1]) * sensitivity,
-                    );
-                }
+                s.look_camera(
+                    (now[0] - last[0]) * sensitivity,
+                    (now[1] - last[1]) * sensitivity,
+                );
             }
         })
         .on_wheel(|s: &mut App, wheel, _| {
             if s.spectator {
                 return false;
             }
-            if let Some(camera) = s.camera_mut() {
-                camera.zoom_wheel(wheel.dy, 0);
-            }
+            s.wheel_zoom(wheel.dy);
             true
         })
         .on_magnify(|s: &mut App, event, _| {

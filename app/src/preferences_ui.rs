@@ -510,15 +510,7 @@ fn lighting(s: &App, k: &Kit) -> Vec<El> {
 fn controls(s: &App, k: &Kit) -> Vec<El> {
     vec![
         camera(s, k),
-        bindings(
-            s,
-            k,
-            Mode::Preview,
-            Some(note(
-                k,
-                "Click a shortcut, then press any key or modifier. Escape cancels; Backspace clears the binding.",
-            )),
-        ),
+        bindings(s, k, Mode::Preview, None),
         bindings(s, k, Mode::Spectator, None),
     ]
 }
@@ -526,11 +518,39 @@ fn controls(s: &App, k: &Kit) -> Vec<El> {
 fn camera(s: &App, k: &Kit) -> El {
     let sensitivity = s.preferences.sensitivity;
     let fov = s.preferences.fov;
+    let invert_mouse = toggle_setting(
+        k,
+        "invert-mouse",
+        "Invert mouse input",
+        "Reverse the direction of mouse drag and spectator control.",
+        s.preferences.invert_mouse,
+        false,
+        |s: &mut App| {
+            let enabled = !s.preferences.invert_mouse;
+            s.preferences.set_invert_mouse(enabled);
+            s.save_preferences();
+        },
+    );
+    let invert_scroll = toggle_setting(
+        k,
+        "invert-scroll",
+        "Invert mouse scroll",
+        "Reverse the zoom direction of the mouse wheel.",
+        s.preferences.invert_scroll,
+        false,
+        |s: &mut App| {
+            let enabled = !s.preferences.invert_scroll;
+            s.preferences.set_invert_scroll(enabled);
+            s.save_preferences();
+        },
+    );
     group(
         k,
         "controls-camera",
         Some("Camera feel"),
         vec![
+            invert_mouse,
+            invert_scroll,
             slider_setting(
                 k,
                 Slider {
@@ -1493,6 +1513,41 @@ mod tests {
                 .binding(Action::FlyForward)
                 .matches(&colemak_w, &Tx::default())
         );
+    }
+
+    #[test]
+    fn the_controls_section_toggles_mouse_input_preferences() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Controls;
+        app.preferences_path = std::env::temp_dir().join(format!(
+            "litematica-preview-mouse-input-{}.json",
+            std::process::id()
+        ));
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let toggle = |runtime: &mut Runtime<App>, label: &str| {
+            let control = runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("the {label} control is drawn"));
+            let x = control.rect[0] + control.rect[2] * 0.5;
+            let y = control.rect[1] + control.rect[3] * 0.5;
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.0);
+        };
+
+        toggle(&mut runtime, "Invert mouse input");
+        toggle(&mut runtime, "Invert mouse scroll");
+        assert!(runtime.state.preferences.invert_mouse);
+        assert!(runtime.state.preferences.invert_scroll);
     }
 
     #[test]

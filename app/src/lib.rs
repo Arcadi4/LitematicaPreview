@@ -98,6 +98,8 @@ pub fn run() -> Result<(), String> {
     }
     let _ = NON_UNICODE_PATHS.set(non_unicode);
     rune::set_app_id(APP_ID);
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     #[cfg(not(target_os = "macos"))]
     if !cfg!(debug_assertions)
         && NON_UNICODE_PATHS.get().is_some_and(Vec::is_empty)

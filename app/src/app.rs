@@ -447,6 +447,18 @@ impl App {
         }
     }
 
+    /// Zoom the active camera by a mouse wheel delta.
+    pub(crate) fn wheel_zoom(&mut self, dy: f32) {
+        let sign = if self.preferences.invert_scroll {
+            -1.0
+        } else {
+            1.0
+        };
+        if let Some(camera) = self.camera_mut() {
+            camera.zoom_wheel(dy * sign, 0);
+        }
+    }
+
     fn mouse_sign(&self) -> f32 {
         if self.preferences.invert_mouse {
             -1.0
@@ -1518,6 +1530,26 @@ mod tests {
         inverted.look_camera(30.0, 20.0);
         let mut opposite = ready_app(None);
         opposite.look_camera(-30.0, -20.0);
+
+        assert!(projections_match(
+            camera_projection(&inverted),
+            camera_projection(&opposite)
+        ));
+        assert!(!projections_match(
+            camera_projection(&plain),
+            camera_projection(&inverted)
+        ));
+    }
+
+    #[test]
+    fn inverted_mouse_scroll_zooms_the_opposite_way() {
+        let mut plain = ready_app(None);
+        plain.wheel_zoom(120.0);
+        let mut inverted = ready_app(None);
+        inverted.preferences.set_invert_scroll(true);
+        inverted.wheel_zoom(120.0);
+        let mut opposite = ready_app(None);
+        opposite.wheel_zoom(-120.0);
 
         assert!(projections_match(
             camera_projection(&inverted),

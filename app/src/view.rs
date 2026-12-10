@@ -523,9 +523,7 @@ fn stage(s: &App, kit: &Kit) -> El {
             if s.spectator {
                 return false;
             }
-            if let Some(camera) = s.camera_mut() {
-                camera.zoom_wheel(wheel.dy, 0);
-            }
+            s.wheel_zoom(wheel.dy);
             true
         })
         .on_magnify(|s: &mut App, event, _| {

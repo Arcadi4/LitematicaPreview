@@ -531,12 +531,26 @@ fn camera(s: &App, k: &Kit) -> El {
             s.save_preferences();
         },
     );
+    let invert_scroll = toggle_setting(
+        k,
+        "invert-scroll",
+        "Invert mouse scroll",
+        "Reverse the zoom direction of the mouse wheel.",
+        s.preferences.invert_scroll,
+        false,
+        |s: &mut App| {
+            let enabled = !s.preferences.invert_scroll;
+            s.preferences.set_invert_scroll(enabled);
+            s.save_preferences();
+        },
+    );
     group(
         k,
         "controls-camera",
         Some("Camera feel"),
         vec![
             invert_mouse,
+            invert_scroll,
             slider_setting(
                 k,
                 Slider {
@@ -1502,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn the_controls_section_toggles_invert_mouse() {
+    fn the_controls_section_toggles_mouse_input_preferences() {
         use rune::{Env, Runtime};
 
         use crate::app::Page;
@@ -1511,23 +1525,29 @@ mod tests {
         app.page = Page::Preferences;
         app.preferences_section = PreferencesSection::Controls;
         app.preferences_path = std::env::temp_dir().join(format!(
-            "litematica-preview-invert-mouse-{}.json",
+            "litematica-preview-mouse-input-{}.json",
             std::process::id()
         ));
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let control = runtime
-            .elements()
-            .into_iter()
-            .find(|e| e.label.as_deref() == Some("Invert mouse input"))
-            .expect("the invert mouse control is drawn");
-        let x = control.rect[0] + control.rect[2] * 0.5;
-        let y = control.rect[1] + control.rect[3] * 0.5;
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
+        let toggle = |runtime: &mut Runtime<App>, label: &str| {
+            let control = runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("the {label} control is drawn"));
+            let x = control.rect[0] + control.rect[2] * 0.5;
+            let y = control.rect[1] + control.rect[3] * 0.5;
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.0);
+        };
+
+        toggle(&mut runtime, "Invert mouse input");
+        toggle(&mut runtime, "Invert mouse scroll");
         assert!(runtime.state.preferences.invert_mouse);
+        assert!(runtime.state.preferences.invert_scroll);
     }
 
     #[test]

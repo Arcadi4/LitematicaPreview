@@ -617,6 +617,51 @@ impl Default for PreviewSettings {
     }
 }
 
+/// Streaming of a Minecraft world's region directory around the camera.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorldSettings {
+    pub enabled: bool,
+    /// Render radius in 16-block columns around the camera focus.
+    pub render_distance: u32,
+    /// Resident geometry and decoded chunk budget in MiB.
+    pub memory_mb: u32,
+}
+
+impl Default for WorldSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            render_distance: 8,
+            memory_mb: 256,
+        }
+    }
+}
+
+impl WorldSettings {
+    /// Blocks covered by one render-distance column.
+    pub const COLUMN_BLOCKS: u32 = 16;
+    pub const MIN_DISTANCE: u32 = 2;
+    pub const MAX_DISTANCE: u32 = 24;
+    pub const MIN_MEMORY_MB: u32 = 64;
+    pub const MAX_MEMORY_MB: u32 = 2048;
+
+    /// Streaming radius in blocks.
+    pub fn block_radius(&self) -> f32 {
+        self.render_distance as f32 * Self::COLUMN_BLOCKS as f32
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.render_distance = self
+            .render_distance
+            .clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
+        self.memory_mb = self
+            .memory_mb
+            .clamp(Self::MIN_MEMORY_MB, Self::MAX_MEMORY_MB);
+        self
+    }
+}
+
 /// Why a binding could not be assigned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conflict {
@@ -645,6 +690,8 @@ pub struct Preferences {
     pub update_source: crate::update::Source,
     pub preview: PreviewSettings,
     #[serde(default)]
+    pub world: WorldSettings,
+    #[serde(default)]
     pub lighting: LightingSettings,
     bindings: BTreeMap<String, Binding>,
 }
@@ -662,6 +709,7 @@ impl Default for Preferences {
             auto_update: true,
             update_source: crate::update::Source::default(),
             preview: PreviewSettings::default(),
+            world: WorldSettings::default(),
             lighting: LightingSettings::default(),
             bindings,
         }
@@ -813,6 +861,20 @@ impl Preferences {
             count.clamp(PreviewSettings::MIN_THREADS, PreviewSettings::MAX_THREADS);
     }
 
+    pub fn set_world_enabled(&mut self, enabled: bool) {
+        self.world.enabled = enabled;
+    }
+
+    pub fn set_world_distance(&mut self, distance: u32) {
+        self.world.render_distance =
+            distance.clamp(WorldSettings::MIN_DISTANCE, WorldSettings::MAX_DISTANCE);
+    }
+
+    pub fn set_world_memory(&mut self, memory_mb: u32) {
+        self.world.memory_mb =
+            memory_mb.clamp(WorldSettings::MIN_MEMORY_MB, WorldSettings::MAX_MEMORY_MB);
+    }
+
     /// The worker preset for the preview pipeline, in the core crate's shape. The configured
     /// count is capped at the machine's available worker count so a preset written on a larger
     /// machine stays valid here.
@@ -838,6 +900,7 @@ impl Preferences {
         self.set_sensitivity(self.sensitivity);
         self.set_fov(self.fov);
         self.preview = self.preview.sanitized();
+        self.world = self.world.sanitized();
         self.lighting = self.lighting.sanitized();
         for action in ALL_ACTIONS {
             self.bindings
@@ -1154,6 +1217,33 @@ mod tests {
     fn an_old_preferences_file_gets_the_shipped_lighting() {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(loaded.lighting, LightingSettings::default());
+    }
+
+    #[test]
+    fn world_defaults_stream_at_a_small_radius() {
+        let world = WorldSettings::default();
+        assert!(world.enabled);
+        assert_eq!(world.render_distance, 8);
+        assert_eq!(world.block_radius(), 128.0);
+        assert_eq!(world.memory_mb, 256);
+    }
+
+    #[test]
+    fn world_from_disk_is_clamped_to_the_slider_ranges() {
+        let json = r#"{"world":{"enabled":false,"renderDistance":1,"memoryMb":9000}}"#;
+        let loaded: Preferences = serde_json::from_str(json).unwrap();
+        let loaded = loaded.normalized();
+        assert!(!loaded.world.enabled);
+        assert_eq!(loaded.world.render_distance, WorldSettings::MIN_DISTANCE);
+        assert_eq!(loaded.world.memory_mb, WorldSettings::MAX_MEMORY_MB);
+    }
+
+    #[test]
+    fn an_old_preferences_file_gets_the_shipped_world_settings() {
+        let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(loaded.world.render_distance, 8);
+        assert_eq!(loaded.world.memory_mb, 256);
+        assert!(loaded.world.enabled);
     }
 
     #[test]

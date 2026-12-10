@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::wgpu;
 
-use crate::app::{App, GpuResources, Preview, VIEWPORT};
+use crate::app::{App, GpuResources, VIEWPORT};
 use crate::preferences_ui::SKY;
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
 
@@ -87,7 +87,7 @@ impl Compositor<App> for ViewerCompositor {
             Err(error) => {
                 drop(scene);
                 s.gpu.lock().set_scene(None);
-                s.preview = Preview::Failed(error.to_string());
+                s.fail_preview(error.to_string());
                 s.request_frame();
                 frame.draw_ui();
                 return;

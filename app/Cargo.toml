@@ -38,7 +38,7 @@ image = { version = "0.25", default-features = false, features = [
 pollster = "1"
 parking_lot = "0.13"
 uuid = { version = "1", features = ["v4"] }
-litematica-preview-core = "0.1"
+litematica-preview-core = { version = "0.2" }
 nucleation = { version = "0.14", features = ["meshing"] }
 directories = "6"
 url = "2"

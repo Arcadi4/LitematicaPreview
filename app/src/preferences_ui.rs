@@ -19,7 +19,7 @@ use crate::app::App;
 use crate::icons::Icon;
 use crate::preferences::{
     Action, Conflict, KeyChord, LightingSettings, MAX_FOV_DEGREES, MAX_SENSITIVITY,
-    MIN_FOV_DEGREES, MIN_SENSITIVITY, Mode, PreviewSettings, Theme, key_chord,
+    MIN_FOV_DEGREES, MIN_SENSITIVITY, Mode, PreviewSettings, Theme, WorldSettings, key_chord,
     key_chord_from_physical,
 };
 use crate::update::{Source, State as UpdateState};
@@ -975,13 +975,104 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
                 .build(k)
                 .key("reset-preview-settings"),
         );
-    vec![group(
+    let world_enabled = s.preferences.world.enabled;
+    let world_distance = s.preferences.world.render_distance;
+    let world_memory = s.preferences.world.memory_mb;
+    let world_streaming = toggle_setting(
         k,
-        "preview",
-        Some("Preview preparation"),
-        vec![chunking, chunk_size, multithreading, thread_count],
-        Some(footer),
-    )]
+        "world-streaming",
+        "Stream nearby regions",
+        "Render the whole region directory while flying, loading and unloading chunks around the camera. Only used when a file sits in a region/ folder with neighbouring region files.",
+        world_enabled,
+        false,
+        |s: &mut App| {
+            let enabled = !s.preferences.world.enabled;
+            s.preferences.set_world_enabled(enabled);
+            s.save_preferences();
+        },
+    );
+    let world_distance_slider = slider_setting(
+        k,
+        Slider {
+            key: "world-render-distance",
+            label: "Render distance",
+            description: "How many 16-block chunks around the camera stay loaded while flying.",
+            readout: format!(
+                "{world_distance} chunks ({} blocks)",
+                world_distance * WorldSettings::COLUMN_BLOCKS
+            ),
+            value: world_distance as f32,
+            range: SliderRange {
+                min: WorldSettings::MIN_DISTANCE as f32,
+                max: WorldSettings::MAX_DISTANCE as f32,
+                step: 1.0,
+                grain: 1.0,
+                log: false,
+            },
+            disabled: !world_enabled,
+            get: |s| s.preferences.world.render_distance as f32,
+            set: |s, distance| s.preferences.set_world_distance(distance as u32),
+        },
+    );
+    let world_memory_slider = slider_setting(
+        k,
+        Slider {
+            key: "world-memory-budget",
+            label: "Memory budget",
+            description: "Memory available to resident chunks and their geometry.",
+            readout: format!("{world_memory} MiB"),
+            value: world_memory as f32,
+            range: SliderRange {
+                min: WorldSettings::MIN_MEMORY_MB as f32,
+                max: WorldSettings::MAX_MEMORY_MB as f32,
+                step: 64.0,
+                grain: 64.0,
+                log: false,
+            },
+            disabled: !world_enabled,
+            get: |s| s.preferences.world.memory_mb as f32,
+            set: |s, memory| s.preferences.set_world_memory(memory as u32),
+        },
+    );
+    let world_footer = row()
+        .key("world-footer")
+        .w_full()
+        .gap(16.0)
+        .center_y()
+        .child(
+            note(k, "Changes apply to the active world.")
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            Button::new("Reset world settings")
+                .icon(Icon::Refresh.glyph())
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut App| {
+                    s.preferences.world = WorldSettings::default();
+                    s.notice = Some("World settings reset.".to_owned());
+                    s.save_preferences();
+                })
+                .build(k)
+                .key("reset-world-settings"),
+        );
+    vec![
+        group(
+            k,
+            "preview",
+            Some("Preview preparation"),
+            vec![chunking, chunk_size, multithreading, thread_count],
+            Some(footer),
+        ),
+        group(
+            k,
+            "world",
+            Some("Minecraft worlds"),
+            vec![world_streaming, world_distance_slider, world_memory_slider],
+            Some(world_footer),
+        ),
+    ]
 }
 
 fn chunk_size_index(size: u32) -> f32 {
@@ -1318,7 +1409,7 @@ fn slider_setting(k: &Kit, slider: Slider) -> El {
         .child(
             text(readout)
                 .key("readout")
-                .w(44.0)
+                .min_w(44.0)
                 .align(Align::End)
                 .font(TextStyle {
                     features: "'tnum' 1",

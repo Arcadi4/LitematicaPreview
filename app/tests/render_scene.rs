@@ -2,7 +2,7 @@ use litematica_preview::render;
 use rune::wgpu;
 
 use litematica_preview_core::{MeshBatch, MeshPart, PreviewInfo, Texture};
-use render::camera::FrameCamera;
+use render::camera::{Camera, FrameCamera};
 use render::pipelines::Pipelines;
 use render::scene::Scene;
 use render::upload::{DeviceStatus, UploadWindow};
@@ -262,7 +262,9 @@ fn render_pixels(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        scene.draw(pipelines, &mut pass, false).unwrap();
+        let mut view = Camera::new();
+        view.set_model_bounds([-1.0; 3], [1.0; 3]);
+        scene.draw(pipelines, &mut pass, &view).unwrap();
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),

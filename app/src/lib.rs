@@ -19,6 +19,7 @@ mod icons;
 mod preferences_ui;
 mod section;
 mod view;
+mod world;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

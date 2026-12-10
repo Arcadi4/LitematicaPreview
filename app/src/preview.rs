@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use litematica_preview_core::{MeshBatch, MeshStream, PreviewInfo, PreviewOptions};
@@ -98,9 +99,17 @@ pub struct PreviewRequest<'a> {
 
 /// Parses the vanilla pack embedded in the executable. No adjacent asset is
 /// read, so previews work from a relocatable or self-updated install.
-pub fn vanilla_pack() -> Result<ResourcePackSource, String> {
-    ResourcePackSource::from_bytes(resources::VANILLA_PACK)
-        .map_err(|error| format!("The bundled block resources are invalid: {error}"))
+pub fn vanilla_pack() -> Result<Arc<ResourcePackSource>, String> {
+    static BASE: OnceLock<Arc<ResourcePackSource>> = OnceLock::new();
+    if let Some(base) = BASE.get() {
+        return Ok(Arc::clone(base));
+    }
+    let base = Arc::new(
+        ResourcePackSource::from_bytes(resources::VANILLA_PACK)
+            .map_err(|error| format!("The bundled block resources are invalid: {error}"))?,
+    );
+    let _ = BASE.set(Arc::clone(&base));
+    Ok(base)
 }
 
 /// Overlays `layers` from lowest to highest on one clone of the parsed base.
@@ -137,7 +146,8 @@ pub fn compose_texture_library(
     layers: &[PackLayer],
     read: impl FnMut(&PackLayer) -> Result<Vec<u8>, String>,
 ) -> Result<ResourcePackSource, String> {
-    compose_resource_packs(&vanilla_pack()?, layers, read)
+    let base = vanilla_pack()?;
+    compose_resource_packs(&base, layers, read)
 }
 
 /// Validates that every enabled layer parses and overlays cleanly.
@@ -160,7 +170,7 @@ pub fn validate_texture_pack(name: &str, bytes: &[u8]) -> Result<(), String> {
 /// overlay rebuilds only when the ordered layer paths change.
 #[derive(Default)]
 pub struct PackCache {
-    base: Option<ResourcePackSource>,
+    base: Option<Arc<ResourcePackSource>>,
     overlay: Option<(Vec<PathBuf>, ResourcePackSource)>,
 }
 
@@ -171,7 +181,7 @@ impl PackCache {
 
     /// Seeds the cache with an already parsed base pack so a caller can keep
     /// that parse outside a measured window.
-    pub fn with_base(base: ResourcePackSource) -> Self {
+    pub fn with_base(base: Arc<ResourcePackSource>) -> Self {
         Self {
             base: Some(base),
             overlay: None,
@@ -183,11 +193,11 @@ impl PackCache {
             self.base = Some(vanilla_pack()?);
         }
         self.base
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| "The bundled block resources are unavailable.".to_string())
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         layers: &[PackLayer],
         current: &impl Fn() -> Result<(), String>,
@@ -198,7 +208,7 @@ impl PackCache {
             self.overlay = None;
             return self
                 .base
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| "The bundled block resources are unavailable.".to_string());
         }
         let key: Vec<PathBuf> = layers.iter().map(|layer| layer.path.clone()).collect();
@@ -210,7 +220,7 @@ impl PackCache {
             self.overlay = None;
             let merged = compose_resource_packs(
                 self.base
-                    .as_ref()
+                    .as_deref()
                     .ok_or("The bundled block resources are unavailable.")?,
                 layers,
                 |layer| read_resource_pack(&layer.path, current),
@@ -350,7 +360,7 @@ pub fn decode(
 }
 
 /// Foreground previews keep the historical representation limits.
-fn decode_limits() -> DecodeLimits {
+pub(crate) fn decode_limits() -> DecodeLimits {
     DecodeLimits {
         max_input_bytes: isize::MAX as usize,
         max_decompressed_bytes: isize::MAX as usize,
@@ -365,6 +375,15 @@ fn decode_limits() -> DecodeLimits {
         max_nbt_collection_items: usize::MAX,
         max_nbt_nodes: usize::MAX,
     }
+}
+
+/// Region records are at most 255 sectors each; a single chunk's NBT is
+/// expected to stay well below this cap even with block entities.
+pub(crate) fn stream_decode_limits() -> DecodeLimits {
+    let mut limits = decode_limits();
+    limits.max_input_bytes = 2 * 1024 * 1024;
+    limits.max_decompressed_bytes = 64 * 1024 * 1024;
+    limits
 }
 
 fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {

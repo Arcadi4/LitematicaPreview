@@ -18,7 +18,7 @@ use crate::render::lighting::FrameLighting;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::Scene;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
-use litematica_preview_core::{MeshBatch, PreviewInfo};
+use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 use std::sync::Arc;
 
@@ -249,6 +249,44 @@ impl LiveScene {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Uploads one stream texture after [`Self::prepare`]. Batches attached
+    /// later reuse the filled slot.
+    pub fn upload_texture(&mut self, texture: &Texture) -> Result<(), RenderError> {
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
+        scene.upload_texture(texture)?;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Drops the geometry of every listed chunk and stops drawing a scene that
+    /// has no visible batch left.
+    pub fn remove_batches(&mut self, chunks: &[(i32, i32, i32)]) {
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        if scene.remove_coords(chunks) {
+            self.has_visible_batch = scene.has_visible_batch();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Adopts the current model bounds while streaming; streamed scenes keep
+    /// no ground grid.
+    pub fn update_scene_bounds(&mut self, info: &PreviewInfo) {
+        if self.scene.is_none() {
+            return;
+        }
+        let bounds = (info.min, info.max);
+        if self.model_bounds == Some(bounds) {
+            return;
+        }
+        self.model_bounds = Some(bounds);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Drops all displayed geometry and its depth/MSAA attachments. The
     /// size-stable presentation texture is kept for reuse; the next
     /// [`Self::encode`] clears it.
@@ -474,7 +512,7 @@ impl LiveScene {
             multiview_mask: None,
         });
         if let Some(scene) = self.scene.as_ref().filter(|_| self.has_visible_batch) {
-            scene.draw(&self.pipelines, &mut pass, camera.grid_visible())?;
+            scene.draw(&self.pipelines, &mut pass, camera)?;
         }
         Ok(())
     }
@@ -673,7 +711,7 @@ fn capture_scene_thumbnail(
             multiview_mask: None,
         });
         pass.set_viewport(0.0, 0.0, side as f32, side as f32, 0.0, 1.0);
-        scene.draw(pipelines, &mut pass, false)?;
+        scene.draw(pipelines, &mut pass, &camera)?;
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {

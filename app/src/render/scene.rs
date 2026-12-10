@@ -1,15 +1,18 @@
 //! Live GPU geometry appended directly from Core mesh batches.
 
+use std::collections::HashSet;
+
+use crate::render::camera::Camera;
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use litematica_preview_core::{MeshBatch, PreviewInfo};
+use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 
 /// One uploaded texture: a repeating or clamping texture view slot that part
 /// bind groups reference (`repeat` selects the material sampler; the atlas
 /// clamps).
-struct Texture {
+struct UploadedTexture {
     view: wgpu::TextureView,
     repeat: bool,
 }
@@ -35,6 +38,10 @@ struct Part {
 struct GeometryBatch {
     geometry: wgpu::Buffer,
     parts: Vec<Part>,
+    /// Source chunk coordinate for streamed batches.
+    coord: Option<(i32, i32, i32)>,
+    /// Source-space geometry bounds for frustum culling.
+    bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 /// The ground-grid geometry built once from the completed model bounds.
@@ -48,7 +55,7 @@ pub struct Scene {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Stream-global texture slots; a slot fills with its first-use pixels.
-    textures: Vec<Option<Texture>>,
+    textures: Vec<Option<UploadedTexture>>,
     batches: Vec<GeometryBatch>,
     grid: Option<Grid>,
 }
@@ -74,47 +81,7 @@ impl Scene {
         permit.check(&self.device).map_err(RenderError::Device)?;
         self.validate_batch(batch)?;
         for texture in &batch.textures {
-            let slot = texture.index as usize;
-            if self.textures.len() <= slot {
-                self.textures.resize_with(slot + 1, || None);
-            }
-            if self.textures[slot].is_some() {
-                continue;
-            }
-            let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("block texture"),
-                size: wgpu::Extent3d {
-                    width: texture.width,
-                    height: texture.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &gpu,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &texture.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(texture.width * 4),
-                    rows_per_image: Some(texture.height),
-                    offset: 0,
-                },
-                gpu.size(),
-            );
-            self.textures[slot] = Some(Texture {
-                view: gpu.create_view(&wgpu::TextureViewDescriptor::default()),
-                repeat: texture.repeat,
-            });
+            self.upload_texture(texture)?;
         }
 
         if !batch.parts.is_empty() {
@@ -195,9 +162,70 @@ impl Scene {
                     bind,
                 });
             }
-            self.batches.push(GeometryBatch { geometry, parts });
+            self.batches.push(GeometryBatch {
+                geometry,
+                parts,
+                coord: batch.chunk_coord,
+                bounds: Some((batch.info.min, batch.info.max)),
+            });
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    /// Uploads one stream texture. A filled slot keeps its first pixels.
+    pub(crate) fn upload_texture(&mut self, texture: &Texture) -> Result<(), RenderError> {
+        let limits = self.device.limits();
+        if texture.width == 0
+            || texture.height == 0
+            || texture.width > limits.max_texture_dimension_2d
+            || texture.height > limits.max_texture_dimension_2d
+            || texture.pixels.len() as u64 != texture.width as u64 * texture.height as u64 * 4
+        {
+            return Err(RenderError::malformed_batch(
+                "the batch contained an unexpected texture size",
+            ));
+        }
+        let slot = texture.index as usize;
+        if self.textures.len() <= slot {
+            self.textures.resize_with(slot + 1, || None);
+        }
+        if self.textures[slot].is_some() {
+            return Ok(());
+        }
+        let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("block texture"),
+            size: wgpu::Extent3d {
+                width: texture.width,
+                height: texture.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &texture.pixels,
+            wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(texture.width * 4),
+                rows_per_image: Some(texture.height),
+                offset: 0,
+            },
+            gpu.size(),
+        );
+        self.textures[slot] = Some(UploadedTexture {
+            view: gpu.create_view(&wgpu::TextureViewDescriptor::default()),
+            repeat: texture.repeat,
+        });
+        Ok(())
     }
 
     fn validate_batch(&self, batch: &MeshBatch) -> Result<(), RenderError> {
@@ -211,18 +239,6 @@ impl Scene {
             return Err(RenderError::malformed_batch(
                 "the batch geometry exceeds the graphics device limit",
             ));
-        }
-        for texture in &batch.textures {
-            if texture.width == 0
-                || texture.height == 0
-                || texture.width > limits.max_texture_dimension_2d
-                || texture.height > limits.max_texture_dimension_2d
-                || texture.pixels.len() as u64 != texture.width as u64 * texture.height as u64 * 4
-            {
-                return Err(RenderError::malformed_batch(
-                    "the batch contained an unexpected texture size",
-                ));
-            }
         }
         for part in &batch.parts {
             let vertex_length = part.vertex_count as u64 * batch.vertex_stride as u64;
@@ -258,6 +274,24 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    /// Drops every batch at a listed chunk coordinate. Dropping a batch
+    /// releases its geometry buffers. Returns whether anything was removed.
+    pub fn remove_coords(&mut self, coords: &[(i32, i32, i32)]) -> bool {
+        if coords.is_empty() {
+            return false;
+        }
+        let coords: HashSet<(i32, i32, i32)> = coords.iter().copied().collect();
+        let before = self.batches.len();
+        self.batches
+            .retain(|batch| batch.coord.is_none_or(|coord| !coords.contains(&coord)));
+        self.batches.len() != before
+    }
+
+    /// Whether any attached batch can still draw parts.
+    pub(crate) fn has_visible_batch(&self) -> bool {
+        !self.batches.is_empty()
     }
 
     /// Builds the ground-grid geometry from the completed model bounds.
@@ -300,21 +334,31 @@ impl Scene {
         });
     }
 
-    /// Draws the grid and parts; `grid_visible` comes from the camera.
+    /// Draws the grid and the parts of batches that intersect the camera
+    /// frustum. Bounds stay in source coordinates, like the batch infos.
     pub fn draw(
         &self,
         pipelines: &Pipelines,
         pass: &mut wgpu::RenderPass,
-        grid_visible: bool,
+        camera: &Camera,
     ) -> Result<(), RenderError> {
-        if grid_visible && let Some(grid) = self.grid.as_ref() {
+        if camera.grid_visible()
+            && let Some(grid) = self.grid.as_ref()
+        {
             pass.set_pipeline(pipelines.grid_pipeline());
             pass.set_bind_group(0, pipelines.grid_camera(), &[]);
             pass.set_vertex_buffer(0, grid.buffer.slice(..));
             pass.draw(0..grid.count, 0..1);
         }
+        let frustum = camera.frustum();
         for blended in [false, true] {
             for batch in &self.batches {
+                if batch
+                    .bounds
+                    .is_some_and(|(min, max)| !frustum.intersects_aabb(min, max))
+                {
+                    continue;
+                }
                 for part in &batch.parts {
                     if (part.alpha_mode == 2) != blended {
                         continue;

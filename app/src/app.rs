@@ -426,6 +426,47 @@ impl App {
         Some(&mut tab.camera)
     }
 
+    /// Drag the active camera by a mouse delta; `panning` moves the model instead of orbiting.
+    pub(crate) fn drag_camera(&mut self, dx: f32, dy: f32, panning: bool) {
+        let sign = self.mouse_sign();
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if panning {
+            camera.pan(dx * sign, dy * sign);
+        } else {
+            camera.orbit(dx * sign, dy * sign);
+        }
+    }
+
+    /// Turn the active spectator camera by a mouse-look delta in pixels.
+    pub(crate) fn look_camera(&mut self, dx: f32, dy: f32) {
+        let sign = self.mouse_sign();
+        if let Some(camera) = self.camera_mut() {
+            camera.fly_look(dx * sign, dy * sign);
+        }
+    }
+
+    /// Zoom the active camera by a mouse wheel delta.
+    pub(crate) fn wheel_zoom(&mut self, dy: f32) {
+        let sign = if self.preferences.invert_scroll {
+            -1.0
+        } else {
+            1.0
+        };
+        if let Some(camera) = self.camera_mut() {
+            camera.zoom_wheel(dy * sign, 0);
+        }
+    }
+
+    fn mouse_sign(&self) -> f32 {
+        if self.preferences.invert_mouse {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
     pub(crate) fn fit_camera(&mut self, tx: &mut Tx) {
         let reduced = self.reduced_motion.get();
         let Some(camera) = self.camera_mut() else {
@@ -1447,6 +1488,117 @@ mod tests {
 
     fn runtime(app: App) -> Runtime<App> {
         Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0))
+    }
+
+    fn camera_projection(app: &App) -> [f32; 16] {
+        app.active_tab()
+            .expect("a tab is active")
+            .camera
+            .frame_camera(false)
+            .view_projection
+    }
+
+    fn projections_match(a: [f32; 16], b: [f32; 16]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn inverted_mouse_input_reverses_orbit_pan_and_look() {
+        for panning in [false, true] {
+            let mut plain = ready_app(None);
+            plain.drag_camera(40.0, 25.0, panning);
+            let mut inverted = ready_app(None);
+            inverted.preferences.set_invert_mouse(true);
+            inverted.drag_camera(40.0, 25.0, panning);
+            let mut opposite = ready_app(None);
+            opposite.drag_camera(-40.0, -25.0, panning);
+
+            assert!(projections_match(
+                camera_projection(&inverted),
+                camera_projection(&opposite)
+            ));
+            assert!(!projections_match(
+                camera_projection(&plain),
+                camera_projection(&inverted)
+            ));
+        }
+
+        let mut plain = ready_app(None);
+        plain.look_camera(30.0, 20.0);
+        let mut inverted = ready_app(None);
+        inverted.preferences.set_invert_mouse(true);
+        inverted.look_camera(30.0, 20.0);
+        let mut opposite = ready_app(None);
+        opposite.look_camera(-30.0, -20.0);
+
+        assert!(projections_match(
+            camera_projection(&inverted),
+            camera_projection(&opposite)
+        ));
+        assert!(!projections_match(
+            camera_projection(&plain),
+            camera_projection(&inverted)
+        ));
+    }
+
+    #[test]
+    fn inverted_mouse_scroll_zooms_the_opposite_way() {
+        let mut plain = ready_app(None);
+        plain.wheel_zoom(120.0);
+        let mut inverted = ready_app(None);
+        inverted.preferences.set_invert_scroll(true);
+        inverted.wheel_zoom(120.0);
+        let mut opposite = ready_app(None);
+        opposite.wheel_zoom(-120.0);
+
+        assert!(projections_match(
+            camera_projection(&inverted),
+            camera_projection(&opposite)
+        ));
+        assert!(!projections_match(
+            camera_projection(&plain),
+            camera_projection(&inverted)
+        ));
+    }
+
+    #[test]
+    fn right_drag_pans_the_camera_like_the_middle_button() {
+        use rune::PointerButton;
+
+        fn projection_after(button: PointerButton) -> [f32; 16] {
+            let mut rt = runtime(ready_app(None));
+            rt.frame(0.0);
+            let (x, y) = rt.find(VIEWPORT).expect("the viewport is drawn");
+            rt.pointer_move(x, y);
+            if button == PointerButton::Secondary {
+                rt.secondary_down(x, y);
+            } else {
+                rt.button_down(x, y, button);
+            }
+            rt.frame(0.0);
+            rt.pointer_move(x + 40.0, y + 25.0);
+            rt.frame(0.0);
+            let projection = camera_projection(&rt.state);
+            if button == PointerButton::Secondary {
+                rt.secondary_up(x + 40.0, y + 25.0);
+            } else {
+                rt.button_up(x + 40.0, y + 25.0, button);
+            }
+            rt.frame(0.0);
+            projection
+        }
+
+        let orbit = projection_after(PointerButton::Primary);
+        let middle = projection_after(PointerButton::Middle);
+        let right = projection_after(PointerButton::Secondary);
+        assert!(
+            projections_match(middle, right),
+            "a right drag must pan like the middle button"
+        );
+        assert!(
+            !projections_match(orbit, middle),
+            "panning must move the camera differently than orbiting"
+        );
     }
 
     #[test]

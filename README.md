@@ -16,6 +16,11 @@
 
 Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It previews `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure`, `.mca`, and `.nusn` files locally in 3D.
 
+<p align="center">
+  <img src="assets/screenshots/viewer.png" alt="Main window with six schematics open in tabs, showing the Garden demo" width="100%"/>
+  <img src="assets/screenshots/lighting.png" alt="Lighting preferences with ambient light, sunlight, and sun direction sliders above a live schematic preview" width="100%"/>
+</p>
+
 ## Highlights
 
 - Open several schematics in one window with tabs. Open a folder or a single file to browse nearby schematics with cached thumbnails.

@@ -16,6 +16,11 @@
 
 Litematica Preview 是一款适用于 Windows、macOS 和 Linux 的原生桌面应用，支持在本地以 3D 方式预览 `.litematic`、`.schem`、`.schematic`、`.nbt`、`.snbt`、`.mcstructure`、`.mca` 和 `.nusn` 文件。
 
+<p align="center">
+  <img src="assets/screenshots/viewer.png" alt="主窗口中打开六个投影标签页，并显示花园投影" width="100%"/>
+  <img src="assets/screenshots/lighting.png" alt="偏好设置中的光照页面，上方是实时投影预览，下方是环境光、日照和太阳方向滑块" width="100%"/>
+</p>
+
 ## 亮点
 
 - 在同一个窗口中用标签页打开多个投影。打开文件夹或单个文件时，可以通过已缓存的缩略图浏览同目录中的投影。

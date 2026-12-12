@@ -307,10 +307,25 @@ fn dx12_uploaded_meshes_render_with_wgsl_part_layout() {
     println!("Adapter: {:?}", adapter.get_info());
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("scene rendering regression"),
-        required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+        required_limits: wgpu::Limits {
+            max_non_sampler_bindings: 32,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+        },
         ..Default::default()
     }))
     .unwrap();
+    check_uploaded_meshes(device, queue);
+}
+
+#[test]
+fn uploaded_meshes_render_on_the_window_backend() {
+    let Some(gpu) = rune::Gpu::test_headless() else {
+        return;
+    };
+    check_uploaded_meshes(gpu.device.clone(), gpu.queue.clone());
+}
+
+fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
     let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipelines = Pipelines::new(
         &device,
@@ -363,13 +378,24 @@ fn dx12_uploaded_meshes_render_with_wgsl_part_layout() {
         println!("Rendered Core layout: compact={compact}, alpha_mode={alpha_mode}");
     }
     for compact in [true, false] {
-        let (batch, camera) = material_strips(compact);
-        let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+        let (mut batch, camera) = material_strips(compact);
         let mut scene = Scene::new(device.clone(), queue.clone());
-        scene.attach_batch(&pipelines, &batch, permit).unwrap();
+        // More compact batches than the test's D3D12 heap has slots, all sharing four textures.
+        let rows = if compact { 40 } else { 1 };
+        batch.extent[1] /= rows as f32;
+        for _ in 0..rows {
+            let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+            scene.attach_batch(&pipelines, &batch, permit).unwrap();
+            batch.textures.clear();
+            batch.origin[1] += batch.extent[1];
+        }
         drop(batch);
         uploads.drain(&|| Ok(())).unwrap();
         let image = render_pixels(&device, &queue, &pipelines, &scene, camera);
+        for y in [14, 32, 49] {
+            let at = (y * ROW_BYTES + 14 * 4) as usize;
+            assert_eq!(image[at + 3], 255, "Missing strip at row {y}");
+        }
         let pixel = |x: u32| {
             let at = (32 * ROW_BYTES + x * 4) as usize;
             &image[at..at + 4]

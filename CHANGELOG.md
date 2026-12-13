@@ -1,3 +1,28 @@
+# v1.0.0-rc.3
+
+## Features
+
+- Invert the mouse camera axes and zoom direction, and pan the camera by right-dragging ([#78](https://github.com/Arcadi4/LitematicaPreview/issues/78)).
+
+## Fixes
+
+- Show the app icon for the Start menu, taskbar, pinning, Apps & Features, and file associations on Windows ([#75](https://github.com/Arcadi4/LitematicaPreview/issues/75)).
+- Share mesh bindings so large schematics stay within the Direct3D 12 descriptor heap instead of exhausting it and reloading the tab ([#80](https://github.com/Arcadi4/LitematicaPreview/issues/80)).
+
+# v1.0.0-rc.2
+
+## Features
+
+- Limit the preview to a range of block layers from a vertical section rail, with solid cut surfaces and clickable neighbour layers for one-layer cuts ([#73](https://github.com/Arcadi4/LitematicaPreview/issues/73)).
+
+## Improvements
+
+- Redraw only the damaged regions of the window when the preview scene and sky inputs are unchanged.
+
+## Fixes
+
+- Release the window's GPU resources on device loss so Rune can create a replacement device.
+
 # v1.0.0-rc.1
 
 ## Features
@@ -7,7 +32,6 @@
 - Configure preview and spectator key bindings, spectator mouse sensitivity, and field of view in Preferences ([#53](https://github.com/Arcadi4/LitematicaPreview/issues/53), [#54](https://github.com/Arcadi4/LitematicaPreview/issues/54)).
 - Choose the interface theme beneath a Minecraft sun or moon. The view turns slightly toward the pointer, shifting highlights and shadows across the controls. Reduced Motion keeps the scene still.
 - Adjust ambient light, sunlight, and sun direction in a live Lighting preferences section. Settings persist and apply to previews and exports.
-- Limit the preview to a range of block layers from a vertical section rail, with solid cut surfaces and clickable neighbour layers for one-layer cuts ([#73](https://github.com/Arcadi4/LitematicaPreview/issues/73)).
 - Choose the install directory in Windows Setup ([#60](https://github.com/Arcadi4/LitematicaPreview/issues/60)).
 - Select GitHub or Cloudflare for in-app updates on Windows and macOS. AppImage uses AppImageUpdate, and apt manages Debian package upgrades.
 - Render the preview with a transparent background. PNG and clipboard exports keep transparency; JPEG exports flatten over the dark backdrop.

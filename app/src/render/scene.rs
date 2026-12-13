@@ -6,21 +6,10 @@ use crate::render::upload::UploadPermit;
 use litematica_preview_core::{MeshBatch, PreviewInfo};
 use rune::wgpu;
 
-/// One uploaded texture: a repeating or clamping texture view slot that part
-/// bind groups reference (`repeat` selects the material sampler; the atlas
-/// clamps).
-struct Texture {
-    view: wgpu::TextureView,
-    repeat: bool,
-}
-
 /// One mesh part.
 struct Part {
     alpha_mode: u32,
-    /// `true` draws the 24-byte compact pipeline family with the
-    /// origin/extent uniforms; `false` the 28-byte absolute-position family
-    /// with 0/1 uniforms. `Pipelines::scene_pipeline` maps this pair.
-    compact: bool,
+    texture_index: u32,
     vertex_offset: u64,
     vertex_length: u64,
     index_offset: u64,
@@ -28,12 +17,13 @@ struct Part {
     /// Index width in bytes, used to slice the packed geometry buffer.
     index_size: u32,
     index_format: wgpu::IndexFormat,
-    bind: wgpu::BindGroup,
 }
 
 /// One Core batch's retained GPU geometry.
 struct GeometryBatch {
     geometry: wgpu::Buffer,
+    compact: bool,
+    uniforms_by_alpha: [Option<wgpu::BindGroup>; 3],
     parts: Vec<Part>,
 }
 
@@ -48,7 +38,7 @@ pub struct Scene {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Stream-global texture slots; a slot fills with its first-use pixels.
-    textures: Vec<Option<Texture>>,
+    textures: Vec<Option<wgpu::BindGroup>>,
     batches: Vec<GeometryBatch>,
     grid: Option<Grid>,
 }
@@ -111,10 +101,8 @@ impl Scene {
                 },
                 gpu.size(),
             );
-            self.textures[slot] = Some(Texture {
-                view: gpu.create_view(&wgpu::TextureViewDescriptor::default()),
-                repeat: texture.repeat,
-            });
+            let view = gpu.create_view(&wgpu::TextureViewDescriptor::default());
+            self.textures[slot] = Some(pipelines.bind_texture(&self.device, &view, texture.repeat));
         }
 
         if !batch.parts.is_empty() {
@@ -140,48 +128,23 @@ impl Scene {
                     uniform_bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
-            let mut uniforms_by_alpha: [Option<wgpu::Buffer>; 3] = [None, None, None];
+            let mut uniforms_by_alpha = [None, None, None];
             let mut parts = Vec::with_capacity(batch.parts.len());
             for part in &batch.parts {
-                let uniform =
-                    uniforms_by_alpha[part.alpha_mode as usize].get_or_insert_with(|| {
-                        uniform_bytes[28..32]
-                            .copy_from_slice(&(part.alpha_mode as f32).to_le_bytes());
-                        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("mesh batch alpha uniform"),
-                            size: PART_UNIFORM_BYTES,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        });
-                        self.queue.write_buffer(&uniform, 0, &uniform_bytes);
-                        uniform
+                uniforms_by_alpha[part.alpha_mode as usize].get_or_insert_with(|| {
+                    uniform_bytes[28..32].copy_from_slice(&(part.alpha_mode as f32).to_le_bytes());
+                    let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mesh batch alpha uniform"),
+                        size: PART_UNIFORM_BYTES,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
                     });
-                let texture = self.textures[part.texture_index as usize].as_ref().unwrap();
-                let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("mesh part bind group"),
-                    layout: pipelines.part_layout(),
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&texture.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(if texture.repeat {
-                                pipelines.repeat_sampler()
-                            } else {
-                                pipelines.clamp_sampler()
-                            }),
-                        },
-                    ],
+                    self.queue.write_buffer(&uniform, 0, &uniform_bytes);
+                    pipelines.bind_part(&self.device, &uniform)
                 });
                 parts.push(Part {
                     alpha_mode: part.alpha_mode,
-                    compact,
+                    texture_index: part.texture_index,
                     vertex_offset: part.vertex_offset as u64,
                     vertex_length: part.vertex_count as u64 * batch.vertex_stride as u64,
                     index_offset: part.index_offset as u64,
@@ -192,10 +155,14 @@ impl Scene {
                     } else {
                         wgpu::IndexFormat::Uint32
                     },
-                    bind,
                 });
             }
-            self.batches.push(GeometryBatch { geometry, parts });
+            self.batches.push(GeometryBatch {
+                geometry,
+                compact,
+                uniforms_by_alpha,
+                parts,
+            });
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
     }
@@ -313,15 +280,22 @@ impl Scene {
             pass.set_vertex_buffer(0, grid.buffer.slice(..));
             pass.draw(0..grid.count, 0..1);
         }
+        pass.set_bind_group(0, pipelines.scene_camera(), &[]);
         for blended in [false, true] {
             for batch in &self.batches {
+                let mut bound_alpha = None;
                 for part in &batch.parts {
                     if (part.alpha_mode == 2) != blended {
                         continue;
                     }
-                    pass.set_pipeline(pipelines.scene_pipeline(part.compact, part.alpha_mode));
-                    pass.set_bind_group(0, pipelines.scene_camera(), &[]);
-                    pass.set_bind_group(1, &part.bind, &[]);
+                    if bound_alpha != Some(part.alpha_mode) {
+                        let uniform = batch.uniforms_by_alpha[part.alpha_mode as usize].as_ref();
+                        pass.set_pipeline(pipelines.scene_pipeline(batch.compact, part.alpha_mode));
+                        pass.set_bind_group(1, uniform, &[0]);
+                        bound_alpha = Some(part.alpha_mode);
+                    }
+                    let texture = self.textures[part.texture_index as usize].as_ref();
+                    pass.set_bind_group(2, texture, &[]);
                     pass.set_vertex_buffer(
                         0,
                         batch

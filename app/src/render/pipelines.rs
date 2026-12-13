@@ -89,8 +89,8 @@ const GRID_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffer
 };
 
 pub struct Pipelines {
-    /// Per-part uniform (origin/extent/alpha_mode) plus texture and sampler.
     part_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
     /// Grid uses a zero camera offset; the scene uses `-centre`.
     grid_camera_buffer: wgpu::Buffer,
     scene_camera_buffer: wgpu::Buffer,
@@ -155,20 +155,24 @@ impl Pipelines {
             ],
         });
         let part_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("part layout"),
+            label: Some("batch alpha layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    // Even at offset zero, D3D12 binds a dynamic uniform without a view heap slot.
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(PART_UNIFORM_BYTES),
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("block texture layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         // sRGB textures decode to linear in the shader.
@@ -179,7 +183,7 @@ impl Pipelines {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2,
+                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -254,7 +258,11 @@ impl Pipelines {
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&part_layout)],
+            bind_group_layouts: &[
+                Some(&camera_layout),
+                Some(&part_layout),
+                Some(&texture_layout),
+            ],
             immediate_size: 0,
         });
         let grid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -431,6 +439,7 @@ impl Pipelines {
 
         Self {
             part_layout,
+            texture_layout,
             grid_camera_buffer,
             scene_camera_buffer,
             light_buffer,
@@ -467,16 +476,46 @@ impl Pipelines {
         &self.scene_camera
     }
 
-    pub(crate) fn part_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.part_layout
+    pub(crate) fn bind_part(
+        &self,
+        device: &wgpu::Device,
+        uniform: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh batch alpha"),
+            layout: &self.part_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        })
     }
 
-    pub(crate) fn clamp_sampler(&self) -> &wgpu::Sampler {
-        &self.clamp_sampler
-    }
-
-    pub(crate) fn repeat_sampler(&self) -> &wgpu::Sampler {
-        &self.repeat_sampler
+    pub(crate) fn bind_texture(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        repeat: bool,
+    ) -> wgpu::BindGroup {
+        let sampler = if repeat {
+            &self.repeat_sampler
+        } else {
+            &self.clamp_sampler
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("block texture"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
     }
 
     pub(crate) fn grid_pipeline(&self) -> &wgpu::RenderPipeline {

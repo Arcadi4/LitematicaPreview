@@ -1,5 +1,7 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
+pub(crate) mod terrain;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use litematica_preview_core::{
-    PackAtlas, PreviewInfo, PreviewOptions, RegionSession, RegionSessionOptions, RegionStep,
+    MeshBatch, PackAtlas, PreviewInfo, PreviewOptions, RegionSession, RegionSessionOptions,
+    RegionStep,
 };
 use parking_lot::Mutex;
 
@@ -18,14 +21,16 @@ use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer};
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
+use terrain::Terrain;
 
 /// One mesh chunk coordinate in the session's chunk grid.
 type Coord = (i32, i32, i32);
 type Column = (i32, i32);
 
-const STEP_BUDGET: Duration = Duration::from_millis(8);
-const INFO_INTERVAL: Duration = Duration::from_millis(200);
-const WORLD_LAYERS: (i32, i32) = (-64, 319);
+const STEP_BUDGET: Duration = Duration::from_millis(6);
+const INFO_INTERVAL: Duration = Duration::from_millis(50);
+const WIDTH: i32 = WorldSettings::COLUMN_BLOCKS as i32;
+const WORLD_LAYERS: (i32, i32) = RegionSession::COLUMN_LAYERS;
 const CANCELLED: &str = "The region stream was cancelled.";
 
 pub(crate) struct Layout {
@@ -125,7 +130,6 @@ pub(crate) struct Start<'a> {
     pub dispatch: crate::app::Dispatch,
     pub focus: [f32; 3],
     pub forward: [f32; 3],
-    pub chunk_size: u32,
     pub atlas_side: u32,
     pub thread_count: Option<u8>,
 }
@@ -142,7 +146,6 @@ impl Streamer {
             dispatch: start.dispatch,
             focus: start.focus,
             forward: start.forward,
-            chunk_size: start.chunk_size,
             atlas_side: start.atlas_side,
             thread_count: start.thread_count,
         };
@@ -201,7 +204,6 @@ struct State {
     dispatch: crate::app::Dispatch,
     focus: [f32; 3],
     forward: [f32; 3],
-    chunk_size: u32,
     atlas_side: u32,
     thread_count: Option<u8>,
 }
@@ -252,22 +254,24 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let options = RegionSessionOptions {
         preview: PreviewOptions {
             memory_limit_mb: None,
-            chunk_size: Some(state.chunk_size as u16),
+            chunk_size: Some(WIDTH as u16),
             thread_count: state.thread_count,
             speed_first: state.thread_count.is_some(),
         },
         limits: preview::stream_decode_limits(),
     };
-    let mut session =
-        RegionSession::open_columns(&state.layout.paths, pack, atlas, options, &check).map_err(
-            |error| {
-                format!(
-                    "Could not open the region files in {}: {error}",
-                    state.layout.directory.display()
-                )
-            },
-        )?;
+    let core = RegionSession::open_columns(&state.layout.paths, pack, atlas, options, &check)
+        .map_err(|error| {
+            format!(
+                "Could not open the region files in {}: {error}",
+                state.layout.directory.display()
+            )
+        })?;
     check()?;
+    let mut session = Resident {
+        core,
+        terrain: Terrain::default(),
+    };
 
     let mut focus = if state.focus.iter().all(|value| value.is_finite()) {
         state.focus
@@ -275,12 +279,11 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         [0.0; 3]
     };
     let mut forward = state.forward;
-    let mut wanted = desired(focus, forward, settings.block_radius(), state.chunk_size);
-    let mut last_base = focus_column(focus, state.chunk_size);
-    let mut admission = Admission::new(state.chunk_size, wanted.nearest.len());
+    let mut wanted = desired(focus, forward, settings.block_radius());
+    let mut admission = Admission::new(wanted.nearest.len());
     let (min, max) = initial_bounds(focus, settings.block_radius());
     state.scene.lock().prepare(min, max);
-    if let Some(texture) = session.take_atlas() {
+    if let Some(texture) = session.core.take_atlas() {
         state
             .scene
             .lock()
@@ -303,7 +306,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         }
         let mut stop = false;
         let mut view_dirty = false;
-        let idle = session.pending() == 0 && !reconcile_due && admission.complete();
+        let idle = session.core.pending() == 0 && !reconcile_due && admission.complete();
         if idle {
             let received = if info_dirty {
                 let wait = INFO_INTERVAL.saturating_sub(last_info.elapsed());
@@ -348,38 +351,45 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             budget = budget_bytes(&settings);
         }
         if settings_dirty || view_dirty {
-            let base = focus_column(focus, state.chunk_size);
-            if settings_dirty || base != last_base {
-                wanted = desired(focus, forward, settings.block_radius(), state.chunk_size);
-                admission.limit = wanted.nearest.len();
-                last_base = base;
-                reconcile_due = true;
-            }
+            wanted = desired(focus, forward, settings.block_radius());
+            admission.limit = wanted.nearest.len();
+            reconcile_due = true;
             settings_dirty = false;
         }
         if reconcile_due {
             admission.cursor = 0;
-            session.set_requests(&[]);
-            info_dirty |= admission.trim(&mut session, &state.scene, &wanted.nearest, budget);
-            reconcile_due = false;
+            session.core.set_requests(&[]);
+            let victims = admission.trim(&session, &wanted.nearest, budget);
+            if !victims.is_empty() {
+                session.core.release(&victims);
+                let mut patches = session.terrain.remove(&victims);
+                upload(state, None, &victims, &mut patches, &check)?;
+                info_dirty = true;
+            }
+            reconcile_due = resident_bytes(&session) > budget && admission.order.len() > 1;
+            if reconcile_due {
+                continue;
+            }
         }
-        if session.pending() == 0 && !admission.complete() {
-            admission.request_next(&mut session, &wanted.nearest);
+        if session.core.pending() == 0 && !admission.complete() {
+            admission.request_next(&mut session.core, &wanted.nearest);
         }
 
         let deadline = Instant::now() + STEP_BUDGET;
-        while session.pending() > 0 {
+        while session.core.pending() > 0 {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            match session.step(&check) {
-                Ok(RegionStep::Batch(batch)) => {
-                    if let Some(coord) = batch.chunk_coord {
-                        admission.loaded(coord);
-                    }
+            match session.core.step(&check) {
+                Ok(RegionStep::Batch(mut batch)) => {
+                    let coord = batch
+                        .chunk_coord
+                        .expect("region batches have a grid coordinate");
+                    admission.loaded(coord);
+                    let mut patches = session.terrain.insert(coord, &mut batch);
+                    upload(state, Some(&batch), &[], &mut patches, &check)?;
                     seen_geometry = true;
                     info_dirty = true;
-                    attach(state, &batch, &check)?;
                 }
                 Ok(RegionStep::Empty(coord)) => {
                     admission.loaded(coord);
@@ -403,11 +413,11 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 break;
             }
         }
-        drain_warnings(state, &mut session, &mut last_warning);
+        drain_warnings(state, &mut session.core, &mut last_warning);
         if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry) {
             info_dirty = false;
         }
-        if !seen_geometry && session.pending() == 0 && admission.complete() {
+        if !seen_geometry && session.core.pending() == 0 && admission.complete() {
             return Err("The region files contain no visible chunks around the camera.".into());
         }
     }
@@ -450,32 +460,39 @@ fn apply_command(
     }
 }
 
-// Empty slices also occupy the session's coordinate index and mesh table.
+// Empty columns also occupy the session's coordinate index and mesh table.
 const ENTRY_BYTES: usize = 256;
 
-fn resident_bytes(session: &RegionSession<'_>) -> usize {
-    session
-        .resident_bytes()
-        .saturating_add(session.resident().len() * ENTRY_BYTES)
+struct Resident<'a> {
+    core: RegionSession<'a>,
+    terrain: Terrain,
 }
 
-fn attach(
+fn resident_bytes(session: &Resident<'_>) -> usize {
+    session
+        .terrain
+        .resident_bytes(session.core.resident_bytes())
+        .saturating_add(session.core.resident().len() * ENTRY_BYTES)
+}
+
+fn upload(
     state: &State,
-    batch: &litematica_preview_core::MeshBatch,
+    batch: Option<&MeshBatch>,
+    removed: &[Coord],
+    patches: &mut [terrain::Patch],
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let bytes = batch
-        .textures
-        .iter()
-        .fold(batch.geometry.len(), |size, texture| {
-            size.saturating_add(texture.pixels.len())
-        });
+    let mut bytes: usize = patches.iter().map(|patch| patch.instances.len()).sum();
+    if let Some(batch) = batch {
+        bytes += batch.geometry.len();
+        bytes += batch.textures.iter().map(|t| t.pixels.len()).sum::<usize>();
+    }
     let permit = state.upload.acquire(bytes, check)?;
     check()?;
     state
         .scene
         .lock()
-        .attach(batch, permit)
+        .update_terrain(batch, removed, patches, permit)
         .map_err(|error| error.to_string())
 }
 
@@ -491,19 +508,19 @@ fn drain_warnings(state: &State, session: &mut RegionSession<'_>, last: &mut Opt
 
 fn maybe_info(
     state: &State,
-    session: &RegionSession<'_>,
+    session: &Resident<'_>,
     last: &mut Instant,
     seen_geometry: bool,
 ) -> bool {
     if last.elapsed() < INFO_INTERVAL {
         return false;
     }
-    let info = session.info();
+    let info = session.terrain.info(session.core.info());
     if info.part_count == 0 && !seen_geometry {
         return false;
     }
     *last = Instant::now();
-    let (min_layer, max_layer) = session.layer_range().unwrap_or(WORLD_LAYERS);
+    let (min_layer, max_layer) = session.core.layer_range().unwrap_or(WORLD_LAYERS);
     emit(
         state,
         Event::Info {
@@ -516,54 +533,40 @@ fn maybe_info(
     true
 }
 
-/// Both the memory limit and the cursor count horizontal columns, never Y slices.
 struct Admission {
     limit: usize,
     cursor: usize,
-    strip: Vec<Coord>,
     requests: Vec<Coord>,
     order: Vec<Column>,
 }
 
 impl Admission {
-    fn new(chunk_size: u32, limit: usize) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             limit,
             cursor: 0,
-            strip: vertical_strip(chunk_size),
             requests: Vec::new(),
             order: Vec::new(),
         }
     }
 
-    fn loaded(&mut self, (x, y, z): Coord) {
-        if y == self.strip[0].1 {
-            self.order.push((x, z));
-        }
+    fn loaded(&mut self, (x, _, z): Coord) {
+        self.order.push((x, z));
     }
 
-    fn trim(
-        &mut self,
-        session: &mut RegionSession<'_>,
-        scene: &Mutex<LiveScene>,
-        nearest: &[Column],
-        budget: usize,
-    ) -> bool {
+    fn trim(&mut self, session: &Resident<'_>, nearest: &[Column], budget: usize) -> Vec<Coord> {
         let excess = resident_bytes(session).saturating_sub(budget);
         if excess == 0 {
-            return false;
+            return Vec::new();
         }
-        let victims = self.evict(nearest, excess, |coord| {
-            session
-                .is_resident(coord)
-                .then(|| session.geometry_bytes(coord) + ENTRY_BYTES)
-        });
-        if victims.is_empty() {
-            return false;
-        }
-        session.release(&victims);
-        scene.lock().remove_batches(&victims);
-        true
+        self.evict(nearest, excess, |coord| {
+            session.core.is_resident(coord).then(|| {
+                session
+                    .terrain
+                    .geometry_bytes(coord, session.core.geometry_bytes(coord))
+                    + ENTRY_BYTES
+            })
+        })
     }
 
     fn evict(
@@ -576,12 +579,10 @@ impl Admission {
         let wanted: HashSet<_> = admitted.iter().copied().collect();
         let mut releases = Vec::new();
         let mut drop_column = |(x, z): Column| {
-            for &(_, y, _) in &self.strip {
-                let coord = (x, y, z);
-                if let Some(bytes) = size(coord) {
-                    excess = excess.saturating_sub(bytes);
-                    releases.push(coord);
-                }
+            let coord = (x, 0, z);
+            if let Some(bytes) = size(coord) {
+                excess = excess.saturating_sub(bytes);
+                releases.push(coord);
             }
             excess == 0
         };
@@ -612,19 +613,16 @@ impl Admission {
     }
 
     fn request_next(&mut self, session: &mut RegionSession<'_>, nearest: &[Column]) {
-        // Bound pending work when the camera crosses a column during a large load.
-        const WINDOW: usize = 64;
+        const WINDOW: usize = 16;
         self.requests.clear();
         for &(x, z) in &nearest[self.cursor..self.limit] {
             self.cursor += 1;
-            self.requests.extend(
-                self.strip
-                    .iter()
-                    .map(|&(_, y, _)| (x, y, z))
-                    .filter(|&coord| !session.is_resident(coord)),
-            );
-            if self.requests.len() >= WINDOW * self.strip.len() {
-                break;
+            let coord = (x, 0, z);
+            if !session.is_resident(coord) {
+                self.requests.push(coord);
+                if self.requests.len() == WINDOW {
+                    break;
+                }
             }
         }
         session.set_requests(&self.requests);
@@ -635,12 +633,14 @@ struct Desired {
     nearest: Vec<Column>,
 }
 
-fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32, chunk_size: u32) -> Desired {
-    let size = chunk_size.max(1) as f32;
-    let (bx, bz) = focus_column(focus, chunk_size);
-    let radius = ((radius / size).ceil().max(1.0)) as i32;
-    let limit = (radius as f32 * size).powi(2);
-    let mut near = Vec::new();
+fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32) -> Desired {
+    let size = WIDTH as f32;
+    let (bx, bz) = focus_column(focus);
+    let limit = radius.max(size).powi(2);
+    let radius = (radius / size).ceil().max(1.0) as i32;
+    let heading = forward[0].hypot(forward[2]).max(0.001);
+    let (fx, fz) = (forward[0] / heading, forward[2] / heading);
+    let mut near = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
     for dz in -radius..=radius {
         for dx in -radius..=radius {
             let coord = (bx + dx, bz + dz);
@@ -648,11 +648,11 @@ fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32, chunk_size: u32) -> 
             let z = (coord.1 as f32 + 0.5) * size - focus[2];
             let squared = x * x + z * z;
             if squared <= limit {
-                let ahead = x * forward[0] + z * forward[2];
+                let ahead = x * fx + z * fz;
                 let score = if dx == 0 && dz == 0 {
                     f32::NEG_INFINITY
                 } else {
-                    squared - ahead.max(0.0) * size * 2.0
+                    squared - 0.6 * ahead.max(0.0).powi(2)
                 };
                 near.push((coord, score));
             }
@@ -664,21 +664,12 @@ fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32, chunk_size: u32) -> 
     }
 }
 
-pub(crate) fn focus_column(focus: [f32; 3], chunk_size: u32) -> Column {
-    let size = chunk_size as f32;
+pub(crate) fn focus_column(focus: [f32; 3]) -> Column {
+    let size = WIDTH as f32;
     (
         (focus[0] / size).floor() as i32,
         (focus[2] / size).floor() as i32,
     )
-}
-
-fn vertical_strip(chunk_size: u32) -> Vec<Coord> {
-    let size = chunk_size as i32;
-    let bottom = WORLD_LAYERS.0.div_euclid(size);
-    let top = WORLD_LAYERS.1.div_euclid(size);
-    let mut strip: Vec<_> = (bottom..=top).map(|y| (0, y, 0)).collect();
-    strip.sort_by_key(|&(_, y, _)| (y - 64 / size).abs());
-    strip
 }
 
 pub(crate) fn initial_bounds([x, y, z]: [f32; 3], radius: f32) -> ([f32; 3], [f32; 3]) {
@@ -748,28 +739,27 @@ mod tests {
 
     #[test]
     fn eviction_is_fifo_outside_the_view_then_farthest_first_inside() {
-        let mut admission = Admission::new(32, 2);
+        let mut admission = Admission::new(2);
         let nearest = [(0, 0), (1, 0)];
         for x in [0, 4, 3, 1] {
-            admission.loaded((x, 2, 0));
+            admission.loaded((x, 0, 0));
         }
-        let size = |(_, y, _)| matches!(y, 1 | 2).then_some(10);
-        assert!(admission.evict(&nearest, 1, size).iter().all(|c| c.0 == 4));
+        let size = |_| Some(20);
+        assert_eq!(admission.evict(&nearest, 1, size), [(4, 0, 0)]);
         assert_eq!(admission.order, [(0, 0), (3, 0), (1, 0)]);
         let released = admission.evict(&nearest, 21, size);
-        assert_eq!(released, [(3, 2, 0), (3, 1, 0), (1, 2, 0), (1, 1, 0)]);
+        assert_eq!(released, [(3, 0, 0), (1, 0, 0)]);
         assert_eq!(admission.order, [(0, 0)]);
         assert_eq!(admission.limit, 1);
     }
 
     #[test]
     fn render_distance_is_independent_of_altitude() {
-        let focus = [16.0, 16.0, 16.0];
-        let radius = WorldSettings::default().block_radius();
-        assert_eq!(radius, 8.0 * WorldSettings::COLUMN_BLOCKS as f32);
-        let desired = desired(focus, [0.0, 0.0, -1.0], radius, 32);
+        let focus = [8.0, 16.0, 8.0];
+        let radius = 64.0;
+        let desired = desired(focus, [0.0, 0.0, -1.0], radius);
         for y in [-1024.0, 64.0, 4096.0] {
-            let other = super::desired([16.0, y, 16.0], [0.0, 0.0, -1.0], radius, 32);
+            let other = super::desired([8.0, y, 8.0], [0.0, 0.0, -1.0], radius);
             assert_eq!(other.nearest, desired.nearest);
         }
         assert!(!desired.nearest.contains(&(0, -5)));
@@ -780,18 +770,6 @@ mod tests {
             ahead < behind,
             "forward chunks prefetch before their mirror"
         );
-    }
-
-    #[test]
-    fn every_mesh_size_covers_the_entire_world_height() {
-        for size in crate::preferences::PreviewSettings::CHUNK_SIZES {
-            let strip = vertical_strip(size);
-            let size = size as i32;
-            assert_eq!(strip[0].1, 64 / size);
-            for y in -64_i32..=319 {
-                assert!(strip.contains(&(0, y.div_euclid(size), 0)));
-            }
-        }
     }
 
     #[test]

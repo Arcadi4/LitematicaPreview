@@ -1,13 +1,18 @@
 //! Live GPU geometry appended directly from Core mesh batches.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::render::camera::Camera;
+use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
+use crate::world::terrain::Patch;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
+
+/// Bytes per merged-quad instance: float3 min corner, u16x2 sizes, snorm8x4
+/// normal and unorm8x4 tint.
+const TERRAIN_INSTANCE_STRIDE: usize = 24;
 
 /// One mesh part.
 struct Part {
@@ -35,6 +40,15 @@ struct GeometryBatch {
     bounds: ([f32; 3], [f32; 3]),
 }
 
+/// One instanced terrain patch: a buffer of merged quads plus the texture
+/// ranges drawn from it.
+struct TerrainPatch {
+    bounds: ([f32; 3], [f32; 3]),
+    instances: wgpu::Buffer,
+    /// Texture slot and instance range pairs, in draw order.
+    draws: Vec<(u32, std::ops::Range<u32>)>,
+}
+
 /// The ground-grid geometry built once from the completed model bounds.
 struct Grid {
     buffer: wgpu::Buffer,
@@ -48,6 +62,8 @@ pub struct Scene {
     /// Stream-global texture slots; a slot fills with its first-use pixels.
     textures: Vec<Option<wgpu::BindGroup>>,
     batches: Vec<GeometryBatch>,
+    /// Streamed merged-quad patches, independent of standard batch identities.
+    patches: HashMap<(i32, i32, i32), TerrainPatch>,
     grid: Option<Grid>,
 }
 
@@ -58,6 +74,7 @@ impl Scene {
             queue,
             textures: Vec::new(),
             batches: Vec::new(),
+            patches: HashMap::new(),
             grid: None,
         }
     }
@@ -71,8 +88,14 @@ impl Scene {
     ) -> Result<(), RenderError> {
         permit.check(&self.device).map_err(RenderError::Device)?;
         self.validate_batch(batch)?;
+        self.write_batch(pipelines, batch);
+        permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    /// Uploads a validated batch's first-use textures and packed geometry.
+    fn write_batch(&mut self, pipelines: &Pipelines, batch: &MeshBatch) {
         for texture in &batch.textures {
-            self.upload_texture(pipelines, texture)?;
+            self.write_texture(pipelines, texture);
         }
 
         if !batch.parts.is_empty() {
@@ -134,7 +157,6 @@ impl Scene {
                 bounds: (batch.info.min, batch.info.max),
             });
         }
-        permit.submit(&self.queue).map_err(RenderError::Device)
     }
 
     /// Uploads one stream texture. A filled slot keeps its first pixels.
@@ -143,6 +165,12 @@ impl Scene {
         pipelines: &Pipelines,
         texture: &Texture,
     ) -> Result<(), RenderError> {
+        self.validate_texture(texture)?;
+        self.write_texture(pipelines, texture);
+        Ok(())
+    }
+
+    fn validate_texture(&self, texture: &Texture) -> Result<(), RenderError> {
         let limits = self.device.limits();
         if texture.width == 0
             || texture.height == 0
@@ -154,12 +182,16 @@ impl Scene {
                 "the batch contained an unexpected texture size",
             ));
         }
+        Ok(())
+    }
+
+    fn write_texture(&mut self, pipelines: &Pipelines, texture: &Texture) {
         let slot = texture.index as usize;
         if self.textures.len() <= slot {
             self.textures.resize_with(slot + 1, || None);
         }
         if self.textures[slot].is_some() {
-            return Ok(());
+            return;
         }
         let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("block texture"),
@@ -192,10 +224,12 @@ impl Scene {
         );
         let view = gpu.create_view(&wgpu::TextureViewDescriptor::default());
         self.textures[slot] = Some(pipelines.bind_texture(&self.device, &view, texture.repeat));
-        Ok(())
     }
 
     fn validate_batch(&self, batch: &MeshBatch) -> Result<(), RenderError> {
+        for texture in &batch.textures {
+            self.validate_texture(texture)?;
+        }
         if !matches!(batch.vertex_stride, 24 | 28) || !batch.geometry.len().is_multiple_of(4) {
             return Err(RenderError::malformed_batch(
                 "the batch geometry layout is invalid",
@@ -225,22 +259,102 @@ impl Scene {
                     "the batch geometry does not contain its parts",
                 ));
             }
-            let existing = self
-                .textures
-                .get(part.texture_index as usize)
-                .is_some_and(Option::is_some);
-            if !existing
-                && !batch
-                    .textures
-                    .iter()
-                    .any(|texture| texture.index == part.texture_index)
-            {
+            if !self.has_texture(part.texture_index, Some(batch)) {
                 return Err(RenderError::malformed_batch(
                     "the part references a texture slot no batch uploaded",
                 ));
             }
         }
         Ok(())
+    }
+
+    fn has_texture(&self, index: u32, batch: Option<&MeshBatch>) -> bool {
+        self.textures
+            .get(index as usize)
+            .is_some_and(Option::is_some)
+            || batch
+                .is_some_and(|batch| batch.textures.iter().any(|texture| texture.index == index))
+    }
+
+    fn validate_patch(&self, patch: &Patch, batch: Option<&MeshBatch>) -> Result<(), RenderError> {
+        if patch.instances.is_empty() {
+            return Ok(());
+        }
+        if !patch
+            .instances
+            .len()
+            .is_multiple_of(TERRAIN_INSTANCE_STRIDE)
+        {
+            return Err(RenderError::malformed_batch(
+                "the terrain patch instance layout is invalid",
+            ));
+        }
+        if patch.instances.len() as u64 > self.device.limits().max_buffer_size {
+            return Err(RenderError::malformed_batch(
+                "the terrain patch exceeds the graphics device limit",
+            ));
+        }
+        let count = u32::try_from(patch.instances.len() / TERRAIN_INSTANCE_STRIDE)
+            .map_err(|_| RenderError::malformed_batch("the terrain patch is too large"))?;
+        for (texture_index, range) in &patch.draws {
+            if range.start >= range.end
+                || range.end > count
+                || !self.has_texture(*texture_index, batch)
+            {
+                return Err(RenderError::malformed_batch(
+                    "the terrain patch draws outside its instances",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_terrain(
+        &mut self,
+        pipelines: &Pipelines,
+        batch: Option<&MeshBatch>,
+        removed: &[(i32, i32, i32)],
+        patches: &mut [Patch],
+        permit: UploadPermit,
+    ) -> Result<(), RenderError> {
+        permit.check(&self.device).map_err(RenderError::Device)?;
+        if let Some(batch) = batch {
+            self.validate_batch(batch)?;
+        }
+        for patch in patches.iter() {
+            self.validate_patch(patch, batch)?;
+        }
+
+        self.remove_coords(removed);
+        if let Some(batch) = batch {
+            self.write_batch(pipelines, batch);
+        }
+        for patch in patches {
+            self.replace_patch(patch);
+        }
+        permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    fn replace_patch(&mut self, patch: &mut Patch) {
+        if patch.instances.is_empty() {
+            self.patches.remove(&patch.coord);
+            return;
+        }
+        let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain instances"),
+            size: patch.instances.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&instances, 0, &patch.instances);
+        self.patches.insert(
+            patch.coord,
+            TerrainPatch {
+                bounds: patch.bounds,
+                instances,
+                draws: std::mem::take(&mut patch.draws),
+            },
+        );
     }
 
     /// Drops every batch at a listed chunk coordinate. Dropping a batch
@@ -256,9 +370,9 @@ impl Scene {
         self.batches.len() != before
     }
 
-    /// Whether any attached batch can still draw parts.
+    /// Whether any attached standard batch or terrain patch can still draw.
     pub(crate) fn has_visible_batch(&self) -> bool {
-        !self.batches.is_empty()
+        !self.batches.is_empty() || !self.patches.is_empty()
     }
 
     /// Builds the ground-grid geometry from the completed model bounds.
@@ -319,6 +433,7 @@ impl Scene {
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
         let frustum = camera.frustum();
+        self.draw_terrain(pipelines, pass, &frustum);
         let mut pipeline = None;
         let mut texture = None;
         for blended in [false, true] {
@@ -369,5 +484,24 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    fn draw_terrain(&self, pipelines: &Pipelines, pass: &mut wgpu::RenderPass, frustum: &Frustum) {
+        let mut bound = false;
+        for patch in self.patches.values() {
+            if patch.draws.is_empty() || !frustum.intersects_aabb(patch.bounds.0, patch.bounds.1) {
+                continue;
+            }
+            if !bound {
+                pass.set_pipeline(pipelines.terrain_pipeline());
+                pass.set_bind_group(1, pipelines.terrain_part(), &[0]);
+                bound = true;
+            }
+            pass.set_vertex_buffer(0, patch.instances.slice(..));
+            for (texture_index, range) in &patch.draws {
+                pass.set_bind_group(2, self.textures[*texture_index as usize].as_ref(), &[]);
+                pass.draw(0..6, range.start..range.end);
+            }
+        }
     }
 }

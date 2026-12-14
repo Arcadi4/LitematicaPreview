@@ -36,9 +36,32 @@ fn thumbnail_range(len: usize, index: usize) -> Range<usize> {
 /// Seconds a notice toast stays up before it dismisses itself.
 const NOTICE_SECONDS: f64 = 5.0;
 /// Minimum interval between camera updates sent to the region worker.
-const STREAM_VIEW_INTERVAL: f64 = 0.1;
+const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
+const STREAM_VIEW_BLOCKS: f32 = 8.0;
 
 type Handler = Box<dyn FnOnce(&mut App, &mut Tx) -> bool + Send>;
+
+#[derive(Clone, Copy)]
+struct StreamView {
+    at: f64,
+    column: (i32, i32),
+    focus: [f32; 3],
+    forward: [f32; 3],
+}
+
+impl StreamView {
+    fn changed(self, focus: [f32; 3], forward: [f32; 3], column: (i32, i32)) -> bool {
+        let dx = focus[0] - self.focus[0];
+        let dz = focus[2] - self.focus[2];
+        if column != self.column || dx * dx + dz * dz >= STREAM_VIEW_BLOCKS * STREAM_VIEW_BLOCKS {
+            return true;
+        }
+        let [x, _, z] = self.forward;
+        let [nx, _, nz] = forward;
+        let length = ((x * x + z * z) * (nx * nx + nz * nz)).sqrt();
+        x * nx + z * nz < 12.0_f32.to_radians().cos() * length
+    }
+}
 
 /// Everything the window owns on Rune's GPU device, shared with the compositor so a device
 /// release drops it before Rune makes a replacement device.
@@ -177,8 +200,8 @@ pub(crate) struct App {
     streamer: Option<world::Streamer>,
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
-    /// Last horizontal mesh column sent to the worker and dispatch time.
-    stream_view: Option<(f64, (i32, i32))>,
+    /// Last view sent to the worker.
+    stream_view: Option<StreamView>,
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
@@ -388,12 +411,13 @@ impl App {
             } else {
                 camera.look_target()
             };
-            let column = world::focus_column(focus, self.preferences.preview.chunk_size);
+            let forward = camera.forward();
+            let column = world::focus_column(focus);
             let due = match self.stream_view {
                 None => true,
-                Some((since, previous)) => {
-                    let changed = previous != column;
-                    let elapsed = now - since;
+                Some(sent) => {
+                    let changed = sent.changed(focus, forward, column);
+                    let elapsed = now - sent.at;
                     if changed && elapsed < STREAM_VIEW_INTERVAL {
                         tx.wake_after(std::time::Duration::from_secs_f64(
                             STREAM_VIEW_INTERVAL - elapsed,
@@ -404,9 +428,14 @@ impl App {
             };
             if due {
                 if let Some(streamer) = &self.streamer {
-                    streamer.set_view(focus, camera.forward());
+                    streamer.set_view(focus, forward);
                 }
-                self.stream_view = Some((now, column));
+                self.stream_view = Some(StreamView {
+                    at: now,
+                    column,
+                    focus,
+                    forward,
+                });
             }
         }
         changed
@@ -1037,7 +1066,6 @@ impl App {
             dispatch,
             focus,
             forward,
-            chunk_size: self.preferences.preview.chunk_size,
             atlas_side,
             thread_count: options.thread_count,
         };

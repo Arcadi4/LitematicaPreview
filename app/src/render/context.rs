@@ -966,7 +966,8 @@ impl ThumbnailRenderer {
 
 /// Requests the platform adapter and device used by a headless thumbnail
 /// renderer.
-fn request_headless_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
+pub(crate) fn request_headless_device()
+-> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
     let (backends, backend_label) = headless_backend();
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = backends;

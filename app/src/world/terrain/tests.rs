@@ -83,3 +83,124 @@ fn transparent_geometry_does_not_occlude_solid_terrain() {
     assert_eq!(blend.geometry, original);
     assert_eq!(first[0].instances.len(), 6 * 24);
 }
+
+#[test]
+fn column_dissolve_reverses_without_fading_the_rest_of_a_merged_patch() {
+    use crate::render::camera::Camera;
+    use crate::render::capture::CaptureJob;
+    use crate::render::context::{LiveScene, TARGET_FORMAT, request_headless_device};
+    use rune::wgpu;
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the column animation test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let min = [-1.5, -0.5, -1.5];
+    let max = [0.5, 0.5, -0.5];
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let mut change = |scene: &mut LiveScene, x, load| {
+        let coord = (x, 0, -1);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        if load {
+            let mut batch = stone([x, 0, -1]);
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            scene
+                .update_terrain(Some(&batch), &[], &mut patches, permit)
+                .unwrap();
+        } else {
+            let mut patches = terrain.remove(&[coord]);
+            scene
+                .update_terrain(None, &[coord], &mut patches, permit)
+                .unwrap();
+        }
+    };
+    let frame = |scene: &mut LiveScene, dt: f32, reduced| {
+        let moving = scene.advance_terrain(dt, reduced);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let (view, changed) = scene.encode(&mut encoder, (128, 128), &camera).unwrap();
+        let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 128 * 512,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let texture = view.texture();
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixels,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(512),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        let submission = queue.submit(Some(encoder.finish()));
+        let image = CaptureJob::new(
+            device.clone(),
+            pixels,
+            submission,
+            128,
+            128,
+            512,
+            TARGET_FORMAT,
+        )
+        .finish()
+        .unwrap();
+        let coverage = image
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
+        (coverage, moving, changed)
+    };
+    change(&mut scene, -1, true);
+    let (single, moving, _) = frame(&mut scene, 0.0, true);
+    assert!(!moving && single > 0);
+    change(&mut scene, 0, true);
+    let (half, moving, _) = frame(&mut scene, 0.13, false);
+    assert!(moving && half > single);
+    let export = scene
+        .capture((128, 128), &camera)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (both, moving, _) = frame(&mut scene, 0.3, false);
+    assert!(!moving && both > half);
+    assert_eq!(
+        export
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count(),
+        both
+    );
+    assert_eq!(frame(&mut scene, 0.01, false), (both, false, false));
+    change(&mut scene, 0, false);
+    let (leaving, moving, _) = frame(&mut scene, 0.09, false);
+    assert!(moving && leaving > single && leaving < both);
+    change(&mut scene, 0, true);
+    // Re-merging changes MSAA coverage along the shared edge.
+    let reversed = frame(&mut scene, 0.0, false).0;
+    assert!(reversed.abs_diff(leaving) < leaving / 100);
+    assert_eq!(frame(&mut scene, 0.0, true), (both, false, true));
+    change(&mut scene, 0, false);
+    assert_eq!(frame(&mut scene, 0.3, false), (single, false, true));
+    change(&mut scene, -1, false);
+    let (last, moving, _) = frame(&mut scene, 0.09, false);
+    assert!(moving && last > 0 && last < single);
+    assert_eq!(frame(&mut scene, 0.3, false), (0, false, true));
+}

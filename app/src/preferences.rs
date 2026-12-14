@@ -632,7 +632,7 @@ impl Default for WorldSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            render_distance: 8,
+            render_distance: 24,
             memory_mb: 256,
         }
     }
@@ -642,7 +642,7 @@ impl WorldSettings {
     /// Blocks covered by one render-distance column.
     pub const COLUMN_BLOCKS: u32 = 16;
     pub const MIN_DISTANCE: u32 = 2;
-    pub const MAX_DISTANCE: u32 = 24;
+    pub const MAX_DISTANCE: u32 = 48;
     pub const MIN_MEMORY_MB: u32 = 64;
     pub const MAX_MEMORY_MB: u32 = 2048;
 
@@ -1241,15 +1241,6 @@ mod tests {
     }
 
     #[test]
-    fn world_defaults_stream_at_a_small_radius() {
-        let world = WorldSettings::default();
-        assert!(world.enabled);
-        assert_eq!(world.render_distance, 8);
-        assert_eq!(world.block_radius(), 128.0);
-        assert_eq!(world.memory_mb, 256);
-    }
-
-    #[test]
     fn world_from_disk_is_clamped_to_the_slider_ranges() {
         let json = r#"{"world":{"enabled":false,"renderDistance":1,"memoryMb":9000}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();
@@ -1257,14 +1248,31 @@ mod tests {
         assert!(!loaded.world.enabled);
         assert_eq!(loaded.world.render_distance, WorldSettings::MIN_DISTANCE);
         assert_eq!(loaded.world.memory_mb, WorldSettings::MAX_MEMORY_MB);
+
+        let json = r#"{"world":{"renderDistance":99}}"#;
+        let loaded: Preferences = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            loaded.normalized().world.render_distance,
+            WorldSettings::MAX_DISTANCE
+        );
+    }
+
+    #[test]
+    fn world_from_disk_keeps_saved_radius_and_budget() {
+        let json = r#"{"world":{"enabled":true,"renderDistance":17,"memoryMb":512}}"#;
+        let loaded: Preferences = serde_json::from_str(json).unwrap();
+        let loaded = loaded.normalized();
+        assert_eq!(loaded.world.block_radius(), 272.0);
+        assert_eq!(loaded.world.memory_mb, 512);
     }
 
     #[test]
     fn an_old_preferences_file_gets_the_shipped_world_settings() {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
-        assert_eq!(loaded.world.render_distance, 8);
-        assert_eq!(loaded.world.memory_mb, 256);
-        assert!(loaded.world.enabled);
+        let defaults = Preferences::default();
+        assert_eq!(loaded.world.render_distance, defaults.world.render_distance);
+        assert_eq!(loaded.world.memory_mb, defaults.world.memory_mb);
+        assert_eq!(loaded.world.enabled, defaults.world.enabled);
     }
 
     #[test]

@@ -20,7 +20,7 @@ Windows, macOS, and Linux desktop app for offline Minecraft schematic viewing.
 | ----------- | ------------ |
 | Run the app | `just dev`   |
 | Build       | `just build` |
-| Build (optimized) | `just build-release` |
+| Optimized build | `just preview` |
 | Tests       | `just test`  |
 | Local gate  | `just check` |
 

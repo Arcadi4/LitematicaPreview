@@ -29,6 +29,9 @@ open *paths:
 build:
     cargo {{core_patch}} build -p {{app}} {{locked}}
 
+preview:
+    cargo {{core_patch}} build --release -p {{app}} {{locked}} --bin LitematicaPreview
+
 fmt:
     cargo fmt --all
 

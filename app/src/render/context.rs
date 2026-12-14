@@ -295,6 +295,12 @@ impl LiveScene {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn park(&mut self) {
+        self.release_attachments();
+        self.presentation = None;
+        self.last_encoded = None;
+    }
+
     /// Drops all displayed geometry and its depth/MSAA attachments. The
     /// size-stable presentation texture is kept for reuse; the next
     /// [`Self::encode`] clears it.

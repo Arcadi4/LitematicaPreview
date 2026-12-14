@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, Tx, Waker, WheelEvent, wgpu};
 
 use crate::browse::{self, BrowseSelection};
-use crate::browse_thumbnail::{ThumbnailCache, ThumbnailSource};
+use crate::browse_thumbnail::{FileVersion, ThumbnailCache, ThumbnailSource, file_version};
 use crate::loader::Loader;
 use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
@@ -63,6 +63,39 @@ impl StreamView {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct SourceVersion {
+    file: FileVersion,
+    region_directory: Option<FileVersion>,
+}
+
+impl SourceVersion {
+    fn read(path: &Path) -> Option<Self> {
+        Some(Self {
+            file: file_version(path).ok()??,
+            region_directory: if world::region_path(path) {
+                Some(file_version(path.parent()?).ok()??)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+struct ParkedPreview {
+    tab: u64,
+    source: SourceVersion,
+    scene: Arc<Mutex<LiveScene>>,
+    preview: Preview,
+    streamer: Option<world::Streamer>,
+    bytes: usize,
+}
+
+// Reserve space for the pack and atlas even before the stream reports its first batch.
+const WORLD_RESERVE: usize = 256 << 20;
+const PARKED_BYTES: usize = 512 << 20;
+const PARKED_TABS: usize = 3;
+
 /// Everything the window owns on Rune's GPU device, shared with the compositor so a device
 /// release drops it before Rune makes a replacement device.
 #[derive(Default)]
@@ -70,6 +103,7 @@ pub(crate) struct GpuResources {
     handles: Option<(wgpu::Device, wgpu::Queue)>,
     factory: Option<LiveScene>,
     scene: Option<Arc<Mutex<LiveScene>>>,
+    parked: VecDeque<ParkedPreview>,
 }
 
 impl GpuResources {
@@ -82,6 +116,25 @@ impl GpuResources {
         self.handles = Some((device.clone(), queue.clone()));
         self.factory = Some(factory);
         self.scene = None;
+        self.parked.clear();
+    }
+
+    fn take_parked(&mut self, tab: u64) -> Option<ParkedPreview> {
+        let index = self.parked.iter().position(|entry| entry.tab == tab)?;
+        self.parked.remove(index)
+    }
+
+    fn trim_parked(&mut self) {
+        let mut budget = PARKED_BYTES;
+        let mut keep = 0;
+        for entry in self.parked.iter().rev().take(PARKED_TABS) {
+            if entry.bytes > budget {
+                break;
+            }
+            budget -= entry.bytes;
+            keep += 1;
+        }
+        self.parked.drain(..self.parked.len() - keep);
     }
 
     pub(crate) fn device_queue(&self) -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -198,6 +251,8 @@ pub(crate) struct App {
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
     streamer: Option<world::Streamer>,
+    source: Option<SourceVersion>,
+    mesh_settings: (bool, u32),
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
     /// Last view sent to the worker.
@@ -268,6 +323,10 @@ impl App {
         let auto_check_pending = preferences.auto_update && !cfg!(debug_assertions);
         let update_choice = (preferences.auto_update, preferences.update_source);
         let world_enabled = preferences.world.enabled;
+        let mesh_settings = (
+            preferences.preview.chunking_enabled,
+            preferences.preview.chunk_size,
+        );
         Self {
             preferences,
             preferences_path,
@@ -283,6 +342,8 @@ impl App {
             active: None,
             preview: Preview::None,
             streamer: None,
+            source: None,
+            mesh_settings,
             world_enabled,
             stream_view: None,
             scene_size: None,
@@ -729,8 +790,7 @@ impl App {
     pub(crate) fn activate(&mut self, id: u64, tx: &mut Tx) {
         self.page = Page::Viewer;
         if self.active != Some(id) {
-            self.active = Some(id);
-            self.begin_preview();
+            self.switch_preview(id);
         }
         self.refresh_browser();
         tx.scroll_into_view_in("tab-strip", format!("tab-{id}"));
@@ -745,6 +805,7 @@ impl App {
             return;
         };
         self.tabs.remove(index);
+        self.gpu.lock().take_parked(id);
         if self.active == Some(id) {
             if let Some(next) = self.tabs.get(index.min(self.tabs.len().saturating_sub(1))) {
                 self.activate(next.id, tx);
@@ -758,6 +819,7 @@ impl App {
 
     pub(crate) fn home(&mut self) {
         self.tabs.clear();
+        self.gpu.lock().parked.clear();
         self.active = None;
         self.expanded_groups.clear();
         self.browse_rows.clear();
@@ -864,7 +926,54 @@ impl App {
         self.request_frame();
     }
 
+    fn park_preview(&mut self) {
+        let Some(tab) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        let Some(source) = self.source.take() else {
+            return;
+        };
+        let mut bytes = match &self.preview {
+            Preview::Ready(metadata) => metadata.byte_length,
+            Preview::Loading(..) if self.streamer.is_some() => 0,
+            _ => return,
+        };
+        if bytes > PARKED_BYTES {
+            return;
+        }
+        let mut gpu = self.gpu.lock();
+        let Some(scene) = gpu.scene.take() else {
+            return;
+        };
+        if let Some(streamer) = &self.streamer {
+            streamer.set_paused(true);
+            bytes = bytes.max(WORLD_RESERVE);
+        }
+        scene.lock().park();
+        gpu.parked.push_back(ParkedPreview {
+            tab,
+            source,
+            scene,
+            preview: std::mem::take(&mut self.preview),
+            streamer: self.streamer.take(),
+            bytes,
+        });
+        gpu.trim_parked();
+    }
+
+    fn switch_preview(&mut self, id: u64) {
+        // Take the destination first: an A/B swap needs room for only one parked scene.
+        let cached = self.gpu.lock().take_parked(id);
+        self.park_preview();
+        self.active = Some(id);
+        self.start_preview(cached);
+    }
+
     fn begin_preview(&mut self) {
+        self.start_preview(None);
+    }
+
+    fn start_preview(&mut self, cached: Option<ParkedPreview>) {
         self.streamer = None;
         self.stream_view = None;
         for tab in &mut self.tabs {
@@ -881,13 +990,31 @@ impl App {
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
-        if let Some(tab) = self.active_tab_mut() {
-            tab.layers = None;
-            tab.loaded = false;
+        self.source = self
+            .active_tab()
+            .and_then(|tab| SourceVersion::read(&tab.path));
+        if let Some(entry) = cached.filter(|entry| self.source.as_ref() == Some(&entry.source)) {
+            entry
+                .scene
+                .lock()
+                .set_lighting(self.preferences.lighting.frame());
+            self.gpu.lock().set_scene(Some(entry.scene));
+            self.preview = entry.preview;
+            self.streamer = entry.streamer;
+            if let Some(streamer) = &self.streamer {
+                streamer.set_settings(self.preferences.world.clone());
+                streamer.set_paused(false);
+            } else {
+                self.queue_thumbnails();
+            }
+            return;
         }
-        let Some(path) = self.active_tab().map(|tab| tab.path.clone()) else {
+        let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        tab.layers = None;
+        tab.loaded = false;
+        let path = tab.path.clone();
         if self.preferences.world.enabled && world::region_path(&path) {
             self.preview = Preview::Loading("Loading region", 0, 0);
             let load_id = self.load_id;
@@ -1098,10 +1225,33 @@ impl App {
     }
 
     pub(crate) fn stream_event(&mut self, load_id: u64, event: Event) -> bool {
-        if self.load_id != load_id {
+        if self
+            .streamer
+            .as_ref()
+            .is_none_or(|stream| stream.load_id != load_id)
+        {
+            let mut gpu = self.gpu.lock();
+            if let Some(index) = gpu.parked.iter().position(|entry| {
+                entry
+                    .streamer
+                    .as_ref()
+                    .is_some_and(|stream| stream.load_id == load_id)
+            }) {
+                match event {
+                    Event::Failed { .. } => {
+                        gpu.parked.remove(index);
+                    }
+                    Event::Paused { resident_bytes } => {
+                        gpu.parked[index].bytes = resident_bytes.max(WORLD_RESERVE);
+                        gpu.trim_parked();
+                    }
+                    _ => {}
+                }
+            }
             return false;
         }
         match event {
+            Event::Paused { .. } => false,
             Event::Info {
                 info,
                 min_layer,
@@ -1502,14 +1652,20 @@ impl App {
             streamer.set_settings(self.preferences.world.clone());
         }
         let enabled = self.preferences.world.enabled;
-        if enabled != self.world_enabled {
+        let mesh = (
+            self.preferences.preview.chunking_enabled,
+            self.preferences.preview.chunk_size,
+        );
+        let mesh_changed = std::mem::replace(&mut self.mesh_settings, mesh) != mesh;
+        if mesh_changed || enabled != self.world_enabled {
+            self.gpu.lock().parked.clear();
             self.world_enabled = enabled;
             self.refresh_browser();
             let streaming = self.streamer.is_some();
             let region = self
                 .active_tab()
                 .is_some_and(|tab| world::region_path(&tab.path));
-            if self.active.is_some() && (streaming || region) {
+            if self.active.is_some() && (mesh_changed || streaming || region) {
                 self.begin_preview();
             }
         }
@@ -1617,6 +1773,7 @@ impl App {
                 match result {
                     Ok(packs) => {
                         s.packs = packs;
+                        s.gpu.lock().parked.clear();
                         s.begin_preview();
                     }
                     Err(error) => s.notice = Some(error),
@@ -1846,6 +2003,65 @@ mod tests {
 
     fn projections_match(a: [f32; 16], b: [f32; 16]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn switching_tabs_reuses_gpu_geometry_until_the_source_changes() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("{}.schematic", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"first").unwrap();
+        let mut app = ready_app(Some(LayerRange::new(3, 9)));
+        app.tabs[0].path = path.clone();
+        app.source = SourceVersion::read(&path);
+        app.next_tab = 1;
+        let other = app.add_tab(0, Arc::new(Nearby::new(vec![path.with_extension("nbt")])));
+        let scene = Arc::new(Mutex::new(LiveScene::new(&gpu.device, &gpu.queue)));
+        scene.lock().prepare([0.0; 3], [15.0; 3]);
+        app.gpu.lock().set_scene(Some(Arc::clone(&scene)));
+        app.switch_preview(other);
+        assert!(app.gpu.lock().scene().is_none());
+        app.switch_preview(0);
+        assert!(Arc::ptr_eq(&scene, &app.gpu.lock().scene().unwrap()));
+        assert!(matches!(app.preview, Preview::Ready(_)));
+        assert_eq!(app.tabs[0].layers, Some((0, 63)));
+        assert_eq!(app.tabs[0].camera.section(), Some(LayerRange::new(3, 9)));
+        app.switch_preview(other);
+        std::fs::write(&path, b"replacement").unwrap();
+        app.switch_preview(0);
+        assert!(app.gpu.lock().scene().is_none());
+        assert!(matches!(app.preview, Preview::Loading(..)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn inactive_budget_evicts_the_least_recent_scene_and_home_releases_the_rest() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut app = ready_app(None);
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let path = std::env::current_exe().unwrap();
+        let Preview::Ready(mut metadata) = std::mem::take(&mut app.preview) else {
+            unreachable!()
+        };
+        metadata.byte_length = PARKED_BYTES / 2;
+        let scenes = [0, 1, 2].map(|id| {
+            app.tabs[0].id = id;
+            app.active = Some(id);
+            app.source = SourceVersion::read(&path);
+            app.preview = Preview::Ready(metadata.clone());
+            let scene = Arc::new(Mutex::new(factory.fork()));
+            let weak = Arc::downgrade(&scene);
+            app.gpu.lock().set_scene(Some(scene));
+            app.park_preview();
+            weak
+        });
+        assert!(scenes[0].upgrade().is_none());
+        assert!(scenes[1].upgrade().is_some() && scenes[2].upgrade().is_some());
+        app.home();
+        assert!(scenes.iter().all(|scene| scene.upgrade().is_none()));
     }
 
     #[test]

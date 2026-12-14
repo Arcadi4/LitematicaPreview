@@ -682,10 +682,9 @@ fn vertical_strip(chunk_size: u32) -> Vec<Coord> {
 }
 
 pub(crate) fn initial_bounds([x, y, z]: [f32; 3], radius: f32) -> ([f32; 3], [f32; 3]) {
-    let height = radius.min(64.0);
     (
-        [x - radius, y - height, z - radius],
-        [x + radius, y + height, z + radius],
+        [x - radius, WORLD_LAYERS.0 as f32, z - radius],
+        [x + radius, y + 64.0, z + radius],
     )
 }
 

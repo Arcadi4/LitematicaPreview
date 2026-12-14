@@ -120,6 +120,8 @@ pub(crate) struct Tab {
 struct Nearby {
     paths: Vec<PathBuf>,
     directory: Option<PathBuf>,
+    /// Region files by directory, kept from path names alone so redraws never touch disk.
+    groups: Vec<browse::RegionGroup>,
 }
 
 impl Nearby {
@@ -129,7 +131,12 @@ impl Nearby {
             .and_then(|path| path.parent())
             .filter(|parent| paths.iter().all(|path| path.parent() == Some(*parent)))
             .map(Path::to_path_buf);
-        Self { paths, directory }
+        let groups = browse::region_groups(&paths);
+        Self {
+            paths,
+            directory,
+            groups,
+        }
     }
 }
 
@@ -160,6 +167,9 @@ pub(crate) struct App {
     notice_shown: Option<(String, f64)>,
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
+    /// Region group directories the user expanded; collapsed is the default.
+    expanded_groups: HashSet<PathBuf>,
+    pub(crate) browse_rows: Vec<browse::BrowseRow>,
     pub(crate) page: Page,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: Option<u64>,
@@ -255,6 +265,8 @@ impl App {
             scene_size: None,
             preferences_section: preferences_ui::PreferencesSection::default(),
             sidebar: rune_kit::shell::PaneState::new(216.0).range(176.0, 320.0),
+            expanded_groups: HashSet::new(),
+            browse_rows: Vec::new(),
             capture: None,
             packs,
             pack_busy: false,
@@ -686,9 +698,10 @@ impl App {
             self.active = Some(id);
             self.begin_preview();
         }
+        self.refresh_browser();
         tx.scroll_into_view_in("tab-strip", format!("tab-{id}"));
-        if let Some((_, index)) = self.nearby() {
-            tx.scroll_into_view_in("schematic-browser", format!("browse-{index}"));
+        if let Some(key) = self.browse_selection_key() {
+            tx.scroll_into_view_in("schematic-browser", key);
         }
         tx.focus(VIEWPORT, false);
     }
@@ -703,6 +716,7 @@ impl App {
                 self.activate(next.id, tx);
             } else {
                 self.active = None;
+                self.browse_rows.clear();
                 self.begin_preview();
             }
         }
@@ -711,6 +725,8 @@ impl App {
     pub(crate) fn home(&mut self) {
         self.tabs.clear();
         self.active = None;
+        self.expanded_groups.clear();
+        self.browse_rows.clear();
         self.page = Page::Viewer;
         self.begin_preview();
     }
@@ -722,6 +738,53 @@ impl App {
 
     pub(crate) fn nearby_directory(&self) -> Option<&Path> {
         self.active_tab()?.nearby.directory.as_deref()
+    }
+
+    /// Region groups for the active tab when streaming is enabled, otherwise none.
+    pub(crate) fn nearby_groups(&self) -> &[browse::RegionGroup] {
+        if !self.preferences.world.enabled {
+            return &[];
+        }
+        self.active_tab()
+            .map_or(&[], |tab| tab.nearby.groups.as_slice())
+    }
+
+    pub(crate) fn region_group_expanded(&self, directory: &Path) -> bool {
+        self.expanded_groups.contains(directory)
+    }
+
+    /// Expands or collapses a region group.
+    pub(crate) fn toggle_region_group(&mut self, directory: PathBuf) {
+        if !self.expanded_groups.remove(&directory) {
+            self.expanded_groups.insert(directory);
+        }
+        self.refresh_browser();
+    }
+
+    fn refresh_browser(&mut self) {
+        let groups = self.nearby_groups();
+        if !groups.is_empty()
+            && let Some((paths, _)) = self.nearby()
+        {
+            self.browse_rows = browse::layout(paths, groups, |dir| self.region_group_expanded(dir));
+        } else {
+            self.browse_rows.clear();
+        }
+    }
+
+    /// The sidebar row to reveal for the selection: its file row when shown, or its
+    /// collapsed group row.
+    pub(crate) fn browse_selection_key(&self) -> Option<String> {
+        let (_, index) = self.nearby()?;
+        if let Some(group) = self
+            .nearby_groups()
+            .iter()
+            .find(|group| group.members.binary_search(&index).is_ok())
+            && !self.region_group_expanded(&group.directory)
+        {
+            return Some(browse::group_key(group));
+        }
+        Some(format!("browse-{index}"))
     }
 
     /// The sibling range whose thumbnails are rendered: [`THUMBNAIL_RADIUS`] either side of the
@@ -1042,13 +1105,21 @@ impl App {
     }
 
     fn queue_thumbnails(&mut self) {
-        let Some(window) = self.thumbnail_window().map(|window| window.to_vec()) else {
+        self.trim_thumbnails();
+        let Some(window) = self.thumbnail_window() else {
             return;
         };
-        self.trim_thumbnails();
-        let paths: Vec<_> = window
-            .into_iter()
-            .filter(|path| !self.thumbnails.contains_key(path))
+        let groups = self.nearby_groups();
+        let paths: Vec<PathBuf> = window
+            .iter()
+            .filter(|path| !self.thumbnails.contains_key(*path))
+            .filter(|path| {
+                !(world::region_path(path)
+                    && groups
+                        .iter()
+                        .any(|group| path.parent() == Some(group.directory.as_path())))
+            })
+            .cloned()
             .collect();
         if paths.is_empty() {
             return;
@@ -1101,8 +1172,16 @@ impl App {
         };
         let nearby = Arc::clone(&tab.nearby);
         let index = tab.nearby_index;
-        self.thumbnails
-            .retain(|path, _| nearby.paths.contains(path));
+        let streaming = self.preferences.world.enabled;
+        self.thumbnails.retain(|path, _| {
+            nearby.paths.contains(path)
+                && !(streaming
+                    && world::region_path(path)
+                    && nearby
+                        .groups
+                        .iter()
+                        .any(|group| path.parent() == Some(group.directory.as_path())))
+        });
         let excess = self.thumbnails.len().saturating_sub(RESIDENT_THUMBNAILS);
         if excess == 0 {
             return;
@@ -1375,6 +1454,7 @@ impl App {
         let enabled = self.preferences.world.enabled;
         if enabled != self.world_enabled {
             self.world_enabled = enabled;
+            self.refresh_browser();
             let streaming = self.streamer.is_some();
             let region = self
                 .active_tab()

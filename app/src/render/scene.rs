@@ -26,12 +26,13 @@ struct Part {
 struct GeometryBatch {
     geometry: wgpu::Buffer,
     compact: bool,
-    uniforms_by_alpha: [Option<wgpu::BindGroup>; 3],
+    transform: wgpu::BindGroup,
+    has_blend: bool,
     parts: Vec<Part>,
     /// Source chunk coordinate for streamed batches.
     coord: Option<(i32, i32, i32)>,
     /// Source-space geometry bounds for frustum culling.
-    bounds: Option<([f32; 3], [f32; 3])>,
+    bounds: ([f32; 3], [f32; 3]),
 }
 
 /// The ground-grid geometry built once from the completed model bounds.
@@ -97,20 +98,17 @@ impl Scene {
                     uniform_bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
-            let mut uniforms_by_alpha = [None, None, None];
+            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh batch transform"),
+                size: PART_UNIFORM_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&uniform, 0, &uniform_bytes);
+            let mut has_blend = false;
             let mut parts = Vec::with_capacity(batch.parts.len());
             for part in &batch.parts {
-                uniforms_by_alpha[part.alpha_mode as usize].get_or_insert_with(|| {
-                    uniform_bytes[28..32].copy_from_slice(&(part.alpha_mode as f32).to_le_bytes());
-                    let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("mesh batch alpha uniform"),
-                        size: PART_UNIFORM_BYTES,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    self.queue.write_buffer(&uniform, 0, &uniform_bytes);
-                    pipelines.bind_part(&self.device, &uniform)
-                });
+                has_blend |= part.alpha_mode == 2;
                 parts.push(Part {
                     alpha_mode: part.alpha_mode,
                     texture_index: part.texture_index,
@@ -129,10 +127,11 @@ impl Scene {
             self.batches.push(GeometryBatch {
                 geometry,
                 compact,
-                uniforms_by_alpha,
+                transform: pipelines.bind_part(&self.device, &uniform),
+                has_blend,
                 parts,
                 coord: batch.chunk_coord,
-                bounds: Some((batch.info.min, batch.info.max)),
+                bounds: (batch.info.min, batch.info.max),
             });
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
@@ -320,27 +319,37 @@ impl Scene {
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
         let frustum = camera.frustum();
+        let mut pipeline = None;
+        let mut texture = None;
         for blended in [false, true] {
             for batch in &self.batches {
-                if batch
-                    .bounds
-                    .is_some_and(|(min, max)| !frustum.intersects_aabb(min, max))
+                if (blended && !batch.has_blend)
+                    || !frustum.intersects_aabb(batch.bounds.0, batch.bounds.1)
                 {
                     continue;
                 }
-                let mut bound_alpha = None;
+                let mut bound = false;
                 for part in &batch.parts {
                     if (part.alpha_mode == 2) != blended {
                         continue;
                     }
-                    if bound_alpha != Some(part.alpha_mode) {
-                        let uniform = batch.uniforms_by_alpha[part.alpha_mode as usize].as_ref();
-                        pass.set_pipeline(pipelines.scene_pipeline(batch.compact, part.alpha_mode));
-                        pass.set_bind_group(1, uniform, &[0]);
-                        bound_alpha = Some(part.alpha_mode);
+                    if !bound {
+                        pass.set_bind_group(1, &batch.transform, &[0]);
+                        bound = true;
                     }
-                    let texture = self.textures[part.texture_index as usize].as_ref();
-                    pass.set_bind_group(2, texture, &[]);
+                    let key = (batch.compact, part.alpha_mode);
+                    if pipeline != Some(key) {
+                        pass.set_pipeline(pipelines.scene_pipeline(batch.compact, part.alpha_mode));
+                        pipeline = Some(key);
+                    }
+                    if texture != Some(part.texture_index) {
+                        pass.set_bind_group(
+                            2,
+                            self.textures[part.texture_index as usize].as_ref(),
+                            &[],
+                        );
+                        texture = Some(part.texture_index);
+                    }
                     pass.set_vertex_buffer(
                         0,
                         batch

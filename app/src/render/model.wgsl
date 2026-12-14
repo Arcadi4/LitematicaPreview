@@ -23,9 +23,9 @@ struct Part {
     // Batch origin/extent, or 0/1 for absolute float positions.
     origin: vec3<f32>,
     extent: vec3<f32>,
-    // 0 = opaque, 1 = cutout, 2 = blend.
-    alpha_mode: f32,
 };
+
+override alpha_mode: u32;
 
 struct Light {
     // xyz: direction toward the light; w: ambient level.
@@ -119,12 +119,12 @@ fn fragment_scene(
         }
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
-    if (part.alpha_mode == 1.0 && base.a < 0.5) {
+    if (alpha_mode == 1u && base.a < 0.5) {
         discard;
     }
     let normal = normalize(input.normal.xyz) * select(-1.0, 1.0, front_facing);
     let light = lighting.direction.w
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
-    let alpha = select(1.0, base.a, part.alpha_mode == 2.0);
+    let alpha = select(1.0, base.a, alpha_mode == 2u);
     return vec4<f32>(base.rgb * light, alpha);
 }

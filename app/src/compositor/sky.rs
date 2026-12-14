@@ -156,23 +156,23 @@ impl Sky {
     pub(super) fn draw(&mut self, frame: &mut Frame<'_, App>, pane: [f32; 4]) {
         let rt = &frame.rt;
         let rect = |key| rt.presented(key).map_or([0.0; 4], |(r, _)| r);
-        let scale = rt.env.scale;
-        let night = rt.state.preferences.theme.is_dark(rt.env.system_dark);
-        self.moving = !rt.reduced_motion;
+        let env = rt.env();
+        let scale = env.scale;
+        let night = rt.state.preferences.theme.is_dark(env.system_dark);
+        self.moving = !rt.reduced_motion();
         if self.moving {
             let [x, y, w, h] = pane;
+            let viewport = rt.viewport();
             let target = rt
                 .pointer()
-                .filter(|&(px, py)| {
-                    px >= 0.0 && px < rt.viewport.0 && py >= 0.0 && py < rt.viewport.1
-                })
+                .filter(|&(px, py)| px >= 0.0 && px < viewport.0 && py >= 0.0 && py < viewport.1)
                 .map_or([0.0; 2], |(px, py)| {
                     let aim = |p: f32, center: f32, span: f32| {
                         (p - center) / (if p < center { center } else { span - center }).max(1.0)
                     };
                     [
-                        aim(px, x + 0.5 * w, rt.viewport.0),
-                        aim(py, y + 0.5 * h, rt.viewport.1),
+                        aim(px, x + 0.5 * w, viewport.0),
+                        aim(py, y + 0.5 * h, viewport.1),
                     ]
                 });
             let follow = (-(-18.0 * frame.dt).exp_m1()) as f32;

@@ -18,7 +18,7 @@ use crate::render::capture::CaptureJob;
 use crate::render::context::{LiveScene, ThumbnailRenderer};
 use crate::section::{self, Bounds, Edge, LayerRange};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
-use crate::{file_dialog, formats, preferences_ui, preview_image, resources, update};
+use crate::{formats, preferences_ui, preview_image, resources, update};
 
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
 /// Siblings on each side of the selection whose thumbnails are rendered.
@@ -493,29 +493,36 @@ impl App {
         }
     }
 
-    pub(crate) fn open_dialog(&mut self) {
+    pub(crate) fn open_dialog(&mut self, tx: &mut Tx) {
         if self.choosing {
             return;
         }
         self.choosing = true;
-        self.background(
-            || {
-                let extensions: Vec<_> = formats::EXTENSIONS.iter().map(|ext| &ext[1..]).collect();
-                let paths = file_dialog::pick_files(
-                    "Open Minecraft schematics",
-                    "Minecraft schematics",
-                    &extensions,
-                );
-                if paths.is_empty() {
-                    return Ok(None);
+        tx.open_files(
+            rune::FileDialogOptions {
+                title: "Open Minecraft schematics".into(),
+                ..Default::default()
+            }
+            .filter("Minecraft schematics", formats::EXTENSIONS),
+            |s: &mut App, result, _| match result {
+                Ok(Some(paths)) => {
+                    let many = paths.len() > 1;
+                    s.background(
+                        move || {
+                            browse::selection_for_picked(paths)
+                                .map(|selection| Some((selection, many)))
+                        },
+                        |s, result, tx| {
+                            s.choosing = false;
+                            s.apply_selection(result, tx);
+                        },
+                    );
                 }
-                let many = paths.len() > 1;
-                let selection = browse::selection_for_picked(paths)?;
-                Ok(Some((selection, many)))
-            },
-            |s, result, tx| {
-                s.choosing = false;
-                s.apply_selection(result, tx);
+                Ok(None) => s.choosing = false,
+                Err(error) => {
+                    s.choosing = false;
+                    s.notice = Some(error.to_string());
+                }
             },
         );
     }
@@ -1289,7 +1296,7 @@ impl App {
             if event.mods.shift {
                 self.open_folder(tx);
             } else {
-                self.open_dialog();
+                self.open_dialog(tx);
             }
             return true;
         }

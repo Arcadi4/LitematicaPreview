@@ -167,8 +167,8 @@ pub(crate) struct App {
     streamer: Option<world::Streamer>,
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
-    /// Last focus, forward and clock time sent to the streamer.
-    stream_view: Option<(f64, [f32; 3], [f32; 3])>,
+    /// Last horizontal mesh column sent to the worker and dispatch time.
+    stream_view: Option<(f64, (i32, i32))>,
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
@@ -376,11 +376,11 @@ impl App {
             } else {
                 camera.look_target()
             };
-            let forward = camera.forward();
+            let column = world::focus_column(focus, self.preferences.preview.chunk_size);
             let due = match self.stream_view {
                 None => true,
-                Some((since, previous_focus, previous_forward)) => {
-                    let changed = previous_focus != focus || previous_forward != forward;
+                Some((since, previous)) => {
+                    let changed = previous != column;
                     let elapsed = now - since;
                     if changed && elapsed < STREAM_VIEW_INTERVAL {
                         tx.wake_after(std::time::Duration::from_secs_f64(
@@ -392,9 +392,9 @@ impl App {
             };
             if due {
                 if let Some(streamer) = &self.streamer {
-                    streamer.set_view(focus, forward);
+                    streamer.set_view(focus, camera.forward());
                 }
-                self.stream_view = Some((now, focus, forward));
+                self.stream_view = Some((now, column));
             }
         }
         changed
@@ -956,6 +956,13 @@ impl App {
                 (focus, tab.camera.forward())
             })
             .unwrap_or(([0.0; 3], [0.0, 0.0, -1.0]));
+        if initial {
+            let (min, max) = world::initial_bounds(focus, self.preferences.world.block_radius());
+            if let Some(tab) = self.active_tab_mut() {
+                tab.camera.set_model_bounds(min, max);
+                tab.camera.set_section(None);
+            }
+        }
         let options = self.preferences.preview_options();
         let start = world::Start {
             load_id,
@@ -989,7 +996,6 @@ impl App {
                 resident_bytes,
                 ..
             } => {
-                let first = !matches!(self.preview, Preview::Ready(_));
                 let metadata = Metadata {
                     block_count: info.block_count,
                     block_entity_count: info.block_entity_count,
@@ -1012,11 +1018,7 @@ impl App {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.loaded = true;
                     if bounded {
-                        if first && !tab.interacted {
-                            tab.camera.set_model_bounds(info.min, info.max);
-                        } else {
-                            tab.camera.update_model_bounds(info.min, info.max);
-                        }
+                        tab.camera.update_model_bounds(info.min, info.max);
                     }
                 }
                 if bounded {

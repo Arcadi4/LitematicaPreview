@@ -9,7 +9,13 @@ use litematica_preview_core::{MeshBatch, MeshPart, PreviewInfo, VERTEX_STRIDE};
 use super::{Coord, WIDTH, WORLD_LAYERS};
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
-const SPAN: i32 = 4;
+pub(crate) const SPAN: i32 = 4;
+
+pub(crate) fn tile((x, y, z): Coord) -> Coord {
+    // Center patches on grid intersections, including the world origin.
+    let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
+    (base(x), y, base(z))
+}
 
 pub(crate) struct Patch {
     pub coord: Coord,
@@ -98,14 +104,8 @@ impl Terrain {
         self.rebuild(dirty)
     }
 
-    // Limit re-uploads and keep frustum tests local even in dense terrain.
-    fn tile((x, y, z): Coord) -> Coord {
-        let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
-        (base(x), y, base(z))
-    }
-
     fn mark(&self, coord: Coord, chunk: &Chunk, dirty: &mut HashSet<Coord>) {
-        dirty.insert(Self::tile(coord));
+        dirty.insert(tile(coord));
         for side in 0..4 {
             if chunk.cuts[side].is_empty() {
                 continue;
@@ -116,7 +116,7 @@ impl Terrain {
                 .get(&other)
                 .is_some_and(|chunk| !chunk.cuts[side ^ 1].is_empty())
             {
-                dirty.insert(Self::tile(other));
+                dirty.insert(tile(other));
             }
         }
     }

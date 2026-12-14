@@ -1,14 +1,19 @@
 //! Live GPU geometry appended directly from Core mesh batches.
 
+mod transition;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use crate::world::terrain::Patch;
+use crate::world::terrain::{Patch, tile};
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
+use transition::Transitions;
+
+type Coord = (i32, i32, i32);
 
 /// Bytes per merged-quad instance: float3 min corner, u16x2 sizes, snorm8x4
 /// normal and unorm8x4 tint.
@@ -35,7 +40,7 @@ struct GeometryBatch {
     has_blend: bool,
     parts: Vec<Part>,
     /// Source chunk coordinate for streamed batches.
-    coord: Option<(i32, i32, i32)>,
+    coord: Option<Coord>,
     /// Source-space geometry bounds for frustum culling.
     bounds: ([f32; 3], [f32; 3]),
 }
@@ -63,7 +68,8 @@ pub struct Scene {
     textures: Vec<Option<wgpu::BindGroup>>,
     batches: Vec<GeometryBatch>,
     /// Streamed merged-quad patches, independent of standard batch identities.
-    patches: HashMap<(i32, i32, i32), TerrainPatch>,
+    patches: HashMap<Coord, TerrainPatch>,
+    transitions: Transitions,
     grid: Option<Grid>,
 }
 
@@ -75,6 +81,7 @@ impl Scene {
             textures: Vec::new(),
             batches: Vec::new(),
             patches: HashMap::new(),
+            transitions: Transitions::default(),
             grid: None,
         }
     }
@@ -120,6 +127,10 @@ impl Scene {
                     let at = base + axis * 4;
                     uniform_bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
+            }
+            if let Some(coord) = batch.chunk_coord {
+                let column = transition::cell(coord) as f32;
+                uniform_bytes[28..32].copy_from_slice(&column.to_le_bytes());
             }
             let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh batch transform"),
@@ -325,14 +336,39 @@ impl Scene {
             self.validate_patch(patch, batch)?;
         }
 
-        self.remove_coords(removed);
+        if !removed.is_empty() {
+            self.transitions.retire(
+                &self.device,
+                pipelines,
+                removed,
+                patches,
+                &mut self.patches,
+                &mut self.batches,
+            );
+        }
         if let Some(batch) = batch {
+            if let Some(coord) = batch.chunk_coord {
+                self.transitions.enter(&self.device, pipelines, coord);
+            }
             self.write_batch(pipelines, batch);
         }
         for patch in patches {
+            if batch.is_some()
+                && let Some(previous) = self.patches.remove(&patch.coord)
+            {
+                self.transitions.cover(patch.coord, previous);
+            }
             self.replace_patch(patch);
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    pub(super) fn advance(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        self.transitions.advance(&self.queue, dt, reduced_motion)
+    }
+
+    pub(super) fn animating(&self) -> bool {
+        !self.transitions.idle()
     }
 
     fn replace_patch(&mut self, patch: &mut Patch) {
@@ -423,6 +459,16 @@ impl Scene {
         pass: &mut wgpu::RenderPass,
         camera: &Camera,
     ) -> Result<(), RenderError> {
+        self.draw_frame(pipelines, pass, camera, false)
+    }
+
+    pub(super) fn draw_frame(
+        &self,
+        pipelines: &Pipelines,
+        pass: &mut wgpu::RenderPass,
+        camera: &Camera,
+        animate: bool,
+    ) -> Result<(), RenderError> {
         if camera.grid_visible()
             && let Some(grid) = self.grid.as_ref()
         {
@@ -433,11 +479,18 @@ impl Scene {
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
         let frustum = camera.frustum();
-        self.draw_terrain(pipelines, pass, &frustum);
+        let transitions = (animate && self.animating()).then_some(&self.transitions);
+        pass.set_bind_group(3, &pipelines.settled, &[0]);
+        self.draw_terrain(pipelines, pass, &frustum, transitions);
         let mut pipeline = None;
         let mut texture = None;
         for blended in [false, true] {
-            for batch in &self.batches {
+            let active = self.batches.iter().map(|batch| {
+                let fade = transitions.and_then(|t| t.binding(tile(batch.coord?)));
+                (batch, fade)
+            });
+            let leaving = transitions.into_iter().flat_map(Transitions::batches);
+            for (batch, fade) in active.chain(leaving) {
                 if (blended && !batch.has_blend)
                     || !frustum.intersects_aabb(batch.bounds.0, batch.bounds.1)
                 {
@@ -450,6 +503,9 @@ impl Scene {
                     }
                     if !bound {
                         pass.set_bind_group(1, &batch.transform, &[0]);
+                        if transitions.is_some() {
+                            pass.set_bind_group(3, fade.unwrap_or(&pipelines.settled), &[0]);
+                        }
                         bound = true;
                     }
                     let key = (batch.compact, part.alpha_mode);
@@ -486,9 +542,20 @@ impl Scene {
         Ok(())
     }
 
-    fn draw_terrain(&self, pipelines: &Pipelines, pass: &mut wgpu::RenderPass, frustum: &Frustum) {
+    fn draw_terrain(
+        &self,
+        pipelines: &Pipelines,
+        pass: &mut wgpu::RenderPass,
+        frustum: &Frustum,
+        transitions: Option<&Transitions>,
+    ) {
         let mut bound = false;
-        for patch in self.patches.values() {
+        let active = self
+            .patches
+            .iter()
+            .map(|(key, patch)| (patch, transitions.and_then(|t| t.binding(*key))));
+        let leaving = transitions.into_iter().flat_map(Transitions::patches);
+        for (patch, fade) in active.chain(leaving) {
             if patch.draws.is_empty() || !frustum.intersects_aabb(patch.bounds.0, patch.bounds.1) {
                 continue;
             }
@@ -496,6 +563,9 @@ impl Scene {
                 pass.set_pipeline(pipelines.terrain_pipeline());
                 pass.set_bind_group(1, pipelines.terrain_part(), &[0]);
                 bound = true;
+            }
+            if transitions.is_some() {
+                pass.set_bind_group(3, fade.unwrap_or(&pipelines.settled), &[0]);
             }
             pass.set_vertex_buffer(0, patch.instances.slice(..));
             for (texture_index, range) in &patch.draws {

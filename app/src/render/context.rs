@@ -336,6 +336,16 @@ impl LiveScene {
         self.has_visible_batch
     }
 
+    pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        let Some(scene) = &mut self.scene else {
+            return false;
+        };
+        if scene.advance(dt, reduced_motion) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        scene.animating()
+    }
+
     /// Encodes the scene at `size` and returns an owned clone of the
     /// premultiplied sRGB view to blit. Empty and loading scenes produce a
     /// transparent view, so the UI backdrop shows through and readback can
@@ -388,7 +398,8 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        if self.has_visible_batch && targets.depth_view.is_none() {
+        let visible = self.has_visible_batch || self.scene.as_ref().is_some_and(Scene::animating);
+        if visible && targets.depth_view.is_none() {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
@@ -403,6 +414,7 @@ impl LiveScene {
             targets.depth_view.as_ref(),
             targets.color_view.as_ref(),
             camera,
+            true,
         )?;
         let view = target.view.clone();
         targets.content = Some((
@@ -479,7 +491,14 @@ impl LiveScene {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
-        self.encode_pass(&mut encoder, &view, Some(&depth), color.as_ref(), camera)?;
+        self.encode_pass(
+            &mut encoder,
+            &view,
+            Some(&depth),
+            color.as_ref(),
+            camera,
+            false,
+        )?;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -517,6 +536,7 @@ impl LiveScene {
         depth: Option<&wgpu::TextureView>,
         color: Option<&wgpu::TextureView>,
         camera: &Camera,
+        animate: bool,
     ) -> Result<(), RenderError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("schematic render"),
@@ -545,8 +565,10 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if let Some(scene) = self.scene.as_ref().filter(|_| self.has_visible_batch) {
-            scene.draw(&self.pipelines, &mut pass, camera)?;
+        if let Some(scene) = &self.scene
+            && (self.has_visible_batch || (animate && scene.animating()))
+        {
+            scene.draw_frame(&self.pipelines, &mut pass, camera, animate)?;
         }
         Ok(())
     }

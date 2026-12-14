@@ -23,6 +23,7 @@ struct Part {
     // Batch origin/extent, or 0/1 for absolute float positions.
     origin: vec3<f32>,
     extent: vec3<f32>,
+    column: f32,
 };
 
 override alpha_mode: u32;
@@ -39,6 +40,8 @@ struct Light {
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
+// A zero-filled binding leaves the entire 4x4 patch visible.
+@group(3) @binding(0) var<uniform> hidden: array<vec4<f32>, 4>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -47,6 +50,7 @@ struct VertexOutput {
     @location(2) tint: vec4<f32>,
     // Source block space y before the camera's centring offset.
     @location(3) block_y: f32,
+    @location(4) column: vec2<f32>,
 };
 
 // 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -66,6 +70,7 @@ fn vertex_compact(
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
+    output.column = vec2<f32>(part.column, floor(part.column / 4.0)) + 0.5;
     return output;
 }
 
@@ -86,6 +91,7 @@ fn vertex_float(
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
+    output.column = vec2<f32>(part.column, floor(part.column / 4.0)) + 0.5;
     return output;
 }
 
@@ -122,6 +128,8 @@ fn vertex_terrain(
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
+    // Sample just inside the owning block on a shared vertical plane.
+    output.column = (local.xz + 0.5 - normal.xz * 0.25) / 16.0;
     return output;
 }
 
@@ -155,6 +163,16 @@ fn fragment_scene(
         }
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
+    // A fixed screen-space threshold keeps depth writes and cutout edges intact.
+    let cell = vec2<u32>(vec2<i32>(floor(input.column))) & vec2<u32>(3u);
+    let fade = hidden[cell.y][cell.x];
+    if fade > 0.0 {
+        let pixel = floor(input.position.xy);
+        let threshold = fract(52.982 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+        if threshold < fade {
+            discard;
+        }
+    }
     if (alpha_mode == 1u && base.a < 0.5) {
         discard;
     }

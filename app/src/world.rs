@@ -359,12 +359,9 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         }
         if reconcile_due {
             admission.cursor = 0;
-            admission.shrink(session.resident().len(), session.resident_bytes(), budget);
-            info_dirty |= reconcile(&mut session, &state.scene, &wanted, &admission, budget);
-            reconcile_due = session.resident_bytes() > budget && admission.limit > 1;
-            if reconcile_due {
-                continue;
-            }
+            session.set_requests(&[]);
+            info_dirty |= admission.trim(&mut session, &state.scene, &wanted.nearest, budget);
+            reconcile_due = false;
         }
         if session.pending() == 0 && !admission.complete() {
             admission.request_next(&mut session, &wanted.nearest);
@@ -377,11 +374,15 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             }
             match session.step(&check) {
                 Ok(RegionStep::Batch(batch)) => {
+                    if let Some(coord) = batch.chunk_coord {
+                        admission.loaded(coord);
+                    }
                     seen_geometry = true;
                     info_dirty = true;
                     attach(state, &batch, &check)?;
                 }
-                Ok(RegionStep::Empty(_)) => {
+                Ok(RegionStep::Empty(coord)) => {
+                    admission.loaded(coord);
                     info_dirty = true;
                 }
                 Ok(RegionStep::Idle) => break,
@@ -392,7 +393,9 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     return Err(error);
                 }
             }
-            if session.resident_bytes() > budget && admission.limit > 1 {
+            if resident_bytes(&session) > budget
+                && (admission.limit > 1 || admission.order.len() > 1)
+            {
                 reconcile_due = true;
                 break;
             }
@@ -447,8 +450,13 @@ fn apply_command(
     }
 }
 
-fn has_headroom(resident_bytes: usize, budget: usize) -> bool {
-    resident_bytes < budget / 4 * 3
+// Empty slices also occupy the session's coordinate index and mesh table.
+const ENTRY_BYTES: usize = 256;
+
+fn resident_bytes(session: &RegionSession<'_>) -> usize {
+    session
+        .resident_bytes()
+        .saturating_add(session.resident().len() * ENTRY_BYTES)
 }
 
 fn attach(
@@ -502,7 +510,7 @@ fn maybe_info(
             info,
             min_layer,
             max_layer,
-            resident_bytes: session.resident_bytes(),
+            resident_bytes: resident_bytes(session),
         },
     );
     true
@@ -514,6 +522,7 @@ struct Admission {
     cursor: usize,
     strip: Vec<Coord>,
     requests: Vec<Coord>,
+    order: Vec<Column>,
 }
 
 impl Admission {
@@ -523,16 +532,79 @@ impl Admission {
             cursor: 0,
             strip: vertical_strip(chunk_size),
             requests: Vec::new(),
+            order: Vec::new(),
         }
     }
 
-    fn shrink(&mut self, resident: usize, resident_bytes: usize, budget: usize) {
-        if resident_bytes > budget {
-            self.limit = self.limit.min(resident.div_ceil(self.strip.len())).max(1);
-            let average = resident_bytes.div_ceil(self.limit);
-            let excess = (resident_bytes - budget).div_ceil(average);
-            self.limit = self.limit.saturating_sub(excess).max(1);
+    fn loaded(&mut self, (x, y, z): Coord) {
+        if y == self.strip[0].1 {
+            self.order.push((x, z));
         }
+    }
+
+    fn trim(
+        &mut self,
+        session: &mut RegionSession<'_>,
+        scene: &Mutex<LiveScene>,
+        nearest: &[Column],
+        budget: usize,
+    ) -> bool {
+        let excess = resident_bytes(session).saturating_sub(budget);
+        if excess == 0 {
+            return false;
+        }
+        let victims = self.evict(nearest, excess, |coord| {
+            session
+                .is_resident(coord)
+                .then(|| session.geometry_bytes(coord) + ENTRY_BYTES)
+        });
+        if victims.is_empty() {
+            return false;
+        }
+        session.release(&victims);
+        scene.lock().remove_batches(&victims);
+        true
+    }
+
+    fn evict(
+        &mut self,
+        nearest: &[Column],
+        mut excess: usize,
+        size: impl Fn(Coord) -> Option<usize>,
+    ) -> Vec<Coord> {
+        let admitted = &nearest[..self.limit];
+        let wanted: HashSet<_> = admitted.iter().copied().collect();
+        let mut releases = Vec::new();
+        let mut drop_column = |(x, z): Column| {
+            for &(_, y, _) in &self.strip {
+                let coord = (x, y, z);
+                if let Some(bytes) = size(coord) {
+                    excess = excess.saturating_sub(bytes);
+                    releases.push(coord);
+                }
+            }
+            excess == 0
+        };
+        let mut removed = HashSet::new();
+        let mut enough = false;
+        for &column in &self.order {
+            if !wanted.contains(&column) {
+                removed.insert(column);
+                if drop_column(column) {
+                    enough = true;
+                    break;
+                }
+            }
+        }
+        // Only reduce the visible radius after exhausting the off-view cache.
+        while !enough && self.limit > 1 {
+            self.limit -= 1;
+            let column = nearest[self.limit];
+            removed.insert(column);
+            enough = drop_column(column);
+        }
+        self.order.retain(|column| !removed.contains(column));
+        releases
     }
 
     fn complete(&self) -> bool {
@@ -540,8 +612,7 @@ impl Admission {
     }
 
     fn request_next(&mut self, session: &mut RegionSession<'_>, nearest: &[Column]) {
-        // Queue neighbouring columns together so Core can reuse their halos,
-        // without pinning every source column at large render distances.
+        // Bound pending work when the camera crosses a column during a large load.
         const WINDOW: usize = 64;
         self.requests.clear();
         for &(x, z) in &nearest[self.cursor..self.limit] {
@@ -560,59 +631,8 @@ impl Admission {
     }
 }
 
-/// Cancel the old queue and release whole columns before reprioritising.
-fn reconcile(
-    session: &mut RegionSession<'_>,
-    scene: &Mutex<LiveScene>,
-    desired: &Desired,
-    admission: &Admission,
-    budget: usize,
-) -> bool {
-    session.set_requests(&[]);
-    let resident = session.resident();
-    let admitted = &desired.nearest[..admission.limit];
-    if resident.is_empty() {
-        return false;
-    }
-    let releases = if admitted.len() == desired.nearest.len()
-        && has_headroom(session.resident_bytes(), budget)
-    {
-        desired.outside_margin(resident)
-    } else {
-        let next: HashSet<_> = admitted.iter().copied().collect();
-        resident
-            .iter()
-            .copied()
-            .filter(|&(x, _, z)| !next.contains(&(x, z)))
-            .collect()
-    };
-    if !releases.is_empty() {
-        session.release(&releases);
-        scene.lock().remove_batches(&releases);
-    }
-    !releases.is_empty()
-}
-
 struct Desired {
-    focus: [f32; 3],
-    size: f32,
-    margin_squared: f32,
     nearest: Vec<Column>,
-}
-
-impl Desired {
-    /// Retain a one-chunk margin for reversals across a grid boundary.
-    fn outside_margin(&self, resident: &[Coord]) -> Vec<Coord> {
-        resident
-            .iter()
-            .copied()
-            .filter(|&(x, _, z)| {
-                let cx = (x as f32 + 0.5) * self.size;
-                let cz = (z as f32 + 0.5) * self.size;
-                (cx - self.focus[0]).powi(2) + (cz - self.focus[2]).powi(2) > self.margin_squared
-            })
-            .collect()
-    }
 }
 
 fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32, chunk_size: u32) -> Desired {
@@ -640,9 +660,6 @@ fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32, chunk_size: u32) -> 
     }
     near.sort_unstable_by(|(a, left), (b, right)| left.total_cmp(right).then_with(|| a.cmp(b)));
     Desired {
-        focus,
-        size,
-        margin_squared: ((radius + 1) as f32 * size).powi(2),
         nearest: near.into_iter().map(|(coord, _)| coord).collect(),
     }
 }
@@ -731,13 +748,19 @@ mod tests {
     }
 
     #[test]
-    fn reversing_one_chunk_reuses_the_previous_sphere() {
-        let view = |x| desired([x, 64.0, 256.0], [0.0, 0.0, -1.0], 128.0, 32);
-        let start = view(256.0);
-        let moved = view(288.0);
-        let resident: Vec<_> = start.nearest.iter().map(|&(x, z)| (x, 2, z)).collect();
-        assert!(moved.outside_margin(&resident).is_empty());
-        assert_eq!(view(1024.0).outside_margin(&resident), resident);
+    fn eviction_is_fifo_outside_the_view_then_farthest_first_inside() {
+        let mut admission = Admission::new(32, 2);
+        let nearest = [(0, 0), (1, 0)];
+        for x in [0, 4, 3, 1] {
+            admission.loaded((x, 2, 0));
+        }
+        let size = |(_, y, _)| matches!(y, 1 | 2).then_some(10);
+        assert!(admission.evict(&nearest, 1, size).iter().all(|c| c.0 == 4));
+        assert_eq!(admission.order, [(0, 0), (3, 0), (1, 0)]);
+        let released = admission.evict(&nearest, 21, size);
+        assert_eq!(released, [(3, 2, 0), (3, 1, 0), (1, 2, 0), (1, 1, 0)]);
+        assert_eq!(admission.order, [(0, 0)]);
+        assert_eq!(admission.limit, 1);
     }
 
     #[test]
@@ -770,16 +793,6 @@ mod tests {
                 assert!(strip.contains(&(0, y.div_euclid(size), 0)));
             }
         }
-    }
-
-    #[test]
-    fn budget_pressure_cancels_pending_columns_and_keeps_the_focus_column() {
-        let mut admission = Admission::new(32, 52);
-        let height = admission.strip.len();
-        admission.shrink(8 * height, 8, 4);
-        assert_eq!(admission.limit, 4);
-        admission.shrink(3 * height + 1, 64, 1);
-        assert_eq!(admission.limit, 1);
     }
 
     #[test]

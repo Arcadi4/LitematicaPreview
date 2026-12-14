@@ -1,3 +1,9 @@
+# Unreleased
+
+## Improvements
+
+- Zoom in when the mouse wheel rolls up, the direction Windows users expect. Turn off "Invert mouse scroll" in Preferences to follow the system's natural direction.
+
 # v1.0.0-rc.3
 
 ## Features

@@ -1544,10 +1544,13 @@ mod tests {
             runtime.frame(0.0);
         };
 
+        assert!(!runtime.state.preferences.invert_mouse);
+        assert!(runtime.state.preferences.invert_scroll);
+
         toggle(&mut runtime, "Invert mouse input");
         toggle(&mut runtime, "Invert mouse scroll");
         assert!(runtime.state.preferences.invert_mouse);
-        assert!(runtime.state.preferences.invert_scroll);
+        assert!(!runtime.state.preferences.invert_scroll);
     }
 
     #[test]

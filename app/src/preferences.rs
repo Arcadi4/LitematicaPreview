@@ -643,7 +643,7 @@ pub struct Preferences {
     pub fov: f32,
     /// Reverses both axes of mouse orbit, pan, and spectator look.
     pub invert_mouse: bool,
-    /// Reverses the mouse wheel's zoom direction.
+    /// Reverses the mouse wheel's zoom direction; on by default to match Windows.
     pub invert_scroll: bool,
     pub auto_update: bool,
     pub update_source: crate::update::Source,
@@ -664,7 +664,7 @@ impl Default for Preferences {
             sensitivity: DEFAULT_SENSITIVITY,
             fov: DEFAULT_FOV_DEGREES,
             invert_mouse: false,
-            invert_scroll: false,
+            invert_scroll: true,
             auto_update: true,
             update_source: crate::update::Source::default(),
             preview: PreviewSettings::default(),
@@ -1171,10 +1171,10 @@ mod tests {
     }
 
     #[test]
-    fn an_old_preferences_file_keeps_mouse_input_uninverted() {
+    fn an_old_preferences_file_gets_the_shipped_mouse_directions() {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert!(!loaded.invert_mouse);
-        assert!(!loaded.invert_scroll);
+        assert!(loaded.invert_scroll);
     }
 
     #[test]

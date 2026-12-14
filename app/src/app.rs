@@ -1543,21 +1543,23 @@ mod tests {
 
     #[test]
     fn inverted_mouse_scroll_zooms_the_opposite_way() {
-        let mut plain = ready_app(None);
-        plain.wheel_zoom(120.0);
         let mut inverted = ready_app(None);
         inverted.preferences.set_invert_scroll(true);
         inverted.wheel_zoom(120.0);
+        let mut natural = ready_app(None);
+        natural.preferences.set_invert_scroll(false);
+        natural.wheel_zoom(-120.0);
         let mut opposite = ready_app(None);
-        opposite.wheel_zoom(-120.0);
+        opposite.preferences.set_invert_scroll(false);
+        opposite.wheel_zoom(120.0);
 
         assert!(projections_match(
             camera_projection(&inverted),
-            camera_projection(&opposite)
+            camera_projection(&natural)
         ));
         assert!(!projections_match(
-            camera_projection(&plain),
-            camera_projection(&inverted)
+            camera_projection(&inverted),
+            camera_projection(&opposite)
         ));
     }
 

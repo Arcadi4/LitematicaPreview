@@ -268,7 +268,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .control_size(ControlSize::Large)
                 .shortcut("cmd+o")
                 .disabled(s.choosing)
-                .on_press(|s: &mut App| s.open_dialog())
+                .on_press(|s: &mut App, tx: &mut Tx| s.open_dialog(tx))
                 .build(kit)
                 .key("welcome-open-files"),
         )
@@ -394,7 +394,7 @@ fn sidebar(s: &App, kit: &Kit) -> El {
                     .icon(Icon::OpenFiles.glyph())
                     .detail(OPEN_SHORTCUT)
                     .height(32.0)
-                    .on_select(|s: &mut App, _| s.open_dialog())
+                    .on_select(|s: &mut App, tx: &mut Tx| s.open_dialog(tx))
                     .build(kit)
                     .key("sidebar-open-files"),
             )

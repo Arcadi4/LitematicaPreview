@@ -51,7 +51,6 @@ self_update = { version = "1.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b", default-features = false, features = [
   "accessibility",
   "embedded-fonts",
@@ -60,9 +59,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d
   "wayland-csd-frame",
   "x11",
 ] }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

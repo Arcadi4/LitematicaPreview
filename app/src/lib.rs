@@ -1,6 +1,5 @@
 pub mod browse;
 pub mod browse_thumbnail;
-pub mod file_dialog;
 pub mod formats;
 pub mod loader;
 pub mod preferences;

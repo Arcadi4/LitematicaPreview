@@ -63,13 +63,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 tempfile = "3"
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = [
-  "NSAppleEventDescriptor",
-  "NSAppleEventManager",
-  "NSURL",
-  "objc2-core-services",
-] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [

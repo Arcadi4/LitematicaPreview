@@ -12,8 +12,6 @@ pub mod update;
 
 mod app;
 mod compositor;
-#[cfg(target_os = "macos")]
-mod document_open;
 mod icons;
 mod preferences_ui;
 mod section;
@@ -128,15 +126,11 @@ pub fn run() -> Result<(), String> {
                 s.stop_flying();
             }
         })
-        .on_open_url(|s, url, _| {
-            if url.starts_with("file://")
-                && let Some(path) = path_argument(url)
-            {
-                s.queue_open(path);
+        .on_open_files(|s, paths, _| {
+            for path in paths {
+                s.queue_open(path.clone());
             }
         })
         .compositor(ViewerCompositor::default());
-    #[cfg(target_os = "macos")]
-    let _documents = document_open::OpenDocuments::install(app.handle());
     app.try_run()
 }

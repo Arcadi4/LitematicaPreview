@@ -278,7 +278,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .control_size(ControlSize::Large)
                 .shortcut("cmd+shift+o")
                 .disabled(s.choosing)
-                .on_press_tx(App::open_folder)
+                .on_press(App::open_folder)
                 .build(kit)
                 .key("welcome-open-folder"),
         )
@@ -852,7 +852,7 @@ fn stage_caption(s: &App, kit: &Kit) -> Option<El> {
                     Button::new("Cancel")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut App, tx| {
+                        .on_press(|s: &mut App, tx: &mut Tx| {
                             if let Some(id) = s.active {
                                 s.close_tab(id, tx);
                             }
@@ -888,7 +888,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .label("Fit")
                 .help("Fit the schematic in view")
                 .shortcut(shortcut(Action::Fit))
-                .on_press_tx(|s: &mut App, tx| s.fit_camera(tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.fit_camera(tx))
                 .build(kit)
                 .key("fit"),
         )
@@ -899,7 +899,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .label("Zoom out")
                 .help("Zoom out")
                 .shortcut(shortcut(Action::ZoomOut))
-                .on_press_tx(|s: &mut App, tx| s.zoom_camera(1.12, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(1.12, tx))
                 .build(kit)
                 .key("zoom-out"),
         )
@@ -910,7 +910,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .label("Zoom in")
                 .help("Zoom in")
                 .shortcut(shortcut(Action::ZoomIn))
-                .on_press_tx(|s: &mut App, tx| s.zoom_camera(0.88, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(0.88, tx))
                 .build(kit)
                 .key("zoom-in"),
         )
@@ -954,7 +954,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                     rune_kit::State::Rest
                 })
                 .disabled(!loaded)
-                .on_press_tx(App::toggle_flying)
+                .on_press(App::toggle_flying)
                 .build(kit)
                 .key("spectator"),
         )
@@ -985,7 +985,7 @@ fn export_controls(s: &App, kit: &Kit) -> El {
                 .label("Save image…")
                 .help("Save the preview as an image")
                 .disabled(!loaded)
-                .on_press_tx(App::save_image)
+                .on_press(App::save_image)
                 .build(kit)
                 .key("save-image"),
         )
@@ -1121,7 +1121,7 @@ fn texture_packs(s: &App, kit: &Kit) -> El {
                 Button::new("Import Pack…")
                     .icon(Icon::OpenFiles.glyph())
                     .disabled(s.pack_busy)
-                    .on_press_tx(App::show_texture_picker)
+                    .on_press(App::show_texture_picker)
                     .build(kit)
                     .key("import-pack"),
             )

@@ -53,7 +53,7 @@ impl Compositor<App> for ViewerCompositor {
             return;
         };
         let [_, _, width, height] = rect;
-        let scale = frame.rt.env.scale;
+        let scale = frame.rt.env().scale;
         if width < 1.0 || height < 1.0 {
             frame.draw_ui();
             return;
@@ -244,14 +244,7 @@ impl SlotPipeline {
         layer: impl Fn(u32) -> Option<u32>,
     ) {
         let clear = frame.rt.clear_color();
-        frame.ui.set_fade_stops(frame.rt.fade_stops());
-        frame.ui.prepare(
-            frame.device,
-            frame.queue,
-            &mut frame.rt.text.atlas,
-            &frame.rt.instances,
-            frame.size,
-        );
+        frame.prepare_ui();
         frame
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {

@@ -648,7 +648,7 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
             Anim::from(Spring::new(0.16, 0.0)),
         )
         .focus_ring(2.0, 2.0, k.c.border_focus)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             if s.recording == Some(action) {
                 s.recording = None;
                 s.notice = None;
@@ -1091,7 +1091,7 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
             Some(
                 Button::new("Check with AppImageUpdate")
                     .icon(Icon::ArrowDownload.glyph())
-                    .on_press_tx(|_: &mut App, tx: &mut Tx| {
+                    .on_press(|_: &mut App, tx: &mut Tx| {
                         let _ = tx.open_url(APPIMAGE_UPDATE_URL);
                     })
                     .build(k)

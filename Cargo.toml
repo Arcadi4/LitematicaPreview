@@ -25,12 +25,8 @@ strip = "symbols"
 
 # Rune's native backends require the patches from the same revision as its crates.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "a498c07e3aeb65e6c87ef7d656567aa9ada9ef72" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }

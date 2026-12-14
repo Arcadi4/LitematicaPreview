@@ -39,7 +39,7 @@ image = { version = "0.25", default-features = false, features = [
 pollster = "1"
 parking_lot = "0.13"
 uuid = { version = "1", features = ["v4"] }
-litematica-preview-core = "0.2"
+litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", rev = "8dab14608580d8d06ac4a63385266b4a37817ee3" }
 nucleation = { version = "0.17", features = ["meshing"] }
 directories = "6"
 url = "2"

@@ -258,13 +258,15 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         },
         limits: preview::stream_decode_limits(),
     };
-    let mut session = RegionSession::open(&state.layout.paths, pack, atlas, options, &check)
-        .map_err(|error| {
-            format!(
-                "Could not open the region files in {}: {error}",
-                state.layout.directory.display()
-            )
-        })?;
+    let mut session =
+        RegionSession::open_columns(&state.layout.paths, pack, atlas, options, &check).map_err(
+            |error| {
+                format!(
+                    "Could not open the region files in {}: {error}",
+                    state.layout.directory.display()
+                )
+            },
+        )?;
     check()?;
 
     let mut focus = if state.focus.iter().all(|value| value.is_finite()) {

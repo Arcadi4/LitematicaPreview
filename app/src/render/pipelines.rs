@@ -15,8 +15,7 @@ use rune::wgpu;
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
 /// 16-aligned `vec3<f32>` offset.
 pub const CAMERA_UNIFORM_BYTES: u64 = 96;
-/// Uniform byte length of the shader `Part` struct: two `vec3<f32>` plus an
-/// `f32`, padded to the struct's 16-byte alignment.
+/// Batch origin and extent, each a 16-aligned `vec3<f32>`.
 pub const PART_UNIFORM_BYTES: u64 = 32;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -155,10 +154,10 @@ impl Pipelines {
             ],
         });
         let part_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("batch alpha layout"),
+            label: Some("batch transform layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     // Even at offset zero, D3D12 binds a dynamic uniform without a view heap slot.
@@ -311,8 +310,9 @@ impl Pipelines {
                               entry_point: &'static str,
                               vertex_layout: wgpu::VertexBufferLayout<'static>,
                               cull: Option<wgpu::Face>,
-                              blended: bool,
+                              alpha_mode: u32,
                               multisample: wgpu::MultisampleState| {
+            let blended = alpha_mode == 2;
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -339,7 +339,10 @@ impl Pipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &model,
                     entry_point: Some("fragment_scene"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("alpha_mode", f64::from(alpha_mode))],
+                        ..Default::default()
+                    },
                     targets: &[Some(if blended {
                         blend_target.clone()
                     } else {
@@ -356,7 +359,7 @@ impl Pipelines {
             "vertex_compact",
             COMPACT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            false,
+            0,
             multisample,
         );
         let compact_nocull = scene_pipeline(
@@ -365,7 +368,7 @@ impl Pipelines {
             "vertex_compact",
             COMPACT_VERTEX_LAYOUT,
             None,
-            false,
+            1,
             multisample,
         );
         let compact_blend = scene_pipeline(
@@ -374,7 +377,7 @@ impl Pipelines {
             "vertex_compact",
             COMPACT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            true,
+            2,
             multisample,
         );
         let float_back = scene_pipeline(
@@ -383,7 +386,7 @@ impl Pipelines {
             "vertex_float",
             FLOAT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            false,
+            0,
             multisample,
         );
         let float_nocull = scene_pipeline(
@@ -392,7 +395,7 @@ impl Pipelines {
             "vertex_float",
             FLOAT_VERTEX_LAYOUT,
             None,
-            false,
+            1,
             multisample,
         );
         let float_blend = scene_pipeline(
@@ -401,7 +404,7 @@ impl Pipelines {
             "vertex_float",
             FLOAT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            true,
+            2,
             multisample,
         );
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -482,7 +485,7 @@ impl Pipelines {
         uniform: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mesh batch alpha"),
+            label: Some("mesh batch transform"),
             layout: &self.part_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,

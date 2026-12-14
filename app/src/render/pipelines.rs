@@ -128,6 +128,8 @@ pub struct Pipelines {
     scene_camera: wgpu::BindGroup,
     /// Identity part uniform: terrain positions are already absolute.
     terrain_part: wgpu::BindGroup,
+    fade_layout: wgpu::BindGroupLayout,
+    pub(super) settled: wgpu::BindGroup,
     clamp_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     grid_pipeline: wgpu::RenderPipeline,
@@ -308,12 +310,27 @@ impl Pipelines {
             wgpu::AddressMode::Repeat,
         ));
 
+        let fade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("column coverage"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let (_, settled) = column_uniform(device, &fade_layout);
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[
                 Some(&camera_layout),
                 Some(&part_layout),
                 Some(&texture_layout),
+                Some(&fade_layout),
             ],
             immediate_size: 0,
         });
@@ -511,6 +528,8 @@ impl Pipelines {
             grid_camera,
             scene_camera,
             terrain_part,
+            fade_layout,
+            settled,
             clamp_sampler,
             repeat_sampler,
             grid_pipeline,
@@ -522,6 +541,10 @@ impl Pipelines {
             float_nocull,
             float_blend,
         }
+    }
+
+    pub(super) fn column_fade(&self, device: &wgpu::Device) -> (wgpu::Buffer, wgpu::BindGroup) {
+        column_uniform(device, &self.fade_layout)
     }
 
     /// Uploads both camera uniforms, including the grid's zero offset.
@@ -608,4 +631,25 @@ impl Pipelines {
             (false, _) => &self.float_nocull,
         }
     }
+}
+
+fn column_uniform(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("column coverage"),
+        size: 64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("column coverage"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    (buffer, group)
 }

@@ -17,10 +17,12 @@ pub(crate) struct ViewerCompositor {
     blit: Option<Blit>,
     sky: Option<sky::Sky>,
     gpu: Option<Arc<Mutex<GpuResources>>>,
+    terrain_moving: bool,
 }
 
 impl Compositor<App> for ViewerCompositor {
     fn render(&mut self, frame: &mut Frame<'_, App>) {
+        self.terrain_moving = false;
         if self
             .gpu
             .as_ref()
@@ -62,6 +64,7 @@ impl Compositor<App> for ViewerCompositor {
             (width * scale).round() as u32,
             (height * scale).round() as u32,
         );
+        let reduced_motion = frame.rt.reduced_motion();
         let s = &mut frame.rt.state;
         let Some(scene) = s.gpu.lock().scene() else {
             self.blit = None;
@@ -81,6 +84,7 @@ impl Compositor<App> for ViewerCompositor {
         }
         let mut scene = scene.lock();
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
+        self.terrain_moving = scene.advance_terrain(frame.dt as f32, reduced_motion);
         let rendered = scene.encode(frame.encoder, size, &tab.camera);
         let (texture, changed) = match rendered {
             Ok(encoded) => encoded,
@@ -120,6 +124,7 @@ impl Compositor<App> for ViewerCompositor {
     }
 
     fn release_gpu(&mut self) {
+        self.terrain_moving = false;
         self.device = None;
         self.blit = None;
         self.sky = None;
@@ -129,7 +134,7 @@ impl Compositor<App> for ViewerCompositor {
     }
 
     fn animating(&self) -> bool {
-        self.sky.as_ref().is_some_and(|sky| sky.moving)
+        self.terrain_moving || self.sky.as_ref().is_some_and(|sky| sky.moving)
     }
 
     fn draws_own(&self) -> bool {

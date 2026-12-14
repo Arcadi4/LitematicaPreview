@@ -4,30 +4,24 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, VERTEX_STRIDE};
+use litematica_preview_core::{MeshBatch, MeshPart, PreviewInfo, VERTEX_STRIDE};
 
 use super::{Coord, WIDTH, WORLD_LAYERS};
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
-const SPAN: i32 = 4;
+pub(crate) const SPAN: i32 = 4;
+
+pub(crate) fn tile((x, y, z): Coord) -> Coord {
+    // Center patches on grid intersections, including the world origin.
+    let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
+    (base(x), y, base(z))
+}
 
 pub(crate) struct Patch {
     pub coord: Coord,
     pub bounds: ([f32; 3], [f32; 3]),
     pub instances: Vec<u8>,
     pub draws: Vec<(u32, Range<u32>)>,
-}
-
-#[derive(Default)]
-pub(crate) struct TerrainUpdate {
-    pub patches: Vec<Patch>,
-    pub cuts: Vec<CutUpdate>,
-}
-
-pub(crate) struct CutUpdate {
-    pub coord: Coord,
-    pub part_index: usize,
-    pub indices: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -85,32 +79,20 @@ impl Terrain {
         info
     }
 
-    pub fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> TerrainUpdate {
-        let mut chunk = Chunk::extract(coord, batch);
-        if chunk.faces.is_empty() && chunk.cut_parts.is_empty() {
-            return TerrainUpdate::default();
-        }
-        let mut cuts = Vec::new();
-        for side in 0..4 {
-            let at = neighbour(coord, side);
-            if let Some(other) = self.chunks.get_mut(&at) {
-                chunk.cover(coord, side, other, &mut cuts);
-                self.replaced
-                    .add(other.cover(at, side ^ 1, &chunk, &mut cuts));
-            }
+    pub fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> Vec<Patch> {
+        let chunk = Chunk::extract(coord, batch);
+        if chunk.faces.is_empty() {
+            return Vec::new();
         }
         self.replaced.add(chunk.replaced);
         self.retained += chunk.bytes();
         let mut dirty = HashSet::new();
         self.mark(coord, &chunk, &mut dirty);
         self.chunks.insert(coord, chunk);
-        TerrainUpdate {
-            patches: self.rebuild(dirty),
-            cuts,
-        }
+        self.rebuild(dirty)
     }
 
-    pub fn remove(&mut self, coords: &[Coord]) -> TerrainUpdate {
+    pub fn remove(&mut self, coords: &[Coord]) -> Vec<Patch> {
         let mut dirty = HashSet::new();
         for &coord in coords {
             if let Some(chunk) = self.chunks.remove(&coord) {
@@ -119,33 +101,11 @@ impl Terrain {
                 self.mark(coord, &chunk, &mut dirty);
             }
         }
-        let mut cuts = Vec::new();
-        for &coord in coords {
-            for side in 0..4 {
-                let at = neighbour(coord, side);
-                if let Some(other) = self.chunks.get_mut(&at) {
-                    self.replaced
-                        .subtract(other.restore(at, side ^ 1, &mut cuts));
-                }
-            }
-        }
-        TerrainUpdate {
-            patches: self.rebuild(dirty),
-            cuts,
-        }
-    }
-
-    // Limit re-uploads and keep frustum tests local even in dense terrain.
-    fn tile((x, y, z): Coord) -> Coord {
-        let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
-        (base(x), y, base(z))
+        self.rebuild(dirty)
     }
 
     fn mark(&self, coord: Coord, chunk: &Chunk, dirty: &mut HashSet<Coord>) {
-        if chunk.faces.is_empty() {
-            return;
-        }
-        dirty.insert(Self::tile(coord));
+        dirty.insert(tile(coord));
         for side in 0..4 {
             if chunk.cuts[side].is_empty() {
                 continue;
@@ -156,7 +116,7 @@ impl Terrain {
                 .get(&other)
                 .is_some_and(|chunk| !chunk.cuts[side ^ 1].is_empty())
             {
-                dirty.insert(Self::tile(other));
+                dirty.insert(tile(other));
             }
         }
     }
@@ -207,54 +167,7 @@ fn neighbour((x, y, z): Coord, side: usize) -> Coord {
 struct Chunk {
     faces: Box<[Quad]>,
     cuts: [Vec<u16>; 4],
-    cut_masks: HashMap<(usize, CutGroup), Vec<u16>>,
-    cut_parts: Vec<CutPart>,
     replaced: Counts,
-}
-
-struct CutPart {
-    part_index: usize,
-    side: usize,
-    group: CutGroup,
-    cells: Vec<CutCell>,
-    original: Vec<u8>,
-    hidden: usize,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CutCell {
-    row: u16,
-    bit: u16,
-}
-
-impl CutCell {
-    fn decode(batch: &MeshBatch, bytes: &[u8], (x, _, z): Coord, side: usize) -> Self {
-        let (axis, column, horizontal) = if side < 2 { (0, x, z) } else { (2, z, x) };
-        let plane = (column + (side & 1) as i32) * WIDTH;
-        // The two windings of a water wall share a cell. Its top can slope
-        // or fall below half a block, so only the bottom identifies the row.
-        let low = |axis: usize| {
-            let offset = axis * 2;
-            let value = bytes
-                .as_chunks::<VERTEX_STRIDE>()
-                .0
-                .iter()
-                .map(|v| u16::from_le_bytes([v[offset], v[offset + 1]]))
-                .min()
-                .unwrap();
-            let position = batch.origin[axis] + f32::from(value) * (batch.extent[axis] / 65535.0);
-            (position + 0.5).round() as i32
-        };
-        let row = low(1) - WORLD_LAYERS.0;
-        let cell = low(2 - axis) - horizontal * WIDTH;
-        if !(0..HEIGHT).contains(&row) || !(0..WIDTH).contains(&cell) || low(axis) != plane {
-            return Self::default();
-        }
-        Self {
-            row: row as u16,
-            bit: 1 << cell,
-        }
-    }
 }
 
 impl Chunk {
@@ -264,17 +177,6 @@ impl Chunk {
                 .cuts
                 .iter()
                 .map(|mask| size_of_val(mask.as_slice()))
-                .sum::<usize>()
-            + self
-                .cut_masks
-                .values()
-                .map(|mask| size_of_val(mask.as_slice()))
-                .sum::<usize>()
-            + size_of_val(self.cut_parts.as_slice())
-            + self
-                .cut_parts
-                .iter()
-                .map(|part| size_of_val(part.cells.as_slice()) + part.original.len())
                 .sum::<usize>()
     }
 
@@ -337,119 +239,11 @@ impl Chunk {
         batch.info.part_count = batch.parts.len() as u32;
         replaced.quads = faces.len();
         replaced.bytes = original - kept + replaced.parts * size_of::<MeshPart>();
-        let mut chunk = Self {
+        Self {
             faces: faces.into_boxed_slice(),
             cuts,
-            cut_masks: HashMap::new(),
-            cut_parts: Vec::new(),
             replaced,
-        };
-        if aligned && stride == VERTEX_STRIDE {
-            chunk.extract_cuts(coord, batch);
         }
-        chunk
-    }
-
-    // Part indices must refer to the compacted batch uploaded to the GPU.
-    fn extract_cuts(&mut self, coord: Coord, batch: &MeshBatch) {
-        for (part_index, part) in batch.parts.iter().enumerate() {
-            let side = match part.cut_side {
-                CutSide::NegX => 0,
-                CutSide::PosX => 1,
-                CutSide::NegZ => 2,
-                CutSide::PosZ => 3,
-                CutSide::None => continue,
-            };
-            if part.alpha_mode != 2 || part.cut_group == CutGroup::None {
-                continue;
-            }
-            let mask = self
-                .cut_masks
-                .entry((side, part.cut_group))
-                .or_insert_with(|| vec![0; HEIGHT as usize]);
-            let cells = batch.geometry[part.vertex_offset..part.index_offset]
-                .as_chunks::<{ 4 * VERTEX_STRIDE }>()
-                .0
-                .iter()
-                .map(|bytes| {
-                    let cell = CutCell::decode(batch, bytes, coord, side);
-                    mask[cell.row as usize] |= cell.bit;
-                    cell
-                })
-                .collect();
-            let end = part.index_offset + (part.index_count * part.index_size) as usize;
-            self.cut_parts.push(CutPart {
-                part_index,
-                side,
-                group: part.cut_group,
-                cells,
-                original: batch.geometry[part.index_offset..end].to_vec(),
-                hidden: 0,
-            });
-        }
-    }
-
-    fn cover(
-        &mut self,
-        coord: Coord,
-        side: usize,
-        other: &Chunk,
-        updates: &mut Vec<CutUpdate>,
-    ) -> Counts {
-        let mut hidden = Counts::default();
-        let opaque = &other.cuts[side ^ 1];
-        for part in self.cut_parts.iter_mut().filter(|part| part.side == side) {
-            let same = other.cut_masks.get(&(side ^ 1, part.group));
-            if same.is_none() && opaque.is_empty() {
-                continue;
-            }
-            let covered = |cell: &CutCell| {
-                let row = cell.row as usize;
-                (opaque.get(row).copied().unwrap_or(0) | same.map_or(0, |mask| mask[row]))
-                    & cell.bit
-                    != 0
-            };
-            let Some(first) = part.cells.iter().position(covered) else {
-                continue;
-            };
-            let quad_bytes = part.original.len() / part.cells.len();
-            let mut indices = Vec::new();
-            indices.extend_from_slice(&part.original[..first * quad_bytes]);
-            for (i, cell) in part.cells.iter().enumerate().skip(first + 1) {
-                if !covered(cell) {
-                    indices.extend_from_slice(&part.original[i * quad_bytes..][..quad_bytes]);
-                }
-            }
-            part.hidden = part.cells.len() - indices.len() / quad_bytes;
-            hidden.quads += part.hidden;
-            hidden.parts += usize::from(indices.is_empty());
-            updates.push(CutUpdate {
-                coord,
-                part_index: part.part_index,
-                indices,
-            });
-        }
-        self.replaced.add(hidden);
-        hidden
-    }
-
-    fn restore(&mut self, coord: Coord, side: usize, updates: &mut Vec<CutUpdate>) -> Counts {
-        let mut restored = Counts::default();
-        for part in &mut self.cut_parts {
-            if part.side != side || part.hidden == 0 {
-                continue;
-            }
-            restored.quads += part.hidden;
-            restored.parts += usize::from(part.hidden == part.cells.len());
-            part.hidden = 0;
-            updates.push(CutUpdate {
-                coord,
-                part_index: part.part_index,
-                indices: part.original.clone(),
-            });
-        }
-        self.replaced.subtract(restored);
-        restored
     }
 
     fn visible(&self, coord: Coord, masks: [&[u16]; 4], out: &mut Vec<Quad>) {

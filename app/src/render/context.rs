@@ -19,7 +19,7 @@ use crate::render::lighting::FrameLighting;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::Scene;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
-use crate::world::terrain::TerrainUpdate;
+use crate::world::terrain::Patch;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use parking_lot::Mutex;
 use rune::wgpu;
@@ -254,14 +254,14 @@ impl LiveScene {
         &mut self,
         batch: Option<&MeshBatch>,
         removed: &[(i32, i32, i32)],
-        update: &mut TerrainUpdate,
+        patches: &mut [Patch],
         permit: UploadPermit,
     ) -> Result<(), RenderError> {
         let scene = self
             .scene
             .as_mut()
             .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
-        scene.update_terrain(&self.pipelines, batch, removed, update, permit)?;
+        scene.update_terrain(&self.pipelines, batch, removed, patches, permit)?;
         self.has_visible_batch = scene.has_visible_batch();
         self.revision = self.revision.wrapping_add(1);
         Ok(())
@@ -324,6 +324,16 @@ impl LiveScene {
         self.has_visible_batch
     }
 
+    pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        let Some(scene) = &mut self.scene else {
+            return false;
+        };
+        if scene.advance(dt, reduced_motion) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        scene.animating()
+    }
+
     /// Encodes the scene at `size` and returns an owned clone of the
     /// premultiplied sRGB view to blit. Empty and loading scenes produce a
     /// transparent view, so the UI backdrop shows through and readback can
@@ -376,7 +386,8 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        if self.has_visible_batch && targets.depth_view.is_none() {
+        let visible = self.has_visible_batch || self.scene.as_ref().is_some_and(Scene::animating);
+        if visible && targets.depth_view.is_none() {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
@@ -391,6 +402,7 @@ impl LiveScene {
             targets.depth_view.as_ref(),
             targets.color_view.as_ref(),
             camera,
+            true,
         )?;
         let view = target.view.clone();
         targets.content = Some((
@@ -467,7 +479,14 @@ impl LiveScene {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
-        self.encode_pass(&mut encoder, &view, Some(&depth), color.as_ref(), camera)?;
+        self.encode_pass(
+            &mut encoder,
+            &view,
+            Some(&depth),
+            color.as_ref(),
+            camera,
+            false,
+        )?;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -505,6 +524,7 @@ impl LiveScene {
         depth: Option<&wgpu::TextureView>,
         color: Option<&wgpu::TextureView>,
         camera: &Camera,
+        animate: bool,
     ) -> Result<(), RenderError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("schematic render"),
@@ -533,8 +553,10 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if let Some(scene) = self.scene.as_ref().filter(|_| self.has_visible_batch) {
-            scene.draw(&self.pipelines, &mut pass, camera)?;
+        if let Some(scene) = &self.scene
+            && (self.has_visible_batch || (animate && scene.animating()))
+        {
+            scene.draw_frame(&self.pipelines, &mut pass, camera, animate)?;
         }
         Ok(())
     }
@@ -932,8 +954,7 @@ impl ThumbnailRenderer {
 
 /// Requests the platform adapter and device used by a headless thumbnail
 /// renderer.
-pub(crate) fn request_headless_device()
--> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
+fn request_headless_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
     let (backends, backend_label) = headless_backend();
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = backends;

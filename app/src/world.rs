@@ -100,6 +100,9 @@ fn region_coord(path: &Path) -> Option<(i32, i32)> {
 }
 
 pub(crate) enum Event {
+    Paused {
+        resident_bytes: usize,
+    },
     Info {
         info: PreviewInfo,
         min_layer: i32,
@@ -115,6 +118,7 @@ pub(crate) enum Event {
 }
 
 pub(crate) struct Streamer {
+    pub(crate) load_id: u64,
     commands: Sender<Command>,
     cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -157,6 +161,7 @@ impl Streamer {
             .spawn(move || worker(&state, &receiver, &flag))
             .map_err(|error| format!("Could not start region streaming: {error}"))?;
         Ok(Self {
+            load_id: start.load_id,
             commands,
             cancel,
             join: Some(join),
@@ -169,6 +174,10 @@ impl Streamer {
 
     pub(crate) fn set_settings(&self, settings: WorldSettings) {
         let _ = self.commands.send(Command::Settings(settings));
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let _ = self.commands.send(Command::Paused(paused));
     }
 }
 
@@ -191,6 +200,7 @@ impl Drop for Streamer {
 enum Command {
     View { focus: [f32; 3], forward: [f32; 3] },
     Settings(WorldSettings),
+    Paused(bool),
     Stop,
 }
 
@@ -299,16 +309,18 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut settings_dirty = false;
     let mut reconcile_due = true;
     let mut info_dirty = false;
+    let mut paused = false;
+    let mut view_dirty = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut stop = false;
-        let mut view_dirty = false;
+        let was_paused = paused;
         let idle = session.core.pending() == 0 && !reconcile_due && admission.complete();
-        if idle {
-            let received = if info_dirty {
+        if paused || idle {
+            let received = if !paused && info_dirty {
                 let wait = INFO_INTERVAL.saturating_sub(last_info.elapsed());
                 commands.recv_timeout(wait).map_err(Some)
             } else {
@@ -323,6 +335,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                         &mut settings,
                         &mut view_dirty,
                         &mut settings_dirty,
+                        &mut paused,
                     );
                 }
                 Err(Some(std::sync::mpsc::RecvTimeoutError::Timeout)) => {
@@ -335,6 +348,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             }
         }
         while let Ok(command) = commands.try_recv() {
+            info_dirty |= matches!(command, Command::Paused(false));
             stop |= apply_command(
                 command,
                 &mut focus,
@@ -342,11 +356,24 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 &mut settings,
                 &mut view_dirty,
                 &mut settings_dirty,
+                &mut paused,
             );
         }
         if stop {
             return Ok(());
         }
+        if paused {
+            if !was_paused {
+                emit(
+                    state,
+                    Event::Paused {
+                        resident_bytes: resident_bytes(&session),
+                    },
+                );
+            }
+            continue;
+        }
+        info_dirty |= was_paused;
         if settings_dirty {
             budget = budget_bytes(&settings);
         }
@@ -355,6 +382,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             admission.limit = wanted.nearest.len();
             reconcile_due = true;
             settings_dirty = false;
+            view_dirty = false;
         }
         if reconcile_due {
             admission.cursor = 0;
@@ -430,6 +458,7 @@ fn apply_command(
     settings: &mut WorldSettings,
     view_dirty: &mut bool,
     settings_dirty: &mut bool,
+    paused: &mut bool,
 ) -> bool {
     match command {
         Command::View {
@@ -454,6 +483,10 @@ fn apply_command(
                 *settings = next;
                 *settings_dirty = true;
             }
+            false
+        }
+        Command::Paused(next) => {
+            *paused = next;
             false
         }
         Command::Stop => true,

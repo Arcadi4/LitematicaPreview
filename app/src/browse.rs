@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::formats;
+use crate::{formats, world};
 
 /// The files a browser offers plus the index of the file to open.
 ///
@@ -11,6 +11,103 @@ use crate::formats;
 pub struct BrowseSelection {
     pub paths: Vec<PathBuf>,
     pub index: usize,
+}
+
+/// Region files from one directory, grouped as a single browser row when the directory
+/// holds at least two of them. Computed from paths alone, never from the filesystem.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RegionGroup {
+    pub(crate) directory: PathBuf,
+    /// Indices into the browsed paths, in browse order.
+    pub(crate) members: Vec<usize>,
+}
+
+impl RegionGroup {
+    /// The world or dimension folder above `region/`, or a generic name when it has none.
+    pub(crate) fn label(&self) -> String {
+        self.directory
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Anvil regions".into())
+    }
+}
+
+/// One row of the sidebar browser: an ungrouped file, or a region group with its members
+/// shown only while expanded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BrowseRow {
+    File {
+        index: usize,
+        /// A member of an expanded group, indented under its group row.
+        grouped: bool,
+    },
+    Group(usize),
+}
+
+/// Collects region files by their own directory, keeping only directories with at least
+/// two peers. Different directories, and so different dimensions, never share a group.
+pub(crate) fn region_groups(paths: &[PathBuf]) -> Vec<RegionGroup> {
+    let mut groups: HashMap<&Path, Vec<usize>> = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        if world::region_path(path)
+            && let Some(directory) = path.parent()
+        {
+            groups.entry(directory).or_default().push(index);
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, members)| members.len() >= 2)
+        .map(|(directory, members)| RegionGroup {
+            directory: directory.to_owned(),
+            members,
+        })
+        .collect()
+}
+
+/// Flattens paths and groups into visible rows. A collapsed group replaces its members with
+/// one group row at their first place; an expanded one keeps the row and lists its members
+/// beneath it. `expanded` reads the app's expansion state for a group's directory.
+pub(crate) fn layout(
+    paths: &[PathBuf],
+    groups: &[RegionGroup],
+    expanded: impl Fn(&Path) -> bool,
+) -> Vec<BrowseRow> {
+    let mut owner = vec![None; paths.len()];
+    for (index, group) in groups.iter().enumerate() {
+        for &member in &group.members {
+            owner[member] = Some(index);
+        }
+    }
+    let mut rows = Vec::new();
+    for (index, group) in owner.into_iter().enumerate() {
+        match group {
+            Some(id) => {
+                let group = &groups[id];
+                if index != group.members[0] {
+                    continue;
+                }
+                rows.push(BrowseRow::Group(id));
+                if expanded(&group.directory) {
+                    rows.extend(group.members.iter().map(|&index| BrowseRow::File {
+                        index,
+                        grouped: true,
+                    }));
+                }
+            }
+            None => rows.push(BrowseRow::File {
+                index,
+                grouped: false,
+            }),
+        }
+    }
+    rows
+}
+
+pub(crate) fn group_key(group: &RegionGroup) -> String {
+    format!("browse-group-{}", group.members[0])
 }
 
 /// Applies the single/multiple-file rule to paths the user picked. A single
@@ -190,6 +287,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn expanding_one_dimension_preserves_the_other_group_and_loose_files() {
+        let paths = [
+            "world/region/r.-1.0.mca",
+            "world/DIM-1/region/r.-1.0.mca",
+            "world/region/loose.mca",
+            "world/region/R.0.0.MCA",
+            "world/DIM-1/region/r.0.0.mca",
+            "other/region/r.0.0.mca",
+        ]
+        .map(PathBuf::from);
+        let groups = region_groups(&paths);
+        let rows = layout(&paths, &groups, |dir| dir == Path::new("world/region"));
+        let visible: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                BrowseRow::File { index, .. } => Some(*index),
+                BrowseRow::Group(_) => None,
+            })
+            .collect();
+        assert_eq!(visible, [0, 3, 2, 5]);
+        assert!(matches!(rows[0], BrowseRow::Group(i) if groups[i].label() == "world"));
+        assert!(matches!(rows[3], BrowseRow::Group(i) if groups[i].label() == "DIM-1"));
     }
 
     #[test]

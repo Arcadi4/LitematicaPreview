@@ -1002,7 +1002,7 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
         k,
         "world-streaming",
         "Stream nearby regions",
-        "Render the whole region directory while flying, loading and unloading chunks around the camera. Only used when a file sits in a region/ folder with neighbouring region files.",
+        "Load full-height columns as you move horizontally. Applies to neighbouring Anvil files in a region/ folder.",
         world_enabled,
         false,
         |s: &mut App| {
@@ -1016,7 +1016,7 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
         Slider {
             key: "world-render-distance",
             label: "Render distance",
-            description: "How many 16-block chunks around the camera stay loaded while flying.",
+            description: "Horizontal radius around the camera, measured in 16-block chunks.",
             readout: format!(
                 "{world_distance} chunks ({} blocks)",
                 world_distance * WorldSettings::COLUMN_BLOCKS
@@ -1039,7 +1039,7 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
         Slider {
             key: "world-memory-budget",
             label: "Memory budget",
-            description: "Memory available to resident chunks and their geometry.",
+            description: "Reduce the loaded radius when terrain exceeds this budget.",
             readout: format!("{world_memory} MiB"),
             value: world_memory as f32,
             range: SliderRange {

@@ -2702,6 +2702,28 @@ mod tests {
     }
 
     #[test]
+    fn streaming_view_tracks_horizontal_steps_and_turns() {
+        let sent = StreamView {
+            at: 0.0,
+            column: (0, 0),
+            focus: [8.0, 64.0, 8.0],
+            forward: [0.0, 0.0, -1.0],
+        };
+        let moved = |dx: f32, column| sent.changed([8.0 + dx, 64.0, 8.0], sent.forward, column);
+        assert!(!moved(7.9, sent.column));
+        assert!(moved(8.0, sent.column));
+        assert!(moved(1.0, (1, 0)));
+        assert!(!sent.changed([8.0, 900.0, 8.0], [0.0, 0.8, -0.6], sent.column));
+        let yaw = |degrees: f32| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            [sin, 0.0, -cos]
+        };
+        assert!(!sent.changed(sent.focus, yaw(10.0), sent.column));
+        assert!(sent.changed(sent.focus, yaw(15.0), sent.column));
+        assert!(sent.changed(sent.focus, yaw(-15.0), sent.column));
+    }
+
+    #[test]
     fn thumbnail_range_keeps_its_width_at_both_ends() {
         assert_eq!(thumbnail_range(0, 0), 0..0);
         assert_eq!(thumbnail_range(7, 0), 0..7);

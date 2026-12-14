@@ -399,3 +399,6 @@ impl Patch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

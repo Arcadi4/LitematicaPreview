@@ -793,6 +793,22 @@ mod tests {
     }
 
     #[test]
+    fn turning_in_place_reorders_pending_columns_without_changing_the_radius() {
+        let focus = [-8.0, 64.0, 8.0];
+        let radius = WorldSettings::default().block_radius();
+        let east = desired(focus, [1.0, 0.0, 0.0], radius);
+        let west = desired(focus, [-1.0, 0.0, 0.0], radius);
+        assert_eq!(east.nearest[..2], [(-1, 0), (0, 0)]);
+        assert_eq!(west.nearest[..2], [(-1, 0), (-2, 0)]);
+        let columns = |d: Desired| d.nearest.into_iter().collect::<HashSet<_>>();
+        let visible = columns(west);
+        let edge = -1 - (radius / WIDTH as f32) as i32;
+        assert!(visible.contains(&(edge, 0)));
+        assert!(!visible.contains(&(edge - 1, 0)));
+        assert_eq!(visible, columns(east));
+    }
+
+    #[test]
     fn render_distance_is_independent_of_altitude() {
         let focus = [8.0, 16.0, 8.0];
         let radius = 64.0;

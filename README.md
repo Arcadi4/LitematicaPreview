@@ -56,8 +56,6 @@ sudo apt install litematica-preview
 
 Windows and macOS, including Homebrew installations, can check for updates in Preferences. Choose **Cloudflare** if you are in mainland China, or **GitHub** otherwise. Turn off in-app updates to hide the source setting.
 
-To build from source, see [Build and release](docs/build.md).
-
 ## Acknowledgements
 
 Great thanks to [@Nano112](https://github.com/Nano112)'s project [Nucleation](https://github.com/Schem-at/Nucleation) for powering the whole parsing and meshing pipeline.

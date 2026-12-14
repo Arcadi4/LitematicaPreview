@@ -56,8 +56,6 @@ sudo apt install litematica-preview
 
 Windows 和 macOS（包括通过 Homebrew 安装的版本）可在偏好设置中检查更新。中国大陆用户建议选择 **Cloudflare**，其他地区可使用 **GitHub**。关闭应用内更新后，更新来源选项将隐藏。
 
-如需从源码构建，请参阅[构建与发布](docs/build.md)。
-
 ## 致谢
 
 非常感谢 [@Nano112](https://github.com/Nano112) 的 [Nucleation](https://github.com/Schem-at/Nucleation) 项目为解析与网格生成管线提供支持。

@@ -128,7 +128,7 @@ pub struct Pipelines {
     scene_camera: wgpu::BindGroup,
     /// Identity part uniform: terrain positions are already absolute.
     terrain_part: wgpu::BindGroup,
-    fade_layout: wgpu::BindGroupLayout,
+    motion_layout: wgpu::BindGroupLayout,
     pub(super) settled: wgpu::BindGroup,
     clamp_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
@@ -310,11 +310,11 @@ impl Pipelines {
             wgpu::AddressMode::Repeat,
         ));
 
-        let fade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("column coverage"),
+        let motion_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("column motion"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
@@ -323,14 +323,14 @@ impl Pipelines {
                 count: None,
             }],
         });
-        let (_, settled) = column_uniform(device, &fade_layout);
+        let (_, settled) = column_uniform(device, &motion_layout);
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[
                 Some(&camera_layout),
                 Some(&part_layout),
                 Some(&texture_layout),
-                Some(&fade_layout),
+                Some(&motion_layout),
             ],
             immediate_size: 0,
         });
@@ -528,7 +528,7 @@ impl Pipelines {
             grid_camera,
             scene_camera,
             terrain_part,
-            fade_layout,
+            motion_layout,
             settled,
             clamp_sampler,
             repeat_sampler,
@@ -543,8 +543,8 @@ impl Pipelines {
         }
     }
 
-    pub(super) fn column_fade(&self, device: &wgpu::Device) -> (wgpu::Buffer, wgpu::BindGroup) {
-        column_uniform(device, &self.fade_layout)
+    pub(super) fn column_motion(&self, device: &wgpu::Device) -> (wgpu::Buffer, wgpu::BindGroup) {
+        column_uniform(device, &self.motion_layout)
     }
 
     /// Uploads both camera uniforms, including the grid's zero offset.
@@ -638,13 +638,13 @@ fn column_uniform(
     layout: &wgpu::BindGroupLayout,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("column coverage"),
+        label: Some("column motion"),
         size: 64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("column coverage"),
+        label: Some("column motion"),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,

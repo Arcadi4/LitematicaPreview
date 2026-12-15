@@ -10,6 +10,8 @@ use super::{Coord, WIDTH, WORLD_LAYERS};
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
 pub(crate) const SPAN: i32 = 4;
+// Cap temporary column geometry even during mass eviction.
+pub(crate) const MOTION_BYTES: u64 = 8 << 20;
 
 pub(crate) fn tile((x, y, z): Coord) -> Coord {
     // Center patches on grid intersections, including the world origin.
@@ -19,6 +21,7 @@ pub(crate) fn tile((x, y, z): Coord) -> Coord {
 
 pub(crate) struct Patch {
     pub coord: Coord,
+    pub moving: bool,
     pub bounds: ([f32; 3], [f32; 3]),
     pub instances: Vec<u8>,
     pub draws: Vec<(u32, Range<u32>)>,
@@ -89,19 +92,30 @@ impl Terrain {
         let mut dirty = HashSet::new();
         self.mark(coord, &chunk, &mut dirty);
         self.chunks.insert(coord, chunk);
-        self.rebuild(dirty)
+        let mut updates = self.rebuild(dirty);
+        updates.push(Patch::column(coord, &self.chunks[&coord]));
+        updates
     }
 
     pub fn remove(&mut self, coords: &[Coord]) -> Vec<Patch> {
         let mut dirty = HashSet::new();
+        let mut leaving = Vec::new();
+        let mut remaining = MOTION_BYTES as usize;
         for &coord in coords {
             if let Some(chunk) = self.chunks.remove(&coord) {
                 self.replaced.subtract(chunk.replaced);
                 self.retained -= chunk.bytes();
                 self.mark(coord, &chunk, &mut dirty);
+                let bytes = chunk.faces.len() * 24;
+                if bytes <= remaining {
+                    remaining -= bytes;
+                    leaving.push(Patch::column(coord, &chunk));
+                }
             }
         }
-        self.rebuild(dirty)
+        let mut updates = self.rebuild(dirty);
+        updates.append(&mut leaving);
+        updates
     }
 
     fn mark(&self, coord: Coord, chunk: &Chunk, dirty: &mut HashSet<Coord>) {
@@ -360,6 +374,14 @@ fn merge(faces: &mut Vec<Quad>, axis: usize) {
 }
 
 impl Patch {
+    // Translating a merged rectangle would also move its stationary neighbours.
+    // Use the original closed column only while it is in flight.
+    fn column(coord: Coord, chunk: &Chunk) -> Self {
+        let mut patch = Self::pack(coord, &chunk.faces);
+        patch.moving = true;
+        patch
+    }
+
     fn pack(coord: Coord, faces: &[Quad]) -> Self {
         let mut instances = Vec::with_capacity(24 * faces.len());
         let mut draws: Vec<(u32, Range<u32>)> = Vec::new();
@@ -393,6 +415,7 @@ impl Patch {
         }
         Self {
             coord,
+            moving: false,
             bounds: (min, max),
             instances,
             draws,

@@ -40,8 +40,17 @@ struct Light {
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
-// A zero-filled binding leaves the entire 4x4 patch visible.
-@group(3) @binding(0) var<uniform> hidden: array<vec4<f32>, 4>;
+// Zero displacement selects the settled mesh, including for exports.
+@group(3) @binding(0) var<uniform> drop_by: array<vec4<f32>, 4>;
+
+fn displacement(column: vec2<f32>) -> f32 {
+    let cell = vec2<u32>(vec2<i32>(floor(column))) & vec2<u32>(3u);
+    return drop_by[cell.y][cell.x];
+}
+
+fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {
+    return camera.view_projection * vec4<f32>(local + camera.offset - vec3<f32>(0, drop, 0), 1.0);
+}
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -51,6 +60,7 @@ struct VertexOutput {
     // Source block space y before the camera's centring offset.
     @location(3) block_y: f32,
     @location(4) column: vec2<f32>,
+    @location(5) @interpolate(flat) merged: u32,
 };
 
 // 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -64,13 +74,14 @@ fn vertex_compact(
 ) -> VertexOutput {
     var output: VertexOutput;
     let local = part.origin + packed_position.xyz * part.extent;
-    let world = local + camera.offset;
-    output.position = camera.view_projection * vec4<f32>(world, 1.0);
+    let cell = u32(part.column);
+    output.position = project(local, drop_by[cell / 4u][cell % 4u]);
     output.tex_uv = tex_uv;
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
-    output.column = vec2<f32>(part.column, floor(part.column / 4.0)) + 0.5;
+    output.column = vec2<f32>(0);
+    output.merged = 0u;
     return output;
 }
 
@@ -85,13 +96,14 @@ fn vertex_float(
 ) -> VertexOutput {
     var output: VertexOutput;
     let local = part.origin + position * part.extent;
-    let world = local + camera.offset;
-    output.position = camera.view_projection * vec4<f32>(world, 1.0);
+    let cell = u32(part.column);
+    output.position = project(local, drop_by[cell / 4u][cell % 4u]);
     output.tex_uv = tex_uv;
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
-    output.column = vec2<f32>(part.column, floor(part.column / 4.0)) + 0.5;
+    output.column = vec2<f32>(0);
+    output.merged = 0u;
     return output;
 }
 
@@ -110,7 +122,7 @@ fn vertex_terrain(
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
     let span = vec2<f32>(size);
-    let uv = TERRAIN_UV[vertex_index] * span;
+    let uv = TERRAIN_UV[vertex_index % 6u] * span;
     let flipped = span - uv;
     var offset: vec3<f32>;
     if normal.y != 0.0 {
@@ -121,9 +133,13 @@ fn vertex_terrain(
         offset = vec3<f32>(select(uv.x, flipped.x, normal.z < 0.0), flipped.y, 0.0);
     }
     let local = min_corner + offset;
-    let world = local + camera.offset;
     var output: VertexOutput;
-    output.position = camera.view_projection * vec4<f32>(world, 1.0);
+    // Vertices 6..12 draw a closed, single-column mesh. Resolve its owner
+    // once per quad, never from a corner shared with an adjacent column.
+    let moving = vertex_index >= 6u;
+    let owner = (min_corner.xz + 0.5 - normal.xz * 0.25) / 16.0;
+    output.position = project(local, select(0.0, displacement(owner), moving));
+    output.merged = select(1u, 0u, moving);
     output.tex_uv = uv;
     output.normal = normal;
     output.tint = tint;
@@ -163,15 +179,8 @@ fn fragment_scene(
         }
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
-    // A fixed screen-space threshold keeps depth writes and cutout edges intact.
-    let cell = vec2<u32>(vec2<i32>(floor(input.column))) & vec2<u32>(3u);
-    let fade = hidden[cell.y][cell.x];
-    if fade > 0.0 {
-        let pixel = floor(input.position.xy);
-        let threshold = fract(52.982 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
-        if threshold < fade {
-            discard;
-        }
+    if input.merged != 0u && displacement(input.column) > 0.0 {
+        discard;
     }
     if (alpha_mode == 1u && base.a < 0.5) {
         discard;

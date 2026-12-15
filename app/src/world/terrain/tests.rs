@@ -242,6 +242,89 @@ fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
     }
 }
 
+fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -> MeshBatch {
+    let plane = ((coord.0 + 1) * WIDTH) as f32 - 0.5;
+    let base_z = (coord.2 * WIDTH) as f32;
+    let origin = [plane, -0.5, base_z - 0.5];
+    let extent = [0.0, 1.0, 2.0];
+    let normal = [127u8, 0, 0, 0];
+    let mut geometry = Vec::new();
+    for (cell, height) in heights.into_iter().enumerate() {
+        let z = base_z + cell as f32;
+        let corners = [
+            [plane, -0.5, z - 0.5],
+            [plane, -0.5 + height, z - 0.5],
+            [plane, -0.5 + height, z + 0.5],
+            [plane, -0.5, z + 0.5],
+        ];
+        for corner in corners {
+            for axis in 0..3 {
+                let normalized: u16 = if extent[axis] > 0.0 {
+                    (((corner[axis] - origin[axis]) / extent[axis] * 65535.0).round())
+                        .clamp(0.0, 65535.0) as u16
+                } else {
+                    0
+                };
+                geometry.extend_from_slice(&normalized.to_le_bytes());
+            }
+            geometry.extend_from_slice(&0u16.to_le_bytes());
+            geometry.extend_from_slice(&0.0f32.to_le_bytes());
+            geometry.extend_from_slice(&0.0f32.to_le_bytes());
+            geometry.extend_from_slice(&normal);
+            geometry.extend_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let index_offset = geometry.len();
+    for quad in 0..2u16 {
+        for index in [0u16, 1, 2, 0, 2, 3] {
+            geometry.extend_from_slice(&(quad * 4 + index).to_le_bytes());
+        }
+    }
+    let info = PreviewInfo {
+        triangle_count: 4,
+        part_count: 1,
+        min: origin,
+        max: [
+            origin[0] + extent[0],
+            origin[1] + extent[1],
+            origin[2] + extent[2],
+        ],
+        ..PreviewInfo::default()
+    };
+    MeshBatch {
+        geometry,
+        vertex_stride: VERTEX_STRIDE as u32,
+        parts: vec![MeshPart {
+            vertex_offset: 0,
+            index_offset,
+            vertex_count: 8,
+            index_count: 12,
+            index_size: 2,
+            alpha_mode: 2,
+            texture_index: 0,
+            cut_side: CutSide::PosX,
+            cut_group: group,
+            min: info.min,
+            max: info.max,
+        }],
+        textures: vec![Texture {
+            index: 0,
+            pixels: vec![255; 4],
+            width: 1,
+            height: 1,
+            repeat: false,
+        }],
+        origin,
+        extent,
+        source_min: origin,
+        source_max: info.max,
+        chunk_coord: Some(coord),
+        vertex_count: 8,
+        index_count: 12,
+        info,
+    }
+}
+
 fn cut_index_count(update: &TerrainUpdate, coord: Coord) -> u32 {
     update
         .cuts
@@ -249,6 +332,46 @@ fn cut_index_count(update: &TerrainUpdate, coord: Coord) -> u32 {
         .find(|update| update.coord == coord)
         .and_then(|update| update.parts.first())
         .map_or(u32::MAX, |part| part.index_count)
+}
+
+fn flip_x_normal(mut batch: MeshBatch) -> MeshBatch {
+    for vertex in 0..batch.vertex_count as usize {
+        let normal = &mut batch.geometry[vertex * VERTEX_STRIDE + 16];
+        *normal = if *normal == 127 { 129 } else { 127 };
+    }
+    batch
+}
+
+#[test]
+fn inward_facing_cut_quad_still_cancels_with_its_neighbour() {
+    let mut terrain = Terrain::default();
+    let mut left = flip_x_normal(cut_batch((0, 0, 0), CutSide::PosX, CutGroup::Water));
+    let first = terrain.insert((0, 0, 0), &mut left);
+    assert_eq!(cut_index_count(&first, (0, 0, 0)), 6);
+    let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Water);
+    let joined = terrain.insert((1, 0, 0), &mut right);
+    assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
+    assert_eq!(cut_index_count(&joined, (1, 0, 0)), 0);
+}
+
+#[test]
+fn invalid_cut_quad_stays_visible_without_disabling_its_part() {
+    let mut terrain = Terrain::default();
+    let mut left = cut_batch_two_pos_x_cells((0, 0, 0), CutGroup::Water, [1.0, 0.1]);
+    let first = terrain.insert((0, 0, 0), &mut left);
+    assert_eq!(cut_index_count(&first, (0, 0, 0)), 12);
+    let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Water);
+    let joined = terrain.insert((1, 0, 0), &mut right);
+    assert_eq!(
+        cut_index_count(&joined, (0, 0, 0)),
+        6,
+        "the low-height quad stays visible"
+    );
+    assert_eq!(
+        cut_index_count(&joined, (1, 0, 0)),
+        0,
+        "the valid cell still cancels across the cut"
+    );
 }
 
 #[test]
@@ -396,8 +519,8 @@ fn translucent_cut_cancel_waits_for_the_entering_neighbour_to_settle() {
     let mut right = cut_batch((0, 0, 0), CutSide::NegX, CutGroup::Ice);
     load(&mut scene, &mut terrain, (0, 0, 0), &mut right);
     let entering = animated_coverage(&device, &queue, &mut scene, &camera, 0.0);
-    assert!(
-        entering > 0,
+    assert_eq!(
+        entering, single,
         "the wall must stay visible while the neighbour enters"
     );
     let settled = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);

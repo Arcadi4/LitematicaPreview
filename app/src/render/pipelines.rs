@@ -389,7 +389,13 @@ impl Pipelines {
                 vertex: wgpu::VertexState {
                     module: &model,
                     entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[(
+                            "column_travel",
+                            f64::from(super::scene::transition::TRAVEL),
+                        )],
+                        ..Default::default()
+                    },
                     buffers: &[Some(vertex_layout)],
                 },
                 primitive: wgpu::PrimitiveState {

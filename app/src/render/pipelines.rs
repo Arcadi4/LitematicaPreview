@@ -564,17 +564,21 @@ impl Pipelines {
 
     /// Uploads the lighting used by the next scene pass.
     pub fn write_lighting(&self, queue: &wgpu::Queue, lighting: FrameLighting) {
-        self.write_environment(queue, lighting, false);
+        self.write_environment(queue, lighting, None);
     }
 
     pub(super) fn write_environment(
         &self,
         queue: &wgpu::Queue,
         lighting: FrameLighting,
-        fog: bool,
+        fog_eye: Option<[f32; 3]>,
     ) {
         let mut bytes = lighting.encode();
-        bytes[20..24].copy_from_slice(&if fog { 1.0_f32 } else { 0.0_f32 }.to_le_bytes());
+        if let Some([x, _, z]) = fog_eye {
+            bytes[20..24].copy_from_slice(&1.0_f32.to_le_bytes());
+            bytes[24..28].copy_from_slice(&x.to_le_bytes());
+            bytes[28..32].copy_from_slice(&z.to_le_bytes());
+        }
         queue.write_buffer(&self.light_buffer, 0, &bytes);
     }
 

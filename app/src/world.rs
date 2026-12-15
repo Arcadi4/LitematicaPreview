@@ -1,5 +1,6 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
+pub(crate) mod demo;
 pub(crate) mod terrain;
 
 use std::collections::HashSet;

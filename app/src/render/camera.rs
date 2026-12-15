@@ -252,6 +252,13 @@ impl Camera {
         self.pitch = (self.pitch + dy * ORBIT_SPEED).clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
+    /// Turn to an absolute orbit; `pitch` is clamped like [`Self::orbit`].
+    pub(crate) fn set_orientation(&mut self, yaw: f32, pitch: f32) {
+        self.motion = None;
+        self.yaw = yaw % (std::f32::consts::PI * 2.0);
+        self.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    }
+
     /// Apply a pan delta in pixels.
     pub fn pan(&mut self, dx: f32, dy: f32) {
         if !self.has_model {

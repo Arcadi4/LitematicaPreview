@@ -1,4 +1,5 @@
 mod sky;
+mod transitions;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::wgpu;
 
 use crate::app::{App, GpuResources, VIEWPORT};
-use crate::preferences_ui::SKY;
+use crate::preferences_ui::{SKY, TRANSITION_STAGE};
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
 
 #[derive(Default)]
@@ -16,6 +17,7 @@ pub(crate) struct ViewerCompositor {
     device: Option<DeviceKey>,
     blit: Option<Blit>,
     sky: Option<sky::Sky>,
+    transitions: Option<transitions::TransitionStage>,
     gpu: Option<Arc<Mutex<GpuResources>>>,
     terrain_moving: bool,
 }
@@ -35,16 +37,26 @@ impl Compositor<App> for ViewerCompositor {
             self.device = Some(device_key);
             self.blit = None;
             self.sky = None;
+            self.transitions = None;
             frame.rt.state.set_gpu(frame.device, frame.queue);
         }
         if let Some((rect, _)) = frame.rt.presented(SKY) {
             self.blit = None;
+            self.transitions = None;
             self.sky
                 .get_or_insert_with(|| sky::Sky::new(frame.device, frame.queue))
                 .draw(frame, rect);
             return;
         }
         self.sky = None;
+        if let Some((rect, _)) = frame.rt.presented(TRANSITION_STAGE) {
+            self.blit = None;
+            self.transitions
+                .get_or_insert_with(|| transitions::TransitionStage::new(frame.device, frame.queue))
+                .draw(frame, rect);
+            return;
+        }
+        self.transitions = None;
         let viewport = frame
             .rt
             .presented(VIEWPORT)
@@ -131,17 +143,20 @@ impl Compositor<App> for ViewerCompositor {
         self.device = None;
         self.blit = None;
         self.sky = None;
+        self.transitions = None;
         if let Some(gpu) = &self.gpu {
             *gpu.lock() = GpuResources::default();
         }
     }
 
     fn animating(&self) -> bool {
-        self.terrain_moving || self.sky.as_ref().is_some_and(|sky| sky.moving)
+        self.terrain_moving
+            || self.transitions.is_some()
+            || self.sky.as_ref().is_some_and(|sky| sky.moving)
     }
 
     fn draws_own(&self) -> bool {
-        self.blit.is_some() || self.sky.is_some()
+        self.blit.is_some() || self.sky.is_some() || self.transitions.is_some()
     }
 }
 
@@ -351,5 +366,6 @@ mod tests {
         assert!(uploads.acquire(0, &|| Ok(())).is_err());
         assert!(compositor.blit.is_none());
         assert!(compositor.sky.is_none());
+        assert!(compositor.transitions.is_none());
     }
 }

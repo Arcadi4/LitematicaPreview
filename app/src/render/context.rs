@@ -17,7 +17,7 @@ use crate::render::camera::{Camera, FrameCamera};
 use crate::render::capture::CaptureJob;
 use crate::render::lighting::FrameLighting;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
-use crate::render::scene::Scene;
+use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
@@ -95,6 +95,7 @@ pub struct LiveScene {
     has_visible_batch: bool,
     lighting: FrameLighting,
     fog: bool,
+    transition: ColumnTransition,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
     /// Process-unique identity recorded in the shared frame cache.
@@ -158,6 +159,7 @@ impl LiveScene {
             has_visible_batch: false,
             lighting: FrameLighting::default(),
             fog: false,
+            transition: ColumnTransition::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
             revision: 0,
@@ -185,6 +187,7 @@ impl LiveScene {
             has_visible_batch: false,
             lighting: self.lighting,
             fog: false,
+            transition: self.transition,
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
             revision: 0,
@@ -346,6 +349,13 @@ impl LiveScene {
         }
     }
 
+    pub(crate) fn set_column_transition(&mut self, transition: ColumnTransition) {
+        if self.transition != transition {
+            self.transition = transition;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
         let Some(scene) = &mut self.scene else {
             return false;
@@ -417,6 +427,7 @@ impl LiveScene {
             &self.queue,
             self.lighting,
             self.fog.then(|| camera.eye_position()),
+            self.transition,
         );
         let target = targets
             .presentation
@@ -582,7 +593,7 @@ impl LiveScene {
         if let Some(scene) = &self.scene
             && (self.has_visible_batch || (animate && scene.animating()))
         {
-            scene.draw_frame(&self.pipelines, &mut pass, camera, animate)?;
+            scene.draw_frame(&self.pipelines, &mut pass, camera, animate, self.transition)?;
         }
         Ok(())
     }

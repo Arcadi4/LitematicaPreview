@@ -27,13 +27,14 @@ struct Part {
 };
 
 override alpha_mode: u32;
-override column_travel: f32;
 
 struct Light {
     // xyz: direction toward the light; w: ambient level.
     direction: vec4<f32>,
     // Sunlight, boundary fog enabled, source-space eye X/Z.
     levels: vec4<f32>,
+    // `ColumnTransition::uniform`: style, then blocks a moving column travels.
+    motion: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -94,8 +95,69 @@ fn boundary_fog(index: u32, point: vec2<f32>, from_eye: vec2<f32>, normal: vec2<
     return smoothstep(0.0, 0.5, 1.0 - field) * facing * (1.0 - wall);
 }
 
+const FOG_COLOR = vec3<f32>(0.57, 0.72, 0.87);
+const STYLE_GROW: f32 = 1.0;
+// Share of a Grow block's threshold taken from coarse noise instead of the
+// neighbour front; the front alone sweeps across a column in straight lines.
+const GROWTH_NOISE: f32 = 0.65;
+// Progress over which one Grow block condenses from fog to its own colour.
+const GROWTH_BAND: f32 = 0.3;
+
+fn block_hash(block: vec3<i32>) -> f32 {
+    let p = bitcast<vec3<u32>>(block);
+    var h = (p.x * 73856093u) ^ (p.y * 19349663u) ^ (p.z * 83492791u);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777215.0;
+}
+
+fn value_noise(p: vec3<f32>) -> f32 {
+    let cell = vec3<i32>(floor(p));
+    let u = smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), fract(p));
+    let c = vec2<i32>(0, 1);
+    let y0 = mix(
+        mix(block_hash(cell + c.xxx), block_hash(cell + c.yxx), u.x),
+        mix(block_hash(cell + c.xyx), block_hash(cell + c.yyx), u.x),
+        u.y,
+    );
+    let y1 = mix(
+        mix(block_hash(cell + c.xxy), block_hash(cell + c.yxy), u.x),
+        mix(block_hash(cell + c.xyy), block_hash(cell + c.yyy), u.x),
+        u.y,
+    );
+    return mix(y0, y1, u.z);
+}
+
+// Distance across the cell from its nearest settled side, or from its centre
+// when no side is settled; `point` is the block centre within the cell.
+fn growth_front(index: u32, point: vec2<f32>) -> f32 {
+    var front = 2.0;
+    if displacement(index - 1u) == 0.0 { front = min(front, point.x); }
+    if displacement(index + 1u) == 0.0 { front = min(front, 1.0 - point.x); }
+    if displacement(index - 6u) == 0.0 { front = min(front, point.y); }
+    if displacement(index + 6u) == 0.0 { front = min(front, 1.0 - point.y); }
+    if front > 1.0 {
+        return length(point - 0.5) * 1.414;
+    }
+    return front;
+}
+
+// How far a block of a Grow column has condensed at `progress`: 0 hidden,
+// 1 fully its own colour. Every fragment of a block shares the result.
+fn grown(block: vec3<i32>, index: u32, cell: vec2<f32>, progress: f32) -> f32 {
+    let point = (vec2<f32>(block.xz) + 0.5) / 16.0 - cell;
+    let threshold = clamp(
+        mix(growth_front(index, point), value_noise(vec3<f32>(block) / 7.0), GROWTH_NOISE)
+            + (block_hash(block) - 0.5) * 0.08,
+        0.0,
+        1.0,
+    );
+    return clamp((progress - (1.0 - GROWTH_BAND) * threshold) / GROWTH_BAND, 0.0, 1.0);
+}
+
 fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {
-    return camera.view_projection * vec4<f32>(local + camera.offset - vec3<f32>(0, drop * column_travel, 0), 1.0);
+    return camera.view_projection * vec4<f32>(local + camera.offset - vec3<f32>(0, drop * lighting.motion.y, 0), 1.0);
 }
 
 struct VertexOutput {
@@ -249,17 +311,38 @@ fn fragment_scene(
         discard;
     }
     let normal = normalize(input.normal.xyz) * select(-1.0, 1.0, front_facing);
+    // A moving column condenses out of the boundary fog colour.
+    var fade = input.opacity;
+    var mist = 0.0;
+    if input.role != ROLE_SEAM && input.opacity < 1.0 {
+        if lighting.motion.x == STYLE_GROW {
+            let block = vec3<i32>(floor(
+                vec3<f32>(input.source_xz.x, input.block_y, input.source_xz.y) + 0.5
+                    - input.normal.xyz * 0.25,
+            ));
+            let shown = grown(block, index, floor(owner), input.opacity);
+            if shown == 0.0 {
+                discard;
+            }
+            fade = 1.0;
+            // Back faces are the far side of a hollow column seen through a gap.
+            mist = select(0.8, 1.0 - shown, front_facing);
+        } else {
+            mist = 1.0 - input.opacity;
+        }
+    }
     let light = lighting.direction.w
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
     var color = base.rgb * light;
     if lighting.levels.y > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.source_xz + 0.5) / 16.0 - floor(owner), vec2<f32>(0.0), vec2<f32>(1.0));
         let haze = boundary_fog(index, point, input.source_xz - lighting.levels.zw, normal.xz);
-        color = mix(color, vec3<f32>(0.57, 0.72, 0.87), 0.36 * haze);
+        color = mix(color, FOG_COLOR, 0.36 * haze);
     }
+    color = mix(color, FOG_COLOR, 0.85 * mist * mist);
     // Blended materials use straight alpha, solid and cutout passes use premultiplied alpha.
     if alpha_mode == 2u {
-        return vec4<f32>(color, base.a * input.opacity);
+        return vec4<f32>(color, base.a * fade);
     }
-    return vec4<f32>(color * input.opacity, input.opacity);
+    return vec4<f32>(color * fade, fade);
 }

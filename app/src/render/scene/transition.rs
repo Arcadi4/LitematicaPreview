@@ -1,11 +1,46 @@
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::{Coord, Frustum, GeometryBatch, Pipelines, TerrainPatch, tile, wgpu};
 use crate::world::terrain::{MOTION_BYTES, SPAN};
 
 const ENTER_SECONDS: f32 = 0.42;
 const EXIT_SECONDS: f32 = 0.32;
-pub(in crate::render) const TRAVEL: f32 = 24.0;
+/// Blocks a [`ColumnTransition::Rise`] column travels while it fades.
+const TRAVEL: f32 = 24.0;
+
+/// How a streamed column enters and leaves the scene. Both tint the moving
+/// column with the boundary fog colour, so it condenses out of the haze.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ColumnTransition {
+    /// Slides up from below while fading in; sinks while fading out.
+    #[default]
+    Rise,
+    /// Blocks appear in place, spreading from settled neighbours in an
+    /// irregular front; leaving columns recede toward them.
+    Grow,
+}
+
+impl ColumnTransition {
+    pub const ALL: [ColumnTransition; 2] = [ColumnTransition::Rise, ColumnTransition::Grow];
+
+    /// Shader-uniform `[style, travel]`; see `Light::motion` in model.wgsl.
+    pub(in crate::render) fn uniform(self) -> [f32; 2] {
+        match self {
+            ColumnTransition::Rise => [0.0, TRAVEL],
+            ColumnTransition::Grow => [1.0, 0.0],
+        }
+    }
+
+    /// Grow reveals a column's hollow interior through its missing blocks,
+    /// so it draws in-flight columns' inner faces too.
+    pub(in crate::render) fn shows_interior(self) -> bool {
+        self == ColumnTransition::Grow
+    }
+}
+
 const STRIDE: usize = (SPAN + 2) as usize;
 pub(in crate::render) const UNIFORM_BYTES: usize = STRIDE * STRIDE * size_of::<f32>();
 

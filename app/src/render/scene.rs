@@ -11,6 +11,7 @@ use crate::render::upload::UploadPermit;
 use crate::world::terrain::{CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, tile};
 use litematica_preview_core::{CutSide, MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
+pub use transition::ColumnTransition;
 use transition::Transitions;
 
 type Coord = (i32, i32, i32);
@@ -556,7 +557,7 @@ impl Scene {
         pass: &mut wgpu::RenderPass,
         camera: &Camera,
     ) -> Result<(), RenderError> {
-        self.draw_frame(pipelines, pass, camera, false)
+        self.draw_frame(pipelines, pass, camera, false, ColumnTransition::default())
     }
 
     pub(super) fn draw_frame(
@@ -565,6 +566,7 @@ impl Scene {
         pass: &mut wgpu::RenderPass,
         camera: &Camera,
         animate: bool,
+        transition: ColumnTransition,
     ) -> Result<(), RenderError> {
         if camera.grid_visible()
             && let Some(grid) = self.grid.as_ref()
@@ -581,6 +583,7 @@ impl Scene {
             pipelines,
             frustum: camera.frustum(),
             animating: transitions.is_some(),
+            interior: transition.shows_interior(),
             pipeline: None,
             texture: None,
         };
@@ -662,10 +665,15 @@ impl Scene {
         if !transition::in_view(&draw.frustum, patch.bounds, role == Role::Column) {
             return;
         }
-        if draw.pipeline != Some(Bound::Terrain) {
-            pass.set_pipeline(draw.pipelines.terrain_pipeline());
+        let interior = draw.interior && role == Role::Column;
+        if draw.pipeline != Some(Bound::Terrain(interior)) {
+            pass.set_pipeline(if interior {
+                draw.pipelines.terrain_interior()
+            } else {
+                draw.pipelines.terrain_pipeline()
+            });
             pass.set_bind_group(1, draw.pipelines.terrain_part(), &[0]);
-            draw.pipeline = Some(Bound::Terrain);
+            draw.pipeline = Some(Bound::Terrain(interior));
         }
         if draw.animating {
             pass.set_bind_group(3, motion.unwrap_or(&draw.pipelines.settled), &[]);
@@ -740,7 +748,8 @@ struct Flight<'a> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Bound {
-    Terrain,
+    /// Whether the terrain pipeline draws back faces.
+    Terrain(bool),
     Scene(bool, u32),
 }
 
@@ -749,6 +758,8 @@ struct Draw<'a> {
     pipelines: &'a Pipelines,
     frustum: Frustum,
     animating: bool,
+    /// In-flight columns draw back faces; see [`ColumnTransition::shows_interior`].
+    interior: bool,
     pipeline: Option<Bound>,
     texture: Option<u32>,
 }

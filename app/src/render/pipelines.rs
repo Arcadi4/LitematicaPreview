@@ -367,7 +367,7 @@ impl Pipelines {
         };
         let target = wgpu::ColorTargetState {
             format: surface_format,
-            blend: None,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         };
         let blend_target = wgpu::ColorTargetState {
@@ -519,7 +519,10 @@ impl Pipelines {
                 module: &grid,
                 entry_point: Some("fragment_grid"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target)],
+                targets: &[Some(wgpu::ColorTargetState {
+                    blend: None,
+                    ..target
+                })],
             }),
             multiview_mask: None,
             cache: None,

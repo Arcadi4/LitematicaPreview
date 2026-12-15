@@ -127,6 +127,13 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
                 .unwrap();
         }
     };
+    let opacity = |rgba: &[u8]| {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| u32::from(pixel[3]))
+            .sum::<u32>()
+    };
     let frame = |scene: &mut LiveScene, dt: f32, reduced| {
         let moving = scene.advance_terrain(dt, reduced);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -171,7 +178,7 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
             .filter_map(|(y, row)| row.as_chunks::<4>().0.iter().any(|p| p[3] > 0).then_some(y));
         let first = rows.next();
         let last = rows.next_back().or(first);
-        ((first, last), moving, changed)
+        ((first, last, opacity(image.rgba())), moving, changed)
     };
     change(&mut scene, -1, true);
     let (single, moving, _) = frame(&mut scene, 0.0, true);
@@ -190,6 +197,7 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
         .unwrap();
     let (both, moving, _) = frame(&mut scene, 0.5, false);
     assert!(!moving && both.1 < rising.1);
+    assert!(single.2 < rising.2 && rising.2 < both.2);
     let exported_bottom = export
         .rgba()
         .as_chunks::<{ 128 * 4 }>()
@@ -197,18 +205,45 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
         .iter()
         .rposition(|row| row.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
     assert_eq!(exported_bottom, both.1);
+    assert_eq!(opacity(export.rgba()), both.2);
     assert_eq!(frame(&mut scene, 0.01, false), (both, false, false));
+    // Changing only the fog must refresh a static camera. Move the focus
+    // horizontally from clear terrain through the haze and past the radius.
+    scene.set_world_fog([0.0, 0.0, 1.0 / 32.0]);
+    assert_eq!(frame(&mut scene, 0.0, false), (both, false, true));
+    scene.set_world_fog([26.0, 0.0, 1.0 / 32.0]);
+    let (hazy, _, changed) = frame(&mut scene, 0.0, false);
+    assert!(changed && hazy.2 > 0 && hazy.2 < both.2);
+    scene.set_world_fog([38.0, 0.0, 1.0 / 32.0]);
+    let (outside, _, _) = frame(&mut scene, 0.0, false);
+    assert_eq!(outside.2, 0);
+    let clear = scene
+        .capture((128, 128), &camera)
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(opacity(clear.rgba()), both.2);
+    scene.set_world_fog([0.0; 3]);
+    assert_eq!(frame(&mut scene, 0.0, false), (both, false, true));
     change(&mut scene, 0, false);
     let (leaving, moving, _) = frame(&mut scene, 0.16, false);
     assert!(moving && leaving.1 > both.1);
+    assert!(single.2 < leaving.2 && leaving.2 < both.2);
     assert_eq!(leaving.0, single.0);
     change(&mut scene, 0, true);
-    assert_eq!(frame(&mut scene, 0.0, false).0, leaving);
+    let (reversed, _, _) = frame(&mut scene, 0.0, false);
+    assert_eq!((reversed.0, reversed.1), (leaving.0, leaving.1));
+    // Re-merging changes MSAA coverage along the shared edge.
+    assert!(reversed.2.abs_diff(leaving.2) < leaving.2 / 100);
     assert_eq!(frame(&mut scene, 0.0, true), (both, false, true));
     change(&mut scene, 0, false);
     assert_eq!(frame(&mut scene, 0.5, false), (single, false, true));
     change(&mut scene, -1, false);
     let (last, moving, _) = frame(&mut scene, 0.16, false);
     assert!(moving && last.0 > single.0);
-    assert_eq!(frame(&mut scene, 0.5, false), ((None, None), false, true));
+    assert!((single.2 / 4..single.2 * 3 / 4).contains(&last.2));
+    assert_eq!(
+        frame(&mut scene, 0.5, false),
+        ((None, None, 0), false, true)
+    );
 }

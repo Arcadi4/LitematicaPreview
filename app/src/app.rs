@@ -449,13 +449,19 @@ impl App {
 
     /// Zoom the active camera by a mouse wheel delta.
     pub(crate) fn wheel_zoom(&mut self, dy: f32) {
-        let sign = if self.preferences.invert_scroll {
-            -1.0
-        } else {
-            1.0
-        };
+        let sign = self.scroll_sign() as f32;
         if let Some(camera) = self.camera_mut() {
-            camera.zoom_wheel(dy * sign, 0);
+            camera.zoom_wheel(-(dy * sign), 0);
+        }
+    }
+
+    /// Wheel direction multiplier. Rune reports wheel-up as a positive delta, matching
+    /// Windows scrolling: zooming in and stepping layers up.
+    fn scroll_sign(&self) -> i32 {
+        if self.preferences.invert_scroll {
+            -1
+        } else {
+            1
         }
     }
 
@@ -1092,13 +1098,14 @@ impl App {
         if dy == 0.0 {
             return false;
         }
+        let sign = self.scroll_sign();
         let steps = if let Some(ticks) = wheel.ticks {
-            (-ticks).round() as i32
+            (ticks * sign as f32).round() as i32
         } else {
             self.section_wheel_accum += dy;
             let steps = (self.section_wheel_accum / 24.0).trunc() as i32;
             self.section_wheel_accum -= steps as f32 * 24.0;
-            -steps
+            steps * sign
         };
         if steps != 0 {
             self.step_section(steps * if wheel.mods.shift { 8 } else { 1 });
@@ -1542,24 +1549,52 @@ mod tests {
     }
 
     #[test]
-    fn inverted_mouse_scroll_zooms_the_opposite_way() {
-        let mut inverted = ready_app(None);
-        inverted.preferences.set_invert_scroll(true);
-        inverted.wheel_zoom(120.0);
-        let mut natural = ready_app(None);
-        natural.preferences.set_invert_scroll(false);
-        natural.wheel_zoom(-120.0);
-        let mut opposite = ready_app(None);
-        opposite.preferences.set_invert_scroll(false);
-        opposite.wheel_zoom(120.0);
-
+    fn wheel_zoom_defaults_to_the_windows_direction() {
+        // Rune reports wheel-up as a positive delta.
+        let mut wheel_up = ready_app(None);
+        wheel_up.preferences.set_invert_scroll(false);
+        wheel_up.wheel_zoom(120.0);
+        let mut zoomed_in = ready_app(None);
+        zoomed_in.tabs[0].camera.zoom((-0.12_f32).exp());
         assert!(projections_match(
-            camera_projection(&inverted),
-            camera_projection(&natural)
+            camera_projection(&wheel_up),
+            camera_projection(&zoomed_in)
         ));
         assert!(!projections_match(
-            camera_projection(&inverted),
-            camera_projection(&opposite)
+            camera_projection(&wheel_up),
+            camera_projection(&ready_app(None))
+        ));
+
+        let mut wheel_down = ready_app(None);
+        wheel_down.preferences.set_invert_scroll(false);
+        wheel_down.wheel_zoom(-120.0);
+        let mut zoomed_out = ready_app(None);
+        zoomed_out.tabs[0].camera.zoom((0.12_f32).exp());
+        assert!(projections_match(
+            camera_projection(&wheel_down),
+            camera_projection(&zoomed_out)
+        ));
+    }
+
+    #[test]
+    fn inverted_mouse_scroll_zooms_the_opposite_way() {
+        let mut wheel_up = ready_app(None);
+        wheel_up.preferences.set_invert_scroll(false);
+        wheel_up.wheel_zoom(120.0);
+        let mut inverted_down = ready_app(None);
+        inverted_down.preferences.set_invert_scroll(true);
+        inverted_down.wheel_zoom(-120.0);
+        let mut inverted_up = ready_app(None);
+        inverted_up.preferences.set_invert_scroll(true);
+        inverted_up.wheel_zoom(120.0);
+
+        assert!(projections_match(
+            camera_projection(&wheel_up),
+            camera_projection(&inverted_down)
+        ));
+        assert!(!projections_match(
+            camera_projection(&wheel_up),
+            camera_projection(&inverted_up)
         ));
     }
 
@@ -1809,13 +1844,14 @@ mod tests {
     #[test]
     fn wheeling_over_the_rail_steps_the_section() {
         let mut rt = runtime(ready_app(None));
+        rt.state.preferences.set_invert_scroll(false);
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
         let x = rail[0] + rail[2] * 0.5;
         let y = rail[1] + rail[3] * 0.5;
 
         rt.wheel_event(
-            WheelEvent::new(0.0, 24.0)
+            WheelEvent::new(0.0, -24.0)
                 .at(x, y)
                 .phase(rune::GesturePhase::Moved),
         );
@@ -1871,18 +1907,31 @@ mod tests {
     #[test]
     fn wheel_steps_one_layer_and_shift_steps_eight() {
         let mut app = app_with_layers(10, 20);
+        app.preferences.set_invert_scroll(false);
         app.set_section(LayerRange::new(10, 15));
 
-        let mut wheel = WheelEvent::new(0.0, -24.0);
+        let mut wheel = WheelEvent::new(0.0, 24.0);
         wheel.ticks = None;
         assert!(app.section_wheel(&wheel));
         assert_eq!(app.section(), Some(LayerRange::new(10, 16)));
 
         app.set_section(LayerRange::new(10, 19));
-        let mut wheel = WheelEvent::new(0.0, 24.0);
-        wheel.ticks = Some(1.0);
+        let mut wheel = WheelEvent::new(0.0, -24.0);
+        wheel.ticks = Some(-1.0);
         wheel.mods.shift = true;
         assert!(app.section_wheel(&wheel));
         assert_eq!(app.section(), Some(LayerRange::new(10, 11)));
+    }
+
+    #[test]
+    fn inverted_mouse_scroll_steps_the_section_the_opposite_way() {
+        let mut app = app_with_layers(10, 20);
+        app.preferences.set_invert_scroll(true);
+        app.set_section(LayerRange::new(10, 15));
+
+        let mut wheel = WheelEvent::new(0.0, 24.0);
+        wheel.ticks = Some(1.0);
+        assert!(app.section_wheel(&wheel));
+        assert_eq!(app.section(), Some(LayerRange::new(10, 14)));
     }
 }

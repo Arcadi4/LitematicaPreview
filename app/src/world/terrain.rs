@@ -2,7 +2,7 @@
 //! blended geometry stays in its original per-chunk draw order.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::Range;
 
 use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, VERTEX_STRIDE};
 
@@ -50,20 +50,6 @@ pub(crate) struct Patch {
 pub(crate) struct TerrainUpdate {
     pub patches: Vec<Patch>,
     pub cuts: Vec<CutUpdate>,
-}
-
-impl Deref for TerrainUpdate {
-    type Target = [Patch];
-
-    fn deref(&self) -> &Self::Target {
-        &self.patches
-    }
-}
-
-impl DerefMut for TerrainUpdate {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.patches
-    }
 }
 
 pub(crate) struct CutUpdate {
@@ -140,7 +126,7 @@ impl Terrain {
         self.replaced.add(chunk.replaced);
         self.retained += chunk.bytes();
         let mut dirty = HashSet::new();
-        if !chunk.faces.is_empty() || chunk.cuts.iter().any(|cut| !cut.is_empty()) {
+        if !chunk.faces.is_empty() {
             self.mark(coord, &chunk, &mut dirty);
         }
         let seam = self.seam(coord, &chunk);
@@ -192,7 +178,7 @@ impl Terrain {
             if let Some(chunk) = self.chunks.remove(&coord) {
                 self.replaced.subtract(chunk.replaced);
                 self.retained -= chunk.bytes();
-                if !chunk.faces.is_empty() || chunk.cuts.iter().any(|cut| !cut.is_empty()) {
+                if !chunk.faces.is_empty() {
                     self.mark(coord, &chunk, &mut dirty);
                 }
                 if !chunk.cut_parts.is_empty() {
@@ -455,50 +441,32 @@ impl Chunk {
                 let Some(expected_side) = cut_side_index(part.cut_side) else {
                     continue;
                 };
-                let first = part.vertex_offset;
-                let mut quads = Vec::with_capacity((part.vertex_count / 4) as usize);
-                let mut valid = true;
-                for quad in 0..(part.vertex_count / 4) as usize {
-                    let at = first + quad * 4 * VERTEX_STRIDE;
-                    let Some(bytes) = batch.geometry.get(at..at + 4 * VERTEX_STRIDE) else {
-                        valid = false;
-                        break;
-                    };
-                    let face = Quad::decode(bytes, batch.origin, batch.extent, part.texture_index);
-                    let Some((side, base)) = face.cut(coord) else {
-                        valid = false;
-                        break;
-                    };
-                    if side != expected_side {
-                        valid = false;
-                        break;
-                    }
-                    let row = face.lo[1] - base[1];
-                    if !(0..HEIGHT).contains(&row) || face.hi[1] - face.lo[1] != 1 {
-                        valid = false;
-                        break;
-                    }
-                    let bits = face.row_bits(base[0]);
-                    if bits == 0 {
-                        valid = false;
-                        break;
-                    }
-                    let mask = cut_masks[side]
-                        .entry(part.cut_group)
-                        .or_insert_with(|| vec![0; HEIGHT as usize]);
-                    mask[row as usize] |= bits;
-                    quads.push(CutQuad {
-                        row: row as usize,
-                        bits,
-                    });
-                }
-                if !valid {
-                    continue;
-                }
                 let end = part.index_offset + (part.index_count * part.index_size) as usize;
                 let Some(original) = batch.geometry.get(part.index_offset..end) else {
                     continue;
                 };
+                let first = part.vertex_offset;
+                let mut quads = Vec::with_capacity((part.vertex_count / 4) as usize);
+                for quad in 0..(part.vertex_count / 4) as usize {
+                    let at = first + quad * 4 * VERTEX_STRIDE;
+                    let cell = batch
+                        .geometry
+                        .get(at..at + 4 * VERTEX_STRIDE)
+                        .and_then(|bytes| {
+                            let face =
+                                Quad::decode(bytes, batch.origin, batch.extent, part.texture_index);
+                            cut_cell(&face, coord, expected_side)
+                        });
+                    let Some((row, bits)) = cell else {
+                        quads.push(CutQuad { row: 0, bits: 0 });
+                        continue;
+                    };
+                    let mask = cut_masks[expected_side]
+                        .entry(part.cut_group)
+                        .or_insert_with(|| vec![0; HEIGHT as usize]);
+                    mask[row] |= bits;
+                    quads.push(CutQuad { row, bits });
+                }
                 cut_parts.push(CutPart {
                     part_index,
                     side: expected_side,
@@ -643,6 +611,24 @@ fn cut_side_index(side: CutSide) -> Option<usize> {
         CutSide::PosZ => Some(3),
         CutSide::None => None,
     }
+}
+
+fn cut_cell(face: &Quad, (x, _, z): Coord, side: usize) -> Option<(usize, u16)> {
+    let (axis, chunk_axis, horizontal) = if side < 2 { (0, x, z) } else { (2, z, x) };
+    if face.normal[axis] == 0 {
+        return None;
+    }
+    let plane = (chunk_axis + i32::from(side % 2 == 1)) * WIDTH;
+    if face.plane != plane {
+        return None;
+    }
+    let base = [horizontal * WIDTH, WORLD_LAYERS.0];
+    let row = face.lo[1] - base[1];
+    if !(0..HEIGHT).contains(&row) || face.hi[1] - face.lo[1] != 1 {
+        return None;
+    }
+    let bits = face.row_bits(base[0]);
+    (bits != 0).then_some((row as usize, bits))
 }
 
 fn mask_bits(mask: &[u16], row: usize, bits: u16) -> u16 {

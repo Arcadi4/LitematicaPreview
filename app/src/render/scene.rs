@@ -9,7 +9,7 @@ use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
 use crate::world::terrain::{CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, tile};
-use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
+use litematica_preview_core::{CutSide, MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 use transition::Transitions;
 
@@ -30,6 +30,8 @@ struct Part {
     /// Index width in bytes, used to slice the packed geometry buffer.
     index_size: u32,
     index_format: wgpu::IndexFormat,
+    /// Current packed index bytes of a tagged cut part.
+    cut_indices: Option<Vec<u8>>,
 }
 
 /// One Core batch's retained GPU geometry.
@@ -84,6 +86,7 @@ pub struct Scene {
     /// Stream-global texture slots; a slot fills with its first-use pixels.
     textures: Vec<Option<wgpu::BindGroup>>,
     batches: Vec<GeometryBatch>,
+    batch_by_coord: HashMap<Coord, usize>,
     /// Streamed merged-quad patches, independent of standard batch identities.
     patches: HashMap<Coord, TerrainPatch>,
     transitions: Transitions,
@@ -98,6 +101,7 @@ impl Scene {
             queue,
             textures: Vec::new(),
             batches: Vec::new(),
+            batch_by_coord: HashMap::new(),
             patches: HashMap::new(),
             transitions: Transitions::default(),
             pending_cuts: HashMap::new(),
@@ -162,6 +166,11 @@ impl Scene {
             let mut parts = Vec::with_capacity(batch.parts.len());
             for part in &batch.parts {
                 has_blend |= part.alpha_mode == 2;
+                let cut_indices = (part.cut_side != CutSide::None).then(|| {
+                    let start = part.index_offset;
+                    let end = start + (part.index_count * part.index_size) as usize;
+                    batch.geometry[start..end].to_vec()
+                });
                 parts.push(Part {
                     alpha_mode: part.alpha_mode,
                     texture_index: part.texture_index,
@@ -175,7 +184,12 @@ impl Scene {
                     } else {
                         wgpu::IndexFormat::Uint32
                     },
+                    cut_indices,
                 });
+            }
+            let batch_index = self.batches.len();
+            if let Some(coord) = batch.chunk_coord {
+                self.batch_by_coord.insert(coord, batch_index);
             }
             self.batches.push(GeometryBatch {
                 geometry,
@@ -359,6 +373,7 @@ impl Scene {
             self.apply_cut_updates(std::mem::take(&mut update.cuts));
             self.transitions
                 .retire(&self.device, pipelines, removed, &mut self.batches);
+            self.rebuild_batch_index();
         }
         if let Some(batch) = batch {
             if let Some(coord) = batch.chunk_coord {
@@ -383,15 +398,16 @@ impl Scene {
     fn apply_cut_updates(&mut self, updates: Vec<CutUpdate>) {
         for update in updates {
             for part in update.parts {
-                let Some(current) = self.cut_index_count(update.coord, part.part_index) else {
+                let Some(current) = self.cut_part(update.coord, part.part_index) else {
                     continue;
                 };
+                let same = cut_matches(current, &part);
+                let hide = part.index_count < current.index_count;
                 let key = (update.coord, part.part_index);
-                if part.index_count == current {
+                if same {
                     self.pending_cuts.remove(&key);
                     continue;
                 }
-                let hide = part.index_count < current;
                 if hide && self.transitions.near(update.coord) {
                     self.pending_cuts.insert(key, part);
                 } else {
@@ -406,7 +422,7 @@ impl Scene {
         let keys: Vec<(Coord, usize)> = self.pending_cuts.keys().copied().collect();
         let mut changed = false;
         for key @ (coord, _) in keys {
-            if !self.batches.iter().any(|batch| batch.coord == Some(coord)) {
+            if !self.batch_by_coord.contains_key(&coord) {
                 self.pending_cuts.remove(&key);
                 continue;
             }
@@ -420,29 +436,35 @@ impl Scene {
         changed
     }
 
-    fn cut_index_count(&self, coord: Coord, part_index: usize) -> Option<u32> {
-        self.batches
-            .iter()
-            .find(|batch| batch.coord == Some(coord))
-            .and_then(|batch| batch.parts.get(part_index))
-            .map(|part| part.index_count)
+    fn cut_part(&self, coord: Coord, part_index: usize) -> Option<&Part> {
+        let batch = self.batch_by_coord.get(&coord)?;
+        self.batches.get(*batch)?.parts.get(part_index)
     }
 
     fn write_cut_part(&mut self, coord: Coord, update: &CutPartUpdate) {
-        let queue = &self.queue;
-        let Some(batch) = self
-            .batches
-            .iter_mut()
-            .find(|batch| batch.coord == Some(coord))
-        else {
+        let Some(batch) = self.batch_by_coord.get(&coord).copied() else {
+            return;
+        };
+        let Some(batch) = self.batches.get_mut(batch) else {
             return;
         };
         let Some(part) = batch.parts.get_mut(update.part_index) else {
             return;
         };
         part.index_count = update.index_count;
+        part.cut_indices = Some(update.indices.clone());
         if !update.indices.is_empty() {
-            queue.write_buffer(&batch.geometry, part.index_offset, &update.indices);
+            self.queue
+                .write_buffer(&batch.geometry, part.index_offset, &update.indices);
+        }
+    }
+
+    fn rebuild_batch_index(&mut self) {
+        self.batch_by_coord.clear();
+        for (index, batch) in self.batches.iter().enumerate() {
+            if let Some(coord) = batch.coord {
+                self.batch_by_coord.insert(coord, index);
+            }
         }
     }
 
@@ -475,6 +497,7 @@ impl Scene {
         let before = self.batches.len();
         self.batches
             .retain(|batch| batch.coord.is_none_or(|coord| !coords.contains(&coord)));
+        self.rebuild_batch_index();
         self.pending_cuts
             .retain(|(coord, _), _| !coords.contains(coord));
         self.batches.len() != before
@@ -742,4 +765,9 @@ impl Draw<'_> {
             self.texture = Some(index);
         }
     }
+}
+
+fn cut_matches(part: &Part, update: &CutPartUpdate) -> bool {
+    part.index_count == update.index_count
+        && part.cut_indices.as_deref() == Some(update.indices.as_slice())
 }

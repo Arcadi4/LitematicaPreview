@@ -27,14 +27,17 @@ fn adjacent_stone_blocks_make_one_prism_then_regain_the_cut_face() {
     let mut right = stone([0, 0, 0]);
     let mut info = left.info;
     let first = terrain.insert((-1, 0, 0), &mut left);
-    assert_eq!(first[0].instances.len(), 6 * 24);
+    assert_eq!(first.patches[0].instances.len(), 6 * 24);
     assert!(left.geometry.is_empty());
     info.triangle_count += right.info.triangle_count;
     info.part_count += right.info.part_count;
     let joined = terrain.insert((0, 0, 0), &mut right);
     assert_eq!(terrain.info(info).triangle_count, 12);
-    assert_eq!(joined[0].bounds, ([-1.5, -0.5, -0.5], [0.5, 0.5, 0.5]));
-    let wide = joined[0]
+    assert_eq!(
+        joined.patches[0].bounds,
+        ([-1.5, -0.5, -0.5], [0.5, 0.5, 0.5])
+    );
+    let wide = joined.patches[0]
         .instances
         .as_chunks::<24>()
         .0
@@ -43,9 +46,9 @@ fn adjacent_stone_blocks_make_one_prism_then_regain_the_cut_face() {
         .count();
     assert_eq!(wide, 4, "the four sides tile across both blocks");
     let restored = terrain.remove(&[(0, 0, 0)]);
-    assert_eq!(restored[0].instances, first[0].instances);
+    assert_eq!(restored.patches[0].instances, first.patches[0].instances);
     let removed = terrain.remove(&[(-1, 0, 0)]);
-    assert!(removed[0].instances.is_empty());
+    assert!(removed.patches[0].instances.is_empty());
     assert_eq!(terrain.info(PreviewInfo::default()).triangle_count, 0);
 }
 
@@ -59,6 +62,7 @@ fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
     let patches = terrain.insert((0, 0, 2), &mut far);
     let mut exposed = Vec::new();
     for instance in patches
+        .patches
         .iter()
         .filter(|p| p.role == Role::Merged)
         .flat_map(|p| p.instances.as_chunks::<24>().0)
@@ -72,8 +76,12 @@ fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
     }
     assert_eq!(exposed, [-3.5, -1.5]);
     let restored = terrain.remove(&[(0, 0, 2)]);
-    let near = restored.iter().find(|p| p.coord == first[0].coord).unwrap();
-    assert_eq!(near.instances, first[0].instances);
+    let near = restored
+        .patches
+        .iter()
+        .find(|p| p.coord == first.patches[0].coord)
+        .unwrap();
+    assert_eq!(near.instances, first.patches[0].instances);
 }
 
 #[test]
@@ -85,11 +93,16 @@ fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
     assert!(
         terrain
             .insert((0, 0, 0), &mut near)
+            .patches
             .iter()
             .all(|p| p.role != Role::Seam)
     );
     let patches = terrain.insert((1, 0, 0), &mut far);
-    let seam = patches.iter().find(|p| p.role == Role::Seam).unwrap();
+    let seam = patches
+        .patches
+        .iter()
+        .find(|p| p.role == Role::Seam)
+        .unwrap();
     assert_eq!(seam.coord, (1, 0, 0));
     let [face] = seam.instances.as_chunks::<24>().0 else {
         panic!("one cancelled face");
@@ -99,6 +112,7 @@ fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
     assert!(
         terrain
             .insert((2, 0, 0), &mut detached)
+            .patches
             .iter()
             .all(|p| p.role != Role::Seam)
     );
@@ -274,9 +288,9 @@ fn transparent_geometry_does_not_occlude_solid_terrain() {
     }
     let first = terrain.insert((0, 0, 0), &mut solid);
     let original = blend.geometry.clone();
-    assert!(terrain.insert((1, 0, 0), &mut blend).is_empty());
+    assert!(terrain.insert((1, 0, 0), &mut blend).patches.is_empty());
     assert_eq!(blend.geometry, original);
-    assert_eq!(first[0].instances.len(), 6 * 24);
+    assert_eq!(first.patches[0].instances.len(), 6 * 24);
 }
 
 /// Sum of rendered alpha after advancing column motion by `dt`.

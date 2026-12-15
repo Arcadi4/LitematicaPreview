@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{Coord, Frustum, GeometryBatch, Pipelines, Role, TerrainPatch, tile, wgpu};
+use super::{Coord, Frustum, GeometryBatch, Pipelines, TerrainPatch, tile, wgpu};
 use crate::world::terrain::{MOTION_BYTES, SPAN};
 
 const ENTER_SECONDS: f32 = 0.42;
@@ -268,27 +268,45 @@ impl Transitions {
         self.tiles.get(&key).map(|motion| &motion.binding)
     }
 
-    pub fn patches(&self) -> impl Iterator<Item = (&TerrainPatch, &wgpu::BindGroup, Role)> {
-        self.active.iter().flat_map(|key| {
-            let motion = &self.tiles[key];
-            motion.columns.iter().flat_map(move |column| {
-                let terrain = column.terrain.as_ref().map(|p| (p, Role::Column));
-                let seam = column.seam.as_ref().map(|p| (p, Role::Seam));
-                terrain
-                    .into_iter()
-                    .chain(seam)
-                    .map(move |(patch, role)| (patch, &motion.binding, role))
-            })
-        })
-    }
-
-    pub fn batches(&self) -> impl Iterator<Item = (&GeometryBatch, Option<&wgpu::BindGroup>)> {
+    fn in_flight(&self) -> impl Iterator<Item = (&Column, &wgpu::BindGroup)> {
         self.active.iter().flat_map(|key| {
             let motion = &self.tiles[key];
             motion
                 .columns
                 .iter()
-                .filter_map(|column| Some((column.batch.as_ref()?, Some(&motion.binding))))
+                .map(move |column| (column, &motion.binding))
         })
+    }
+
+    pub fn seams(&self) -> impl Iterator<Item = (&TerrainPatch, &wgpu::BindGroup)> {
+        self.in_flight()
+            .filter_map(|(column, binding)| Some((column.seam.as_ref()?, binding)))
+    }
+
+    /// Columns in flight with their tile motion. Entering columns' batches
+    /// stay in the scene; only leaving ones are retained here.
+    pub fn columns(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            Coord,
+            Option<&TerrainPatch>,
+            Option<&GeometryBatch>,
+            &wgpu::BindGroup,
+        ),
+    > {
+        self.in_flight().map(|(column, binding)| {
+            (
+                column.coord,
+                column.terrain.as_ref(),
+                column.batch.as_ref(),
+                binding,
+            )
+        })
+    }
+
+    pub fn batches(&self) -> impl Iterator<Item = (&GeometryBatch, Option<&wgpu::BindGroup>)> {
+        self.in_flight()
+            .filter_map(|(column, binding)| Some((column.batch.as_ref()?, Some(binding))))
     }
 }

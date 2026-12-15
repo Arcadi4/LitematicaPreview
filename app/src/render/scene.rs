@@ -552,103 +552,194 @@ impl Scene {
             pass.draw(0..grid.count, 0..1);
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
-        let frustum = camera.frustum();
         let transitions = (animate && self.transitions.has_tiles()).then_some(&self.transitions);
         pass.set_bind_group(3, &pipelines.settled, &[]);
-        self.draw_terrain(pipelines, pass, &frustum, transitions);
-        let mut pipeline = None;
-        let mut texture = None;
-        for blended in [false, true] {
-            let active = self.batches.iter().map(|batch| {
-                let motion = transitions.and_then(|t| t.binding(tile(batch.coord?)));
-                (batch, motion)
-            });
-            let leaving = transitions.into_iter().flat_map(Transitions::batches);
-            for (batch, motion) in active.chain(leaving) {
-                if (blended && !batch.has_blend)
-                    || !transition::in_view(&frustum, batch.bounds, motion.is_some())
-                {
-                    continue;
+        let mut draw = Draw {
+            pipelines,
+            frustum: camera.frustum(),
+            animating: transitions.is_some(),
+            pipeline: None,
+            texture: None,
+        };
+        let tile_motion = |coord: Option<Coord>| transitions.and_then(|t| t.binding(tile(coord?)));
+        let moving = |batch: &GeometryBatch| {
+            transitions.is_some_and(|t| batch.coord.is_some_and(|c| t.moving(c)))
+        };
+        for (key, patch) in &self.patches {
+            let motion = transitions.and_then(|t| t.binding(*key));
+            self.draw_patch(&mut draw, pass, patch, Role::Merged, motion);
+        }
+        for (patch, motion) in transitions.into_iter().flat_map(Transitions::seams) {
+            self.draw_patch(&mut draw, pass, patch, Role::Seam, Some(motion));
+        }
+        for batch in self.batches.iter().filter(|batch| !moving(batch)) {
+            self.draw_batch(&mut draw, pass, batch, tile_motion(batch.coord), false);
+        }
+        if let Some(transitions) = transitions {
+            for flight in self.flights(transitions, camera.eye_position()) {
+                if let Some(patch) = flight.terrain {
+                    self.draw_patch(&mut draw, pass, patch, Role::Column, Some(flight.motion));
                 }
-                let mut bound = false;
-                for part in &batch.parts {
-                    if part.index_count == 0 || (part.alpha_mode == 2) != blended {
-                        continue;
-                    }
-                    if !bound {
-                        pass.set_bind_group(1, &batch.transform, &[0]);
-                        if transitions.is_some() {
-                            pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[]);
-                        }
-                        bound = true;
-                    }
-                    let key = (batch.compact, part.alpha_mode);
-                    if pipeline != Some(key) {
-                        pass.set_pipeline(pipelines.scene_pipeline(batch.compact, part.alpha_mode));
-                        pipeline = Some(key);
-                    }
-                    if texture != Some(part.texture_index) {
-                        pass.set_bind_group(
-                            2,
-                            self.textures[part.texture_index as usize].as_ref(),
-                            &[],
-                        );
-                        texture = Some(part.texture_index);
-                    }
-                    pass.set_vertex_buffer(
-                        0,
-                        batch
-                            .geometry
-                            .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
-                    );
-                    pass.set_index_buffer(
-                        batch.geometry.slice(
-                            part.index_offset
-                                ..part.index_offset
-                                    + part.index_count as u64 * part.index_size as u64,
-                        ),
-                        part.index_format,
-                    );
-                    pass.draw_indexed(0..part.index_count, 0, 0..1);
+                if let Some(batch) = flight.batch {
+                    self.draw_batch(&mut draw, pass, batch, Some(flight.motion), false);
                 }
             }
+        }
+        let active = self
+            .batches
+            .iter()
+            .map(|batch| (batch, tile_motion(batch.coord)));
+        let leaving = transitions.into_iter().flat_map(Transitions::batches);
+        for (batch, motion) in active.chain(leaving) {
+            self.draw_batch(&mut draw, pass, batch, motion, true);
         }
         Ok(())
     }
 
-    fn draw_terrain(
+    /// Columns in flight, farthest from `eye` first.
+    ///
+    /// They fade while still writing depth, so they draw after all settled
+    /// opaque geometry and back to front: anything drawn behind one later
+    /// fails the depth test and leaves a hole in the fade.
+    fn flights<'a>(&'a self, transitions: &'a Transitions, eye: [f32; 3]) -> Vec<Flight<'a>> {
+        let mut flights: Vec<_> = transitions
+            .columns()
+            .map(|(coord @ (x, _, z), terrain, batch, motion)| {
+                let dx = (x * 16 + 8) as f32 - eye[0];
+                let dz = (z * 16 + 8) as f32 - eye[2];
+                Flight {
+                    coord,
+                    distance: dx * dx + dz * dz,
+                    terrain,
+                    batch,
+                    motion,
+                }
+            })
+            .collect();
+        for batch in &self.batches {
+            let Some(coord) = batch.coord.filter(|&c| transitions.moving(c)) else {
+                continue;
+            };
+            if let Some(flight) = flights.iter_mut().find(|f| f.coord == coord) {
+                flight.batch = Some(batch);
+            }
+        }
+        flights.sort_unstable_by(|a, b| b.distance.total_cmp(&a.distance));
+        flights
+    }
+
+    fn draw_patch(
         &self,
-        pipelines: &Pipelines,
+        draw: &mut Draw,
         pass: &mut wgpu::RenderPass,
-        frustum: &Frustum,
-        transitions: Option<&Transitions>,
+        patch: &TerrainPatch,
+        role: Role,
+        motion: Option<&wgpu::BindGroup>,
     ) {
+        if !transition::in_view(&draw.frustum, patch.bounds, role == Role::Column) {
+            return;
+        }
+        if draw.pipeline != Some(Bound::Terrain) {
+            pass.set_pipeline(draw.pipelines.terrain_pipeline());
+            pass.set_bind_group(1, draw.pipelines.terrain_part(), &[0]);
+            draw.pipeline = Some(Bound::Terrain);
+        }
+        if draw.animating {
+            pass.set_bind_group(3, motion.unwrap_or(&draw.pipelines.settled), &[]);
+        }
+        pass.set_vertex_buffer(0, patch.instances.slice(..));
+        for (texture_index, range) in &patch.draws {
+            draw.bind_texture(pass, &self.textures, *texture_index);
+            pass.draw(role.vertices(), range.clone());
+        }
+    }
+
+    fn draw_batch(
+        &self,
+        draw: &mut Draw,
+        pass: &mut wgpu::RenderPass,
+        batch: &GeometryBatch,
+        motion: Option<&wgpu::BindGroup>,
+        blended: bool,
+    ) {
+        if (blended && !batch.has_blend)
+            || !transition::in_view(&draw.frustum, batch.bounds, motion.is_some())
+        {
+            return;
+        }
         let mut bound = false;
-        let active = self.patches.iter().map(|(key, patch)| {
-            let motion = transitions.and_then(|t| t.binding(*key));
-            (patch, motion, Role::Merged)
-        });
-        let animated = transitions
-            .into_iter()
-            .flat_map(Transitions::patches)
-            .map(|(patch, motion, role)| (patch, Some(motion), role));
-        for (patch, motion, role) in active.chain(animated) {
-            if !transition::in_view(frustum, patch.bounds, role == Role::Column) {
+        for part in &batch.parts {
+            if part.index_count == 0 || (part.alpha_mode == 2) != blended {
                 continue;
             }
             if !bound {
-                pass.set_pipeline(pipelines.terrain_pipeline());
-                pass.set_bind_group(1, pipelines.terrain_part(), &[0]);
+                pass.set_bind_group(1, &batch.transform, &[0]);
+                if draw.animating {
+                    pass.set_bind_group(3, motion.unwrap_or(&draw.pipelines.settled), &[]);
+                }
                 bound = true;
             }
-            if transitions.is_some() {
-                pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[]);
+            let key = Bound::Scene(batch.compact, part.alpha_mode);
+            if draw.pipeline != Some(key) {
+                pass.set_pipeline(
+                    draw.pipelines
+                        .scene_pipeline(batch.compact, part.alpha_mode),
+                );
+                draw.pipeline = Some(key);
             }
-            pass.set_vertex_buffer(0, patch.instances.slice(..));
-            for (texture_index, range) in &patch.draws {
-                pass.set_bind_group(2, self.textures[*texture_index as usize].as_ref(), &[]);
-                pass.draw(role.vertices(), range.clone());
-            }
+            draw.bind_texture(pass, &self.textures, part.texture_index);
+            pass.set_vertex_buffer(
+                0,
+                batch
+                    .geometry
+                    .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
+            );
+            pass.set_index_buffer(
+                batch.geometry.slice(
+                    part.index_offset
+                        ..part.index_offset + part.index_count as u64 * part.index_size as u64,
+                ),
+                part.index_format,
+            );
+            pass.draw_indexed(0..part.index_count, 0, 0..1);
+        }
+    }
+}
+
+/// A column in flight and the geometry it draws with; see [`Scene::flights`].
+struct Flight<'a> {
+    coord: Coord,
+    distance: f32,
+    terrain: Option<&'a TerrainPatch>,
+    batch: Option<&'a GeometryBatch>,
+    motion: &'a wgpu::BindGroup,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bound {
+    Terrain,
+    Scene(bool, u32),
+}
+
+/// Render pass state carried across one frame's draws.
+struct Draw<'a> {
+    pipelines: &'a Pipelines,
+    frustum: Frustum,
+    animating: bool,
+    pipeline: Option<Bound>,
+    texture: Option<u32>,
+}
+
+impl Draw<'_> {
+    fn bind_texture(
+        &mut self,
+        pass: &mut wgpu::RenderPass,
+        textures: &[Option<wgpu::BindGroup>],
+        index: u32,
+    ) {
+        if self.texture != Some(index) {
+            pass.set_bind_group(2, textures[index as usize].as_ref(), &[]);
+            self.texture = Some(index);
         }
     }
 }

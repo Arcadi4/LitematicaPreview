@@ -771,3 +771,39 @@ fn cut_matches(part: &Part, update: &CutPartUpdate) -> bool {
     part.index_count == update.index_count
         && part.cut_indices.as_deref() == Some(update.indices.as_slice())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(indices: Vec<u8>) -> Part {
+        Part {
+            alpha_mode: 2,
+            texture_index: 0,
+            vertex_offset: 0,
+            vertex_length: 0,
+            index_offset: 0,
+            index_count: 6,
+            index_size: 2,
+            index_format: wgpu::IndexFormat::Uint16,
+            cut_indices: Some(indices),
+        }
+    }
+
+    #[test]
+    fn equal_counts_with_different_cells_are_not_equal() {
+        let current = part(vec![0, 0, 1, 0, 2, 0]);
+        let same = CutPartUpdate {
+            part_index: 0,
+            index_count: 6,
+            indices: vec![0, 0, 1, 0, 2, 0],
+        };
+        let replaced = CutPartUpdate {
+            part_index: 0,
+            index_count: 6,
+            indices: vec![4, 0, 5, 0, 6, 0],
+        };
+        assert!(cut_matches(&current, &same));
+        assert!(!cut_matches(&current, &replaced));
+    }
+}

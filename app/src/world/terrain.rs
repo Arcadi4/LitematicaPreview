@@ -19,9 +19,28 @@ pub(crate) fn tile((x, y, z): Coord) -> Coord {
     (base(x), y, base(z))
 }
 
+/// How the renderer draws a [`Patch`]; each role owns one six-vertex range of
+/// `vertex_terrain` in `model.wgsl`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Role {
+    /// A stationary tile with cut faces cancelled between resident columns.
+    Merged,
+    /// One closed column, drawn only while it rises or sinks.
+    Column,
+    /// Neighbouring cut faces an entering column cancelled, drawn until it settles.
+    Seam,
+}
+
+impl Role {
+    pub(crate) fn vertices(self) -> Range<u32> {
+        let start = self as u32 * 6;
+        start..start + 6
+    }
+}
+
 pub(crate) struct Patch {
     pub coord: Coord,
-    pub moving: bool,
+    pub role: Role,
     pub bounds: ([f32; 3], [f32; 3]),
     pub instances: Vec<u8>,
     pub draws: Vec<(u32, Range<u32>)>,
@@ -91,10 +110,32 @@ impl Terrain {
         self.retained += chunk.bytes();
         let mut dirty = HashSet::new();
         self.mark(coord, &chunk, &mut dirty);
+        let seam = self.seam(coord, &chunk);
         self.chunks.insert(coord, chunk);
         let mut updates = self.rebuild(dirty);
         updates.push(Patch::column(coord, &self.chunks[&coord]));
+        if !seam.instances.is_empty() {
+            updates.push(seam);
+        }
         updates
+    }
+
+    fn seam(&mut self, coord: Coord, chunk: &Chunk) -> Patch {
+        self.scratch.clear();
+        for (side, mask) in chunk.cuts.iter().enumerate() {
+            if mask.is_empty() {
+                continue;
+            }
+            let at = neighbour(coord, side);
+            if let Some(other) = self.chunks.get(&at) {
+                other.cut_faces(at, side ^ 1, mask, &mut self.scratch);
+            }
+        }
+        merge(&mut self.scratch, 0);
+        merge(&mut self.scratch, 1);
+        let mut patch = Patch::pack(coord, &self.scratch);
+        patch.role = Role::Seam;
+        patch
     }
 
     pub fn remove(&mut self, coords: &[Coord]) -> Vec<Patch> {
@@ -262,29 +303,22 @@ impl Chunk {
 
     fn visible(&self, coord: Coord, masks: [&[u16]; 4], out: &mut Vec<Quad>) {
         for &face in &self.faces {
-            let Some((side, base)) = face.cut(coord) else {
-                out.push(face);
-                continue;
-            };
-            let mask = masks[side];
-            if mask.is_empty() {
-                out.push(face);
-                continue;
-            }
-            // Opposite greedy rectangles need not have the same subdivision.
-            let bits = face.row_bits(base[0]);
-            for v in face.lo[1]..face.hi[1] {
-                let mut exposed = bits & !mask[(v - base[1]) as usize];
-                while exposed != 0 {
-                    let start = exposed.trailing_zeros();
-                    let end = start + (exposed >> start).trailing_ones();
-                    out.push(Quad {
-                        lo: [base[0] + start as i32, v],
-                        hi: [base[0] + end as i32, v + 1],
-                        ..face
-                    });
-                    exposed &= (u32::MAX << end) as u16;
+            match face.cut(coord) {
+                Some((side, base)) if !masks[side].is_empty() => {
+                    face.split(base, masks[side], false, out);
                 }
+                _ => out.push(face),
+            }
+        }
+    }
+
+    /// The parts of this column's cut faces on `side` that `mask` covers.
+    fn cut_faces(&self, coord: Coord, side: usize, mask: &[u16], out: &mut Vec<Quad>) {
+        for &face in &self.faces {
+            if let Some((cut, base)) = face.cut(coord)
+                && cut == side
+            {
+                face.split(base, mask, true, out);
             }
         }
     }
@@ -324,6 +358,27 @@ impl Quad {
 
     fn row_bits(self, origin: i32) -> u16 {
         ((1_u32 << (self.hi[0] - origin)) - (1_u32 << (self.lo[0] - origin))) as u16
+    }
+
+    /// Splits a cut face into the row runs `mask` covers, or leaves exposed
+    /// when `covered` is false. Opposite greedy rectangles need not have the
+    /// same subdivision.
+    fn split(self, base: [i32; 2], mask: &[u16], covered: bool, out: &mut Vec<Quad>) {
+        let bits = self.row_bits(base[0]);
+        for v in self.lo[1]..self.hi[1] {
+            let row = mask[(v - base[1]) as usize];
+            let mut selected = bits & if covered { row } else { !row };
+            while selected != 0 {
+                let start = selected.trailing_zeros();
+                let end = start + (selected >> start).trailing_ones();
+                out.push(Quad {
+                    lo: [base[0] + start as i32, v],
+                    hi: [base[0] + end as i32, v + 1],
+                    ..self
+                });
+                selected &= (u32::MAX << end) as u16;
+            }
+        }
     }
 
     fn cut(self, (x, _, z): Coord) -> Option<(usize, [i32; 2])> {
@@ -378,7 +433,7 @@ impl Patch {
     // Use the original closed column only while it is in flight.
     fn column(coord: Coord, chunk: &Chunk) -> Self {
         let mut patch = Self::pack(coord, &chunk.faces);
-        patch.moving = true;
+        patch.role = Role::Column;
         patch
     }
 
@@ -415,7 +470,7 @@ impl Patch {
         }
         Self {
             coord,
-            moving: false,
+            role: Role::Merged,
             bounds: (min, max),
             instances,
             draws,

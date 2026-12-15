@@ -8,7 +8,7 @@ use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use crate::world::terrain::{Patch, tile};
+use crate::world::terrain::{Patch, Role, tile};
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 use transition::Transitions;
@@ -364,17 +364,14 @@ impl Scene {
             self.write_batch(pipelines, batch);
         }
         for patch in patches {
-            if patch.moving {
-                self.transitions
-                    .column(&self.device, pipelines, patch, &self.queue);
-                continue;
+            match patch.role {
+                Role::Merged => self.replace_patch(patch),
+                Role::Column => {
+                    self.transitions
+                        .column(&self.device, pipelines, patch, &self.queue);
+                }
+                Role::Seam => self.transitions.seam(&self.device, &self.queue, patch),
             }
-            if batch.is_some()
-                && let Some(previous) = self.patches.remove(&patch.coord)
-            {
-                self.transitions.cover(patch.coord, previous);
-            }
-            self.replace_patch(patch);
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
     }
@@ -553,13 +550,16 @@ impl Scene {
         transitions: Option<&Transitions>,
     ) {
         let mut bound = false;
-        let active = self
-            .patches
-            .iter()
-            .map(|(key, patch)| (patch, transitions.and_then(|t| t.binding(*key)), false));
-        let leaving = transitions.into_iter().flat_map(Transitions::patches);
-        for (patch, motion, moving) in active.chain(leaving) {
-            if !transition::in_view(frustum, patch.bounds, moving) {
+        let active = self.patches.iter().map(|(key, patch)| {
+            let motion = transitions.and_then(|t| t.binding(*key));
+            (patch, motion, Role::Merged)
+        });
+        let animated = transitions
+            .into_iter()
+            .flat_map(Transitions::patches)
+            .map(|(patch, motion, role)| (patch, Some(motion), role));
+        for (patch, motion, role) in active.chain(animated) {
+            if !transition::in_view(frustum, patch.bounds, role == Role::Column) {
                 continue;
             }
             if !bound {
@@ -573,7 +573,7 @@ impl Scene {
             pass.set_vertex_buffer(0, patch.instances.slice(..));
             for (texture_index, range) in &patch.draws {
                 pass.set_bind_group(2, self.textures[*texture_index as usize].as_ref(), &[]);
-                pass.draw(if moving { 6..12 } else { 0..6 }, range.clone());
+                pass.draw(role.vertices(), range.clone());
             }
         }
     }

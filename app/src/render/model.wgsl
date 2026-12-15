@@ -45,6 +45,11 @@ struct Light {
 // cells are -1, settled cells are 0, moving cells are their remaining travel.
 @group(3) @binding(0) var<uniform> travel: array<vec4<f32>, 9>;
 
+// `Role` in world/terrain.rs; terrain draws select it by vertex range.
+const ROLE_MERGED: u32 = 0u;
+const ROLE_COLUMN: u32 = 1u;
+const ROLE_SEAM: u32 = 2u;
+
 fn cell_index(column: vec2<f32>) -> u32 {
     let cell = vec2<u32>(vec2<i32>(floor(column)) + 2) & vec2<u32>(3u);
     return 7u + cell.y * 6u + cell.x;
@@ -85,7 +90,7 @@ struct VertexOutput {
     // Source block space y before the camera's centring offset.
     @location(3) block_y: f32,
     @location(4) source_xz: vec2<f32>,
-    @location(5) @interpolate(flat) merged: u32,
+    @location(5) @interpolate(flat) role: u32,
     @location(6) @interpolate(flat) opacity: f32,
 };
 
@@ -109,7 +114,7 @@ fn vertex_compact(
     output.tint = tint;
     output.block_y = local.y;
     output.source_xz = local.xz;
-    output.merged = 0u;
+    output.role = ROLE_COLUMN;
     return output;
 }
 
@@ -133,7 +138,7 @@ fn vertex_float(
     output.tint = tint;
     output.block_y = local.y;
     output.source_xz = local.xz;
-    output.merged = 0u;
+    output.role = ROLE_COLUMN;
     return output;
 }
 
@@ -164,14 +169,21 @@ fn vertex_terrain(
     }
     let local = min_corner + offset;
     var output: VertexOutput;
-    // Vertices 6..12 draw a closed, single-column mesh. Resolve its owner
-    // once per quad, never from a corner shared with an adjacent column.
-    let moving = vertex_index >= 6u;
+    let role = vertex_index / 6u;
+    // Resolve the owner once per quad, never from a corner shared with an adjacent column.
     let owner = (min_corner.xz + 0.5 - normal.xz * 0.25) / 16.0;
-    let drop = select(0.0, displacement(cell_index(owner)), moving);
+    let drop = select(0.0, displacement(cell_index(owner)), role == ROLE_COLUMN);
     output.position = project(local, drop);
     output.opacity = 1.0 - drop;
-    output.merged = select(1u, 0u, moving);
+    if role == ROLE_SEAM {
+        // Seams bind the entering column's patch, so the face's own column
+        // may only be addressable as a border cell.
+        let across = cell_index((min_corner.xz + 0.5 + normal.xz * 0.25) / 16.0);
+        let step = vec2<i32>(round(normal.xz));
+        let own = u32(i32(across) - step.x - 6 * step.y);
+        output.opacity = select(0.0, 1.0, displacement(across) > 0.0 && displacement(own) == 0.0);
+    }
+    output.role = role;
     output.tex_uv = uv;
     output.normal = normal;
     output.tint = tint;
@@ -212,7 +224,7 @@ fn fragment_scene(
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
     let owner = (input.source_xz + 0.5 - input.normal.xz * 0.25) / 16.0;
     let index = cell_index(owner);
-    if input.opacity == 0.0 || (input.merged != 0u && displacement(index) > 0.0) {
+    if input.opacity == 0.0 || (input.role == ROLE_MERGED && displacement(index) > 0.0) {
         discard;
     }
     if (alpha_mode == 1u && base.a < 0.5) {
@@ -222,7 +234,7 @@ fn fragment_scene(
     let light = lighting.direction.w
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
     var color = base.rgb * light;
-    if lighting.levels.y > 0.0 {
+    if lighting.levels.y > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.source_xz + 0.5) / 16.0 - floor(owner), vec2<f32>(0.0), vec2<f32>(1.0));
         let haze = boundary_fog(index, point, input.source_xz - lighting.levels.zw, normal.xz);
         color = mix(color, vec3<f32>(0.57, 0.72, 0.87), 0.36 * haze);

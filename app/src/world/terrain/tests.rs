@@ -134,10 +134,10 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
             .map(|pixel| u32::from(pixel[3]))
             .sum::<u32>()
     };
-    let frame = |scene: &mut LiveScene, dt: f32, reduced| {
+    let render = |scene: &mut LiveScene, camera: &Camera, dt: f32, reduced| {
         let moving = scene.advance_terrain(dt, reduced);
         let mut encoder = device.create_command_encoder(&Default::default());
-        let (view, changed) = scene.encode(&mut encoder, (128, 128), &camera).unwrap();
+        let (view, changed) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
         let pixels = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 128 * 512,
@@ -169,6 +169,10 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
         )
         .finish()
         .unwrap();
+        (image, moving, changed)
+    };
+    let frame = |scene: &mut LiveScene, dt, reduced| {
+        let (image, moving, changed) = render(scene, &camera, dt, reduced);
         let mut rows = image
             .rgba()
             .as_chunks::<{ 128 * 4 }>()
@@ -183,10 +187,25 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
     change(&mut scene, -1, true);
     let (single, moving, _) = frame(&mut scene, 0.0, true);
     assert!(!moving && single.0.is_some());
-    scene.set_world_fog(true);
-    let (edge, _, _) = frame(&mut scene, 0.0, false);
-    assert!(edge.2 < single.2);
-    scene.set_world_fog(false);
+    // The block sits at the +X/+Z corner of its column. Orbiting around
+    // it turns those same foreground cuts into the receding perimeter.
+    let mut opposite = camera.clone();
+    opposite.orbit(390.0, 0.0);
+    for (view, receding) in [(&camera, false), (&opposite, true)] {
+        let clear = render(&mut scene, view, 0.0, false).0;
+        scene.set_world_fog(true);
+        let fog = render(&mut scene, view, 0.0, false).0;
+        assert!(
+            clear
+                .rgba()
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .eq(fog.rgba().iter().skip(3).step_by(4))
+        );
+        assert_eq!(clear.rgba() != fog.rgba(), receding);
+        scene.set_world_fog(false);
+    }
     change(&mut scene, 0, true);
     let (first, moving, _) = frame(&mut scene, 0.001, false);
     assert!(moving && first.2.abs_diff(single.2) < single.2 / 100);
@@ -213,14 +232,10 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
     assert_eq!(exported_bottom, both.1);
     assert_eq!(opacity(export.rgba()), both.2);
     assert_eq!(frame(&mut scene, 0.01, false), (both, false, false));
-    // Both blocks are near the origin, far inside the configured camera radius.
     scene.set_world_fog(true);
     let (hazy, _, changed) = frame(&mut scene, 0.0, false);
-    assert!(changed && hazy.2 > 0 && hazy.2 < both.2);
-    assert!(
-        hazy.2 > edge.2,
-        "the joined edge should clear as terrain fills in"
-    );
+    assert!(changed);
+    assert_eq!(hazy, both);
     let clear = scene
         .capture((128, 128), &camera)
         .unwrap()
@@ -248,7 +263,7 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
     change(&mut scene, 0, false);
     assert_eq!(frame(&mut scene, 0.5, false), (single, false, true));
     scene.set_world_fog(true);
-    assert_eq!(frame(&mut scene, 0.0, false).0, edge);
+    assert_eq!(frame(&mut scene, 0.0, false).0, single);
     scene.set_world_fog(false);
     change(&mut scene, -1, false);
     let (last, moving, _) = frame(&mut scene, 0.16, false);

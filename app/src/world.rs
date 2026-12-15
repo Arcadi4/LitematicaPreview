@@ -922,6 +922,14 @@ mod tests {
     }
 
     #[test]
+    fn render_circle_includes_partial_columns_at_diagonal_edges() {
+        let wanted = desired([0.0; 3], [0.0, 0.0, 1.0], 32.0);
+        assert!(wanted.nearest.contains(&(1, 1)));
+        assert!(wanted.nearest.contains(&(-2, -2)));
+        assert!(!wanted.nearest.contains(&(2, 0)));
+    }
+
+    #[test]
     fn render_distance_is_independent_of_altitude() {
         let focus = [8.0, 16.0, 8.0];
         let radius = 64.0;

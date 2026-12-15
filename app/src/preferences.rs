@@ -1248,6 +1248,7 @@ mod tests {
         let loaded: Preferences = serde_json::from_str(json).unwrap();
         let loaded = loaded.normalized();
         assert!(!loaded.world.enabled);
+        assert!(loaded.world.fog);
         assert_eq!(loaded.world.render_distance, WorldSettings::MIN_DISTANCE);
         assert_eq!(loaded.world.memory_mb, WorldSettings::MAX_MEMORY_MB);
 
@@ -1261,11 +1262,19 @@ mod tests {
 
     #[test]
     fn world_from_disk_keeps_saved_radius_and_budget() {
-        let json = r#"{"world":{"enabled":true,"renderDistance":17,"memoryMb":512}}"#;
+        let json = r#"{"world":{"enabled":true,"renderDistance":17,"memoryMb":512,"fog":false}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();
         let loaded = loaded.normalized();
         assert_eq!(loaded.world.block_radius(), 272.0);
         assert_eq!(loaded.world.memory_mb, 512);
+        assert!(!loaded.world.fog);
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert!(
+            !serde_json::from_str::<Preferences>(&saved)
+                .unwrap()
+                .world
+                .fog
+        );
     }
 
     #[test]

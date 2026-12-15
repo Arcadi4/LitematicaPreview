@@ -8,7 +8,7 @@ use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use crate::world::terrain::{Patch, Role, tile};
+use crate::world::terrain::{CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, tile};
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 use transition::Transitions;
@@ -87,6 +87,7 @@ pub struct Scene {
     /// Streamed merged-quad patches, independent of standard batch identities.
     patches: HashMap<Coord, TerrainPatch>,
     transitions: Transitions,
+    pending_cuts: HashMap<(Coord, usize), CutPartUpdate>,
     grid: Option<Grid>,
 }
 
@@ -99,6 +100,7 @@ impl Scene {
             batches: Vec::new(),
             patches: HashMap::new(),
             transitions: Transitions::default(),
+            pending_cuts: HashMap::new(),
             grid: None,
         }
     }
@@ -342,18 +344,19 @@ impl Scene {
         pipelines: &Pipelines,
         batch: Option<&MeshBatch>,
         removed: &[(i32, i32, i32)],
-        patches: &mut [Patch],
+        update: &mut TerrainUpdate,
         permit: UploadPermit,
     ) -> Result<(), RenderError> {
         permit.check(&self.device).map_err(RenderError::Device)?;
         if let Some(batch) = batch {
             self.validate_batch(batch)?;
         }
-        for patch in patches.iter() {
+        for patch in update.patches.iter() {
             self.validate_patch(patch, batch)?;
         }
 
         if !removed.is_empty() {
+            self.apply_cut_updates(std::mem::take(&mut update.cuts));
             self.transitions
                 .retire(&self.device, pipelines, removed, &mut self.batches);
         }
@@ -362,8 +365,9 @@ impl Scene {
                 self.transitions.enter(&self.device, pipelines, coord);
             }
             self.write_batch(pipelines, batch);
+            self.apply_cut_updates(std::mem::take(&mut update.cuts));
         }
-        for patch in patches {
+        for patch in &mut update.patches {
             match patch.role {
                 Role::Merged => self.replace_patch(patch),
                 Role::Column => {
@@ -376,8 +380,76 @@ impl Scene {
         permit.submit(&self.queue).map_err(RenderError::Device)
     }
 
+    fn apply_cut_updates(&mut self, updates: Vec<CutUpdate>) {
+        for update in updates {
+            for part in update.parts {
+                let Some(current) = self.cut_index_count(update.coord, part.part_index) else {
+                    continue;
+                };
+                let key = (update.coord, part.part_index);
+                if part.index_count == current {
+                    self.pending_cuts.remove(&key);
+                    continue;
+                }
+                let hide = part.index_count < current;
+                if hide && self.transitions.near(update.coord) {
+                    self.pending_cuts.insert(key, part);
+                } else {
+                    self.pending_cuts.remove(&key);
+                    self.write_cut_part(update.coord, &part);
+                }
+            }
+        }
+    }
+
+    fn flush_settled_cuts(&mut self) -> bool {
+        let keys: Vec<(Coord, usize)> = self.pending_cuts.keys().copied().collect();
+        let mut changed = false;
+        for key @ (coord, _) in keys {
+            if !self.batches.iter().any(|batch| batch.coord == Some(coord)) {
+                self.pending_cuts.remove(&key);
+                continue;
+            }
+            if !self.transitions.near(coord)
+                && let Some(part) = self.pending_cuts.remove(&key)
+            {
+                self.write_cut_part(coord, &part);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn cut_index_count(&self, coord: Coord, part_index: usize) -> Option<u32> {
+        self.batches
+            .iter()
+            .find(|batch| batch.coord == Some(coord))
+            .and_then(|batch| batch.parts.get(part_index))
+            .map(|part| part.index_count)
+    }
+
+    fn write_cut_part(&mut self, coord: Coord, update: &CutPartUpdate) {
+        let queue = &self.queue;
+        let Some(batch) = self
+            .batches
+            .iter_mut()
+            .find(|batch| batch.coord == Some(coord))
+        else {
+            return;
+        };
+        let Some(part) = batch.parts.get_mut(update.part_index) else {
+            return;
+        };
+        part.index_count = update.index_count;
+        if !update.indices.is_empty() {
+            queue.write_buffer(&batch.geometry, part.index_offset, &update.indices);
+        }
+    }
+
     pub(super) fn advance(&mut self, dt: f32, reduced_motion: bool) -> bool {
-        self.transitions.advance(&self.queue, dt, reduced_motion)
+        let moved = self.transitions.advance(&self.queue, dt, reduced_motion);
+        let flushed = self.flush_settled_cuts();
+        moved || flushed
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -403,6 +475,8 @@ impl Scene {
         let before = self.batches.len();
         self.batches
             .retain(|batch| batch.coord.is_none_or(|coord| !coords.contains(&coord)));
+        self.pending_cuts
+            .retain(|(coord, _), _| !coords.contains(coord));
         self.batches.len() != before
     }
 
@@ -498,7 +572,7 @@ impl Scene {
                 }
                 let mut bound = false;
                 for part in &batch.parts {
-                    if (part.alpha_mode == 2) != blended {
+                    if part.index_count == 0 || (part.alpha_mode == 2) != blended {
                         continue;
                     }
                     if !bound {

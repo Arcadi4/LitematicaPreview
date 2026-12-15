@@ -69,6 +69,22 @@ impl Transitions {
         !self.tiles.is_empty()
     }
 
+    pub fn moving(&self, coord: Coord) -> bool {
+        self.active.contains(&tile(coord))
+            && self
+                .tiles
+                .get(&tile(coord))
+                .is_some_and(|motion| motion.columns.iter().any(|column| column.coord == coord))
+    }
+
+    /// Whether this column or one of its horizontal neighbours is in flight.
+    pub fn near(&self, (x, y, z): Coord) -> bool {
+        self.moving((x, y, z))
+            || [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                .into_iter()
+                .any(|(dx, dz)| self.moving((x + dx, y, z + dz)))
+    }
+
     fn start(
         &mut self,
         device: &wgpu::Device,

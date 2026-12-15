@@ -74,6 +74,34 @@ fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
 }
 
 #[test]
+fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
+    let mut terrain = Terrain::default();
+    let mut near = stone([15, 0, 0]);
+    let mut far = stone([16, 0, 0]);
+    let mut detached = stone([40, 0, 0]);
+    assert!(
+        terrain
+            .insert((0, 0, 0), &mut near)
+            .iter()
+            .all(|p| p.role != Role::Seam)
+    );
+    let patches = terrain.insert((1, 0, 0), &mut far);
+    let seam = patches.iter().find(|p| p.role == Role::Seam).unwrap();
+    assert_eq!(seam.coord, (1, 0, 0));
+    let [face] = seam.instances.as_chunks::<24>().0 else {
+        panic!("one cancelled face");
+    };
+    assert_eq!(f32::from_le_bytes(face[0..4].try_into().unwrap()), 15.5);
+    assert_eq!(face[16], 127, "the near column's +X wall");
+    assert!(
+        terrain
+            .insert((2, 0, 0), &mut detached)
+            .iter()
+            .all(|p| p.role != Role::Seam)
+    );
+}
+
+#[test]
 fn transparent_geometry_does_not_occlude_solid_terrain() {
     let mut terrain = Terrain::default();
     let mut solid = stone([15, 0, 0]);
@@ -86,6 +114,108 @@ fn transparent_geometry_does_not_occlude_solid_terrain() {
     assert!(terrain.insert((1, 0, 0), &mut blend).is_empty());
     assert_eq!(blend.geometry, original);
     assert_eq!(first[0].instances.len(), 6 * 24);
+}
+
+/// Sum of rendered alpha after advancing column motion by `dt`.
+fn animated_coverage(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    scene: &mut crate::render::context::LiveScene,
+    camera: &crate::render::camera::Camera,
+    dt: f32,
+) -> u32 {
+    use crate::render::capture::CaptureJob;
+    use crate::render::context::TARGET_FORMAT;
+    use rune::wgpu;
+
+    scene.advance_terrain(dt, false);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (view, _) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
+    let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 128 * 512,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let texture = view.texture();
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &pixels,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(512),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    let submission = queue.submit(Some(encoder.finish()));
+    let image = CaptureJob::new(
+        device.clone(),
+        pixels,
+        submission,
+        128,
+        128,
+        512,
+        TARGET_FORMAT,
+    )
+    .finish()
+    .unwrap();
+    image
+        .rgba()
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .map(|&a| u32::from(a))
+        .sum()
+}
+
+#[test]
+fn neighbouring_cut_faces_stay_while_a_column_enters_beside_a_leaving_one() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the seam test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-2.0, -25.0, -2.0], [2.0, 2.0, 2.0]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    // Shown, entering and leaving columns share one patch tile; the leaving
+    // one sits outside the view.
+    let mut change = |scene: &mut LiveScene, x: i32, origin: f32, load: bool| {
+        let coord = (x, 0, -1);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        if load {
+            let mut batch = stone([x, 0, -1]);
+            batch.extent = [4.0; 3];
+            batch.origin = [origin, -0.5, -4.5];
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            scene.update_terrain(Some(&batch), &[], &mut patches, permit)
+        } else {
+            let mut patches = terrain.remove(&[coord]);
+            scene.update_terrain(None, &[coord], &mut patches, permit)
+        }
+        .unwrap();
+    };
+    change(&mut scene, -1, -4.5, true);
+    change(&mut scene, 1, 27.5, true);
+    let shown = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    change(&mut scene, 0, -0.5, true);
+    change(&mut scene, 1, 27.5, false);
+    let entering = animated_coverage(&device, &queue, &mut scene, &camera, 0.001);
+    assert!(
+        entering.abs_diff(shown) < shown / 100,
+        "{entering} vs {shown}"
+    );
 }
 
 #[test]

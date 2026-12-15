@@ -1,6 +1,6 @@
 //! Live GPU geometry appended directly from Core mesh batches.
 
-mod transition;
+pub(super) mod transition;
 
 use std::collections::{HashMap, HashSet};
 

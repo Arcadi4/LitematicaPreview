@@ -5,7 +5,7 @@ use crate::world::terrain::{MOTION_BYTES, SPAN};
 
 const ENTER_SECONDS: f32 = 0.42;
 const EXIT_SECONDS: f32 = 0.32;
-const TRAVEL: f32 = 24.0;
+pub(in crate::render) const TRAVEL: f32 = 24.0;
 const CELLS: usize = (SPAN * SPAN) as usize;
 
 pub(super) fn cell((x, _, z): Coord) -> usize {
@@ -190,8 +190,8 @@ impl Transitions {
                     self.retained -= column.bytes();
                     return false;
                 }
-                let drop = TRAVEL * t * t * (3.0 - 2.0 * t);
-                offsets.as_chunks_mut::<4>().0[cell(column.coord)] = drop.to_le_bytes();
+                let fraction = t * t * (3.0 - 2.0 * t);
+                offsets.as_chunks_mut::<4>().0[cell(column.coord)] = fraction.to_le_bytes();
                 true
             });
             if motion.columns.is_empty() {

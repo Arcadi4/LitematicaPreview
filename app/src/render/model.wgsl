@@ -27,6 +27,7 @@ struct Part {
 };
 
 override alpha_mode: u32;
+override column_travel: f32;
 
 struct Light {
     // xyz: direction toward the light; w: ambient level.
@@ -40,7 +41,7 @@ struct Light {
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
-// Zero displacement selects the settled mesh, including for exports.
+// Normalized remaining travel. Zero selects settled geometry, including for exports.
 @group(3) @binding(0) var<uniform> drop_by: array<vec4<f32>, 4>;
 
 fn displacement(column: vec2<f32>) -> f32 {
@@ -49,7 +50,7 @@ fn displacement(column: vec2<f32>) -> f32 {
 }
 
 fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {
-    return camera.view_projection * vec4<f32>(local + camera.offset - vec3<f32>(0, drop, 0), 1.0);
+    return camera.view_projection * vec4<f32>(local + camera.offset - vec3<f32>(0, drop * column_travel, 0), 1.0);
 }
 
 struct VertexOutput {
@@ -59,8 +60,9 @@ struct VertexOutput {
     @location(2) tint: vec4<f32>,
     // Source block space y before the camera's centring offset.
     @location(3) block_y: f32,
-    @location(4) column: vec2<f32>,
+    @location(4) source_xz: vec2<f32>,
     @location(5) @interpolate(flat) merged: u32,
+    @location(6) @interpolate(flat) opacity: f32,
 };
 
 // 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -75,12 +77,14 @@ fn vertex_compact(
     var output: VertexOutput;
     let local = part.origin + packed_position.xyz * part.extent;
     let cell = u32(part.column);
-    output.position = project(local, drop_by[cell / 4u][cell % 4u]);
+    let drop = drop_by[cell / 4u][cell % 4u];
+    output.position = project(local, drop);
+    output.opacity = 1.0 - drop;
     output.tex_uv = tex_uv;
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
-    output.column = vec2<f32>(0);
+    output.source_xz = local.xz;
     output.merged = 0u;
     return output;
 }
@@ -97,12 +101,14 @@ fn vertex_float(
     var output: VertexOutput;
     let local = part.origin + position * part.extent;
     let cell = u32(part.column);
-    output.position = project(local, drop_by[cell / 4u][cell % 4u]);
+    let drop = drop_by[cell / 4u][cell % 4u];
+    output.position = project(local, drop);
+    output.opacity = 1.0 - drop;
     output.tex_uv = tex_uv;
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
-    output.column = vec2<f32>(0);
+    output.source_xz = local.xz;
     output.merged = 0u;
     return output;
 }
@@ -138,14 +144,15 @@ fn vertex_terrain(
     // once per quad, never from a corner shared with an adjacent column.
     let moving = vertex_index >= 6u;
     let owner = (min_corner.xz + 0.5 - normal.xz * 0.25) / 16.0;
-    output.position = project(local, select(0.0, displacement(owner), moving));
+    let drop = select(0.0, displacement(owner), moving);
+    output.position = project(local, drop);
+    output.opacity = 1.0 - drop;
     output.merged = select(1u, 0u, moving);
     output.tex_uv = uv;
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
-    // Sample just inside the owning block on a shared vertical plane.
-    output.column = (local.xz + 0.5 - normal.xz * 0.25) / 16.0;
+    output.source_xz = local.xz;
     return output;
 }
 
@@ -179,7 +186,8 @@ fn fragment_scene(
         }
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
-    if input.merged != 0u && displacement(input.column) > 0.0 {
+    let owner = (input.source_xz + 0.5 - input.normal.xz * 0.25) / 16.0;
+    if input.opacity == 0.0 || (input.merged != 0u && displacement(owner) > 0.0) {
         discard;
     }
     if (alpha_mode == 1u && base.a < 0.5) {
@@ -188,6 +196,12 @@ fn fragment_scene(
     let normal = normalize(input.normal.xyz) * select(-1.0, 1.0, front_facing);
     let light = lighting.direction.w
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
-    let alpha = select(1.0, base.a, alpha_mode == 2u);
-    return vec4<f32>(base.rgb * light, alpha);
+    var color = base.rgb * light;
+    var coverage = input.opacity;
+    // Only translucent materials use hardware source-over. Opaque and cutout
+    // draws write the premultiplied preview target directly.
+    if alpha_mode == 2u {
+        return vec4<f32>(color, base.a * coverage);
+    }
+    return vec4<f32>(color * coverage, coverage);
 }

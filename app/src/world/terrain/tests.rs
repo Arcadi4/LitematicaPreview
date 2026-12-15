@@ -287,6 +287,20 @@ fn animated_coverage(
     camera: &crate::render::camera::Camera,
     dt: f32,
 ) -> u32 {
+    animated_alpha(device, queue, scene, camera, dt)
+        .into_iter()
+        .map(u32::from)
+        .sum()
+}
+
+/// Per-pixel rendered alpha after advancing column motion by `dt`.
+fn animated_alpha(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    scene: &mut crate::render::context::LiveScene,
+    camera: &crate::render::camera::Camera,
+    dt: f32,
+) -> Vec<u8> {
     use crate::render::capture::CaptureJob;
     use crate::render::context::TARGET_FORMAT;
     use rune::wgpu;
@@ -325,13 +339,7 @@ fn animated_coverage(
     )
     .finish()
     .unwrap();
-    image
-        .rgba()
-        .iter()
-        .skip(3)
-        .step_by(4)
-        .map(|&a| u32::from(a))
-        .sum()
+    image.rgba().iter().skip(3).step_by(4).copied().collect()
 }
 
 #[test]
@@ -430,6 +438,56 @@ fn neighbouring_cut_faces_stay_while_a_column_enters_beside_a_leaving_one() {
     assert!(
         entering.abs_diff(shown) < shown / 100,
         "{entering} vs {shown}"
+    );
+}
+
+#[test]
+fn fading_column_keeps_the_neighbour_walls_behind_it_covered() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the fade test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-16.5, -24.5, -16.5], [31.5, 31.5, 31.5]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let mut load = |scene: &mut LiveScene, (x, z): (i32, i32)| {
+        let coord = (x, 0, z);
+        let permit = window.acquire(1 << 16, &|| Ok(())).unwrap();
+        let mut batch = stone([x, 0, z]);
+        batch.extent = [16.0, 32.0, 16.0];
+        batch.origin = [x as f32 * 16.0 - 0.5, -0.5, z as f32 * 16.0 - 0.5];
+        batch.chunk_coord = Some(coord);
+        let mut patches = terrain.insert(coord, &mut batch);
+        scene
+            .update_terrain(Some(&batch), &[], &mut patches, permit)
+            .unwrap();
+    };
+    // A ring of settled columns around an empty one, so the camera sees
+    // neighbour walls behind the centre from any orbit.
+    for neighbour in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        load(&mut scene, neighbour);
+    }
+    let ring = animated_alpha(&device, &queue, &mut scene, &camera, 1.0);
+    load(&mut scene, (0, 0));
+    let entering = animated_alpha(&device, &queue, &mut scene, &camera, 0.3);
+    let uncovered = ring
+        .iter()
+        .zip(&entering)
+        .filter(|&(&before, &during)| before == u8::MAX && during < u8::MAX)
+        .count();
+    let covered = ring.iter().filter(|&&a| a == u8::MAX).count();
+    // Allows MSAA samples on the rim where merged faces meet the moving cell.
+    assert!(
+        uncovered < covered / 100,
+        "{uncovered} of {covered} covered pixels lost"
     );
 }
 

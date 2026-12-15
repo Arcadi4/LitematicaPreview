@@ -103,7 +103,7 @@ impl Compositor<App> for ViewerCompositor {
             }
         };
         let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
-        blit.bind(frame.device, &texture);
+        blit.bind(frame.device, 0, &texture);
         drop(scene);
         if let Some((capture, result)) = captured {
             match result {
@@ -117,11 +117,9 @@ impl Compositor<App> for ViewerCompositor {
         if !changed {
             frame.effects_unchanged();
         }
-        blit.slot.draw(
-            frame,
-            &blit.binding.as_ref().expect("bound preview texture").1,
-            |mark| (mark == SCENE_EFFECT).then_some(0),
-        );
+        let Blit { slot, bindings, .. } = blit;
+        let (_, binding) = bindings[0].as_ref().expect("bound preview texture");
+        slot.draw(frame, |mark| (mark == SCENE_EFFECT).then_some((binding, 0)));
     }
 
     fn partial_frames(&self) -> bool {
@@ -147,16 +145,17 @@ impl Compositor<App> for ViewerCompositor {
     }
 }
 
+/// Samples scene textures into their effect slots; each slot index binds its own texture.
 struct Blit {
     slot: SlotPipeline,
-    bindings: wgpu::BindGroupLayout,
+    layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    binding: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    bindings: Vec<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 impl Blit {
     fn new(device: &wgpu::Device) -> Self {
-        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("schematic target texture"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -181,7 +180,7 @@ impl Blit {
             device,
             "schematic viewport blit",
             include_str!("viewport.wgsl"),
-            &bindings,
+            &layout,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -190,19 +189,25 @@ impl Blit {
         });
         Self {
             slot,
-            bindings,
+            layout,
             sampler,
-            binding: None,
+            bindings: Vec::new(),
         }
     }
 
-    fn bind(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
-        if self.binding.as_ref().is_some_and(|(old, _)| old == view) {
+    fn bind(&mut self, device: &wgpu::Device, index: usize, view: &wgpu::TextureView) {
+        if index >= self.bindings.len() {
+            self.bindings.resize_with(index + 1, || None);
+        }
+        if self.bindings[index]
+            .as_ref()
+            .is_some_and(|(old, _)| old == view)
+        {
             return;
         }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.bindings,
+            layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -214,7 +219,7 @@ impl Blit {
                 },
             ],
         });
-        self.binding = Some((view.clone(), bind));
+        self.bindings[index] = Some((view.clone(), bind));
     }
 }
 
@@ -247,18 +252,19 @@ impl SlotPipeline {
         }
     }
 
-    fn draw(
+    /// Draws the UI, filling each effect slot whose mark `layer` maps to a bind group and
+    /// instance index.
+    fn draw<'b>(
         &mut self,
         frame: &mut Frame<'_, App>,
-        binding: &wgpu::BindGroup,
-        layer: impl Fn(u32) -> Option<u32>,
+        layer: impl Fn(u32) -> Option<(&'b wgpu::BindGroup, u32)>,
     ) {
         let clear = frame.rt.clear_color();
         frame.prepare_ui();
         frame
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {
-                let Some(index) = layer(site.mark) else {
+                let Some((binding, index)) = layer(site.mark) else {
                     return;
                 };
                 let [x, y, width, height] = site.instance.rect;

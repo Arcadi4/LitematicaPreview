@@ -54,6 +54,23 @@ struct TerrainPatch {
     draws: Vec<(u32, std::ops::Range<u32>)>,
 }
 
+impl TerrainPatch {
+    fn upload(device: &wgpu::Device, queue: &wgpu::Queue, patch: &mut Patch) -> Self {
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain instances"),
+            size: patch.instances.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&instances, 0, &patch.instances);
+        Self {
+            bounds: patch.bounds,
+            instances,
+            draws: std::mem::take(&mut patch.draws),
+        }
+    }
+}
+
 /// The ground-grid geometry built once from the completed model bounds.
 struct Grid {
     buffer: wgpu::Buffer,
@@ -337,14 +354,8 @@ impl Scene {
         }
 
         if !removed.is_empty() {
-            self.transitions.retire(
-                &self.device,
-                pipelines,
-                removed,
-                patches,
-                &mut self.patches,
-                &mut self.batches,
-            );
+            self.transitions
+                .retire(&self.device, pipelines, removed, &mut self.batches);
         }
         if let Some(batch) = batch {
             if let Some(coord) = batch.chunk_coord {
@@ -353,6 +364,11 @@ impl Scene {
             self.write_batch(pipelines, batch);
         }
         for patch in patches {
+            if patch.moving {
+                self.transitions
+                    .column(&self.device, pipelines, patch, &self.queue);
+                continue;
+            }
             if batch.is_some()
                 && let Some(previous) = self.patches.remove(&patch.coord)
             {
@@ -376,21 +392,8 @@ impl Scene {
             self.patches.remove(&patch.coord);
             return;
         }
-        let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("terrain instances"),
-            size: patch.instances.len() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&instances, 0, &patch.instances);
-        self.patches.insert(
-            patch.coord,
-            TerrainPatch {
-                bounds: patch.bounds,
-                instances,
-                draws: std::mem::take(&mut patch.draws),
-            },
-        );
+        let gpu = TerrainPatch::upload(&self.device, &self.queue, patch);
+        self.patches.insert(patch.coord, gpu);
     }
 
     /// Drops every batch at a listed chunk coordinate. Dropping a batch
@@ -486,13 +489,13 @@ impl Scene {
         let mut texture = None;
         for blended in [false, true] {
             let active = self.batches.iter().map(|batch| {
-                let fade = transitions.and_then(|t| t.binding(tile(batch.coord?)));
-                (batch, fade)
+                let motion = transitions.and_then(|t| t.binding(tile(batch.coord?)));
+                (batch, motion)
             });
             let leaving = transitions.into_iter().flat_map(Transitions::batches);
-            for (batch, fade) in active.chain(leaving) {
+            for (batch, motion) in active.chain(leaving) {
                 if (blended && !batch.has_blend)
-                    || !frustum.intersects_aabb(batch.bounds.0, batch.bounds.1)
+                    || !transition::in_view(&frustum, batch.bounds, motion.is_some())
                 {
                     continue;
                 }
@@ -504,7 +507,7 @@ impl Scene {
                     if !bound {
                         pass.set_bind_group(1, &batch.transform, &[0]);
                         if transitions.is_some() {
-                            pass.set_bind_group(3, fade.unwrap_or(&pipelines.settled), &[0]);
+                            pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[0]);
                         }
                         bound = true;
                     }
@@ -553,10 +556,10 @@ impl Scene {
         let active = self
             .patches
             .iter()
-            .map(|(key, patch)| (patch, transitions.and_then(|t| t.binding(*key))));
+            .map(|(key, patch)| (patch, transitions.and_then(|t| t.binding(*key)), false));
         let leaving = transitions.into_iter().flat_map(Transitions::patches);
-        for (patch, fade) in active.chain(leaving) {
-            if patch.draws.is_empty() || !frustum.intersects_aabb(patch.bounds.0, patch.bounds.1) {
+        for (patch, motion, moving) in active.chain(leaving) {
+            if !transition::in_view(frustum, patch.bounds, moving) {
                 continue;
             }
             if !bound {
@@ -565,12 +568,12 @@ impl Scene {
                 bound = true;
             }
             if transitions.is_some() {
-                pass.set_bind_group(3, fade.unwrap_or(&pipelines.settled), &[0]);
+                pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[0]);
             }
             pass.set_vertex_buffer(0, patch.instances.slice(..));
             for (texture_index, range) in &patch.draws {
                 pass.set_bind_group(2, self.textures[*texture_index as usize].as_ref(), &[]);
-                pass.draw(0..6, range.start..range.end);
+                pass.draw(if moving { 6..12 } else { 0..6 }, range.clone());
             }
         }
     }

@@ -11,6 +11,7 @@
 
 use crate::render::camera::FrameCamera;
 use crate::render::lighting::{FrameLighting, LIGHT_UNIFORM_BYTES};
+use crate::render::scene::ColumnTransition;
 use rune::wgpu;
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
@@ -134,6 +135,7 @@ pub struct Pipelines {
     repeat_sampler: wgpu::Sampler,
     grid_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
+    terrain_interior: wgpu::RenderPipeline,
     compact_back: wgpu::RenderPipeline,
     compact_nocull: wgpu::RenderPipeline,
     compact_blend: wgpu::RenderPipeline,
@@ -178,7 +180,7 @@ impl Pipelines {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -389,13 +391,7 @@ impl Pipelines {
                 vertex: wgpu::VertexState {
                     module: &model,
                     entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[(
-                            "column_travel",
-                            f64::from(super::scene::transition::TRAVEL),
-                        )],
-                        ..Default::default()
-                    },
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[Some(vertex_layout)],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -492,6 +488,15 @@ impl Pipelines {
             0,
             multisample,
         );
+        let terrain_interior = scene_pipeline(
+            "opaque terrain interior",
+            &scene_layout,
+            "vertex_terrain",
+            TERRAIN_INSTANCE_LAYOUT,
+            None,
+            0,
+            multisample,
+        );
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&grid_layout),
@@ -543,6 +548,7 @@ impl Pipelines {
             repeat_sampler,
             grid_pipeline,
             terrain_pipeline,
+            terrain_interior,
             compact_back,
             compact_nocull,
             compact_blend,
@@ -564,7 +570,7 @@ impl Pipelines {
 
     /// Uploads the lighting used by the next scene pass.
     pub fn write_lighting(&self, queue: &wgpu::Queue, lighting: FrameLighting) {
-        self.write_environment(queue, lighting, None);
+        self.write_environment(queue, lighting, None, ColumnTransition::default());
     }
 
     pub(super) fn write_environment(
@@ -572,6 +578,7 @@ impl Pipelines {
         queue: &wgpu::Queue,
         lighting: FrameLighting,
         fog_eye: Option<[f32; 3]>,
+        transition: ColumnTransition,
     ) {
         let mut bytes = lighting.encode();
         if let Some([x, _, z]) = fog_eye {
@@ -579,6 +586,9 @@ impl Pipelines {
             bytes[24..28].copy_from_slice(&x.to_le_bytes());
             bytes[28..32].copy_from_slice(&z.to_le_bytes());
         }
+        let [style, travel] = transition.uniform();
+        bytes[32..36].copy_from_slice(&style.to_le_bytes());
+        bytes[36..40].copy_from_slice(&travel.to_le_bytes());
         queue.write_buffer(&self.light_buffer, 0, &bytes);
     }
 
@@ -642,6 +652,12 @@ impl Pipelines {
 
     pub(crate) fn terrain_pipeline(&self) -> &wgpu::RenderPipeline {
         &self.terrain_pipeline
+    }
+
+    /// [`Self::terrain_pipeline`] without back-face culling; see
+    /// [`ColumnTransition::shows_interior`].
+    pub(crate) fn terrain_interior(&self) -> &wgpu::RenderPipeline {
+        &self.terrain_interior
     }
 
     /// The scene pipeline for a part's vertex stride and alpha mode.

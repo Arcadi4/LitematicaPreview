@@ -18,6 +18,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::render::lighting::FrameLighting;
+use crate::render::scene::ColumnTransition;
 use litematica_preview_core::PreviewOptions;
 use rune::{
     Chord, ChordKey, ChordMod, Key, KeyEvent, KeyPlatform, Modifier, Mods, PhysicalKeyCode,
@@ -627,6 +628,7 @@ pub struct WorldSettings {
     pub fog: bool,
     /// Resident geometry and decoded chunk budget in MiB.
     pub memory_mb: u32,
+    pub transition: ColumnTransition,
 }
 
 impl Default for WorldSettings {
@@ -636,6 +638,7 @@ impl Default for WorldSettings {
             render_distance: 24,
             fog: true,
             memory_mb: 256,
+            transition: ColumnTransition::default(),
         }
     }
 }

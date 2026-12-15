@@ -55,7 +55,11 @@ fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
     let first = terrain.insert((0, 0, 1), &mut near);
     let patches = terrain.insert((0, 0, 2), &mut far);
     let mut exposed = Vec::new();
-    for instance in patches.iter().flat_map(|p| p.instances.as_chunks::<24>().0) {
+    for instance in patches
+        .iter()
+        .filter(|p| !p.moving)
+        .flat_map(|p| p.instances.as_chunks::<24>().0)
+    {
         let z = f32::from_le_bytes(instance[8..12].try_into().unwrap());
         if z == 31.5 && instance[18] != 0 {
             assert_eq!(instance[18], 127);
@@ -85,7 +89,7 @@ fn transparent_geometry_does_not_occlude_solid_terrain() {
 }
 
 #[test]
-fn column_dissolve_reverses_without_fading_the_rest_of_a_merged_patch() {
+fn columns_rise_and_sink_independently_of_the_merged_surface() {
     use crate::render::camera::Camera;
     use crate::render::capture::CaptureJob;
     use crate::render::context::{LiveScene, TARGET_FORMAT, request_headless_device};
@@ -99,8 +103,8 @@ fn column_dissolve_reverses_without_fading_the_rest_of_a_merged_patch() {
     let window = scene.upload_window(1);
     let mut terrain = Terrain::default();
     let mut camera = Camera::new();
-    let min = [-1.5, -0.5, -1.5];
-    let max = [0.5, 0.5, -0.5];
+    let min = [-2.0, -25.0, -2.0];
+    let max = [2.0, 2.0, 2.0];
     camera.set_model_bounds(min, max);
     camera.resize(128.0, 128.0);
     scene.prepare(min, max);
@@ -109,6 +113,8 @@ fn column_dissolve_reverses_without_fading_the_rest_of_a_merged_patch() {
         let permit = window.acquire(4096, &|| Ok(())).unwrap();
         if load {
             let mut batch = stone([x, 0, -1]);
+            batch.extent = [4.0; 3];
+            batch.origin = [if x < 0 { -4.5 } else { -0.5 }, -0.5, -4.5];
             batch.chunk_coord = Some(coord);
             let mut patches = terrain.insert(coord, &mut batch);
             scene
@@ -156,51 +162,53 @@ fn column_dissolve_reverses_without_fading_the_rest_of_a_merged_patch() {
         )
         .finish()
         .unwrap();
-        let coverage = image
+        let mut rows = image
             .rgba()
-            .as_chunks::<4>()
+            .as_chunks::<{ 128 * 4 }>()
             .0
             .iter()
-            .filter(|p| p[3] > 0)
-            .count();
-        (coverage, moving, changed)
+            .enumerate()
+            .filter_map(|(y, row)| row.as_chunks::<4>().0.iter().any(|p| p[3] > 0).then_some(y));
+        let first = rows.next();
+        let last = rows.next_back().or(first);
+        ((first, last), moving, changed)
     };
     change(&mut scene, -1, true);
     let (single, moving, _) = frame(&mut scene, 0.0, true);
-    assert!(!moving && single > 0);
+    assert!(!moving && single.0.is_some());
     change(&mut scene, 0, true);
-    let (half, moving, _) = frame(&mut scene, 0.13, false);
-    assert!(moving && half > single);
+    let (rising, moving, _) = frame(&mut scene, 0.16, false);
+    assert!(moving && rising.1 > single.1);
+    assert_eq!(
+        rising.0, single.0,
+        "the neighbouring column must stay still"
+    );
     let export = scene
         .capture((128, 128), &camera)
         .unwrap()
         .finish()
         .unwrap();
-    let (both, moving, _) = frame(&mut scene, 0.3, false);
-    assert!(!moving && both > half);
-    assert_eq!(
-        export
-            .rgba()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|p| p[3] > 0)
-            .count(),
-        both
-    );
+    let (both, moving, _) = frame(&mut scene, 0.5, false);
+    assert!(!moving && both.1 < rising.1);
+    let exported_bottom = export
+        .rgba()
+        .as_chunks::<{ 128 * 4 }>()
+        .0
+        .iter()
+        .rposition(|row| row.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert_eq!(exported_bottom, both.1);
     assert_eq!(frame(&mut scene, 0.01, false), (both, false, false));
     change(&mut scene, 0, false);
-    let (leaving, moving, _) = frame(&mut scene, 0.09, false);
-    assert!(moving && leaving > single && leaving < both);
+    let (leaving, moving, _) = frame(&mut scene, 0.16, false);
+    assert!(moving && leaving.1 > both.1);
+    assert_eq!(leaving.0, single.0);
     change(&mut scene, 0, true);
-    // Re-merging changes MSAA coverage along the shared edge.
-    let reversed = frame(&mut scene, 0.0, false).0;
-    assert!(reversed.abs_diff(leaving) < leaving / 100);
+    assert_eq!(frame(&mut scene, 0.0, false).0, leaving);
     assert_eq!(frame(&mut scene, 0.0, true), (both, false, true));
     change(&mut scene, 0, false);
-    assert_eq!(frame(&mut scene, 0.3, false), (single, false, true));
+    assert_eq!(frame(&mut scene, 0.5, false), (single, false, true));
     change(&mut scene, -1, false);
-    let (last, moving, _) = frame(&mut scene, 0.09, false);
-    assert!(moving && last > 0 && last < single);
-    assert_eq!(frame(&mut scene, 0.3, false), (0, false, true));
+    let (last, moving, _) = frame(&mut scene, 0.16, false);
+    assert!(moving && last.0 > single.0);
+    assert_eq!(frame(&mut scene, 0.5, false), ((None, None), false, true));
 }

@@ -32,7 +32,7 @@ override column_travel: f32;
 struct Light {
     // xyz: direction toward the light; w: ambient level.
     direction: vec4<f32>,
-    // x: directional sunlight level. Remaining components are unused padding.
+    // Sunlight, fog focus X/Z in source space, inverse render radius.
     levels: vec4<f32>,
 };
 
@@ -198,6 +198,15 @@ fn fragment_scene(
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
     var color = base.rgb * light;
     var coverage = input.opacity;
+    if lighting.levels.w > 0.0 {
+        let radius = length(input.source_xz - lighting.levels.yz) * lighting.levels.w;
+        let haze = smoothstep(0.60, 0.98, radius);
+        color = mix(color, vec3<f32>(0.55, 0.70, 0.88), 0.28 * haze);
+        coverage *= 1.0 - smoothstep(0.72, 1.0, radius);
+    }
+    if coverage == 0.0 {
+        discard;
+    }
     // Only translucent materials use hardware source-over. Opaque and cutout
     // draws write the premultiplied preview target directly.
     if alpha_mode == 2u {

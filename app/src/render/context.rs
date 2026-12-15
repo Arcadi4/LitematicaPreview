@@ -94,6 +94,7 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     lighting: FrameLighting,
+    fog: [f32; 3],
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
     /// Process-unique identity recorded in the shared frame cache.
@@ -156,6 +157,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: FrameLighting::default(),
+            fog: [0.0; 3],
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
             revision: 0,
@@ -182,6 +184,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: self.lighting,
+            fog: [0.0; 3],
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
             revision: 0,
@@ -336,6 +339,13 @@ impl LiveScene {
         self.has_visible_batch
     }
 
+    pub(crate) fn set_world_fog(&mut self, fog: [f32; 3]) {
+        if self.fog != fog {
+            self.fog = fog;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
         let Some(scene) = &mut self.scene else {
             return false;
@@ -403,7 +413,8 @@ impl LiveScene {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
-        self.pipelines.write_lighting(&self.queue, self.lighting);
+        self.pipelines
+            .write_environment(&self.queue, self.lighting, self.fog);
         let target = targets
             .presentation
             .as_ref()

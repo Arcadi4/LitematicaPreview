@@ -561,7 +561,20 @@ impl Pipelines {
 
     /// Uploads the lighting used by the next scene pass.
     pub fn write_lighting(&self, queue: &wgpu::Queue, lighting: FrameLighting) {
-        queue.write_buffer(&self.light_buffer, 0, &lighting.encode());
+        self.write_environment(queue, lighting, [0.0; 3]);
+    }
+
+    pub(super) fn write_environment(
+        &self,
+        queue: &wgpu::Queue,
+        lighting: FrameLighting,
+        fog: [f32; 3],
+    ) {
+        let mut bytes = lighting.encode();
+        for (slot, value) in bytes[20..].as_chunks_mut::<4>().0.iter_mut().zip(fog) {
+            *slot = value.to_le_bytes();
+        }
+        queue.write_buffer(&self.light_buffer, 0, &bytes);
     }
 
     pub(crate) fn grid_camera(&self) -> &wgpu::BindGroup {

@@ -624,6 +624,7 @@ pub struct WorldSettings {
     pub enabled: bool,
     /// Render radius in 16-block columns around the camera focus.
     pub render_distance: u32,
+    pub fog: bool,
     /// Resident geometry and decoded chunk budget in MiB.
     pub memory_mb: u32,
 }
@@ -633,6 +634,7 @@ impl Default for WorldSettings {
         Self {
             enabled: true,
             render_distance: 24,
+            fog: true,
             memory_mb: 256,
         }
     }

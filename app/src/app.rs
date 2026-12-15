@@ -573,11 +573,7 @@ impl App {
             && (tab.loaded || tab.interacted)
         {
             let camera = &tab.camera;
-            let focus = if self.spectator {
-                camera.eye_position()
-            } else {
-                camera.look_target()
-            };
+            let focus = self.stream_focus(camera);
             let forward = camera.forward();
             let column = world::focus_column(focus);
             let due = match self.stream_view {
@@ -1563,6 +1559,25 @@ impl App {
         }
     }
 
+    fn stream_focus(&self, camera: &Camera) -> [f32; 3] {
+        if self.spectator {
+            camera.eye_position()
+        } else {
+            camera.look_target()
+        }
+    }
+
+    pub(crate) fn world_fog(&self) -> [f32; 3] {
+        if self.streamer.is_some()
+            && self.preferences.world.fog
+            && let Some(tab) = self.active_tab()
+        {
+            let [x, _, z] = self.stream_focus(&tab.camera);
+            return [x, z, self.preferences.world.block_radius().recip()];
+        }
+        [0.0; 3]
+    }
+
     fn begin_stream(&mut self, layout: world::Layout) {
         self.load_started = Some(Instant::now());
         self.active_key = Some(CacheKey::World(layout.directory.clone()));
@@ -1589,11 +1604,7 @@ impl App {
         let (focus, forward) = self
             .active_tab()
             .map(|tab| {
-                let focus = if self.spectator {
-                    tab.camera.eye_position()
-                } else {
-                    tab.camera.look_target()
-                };
+                let focus = self.stream_focus(&tab.camera);
                 let focus = if initial {
                     layout.opened_focus().unwrap_or(focus)
                 } else {

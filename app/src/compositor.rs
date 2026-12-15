@@ -74,6 +74,7 @@ impl Compositor<App> for ViewerCompositor {
         let resized = s.scene_size.replace(size) != Some(size);
         let capture = s.capture.take();
         let fov = if s.spectator { s.preferences.fov } else { 28.0 };
+        let fog = s.world_fog();
         let Some(tab) = s.active_tab_mut() else {
             frame.draw_ui();
             return;
@@ -83,6 +84,7 @@ impl Compositor<App> for ViewerCompositor {
             tab.camera.resize(width, height);
         }
         let mut scene = scene.lock();
+        scene.set_world_fog(fog);
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
         self.terrain_moving = scene.advance_terrain(frame.dt as f32, reduced_motion);
         let rendered = scene.encode(frame.encoder, size, &tab.camera);

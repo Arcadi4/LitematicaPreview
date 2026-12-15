@@ -1034,6 +1034,19 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
             set: |s, distance| s.preferences.set_world_distance(distance as u32),
         },
     );
+    let world_fog = toggle_setting(
+        k,
+        "world-fog",
+        "Distance fog",
+        "Soften distant terrain near the edge of the render distance.",
+        s.preferences.world.fog,
+        !world_enabled,
+        |s: &mut App| {
+            s.preferences.world.fog = !s.preferences.world.fog;
+            s.save_preferences();
+            s.request_frame();
+        },
+    );
     let world_memory_slider = slider_setting(
         k,
         Slider {
@@ -1089,7 +1102,12 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
             k,
             "world",
             Some("Minecraft worlds"),
-            vec![world_streaming, world_distance_slider, world_memory_slider],
+            vec![
+                world_streaming,
+                world_distance_slider,
+                world_fog,
+                world_memory_slider,
+            ],
             Some(world_footer),
         ),
     ]

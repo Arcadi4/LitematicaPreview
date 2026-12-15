@@ -765,8 +765,11 @@ fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32) -> Desired {
             let coord = (bx + dx, bz + dz);
             let x = (coord.0 as f32 + 0.5) * size - focus[0];
             let z = (coord.1 as f32 + 0.5) * size - focus[2];
-            let squared = x * x + z * z;
-            if squared <= limit {
+            // A column's edge can fall inside the fog even when its centre is outside.
+            let edge_x = (x.abs() - 0.5 * size).max(0.0);
+            let edge_z = (z.abs() - 0.5 * size).max(0.0);
+            if edge_x * edge_x + edge_z * edge_z < limit {
+                let squared = x * x + z * z;
                 let ahead = x * fx + z * fz;
                 let score = if dx == 0 && dz == 0 {
                     f32::NEG_INFINITY

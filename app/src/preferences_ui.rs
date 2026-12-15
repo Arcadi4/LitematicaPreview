@@ -1038,7 +1038,7 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
         k,
         "world-fog",
         "Distance fog",
-        "Soften exposed edges of loaded terrain as the world streams in.",
+        "Soften distant terrain edges while keeping nearby cut faces clear.",
         s.preferences.world.fog,
         !world_enabled,
         |s: &mut App| {

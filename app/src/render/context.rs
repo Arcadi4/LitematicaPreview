@@ -413,8 +413,11 @@ impl LiveScene {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
-        self.pipelines
-            .write_environment(&self.queue, self.lighting, self.fog);
+        self.pipelines.write_environment(
+            &self.queue,
+            self.lighting,
+            self.fog.then(|| camera.eye_position()),
+        );
         let target = targets
             .presentation
             .as_ref()

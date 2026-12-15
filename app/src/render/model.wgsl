@@ -32,7 +32,7 @@ override column_travel: f32;
 struct Light {
     // xyz: direction toward the light; w: ambient level.
     direction: vec4<f32>,
-    // Sunlight, boundary fog enabled, padding.
+    // Sunlight, boundary fog enabled, source-space eye X/Z.
     levels: vec4<f32>,
 };
 
@@ -54,16 +54,23 @@ fn displacement(index: u32) -> f32 {
     return travel[index / 4u][index % 4u];
 }
 
-fn boundary_fog(index: u32, point: vec2<f32>) -> f32 {
+fn boundary_fog(index: u32, point: vec2<f32>, from_eye: vec2<f32>, normal: vec2<f32>) -> f32 {
     let right = point.x > 0.5;
     let down = point.y > 0.5;
     let row = select(index - 6u, index + 6u, down);
     let side = abs(displacement(select(index - 1u, index + 1u, right)));
     let end = abs(displacement(row));
     let corner = abs(displacement(select(row - 1u, row + 1u, right)));
-    let weight = smoothstep(vec2<f32>(0.0), vec2<f32>(0.5), abs(point - 0.5));
+    // Only soften edges where the view continues out of loaded terrain.
+    let outward = select(vec2<f32>(-1.0), vec2<f32>(1.0), point > vec2<f32>(0.5));
+    // A perpendicular edge can meet the visible cut wall at a corner.
+    let on_cut = (abs(point - 0.5) > vec2<f32>(0.499)) & (outward * normal > vec2<f32>(0.99));
+    let wall = max(select(0.0, side, on_cut.x), select(0.0, end, on_cut.y));
+    let facing = outward * from_eye / max(length(from_eye), 16.0);
+    let weight = smoothstep(vec2<f32>(0.0), vec2<f32>(0.5), abs(point - 0.5))
+        * smoothstep(vec2<f32>(0.0), vec2<f32>(0.65), facing);
     let edge = max(side * weight.x, end * weight.y);
-    return max(edge, corner * weight.x * weight.y);
+    return max(edge, corner * weight.x * weight.y) * (1.0 - wall);
 }
 
 fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {
@@ -215,19 +222,14 @@ fn fragment_scene(
     let light = lighting.direction.w
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
     var color = base.rgb * light;
-    var coverage = input.opacity;
     if lighting.levels.y > 0.0 {
         let point = clamp((input.source_xz + 0.5) / 16.0 - floor(owner), vec2<f32>(0.0), vec2<f32>(1.0));
-        let haze = boundary_fog(index, point);
-        color = mix(color, vec3<f32>(0.57, 0.72, 0.87), 0.62 * haze);
-        coverage *= 1.0 - 0.68 * haze;
-    }
-    if coverage == 0.0 {
-        discard;
+        let haze = boundary_fog(index, point, input.source_xz - lighting.levels.zw, normal.xz);
+        color = mix(color, vec3<f32>(0.57, 0.72, 0.87), 0.36 * haze);
     }
     // Blended materials use straight alpha, solid and cutout passes use premultiplied alpha.
     if alpha_mode == 2u {
-        return vec4<f32>(color, base.a * coverage);
+        return vec4<f32>(color, base.a * input.opacity);
     }
-    return vec4<f32>(color * coverage, coverage);
+    return vec4<f32>(color * input.opacity, input.opacity);
 }

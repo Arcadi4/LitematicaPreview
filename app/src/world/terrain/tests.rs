@@ -183,7 +183,13 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
     change(&mut scene, -1, true);
     let (single, moving, _) = frame(&mut scene, 0.0, true);
     assert!(!moving && single.0.is_some());
+    scene.set_world_fog(true);
+    let (edge, _, _) = frame(&mut scene, 0.0, false);
+    assert!(edge.2 < single.2);
+    scene.set_world_fog(false);
     change(&mut scene, 0, true);
+    let (first, moving, _) = frame(&mut scene, 0.001, false);
+    assert!(moving && first.2.abs_diff(single.2) < single.2 / 100);
     let (rising, moving, _) = frame(&mut scene, 0.16, false);
     assert!(moving && rising.1 > single.1);
     assert_eq!(
@@ -207,25 +213,25 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
     assert_eq!(exported_bottom, both.1);
     assert_eq!(opacity(export.rgba()), both.2);
     assert_eq!(frame(&mut scene, 0.01, false), (both, false, false));
-    // Changing only the fog must refresh a static camera. Move the focus
-    // horizontally from clear terrain through the haze and past the radius.
-    scene.set_world_fog([0.0, 0.0, 1.0 / 32.0]);
-    assert_eq!(frame(&mut scene, 0.0, false), (both, false, true));
-    scene.set_world_fog([26.0, 0.0, 1.0 / 32.0]);
+    // Both blocks are near the origin, far inside the configured camera radius.
+    scene.set_world_fog(true);
     let (hazy, _, changed) = frame(&mut scene, 0.0, false);
     assert!(changed && hazy.2 > 0 && hazy.2 < both.2);
-    scene.set_world_fog([38.0, 0.0, 1.0 / 32.0]);
-    let (outside, _, _) = frame(&mut scene, 0.0, false);
-    assert_eq!(outside.2, 0);
+    assert!(
+        hazy.2 > edge.2,
+        "the joined edge should clear as terrain fills in"
+    );
     let clear = scene
         .capture((128, 128), &camera)
         .unwrap()
         .finish()
         .unwrap();
     assert_eq!(opacity(clear.rgba()), both.2);
-    scene.set_world_fog([0.0; 3]);
+    scene.set_world_fog(false);
     assert_eq!(frame(&mut scene, 0.0, false), (both, false, true));
     change(&mut scene, 0, false);
+    let (initial, moving, _) = frame(&mut scene, 0.01, false);
+    assert!(moving && initial.2.abs_diff(both.2) < both.2 / 50);
     let (leaving, moving, _) = frame(&mut scene, 0.16, false);
     assert!(moving && leaving.1 > both.1);
     assert!(single.2 < leaving.2 && leaving.2 < both.2);
@@ -236,8 +242,14 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
     // Re-merging changes MSAA coverage along the shared edge.
     assert!(reversed.2.abs_diff(leaving.2) < leaving.2 / 100);
     assert_eq!(frame(&mut scene, 0.0, true), (both, false, true));
+    scene.set_world_fog(true);
+    assert_eq!(frame(&mut scene, 0.0, false).0, hazy);
+    scene.set_world_fog(false);
     change(&mut scene, 0, false);
     assert_eq!(frame(&mut scene, 0.5, false), (single, false, true));
+    scene.set_world_fog(true);
+    assert_eq!(frame(&mut scene, 0.0, false).0, edge);
+    scene.set_world_fog(false);
     change(&mut scene, -1, false);
     let (last, moving, _) = frame(&mut scene, 0.16, false);
     assert!(moving && last.0 > single.0);
@@ -246,4 +258,7 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
         frame(&mut scene, 0.5, false),
         ((None, None, 0), false, true)
     );
+    change(&mut scene, 0, true);
+    change(&mut scene, 0, false);
+    assert_eq!(frame(&mut scene, 0.02, false).0.2, 0);
 }

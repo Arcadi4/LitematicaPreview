@@ -105,7 +105,9 @@ struct VertexOutput {
     @location(2) tint: vec4<f32>,
     // Source block space y before the camera's centring offset.
     @location(3) block_y: f32,
-    @location(4) source_xz: vec2<f32>,
+    // Centroid: an MSAA edge pixel centre can fall past the quad into a
+    // neighbouring column, whose motion would then discard the fragment.
+    @location(4) @interpolate(perspective, centroid) source_xz: vec2<f32>,
     @location(5) @interpolate(flat) role: u32,
     @location(6) @interpolate(flat) opacity: f32,
 };

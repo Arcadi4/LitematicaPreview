@@ -1,5 +1,8 @@
 use super::*;
-use litematica_preview_core::{PreviewOptions, load_chunks};
+use litematica_preview_core::{
+    CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture, VERTEX_STRIDE,
+    load_chunks,
+};
 
 fn stone([x, y, z]: [i32; 3]) -> MeshBatch {
     let mut batch = None;
@@ -101,6 +104,166 @@ fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
     );
 }
 
+fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
+    let plane = match side {
+        CutSide::NegX => (coord.0 * WIDTH) as f32 - 0.5,
+        CutSide::PosX => ((coord.0 + 1) * WIDTH) as f32 - 0.5,
+        CutSide::NegZ => (coord.2 * WIDTH) as f32 - 0.5,
+        CutSide::PosZ => ((coord.2 + 1) * WIDTH) as f32 - 0.5,
+        CutSide::None => unreachable!(),
+    };
+    let z = (coord.2 * WIDTH) as f32;
+    let x = (coord.0 * WIDTH) as f32;
+    let (origin, extent, corners, normal) = match side {
+        CutSide::NegX | CutSide::PosX => (
+            [plane, -0.5, z - 0.5],
+            [0.0, 1.0, 1.0],
+            [
+                [plane, -0.5, z - 0.5],
+                [plane, 0.5, z - 0.5],
+                [plane, 0.5, z + 0.5],
+                [plane, -0.5, z + 0.5],
+            ],
+            [
+                if matches!(side, CutSide::PosX) {
+                    127
+                } else {
+                    129
+                },
+                0,
+                0,
+                0,
+            ],
+        ),
+        CutSide::NegZ | CutSide::PosZ => (
+            [x - 0.5, -0.5, plane],
+            [1.0, 1.0, 0.0],
+            [
+                [x - 0.5, -0.5, plane],
+                [x - 0.5, 0.5, plane],
+                [x + 0.5, 0.5, plane],
+                [x + 0.5, -0.5, plane],
+            ],
+            [
+                0,
+                0,
+                if matches!(side, CutSide::PosZ) {
+                    127
+                } else {
+                    129
+                },
+                0,
+            ],
+        ),
+        CutSide::None => unreachable!(),
+    };
+    let mut geometry = Vec::new();
+    for corner in corners {
+        for axis in 0..3 {
+            let normalized: u16 = if extent[axis] > 0.0 {
+                (((corner[axis] - origin[axis]) / extent[axis] * 65535.0).round())
+                    .clamp(0.0, 65535.0) as u16
+            } else {
+                0
+            };
+            geometry.extend_from_slice(&normalized.to_le_bytes());
+        }
+        geometry.extend_from_slice(&0u16.to_le_bytes());
+        geometry.extend_from_slice(&0.0f32.to_le_bytes());
+        geometry.extend_from_slice(&0.0f32.to_le_bytes());
+        geometry.extend_from_slice(&normal);
+        geometry.extend_from_slice(&[255, 255, 255, 255]);
+    }
+    let index_offset = geometry.len();
+    let pattern = if matches!(side, CutSide::PosX | CutSide::NegZ) {
+        [0u16, 1, 2, 0, 2, 3]
+    } else {
+        [0u16, 2, 1, 0, 3, 2]
+    };
+    for index in pattern {
+        geometry.extend_from_slice(&index.to_le_bytes());
+    }
+    let info = PreviewInfo {
+        triangle_count: 2,
+        part_count: 1,
+        min: origin,
+        max: [
+            origin[0] + extent[0],
+            origin[1] + extent[1],
+            origin[2] + extent[2],
+        ],
+        ..PreviewInfo::default()
+    };
+    MeshBatch {
+        geometry,
+        vertex_stride: VERTEX_STRIDE as u32,
+        parts: vec![MeshPart {
+            vertex_offset: 0,
+            index_offset,
+            vertex_count: 4,
+            index_count: 6,
+            index_size: 2,
+            alpha_mode: 2,
+            texture_index: 0,
+            cut_side: side,
+            cut_group: group,
+            min: info.min,
+            max: info.max,
+        }],
+        textures: vec![Texture {
+            index: 0,
+            pixels: vec![255; 4],
+            width: 1,
+            height: 1,
+            repeat: false,
+        }],
+        origin,
+        extent,
+        source_min: origin,
+        source_max: info.max,
+        chunk_coord: Some(coord),
+        vertex_count: 4,
+        index_count: 6,
+        info,
+    }
+}
+
+fn cut_index_count(update: &TerrainUpdate, coord: Coord) -> u32 {
+    update
+        .cuts
+        .iter()
+        .find(|update| update.coord == coord)
+        .and_then(|update| update.parts.first())
+        .map_or(u32::MAX, |part| part.index_count)
+}
+
+#[test]
+fn translucent_cut_faces_cancel_only_while_both_columns_are_resident() {
+    let mut terrain = Terrain::default();
+    let mut left = cut_batch((0, 0, 0), CutSide::PosX, CutGroup::Ice);
+    let first = terrain.insert((0, 0, 0), &mut left);
+    assert_eq!(cut_index_count(&first, (0, 0, 0)), 6);
+    let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Ice);
+    let joined = terrain.insert((1, 0, 0), &mut right);
+    assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
+    assert_eq!(cut_index_count(&joined, (1, 0, 0)), 0);
+    let removed = terrain.remove(&[(1, 0, 0)]);
+    assert_eq!(cut_index_count(&removed, (1, 0, 0)), 6);
+    assert_eq!(cut_index_count(&removed, (0, 0, 0)), 6);
+}
+
+#[test]
+fn opaque_cut_mask_covers_translucent_cut_faces() {
+    let mut terrain = Terrain::default();
+    let mut left = cut_batch((0, 0, 0), CutSide::PosX, CutGroup::Ice);
+    terrain.insert((0, 0, 0), &mut left);
+    let mut solid = stone([16, 0, 0]);
+    let joined = terrain.insert((1, 0, 0), &mut solid);
+    assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
+    let removed = terrain.remove(&[(1, 0, 0)]);
+    assert_eq!(cut_index_count(&removed, (0, 0, 0)), 6);
+}
+
 #[test]
 fn transparent_geometry_does_not_occlude_solid_terrain() {
     let mut terrain = Terrain::default();
@@ -169,6 +332,58 @@ fn animated_coverage(
         .step_by(4)
         .map(|&a| u32::from(a))
         .sum()
+}
+
+#[test]
+fn translucent_cut_cancel_waits_for_the_entering_neighbour_to_settle() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the translucent cut test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-2.0, -2.0, -2.0], [2.0, 2.0, 2.0]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let load = |scene: &mut LiveScene, terrain: &mut Terrain, coord, batch: &mut MeshBatch| {
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        let mut update = terrain.insert(coord, batch);
+        scene
+            .update_terrain(Some(batch), &[], &mut update, permit)
+            .unwrap();
+    };
+    let remove = |scene: &mut LiveScene, terrain: &mut Terrain, coord| {
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        let mut update = terrain.remove(&[coord]);
+        scene
+            .update_terrain(None, &[coord], &mut update, permit)
+            .unwrap();
+    };
+
+    let mut left = cut_batch((-1, 0, 0), CutSide::PosX, CutGroup::Ice);
+    load(&mut scene, &mut terrain, (-1, 0, 0), &mut left);
+    let single = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    assert!(single > 0, "the exposed translucent cut should render");
+
+    let mut right = cut_batch((0, 0, 0), CutSide::NegX, CutGroup::Ice);
+    load(&mut scene, &mut terrain, (0, 0, 0), &mut right);
+    let entering = animated_coverage(&device, &queue, &mut scene, &camera, 0.0);
+    assert!(
+        entering > 0,
+        "the wall must stay visible while the neighbour enters"
+    );
+    let settled = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    assert_eq!(settled, 0, "both cancelled cut faces must disappear");
+
+    remove(&mut scene, &mut terrain, (0, 0, 0));
+    let restored = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    assert_eq!(restored, single, "removing the neighbour restores the cut");
 }
 
 #[test]

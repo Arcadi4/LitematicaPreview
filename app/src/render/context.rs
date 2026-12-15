@@ -94,7 +94,7 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     lighting: FrameLighting,
-    fog: [f32; 3],
+    fog: bool,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
     /// Process-unique identity recorded in the shared frame cache.
@@ -157,7 +157,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: FrameLighting::default(),
-            fog: [0.0; 3],
+            fog: false,
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
             revision: 0,
@@ -184,7 +184,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: self.lighting,
-            fog: [0.0; 3],
+            fog: false,
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
             revision: 0,
@@ -327,7 +327,7 @@ impl LiveScene {
         self.has_visible_batch
     }
 
-    pub(crate) fn set_world_fog(&mut self, fog: [f32; 3]) {
+    pub(crate) fn set_world_fog(&mut self, fog: bool) {
         if self.fog != fog {
             self.fog = fog;
             self.revision = self.revision.wrapping_add(1);

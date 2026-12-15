@@ -6,10 +6,12 @@ use crate::world::terrain::{MOTION_BYTES, SPAN};
 const ENTER_SECONDS: f32 = 0.42;
 const EXIT_SECONDS: f32 = 0.32;
 pub(in crate::render) const TRAVEL: f32 = 24.0;
-const CELLS: usize = (SPAN * SPAN) as usize;
+const STRIDE: usize = (SPAN + 2) as usize;
+pub(in crate::render) const UNIFORM_BYTES: usize = STRIDE * STRIDE * size_of::<f32>();
 
 pub(super) fn cell((x, _, z): Coord) -> usize {
-    (x.rem_euclid(SPAN) + SPAN * z.rem_euclid(SPAN)) as usize
+    let (left, _, top) = tile((x, 0, z));
+    (z - top + 1) as usize * STRIDE + (x - left + 1) as usize
 }
 
 pub(super) fn in_view(
@@ -47,13 +49,20 @@ struct Motion {
 #[derive(Default)]
 pub(super) struct Transitions {
     tiles: HashMap<Coord, Motion>,
+    active: HashSet<Coord>,
+    dirty: HashSet<Coord>,
+    travel: HashMap<Coord, f32>,
     covers: HashMap<Coord, (TerrainPatch, f32)>,
     retained: u64,
 }
 
 impl Transitions {
     pub fn idle(&self) -> bool {
-        self.tiles.is_empty() && self.covers.is_empty()
+        self.active.is_empty() && self.covers.is_empty()
+    }
+
+    pub fn has_tiles(&self) -> bool {
+        !self.tiles.is_empty()
     }
 
     fn start(
@@ -63,6 +72,7 @@ impl Transitions {
         coord: Coord,
         leaving: bool,
     ) -> &mut Column {
+        self.active.insert(tile(coord));
         let motion = self.tiles.entry(tile(coord)).or_insert_with(|| {
             let (buffer, binding) = pipelines.column_motion(device);
             Motion {
@@ -116,13 +126,17 @@ impl Transitions {
     ) {
         let removed: HashSet<_> = removed.iter().copied().collect();
         for &coord in &removed {
+            if self.travel.contains_key(&coord)
+                || self.active.contains(&tile(coord))
+                    && self.tiles[&tile(coord)]
+                        .columns
+                        .iter()
+                        .any(|column| column.coord == coord)
+            {
+                self.start(device, pipelines, coord, true);
+            }
             if let Some((cover, _)) = self.covers.remove(&tile(coord)) {
                 self.retained -= cover.instances.size();
-            }
-            if let Some(motion) = self.tiles.get_mut(&tile(coord))
-                && let Some(column) = motion.columns.iter_mut().find(|c| c.coord == coord)
-            {
-                column.leaving = true;
             }
         }
         for batch in batches.extract_if(.., |batch| {
@@ -172,12 +186,9 @@ impl Transitions {
         if self.idle() {
             return false;
         }
-        if reduced_motion {
-            *self = Self::default();
-            return true;
-        }
-        self.tiles.retain(|_, motion| {
-            let mut offsets = [0; CELLS * size_of::<f32>()];
+        let dt = if reduced_motion { 1.0 } else { dt };
+        self.active.retain(|key| {
+            let motion = self.tiles.get_mut(key).unwrap();
             motion.columns.retain_mut(|column| {
                 let step = if column.leaving {
                     -dt / EXIT_SECONDS
@@ -186,20 +197,44 @@ impl Transitions {
                 };
                 column.progress = (column.progress + step).clamp(0.0, 1.0);
                 let t = 1.0 - column.progress;
+                let (x, y, z) = column.coord;
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        self.dirty.insert(tile((x + dx, y, z + dz)));
+                    }
+                }
+                if column.leaving && t == 1.0 {
+                    self.travel.remove(&column.coord);
+                } else {
+                    self.travel.insert(column.coord, t * t * (3.0 - 2.0 * t));
+                }
                 if (column.leaving && t == 1.0) || (!column.leaving && t == 0.0) {
                     self.retained -= column.bytes();
                     return false;
                 }
-                let fraction = t * t * (3.0 - 2.0 * t);
-                offsets.as_chunks_mut::<4>().0[cell(column.coord)] = fraction.to_le_bytes();
                 true
             });
-            if motion.columns.is_empty() {
-                return false;
-            }
-            queue.write_buffer(&motion.buffer, 0, &offsets);
-            true
+            !motion.columns.is_empty()
         });
+        for key @ (x, y, z) in self.dirty.drain() {
+            let Some(motion) = self.tiles.get(&key) else {
+                continue;
+            };
+            let mut occupied = false;
+            let mut offsets = [0; UNIFORM_BYTES];
+            for (i, slot) in offsets.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let dx = (i % STRIDE) as i32 - 1;
+                let dz = (i / STRIDE) as i32 - 1;
+                let value = self.travel.get(&(x + dx, y, z + dz));
+                occupied |= value.is_some() && (0..SPAN).contains(&dx) && (0..SPAN).contains(&dz);
+                *slot = value.copied().unwrap_or(-1.0).to_le_bytes();
+            }
+            if occupied {
+                queue.write_buffer(&motion.buffer, 0, &offsets);
+            } else {
+                self.tiles.remove(&key);
+            }
+        }
         self.covers.retain(|_, (cover, remaining)| {
             *remaining -= dt;
             if *remaining <= 0.0 {
@@ -215,22 +250,23 @@ impl Transitions {
     }
 
     pub fn patches(&self) -> impl Iterator<Item = (&TerrainPatch, Option<&wgpu::BindGroup>, bool)> {
-        self.tiles
-            .values()
-            .flat_map(|motion| {
-                motion.columns.iter().filter_map(|column| {
-                    Some((column.terrain.as_ref()?, Some(&motion.binding), true))
-                })
-            })
-            .chain(
-                self.covers
-                    .iter()
-                    .map(|(key, (cover, _))| (cover, self.binding(*key), false)),
-            )
+        let stationary = self
+            .covers
+            .iter()
+            .map(|(key, (cover, _))| (cover, self.binding(*key), false));
+        let moving = self.active.iter().flat_map(|key| {
+            let motion = &self.tiles[key];
+            motion
+                .columns
+                .iter()
+                .filter_map(|column| Some((column.terrain.as_ref()?, Some(&motion.binding), true)))
+        });
+        stationary.chain(moving)
     }
 
     pub fn batches(&self) -> impl Iterator<Item = (&GeometryBatch, Option<&wgpu::BindGroup>)> {
-        self.tiles.values().flat_map(|motion| {
+        self.active.iter().flat_map(|key| {
+            let motion = &self.tiles[key];
             motion
                 .columns
                 .iter()

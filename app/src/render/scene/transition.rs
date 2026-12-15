@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{Coord, Frustum, GeometryBatch, Pipelines, TerrainPatch, tile, wgpu};
+use super::{Coord, Frustum, GeometryBatch, Pipelines, Role, TerrainPatch, tile, wgpu};
 use crate::world::terrain::{MOTION_BYTES, SPAN};
 
 const ENTER_SECONDS: f32 = 0.42;
@@ -30,12 +30,17 @@ struct Column {
     progress: f32,
     leaving: bool,
     terrain: Option<TerrainPatch>,
+    seam: Option<TerrainPatch>,
     batch: Option<GeometryBatch>,
 }
 
 impl Column {
     fn bytes(&self) -> u64 {
-        self.terrain.as_ref().map_or(0, |p| p.instances.size())
+        [&self.terrain, &self.seam]
+            .into_iter()
+            .flatten()
+            .map(|p| p.instances.size())
+            .sum::<u64>()
             + self.batch.as_ref().map_or(0, |b| b.geometry.size())
     }
 }
@@ -52,13 +57,12 @@ pub(super) struct Transitions {
     active: HashSet<Coord>,
     dirty: HashSet<Coord>,
     travel: HashMap<Coord, f32>,
-    covers: HashMap<Coord, (TerrainPatch, f32)>,
     retained: u64,
 }
 
 impl Transitions {
     pub fn idle(&self) -> bool {
-        self.active.is_empty() && self.covers.is_empty()
+        self.active.is_empty()
     }
 
     pub fn has_tiles(&self) -> bool {
@@ -87,6 +91,10 @@ impl Transitions {
             if let Some(batch) = column.batch.take() {
                 self.retained -= batch.geometry.size();
             }
+            // A leaving column's neighbours already show their own cut faces.
+            if leaving && let Some(seam) = column.seam.take() {
+                self.retained -= seam.instances.size();
+            }
             column.leaving = leaving;
             return column;
         }
@@ -96,6 +104,7 @@ impl Transitions {
             leaving,
             batch: None,
             terrain: None,
+            seam: None,
         });
         columns.last_mut().unwrap()
     }
@@ -104,16 +113,20 @@ impl Transitions {
         self.start(device, pipelines, coord, false);
     }
 
-    // Preserve stationary cut faces until the neighbouring column reaches them.
-    pub fn cover(&mut self, key: Coord, previous: TerrainPatch) {
-        if let Some((_, remaining)) = self.covers.get_mut(&key) {
-            *remaining = ENTER_SECONDS;
+    /// Keeps the neighbouring cut faces an entering column cancelled until it
+    /// settles; see [`Role::Seam`].
+    pub fn seam(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, patch: &mut super::Patch) {
+        let Some(column) = self.tiles.get_mut(&tile(patch.coord)).and_then(|m| {
+            m.columns
+                .iter_mut()
+                .find(|c| c.coord == patch.coord && !c.leaving)
+        }) else {
             return;
-        }
-        let bytes = previous.instances.size();
-        if self.retained + bytes <= MOTION_BYTES {
-            self.retained += bytes;
-            self.covers.insert(key, (previous, ENTER_SECONDS));
+        };
+        let seam = TerrainPatch::upload(device, queue, patch);
+        self.retained += seam.instances.size();
+        if let Some(previous) = column.seam.replace(seam) {
+            self.retained -= previous.instances.size();
         }
     }
 
@@ -134,9 +147,6 @@ impl Transitions {
                         .any(|column| column.coord == coord)
             {
                 self.start(device, pipelines, coord, true);
-            }
-            if let Some((cover, _)) = self.covers.remove(&tile(coord)) {
-                self.retained -= cover.instances.size();
             }
         }
         for batch in batches.extract_if(.., |batch| {
@@ -235,13 +245,6 @@ impl Transitions {
                 self.tiles.remove(&key);
             }
         }
-        self.covers.retain(|_, (cover, remaining)| {
-            *remaining -= dt;
-            if *remaining <= 0.0 {
-                self.retained -= cover.instances.size();
-            }
-            *remaining > 0.0
-        });
         true
     }
 
@@ -249,19 +252,18 @@ impl Transitions {
         self.tiles.get(&key).map(|motion| &motion.binding)
     }
 
-    pub fn patches(&self) -> impl Iterator<Item = (&TerrainPatch, Option<&wgpu::BindGroup>, bool)> {
-        let stationary = self
-            .covers
-            .iter()
-            .map(|(key, (cover, _))| (cover, self.binding(*key), false));
-        let moving = self.active.iter().flat_map(|key| {
+    pub fn patches(&self) -> impl Iterator<Item = (&TerrainPatch, &wgpu::BindGroup, Role)> {
+        self.active.iter().flat_map(|key| {
             let motion = &self.tiles[key];
-            motion
-                .columns
-                .iter()
-                .filter_map(|column| Some((column.terrain.as_ref()?, Some(&motion.binding), true)))
-        });
-        stationary.chain(moving)
+            motion.columns.iter().flat_map(move |column| {
+                let terrain = column.terrain.as_ref().map(|p| (p, Role::Column));
+                let seam = column.seam.as_ref().map(|p| (p, Role::Seam));
+                terrain
+                    .into_iter()
+                    .chain(seam)
+                    .map(move |(patch, role)| (patch, &motion.binding, role))
+            })
+        })
     }
 
     pub fn batches(&self) -> impl Iterator<Item = (&GeometryBatch, Option<&wgpu::BindGroup>)> {

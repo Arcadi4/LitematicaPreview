@@ -57,7 +57,7 @@ fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
     let mut exposed = Vec::new();
     for instance in patches
         .iter()
-        .filter(|p| !p.moving)
+        .filter(|p| p.role == Role::Merged)
         .flat_map(|p| p.instances.as_chunks::<24>().0)
     {
         let z = f32::from_le_bytes(instance[8..12].try_into().unwrap());

@@ -59,23 +59,39 @@ fn displacement(index: u32) -> f32 {
     return travel[index / 4u][index % 4u];
 }
 
+// Settled cells are present, missing cells absent, moving cells in between.
+fn presence(index: u32) -> f32 {
+    return 1.0 - abs(displacement(index));
+}
+
+// Fog follows a residency field interpolated between column centres, so the
+// loaded perimeter fades along a smooth curve instead of column steps.
 fn boundary_fog(index: u32, point: vec2<f32>, from_eye: vec2<f32>, normal: vec2<f32>) -> f32 {
-    let right = point.x > 0.5;
-    let down = point.y > 0.5;
-    let row = select(index - 6u, index + 6u, down);
-    let side = abs(displacement(select(index - 1u, index + 1u, right)));
-    let end = abs(displacement(row));
-    let corner = abs(displacement(select(row - 1u, row + 1u, right)));
+    let offset = point - 0.5;
+    let toward = offset >= vec2<f32>(0.0);
+    let sign = select(vec2<f32>(-1.0), vec2<f32>(1.0), toward);
+    let row = select(index - 6u, index + 6u, toward.y);
+    let here = presence(index);
+    let side = presence(select(index - 1u, index + 1u, toward.x));
+    let end = presence(row);
+    let corner = presence(select(row - 1u, row + 1u, toward.x));
+    // Smoothstep weights keep the field's slope continuous across cell edges.
+    let weight = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), abs(offset));
+    let field = mix(mix(here, side, weight.x), mix(end, corner, weight.x), weight.y);
+    let outward = -sign * vec2<f32>(
+        mix(side - here, corner - end, weight.y),
+        mix(end - here, corner - side, weight.x),
+    );
+    let steepness = length(outward);
+    if steepness < 1e-4 {
+        return 0.0;
+    }
     // Only soften edges where the view continues out of loaded terrain.
-    let outward = select(vec2<f32>(-1.0), vec2<f32>(1.0), point > vec2<f32>(0.5));
-    // A perpendicular edge can meet the visible cut wall at a corner.
-    let on_cut = (abs(point - 0.5) > vec2<f32>(0.499)) & (outward * normal > vec2<f32>(0.99));
-    let wall = max(select(0.0, side, on_cut.x), select(0.0, end, on_cut.y));
-    let facing = outward * from_eye / max(length(from_eye), 16.0);
-    let weight = smoothstep(vec2<f32>(0.0), vec2<f32>(0.5), abs(point - 0.5))
-        * smoothstep(vec2<f32>(0.0), vec2<f32>(0.65), facing);
-    let edge = max(side * weight.x, end * weight.y);
-    return max(edge, corner * weight.x * weight.y) * (1.0 - wall);
+    let facing = smoothstep(0.0, 0.65, dot(outward / steepness, from_eye) / max(length(from_eye), 16.0));
+    // Exposed cut walls stay clear so their cross-section reads.
+    let on_cut = (abs(offset) > vec2<f32>(0.499)) & (sign * normal > vec2<f32>(0.99));
+    let wall = max(select(0.0, 1.0 - side, on_cut.x), select(0.0, 1.0 - end, on_cut.y));
+    return smoothstep(0.0, 0.5, 1.0 - field) * facing * (1.0 - wall);
 }
 
 fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {

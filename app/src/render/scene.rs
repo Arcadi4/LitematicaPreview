@@ -482,8 +482,8 @@ impl Scene {
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
         let frustum = camera.frustum();
-        let transitions = (animate && self.animating()).then_some(&self.transitions);
-        pass.set_bind_group(3, &pipelines.settled, &[0]);
+        let transitions = (animate && self.transitions.has_tiles()).then_some(&self.transitions);
+        pass.set_bind_group(3, &pipelines.settled, &[]);
         self.draw_terrain(pipelines, pass, &frustum, transitions);
         let mut pipeline = None;
         let mut texture = None;
@@ -507,7 +507,7 @@ impl Scene {
                     if !bound {
                         pass.set_bind_group(1, &batch.transform, &[0]);
                         if transitions.is_some() {
-                            pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[0]);
+                            pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[]);
                         }
                         bound = true;
                     }
@@ -568,7 +568,7 @@ impl Scene {
                 bound = true;
             }
             if transitions.is_some() {
-                pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[0]);
+                pass.set_bind_group(3, motion.unwrap_or(&pipelines.settled), &[]);
             }
             pass.set_vertex_buffer(0, patch.instances.slice(..));
             for (texture_index, range) in &patch.draws {

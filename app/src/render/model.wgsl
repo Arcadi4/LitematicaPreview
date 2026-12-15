@@ -32,7 +32,7 @@ override column_travel: f32;
 struct Light {
     // xyz: direction toward the light; w: ambient level.
     direction: vec4<f32>,
-    // Sunlight, fog focus X/Z in source space, inverse render radius.
+    // Sunlight, boundary fog enabled, padding.
     levels: vec4<f32>,
 };
 
@@ -41,12 +41,29 @@ struct Light {
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
-// Normalized remaining travel. Zero selects settled geometry, including for exports.
-@group(3) @binding(0) var<uniform> drop_by: array<vec4<f32>, 4>;
+// Each 4x4 patch shares a one-column border with adjacent patches. Missing
+// cells are -1, settled cells are 0, moving cells are their remaining travel.
+@group(3) @binding(0) var<uniform> travel: array<vec4<f32>, 9>;
 
-fn displacement(column: vec2<f32>) -> f32 {
-    let cell = vec2<u32>(vec2<i32>(floor(column))) & vec2<u32>(3u);
-    return drop_by[cell.y][cell.x];
+fn cell_index(column: vec2<f32>) -> u32 {
+    let cell = vec2<u32>(vec2<i32>(floor(column)) + 2) & vec2<u32>(3u);
+    return 7u + cell.y * 6u + cell.x;
+}
+
+fn displacement(index: u32) -> f32 {
+    return travel[index / 4u][index % 4u];
+}
+
+fn boundary_fog(index: u32, point: vec2<f32>) -> f32 {
+    let right = point.x > 0.5;
+    let down = point.y > 0.5;
+    let row = select(index - 6u, index + 6u, down);
+    let side = abs(displacement(select(index - 1u, index + 1u, right)));
+    let end = abs(displacement(row));
+    let corner = abs(displacement(select(row - 1u, row + 1u, right)));
+    let weight = smoothstep(vec2<f32>(0.0), vec2<f32>(0.5), abs(point - 0.5));
+    let edge = max(side * weight.x, end * weight.y);
+    return max(edge, corner * weight.x * weight.y);
 }
 
 fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {
@@ -77,7 +94,7 @@ fn vertex_compact(
     var output: VertexOutput;
     let local = part.origin + packed_position.xyz * part.extent;
     let cell = u32(part.column);
-    let drop = drop_by[cell / 4u][cell % 4u];
+    let drop = displacement(cell);
     output.position = project(local, drop);
     output.opacity = 1.0 - drop;
     output.tex_uv = tex_uv;
@@ -101,7 +118,7 @@ fn vertex_float(
     var output: VertexOutput;
     let local = part.origin + position * part.extent;
     let cell = u32(part.column);
-    let drop = drop_by[cell / 4u][cell % 4u];
+    let drop = displacement(cell);
     output.position = project(local, drop);
     output.opacity = 1.0 - drop;
     output.tex_uv = tex_uv;
@@ -144,7 +161,7 @@ fn vertex_terrain(
     // once per quad, never from a corner shared with an adjacent column.
     let moving = vertex_index >= 6u;
     let owner = (min_corner.xz + 0.5 - normal.xz * 0.25) / 16.0;
-    let drop = select(0.0, displacement(owner), moving);
+    let drop = select(0.0, displacement(cell_index(owner)), moving);
     output.position = project(local, drop);
     output.opacity = 1.0 - drop;
     output.merged = select(1u, 0u, moving);
@@ -187,7 +204,8 @@ fn fragment_scene(
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
     let owner = (input.source_xz + 0.5 - input.normal.xz * 0.25) / 16.0;
-    if input.opacity == 0.0 || (input.merged != 0u && displacement(owner) > 0.0) {
+    let index = cell_index(owner);
+    if input.opacity == 0.0 || (input.merged != 0u && displacement(index) > 0.0) {
         discard;
     }
     if (alpha_mode == 1u && base.a < 0.5) {
@@ -198,17 +216,16 @@ fn fragment_scene(
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
     var color = base.rgb * light;
     var coverage = input.opacity;
-    if lighting.levels.w > 0.0 {
-        let radius = length(input.source_xz - lighting.levels.yz) * lighting.levels.w;
-        let haze = smoothstep(0.60, 0.98, radius);
-        color = mix(color, vec3<f32>(0.55, 0.70, 0.88), 0.28 * haze);
-        coverage *= 1.0 - smoothstep(0.72, 1.0, radius);
+    if lighting.levels.y > 0.0 {
+        let point = clamp((input.source_xz + 0.5) / 16.0 - floor(owner), vec2<f32>(0.0), vec2<f32>(1.0));
+        let haze = boundary_fog(index, point);
+        color = mix(color, vec3<f32>(0.57, 0.72, 0.87), 0.62 * haze);
+        coverage *= 1.0 - 0.68 * haze;
     }
     if coverage == 0.0 {
         discard;
     }
-    // Only translucent materials use hardware source-over. Opaque and cutout
-    // draws write the premultiplied preview target directly.
+    // Blended materials use straight alpha, solid and cutout passes use premultiplied alpha.
     if alpha_mode == 2u {
         return vec4<f32>(color, base.a * coverage);
     }

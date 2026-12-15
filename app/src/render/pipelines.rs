@@ -317,7 +317,7 @@ impl Pipelines {
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
+                    has_dynamic_offset: false,
                     min_binding_size: None,
                 },
                 count: None,
@@ -564,19 +564,17 @@ impl Pipelines {
 
     /// Uploads the lighting used by the next scene pass.
     pub fn write_lighting(&self, queue: &wgpu::Queue, lighting: FrameLighting) {
-        self.write_environment(queue, lighting, [0.0; 3]);
+        self.write_environment(queue, lighting, false);
     }
 
     pub(super) fn write_environment(
         &self,
         queue: &wgpu::Queue,
         lighting: FrameLighting,
-        fog: [f32; 3],
+        fog: bool,
     ) {
         let mut bytes = lighting.encode();
-        for (slot, value) in bytes[20..].as_chunks_mut::<4>().0.iter_mut().zip(fog) {
-            *slot = value.to_le_bytes();
-        }
+        bytes[20..24].copy_from_slice(&if fog { 1.0_f32 } else { 0.0_f32 }.to_le_bytes());
         queue.write_buffer(&self.light_buffer, 0, &bytes);
     }
 
@@ -661,7 +659,7 @@ fn column_uniform(
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("column motion"),
-        size: 64,
+        size: super::scene::transition::UNIFORM_BYTES as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });

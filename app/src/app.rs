@@ -1485,15 +1485,8 @@ impl App {
         }
     }
 
-    pub(crate) fn world_fog(&self) -> [f32; 3] {
-        if self.streamer.is_some()
-            && self.preferences.world.fog
-            && let Some(tab) = self.active_tab()
-        {
-            let [x, _, z] = self.stream_focus(&tab.camera);
-            return [x, z, self.preferences.world.block_radius().recip()];
-        }
-        [0.0; 3]
+    pub(crate) fn world_fog(&self) -> bool {
+        self.streamer.is_some() && self.preferences.world.fog
     }
 
     fn begin_stream(&mut self, layout: world::Layout) {

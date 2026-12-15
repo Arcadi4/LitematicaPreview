@@ -535,7 +535,7 @@ fn camera(s: &App, k: &Kit) -> El {
         k,
         "invert-scroll",
         "Invert mouse scroll",
-        "Reverse the zoom direction of the mouse wheel.",
+        "Reverse the mouse wheel's zoom and layer-step directions.",
         s.preferences.invert_scroll,
         false,
         |s: &mut App| {
@@ -1543,6 +1543,9 @@ mod tests {
             runtime.pointer_up(x, y);
             runtime.frame(0.0);
         };
+
+        assert!(!runtime.state.preferences.invert_mouse);
+        assert!(!runtime.state.preferences.invert_scroll);
 
         toggle(&mut runtime, "Invert mouse input");
         toggle(&mut runtime, "Invert mouse scroll");

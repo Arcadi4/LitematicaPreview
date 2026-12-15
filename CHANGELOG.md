@@ -1,3 +1,9 @@
+# Unreleased
+
+## Improvements
+
+- Scroll the mouse wheel the Windows way by default: rolling the wheel up zooms in and steps the layer rail up. Turn on "Invert mouse scroll" in Preferences to reverse both.
+
 # v1.0.0-rc.3
 
 ## Features

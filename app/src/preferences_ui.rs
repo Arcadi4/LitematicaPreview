@@ -374,16 +374,10 @@ pub(crate) fn transition_pane_key(transition: ColumnTransition) -> &'static str 
     }
 }
 
-fn transition_copy(transition: ColumnTransition) -> (&'static str, &'static str) {
+fn transition_title(transition: ColumnTransition) -> &'static str {
     match transition {
-        ColumnTransition::Rise => (
-            "Rise",
-            "Columns lift out of the mist and sink back into it.",
-        ),
-        ColumnTransition::Grow => (
-            "Grow",
-            "Blocks spread in from loaded neighbours and recede toward them.",
-        ),
+        ColumnTransition::Rise => "Rise",
+        ColumnTransition::Grow => "Grow",
     }
 }
 
@@ -407,28 +401,17 @@ fn transitions(s: &App, k: &Kit) -> El {
     for (index, transition) in ColumnTransition::ALL.into_iter().enumerate() {
         stage = stage.child(transition_pane(k, index, transition, transition == chosen));
     }
-    let titles = ColumnTransition::ALL.map(|transition| transition_copy(transition).0);
-    let selected = ColumnTransition::ALL.iter().position(|&t| t == chosen);
-    let picker = SegmentedControl::new(&titles, selected)
-        .label("Column transition")
-        .width(Some(232.0))
-        .on_pick(|s: &mut App, index, _| choose_transition(s, ColumnTransition::ALL[index]))
-        .build(k)
-        .description("How streamed world terrain enters and leaves the view.");
     col()
         .w_full()
         .h_full()
         .px(24.0)
         .pt(24.0)
         .pb(20.0)
-        .gap(16.0)
-        .items_center()
         .child(stage)
-        .child(picker)
 }
 
 fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: bool) -> El {
-    let (title, blurb) = transition_copy(transition);
+    let title = transition_title(transition);
     let heading = row().gap(6.0).center_y().child(
         text(title)
             .font(k.ty.ui_medium)
@@ -482,13 +465,7 @@ fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: 
             .py(14.0)
             .gap(2.0)
             .inert()
-            .child(heading)
-            .child(
-                text(blurb)
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .a11y_hidden(),
-            ),
+            .child(heading),
     )
     .cursor(Cursor::Pointer)
     .role("button")

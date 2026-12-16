@@ -459,18 +459,11 @@ fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: 
                 .inert(),
         );
     }
-    pane.child(
-        col()
-            .px(16.0)
-            .py(14.0)
-            .gap(2.0)
-            .inert()
-            .child(heading),
-    )
-    .cursor(Cursor::Pointer)
-    .role("button")
-    .label(format!("Use the {title} transition"))
-    .on_press(move |s: &mut App| choose_transition(s, transition))
+    pane.child(col().px(16.0).py(14.0).gap(2.0).inert().child(heading))
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("Use the {title} transition"))
+        .on_press(move |s: &mut App| choose_transition(s, transition))
 }
 
 fn lighting(s: &App, k: &Kit) -> Vec<El> {

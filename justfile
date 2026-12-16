@@ -19,6 +19,8 @@ locked := if core_path == "" { "--locked" } else { "" }
 
 default:
     @just --list
+prepare:
+    git config core.hooksPath .githooks
 
 dev *args:
     cargo {{core_patch}} run -p {{app}} {{locked}} -- "$@"

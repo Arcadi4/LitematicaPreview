@@ -229,10 +229,14 @@ impl Sky {
                 pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
             }
         }
-        let horizon = self.horizon.as_ref().expect("the horizon target exists");
-        self.slot.draw(frame, &horizon.read, |mark| match mark {
-            SKY_EFFECT => Some(0),
-            SKY_LIGHT_EFFECT => Some(1),
+        let horizon = &self
+            .horizon
+            .as_ref()
+            .expect("the horizon target exists")
+            .read;
+        self.slot.draw(frame, |mark| match mark {
+            SKY_EFFECT => Some((horizon, 0)),
+            SKY_LIGHT_EFFECT => Some((horizon, 1)),
             _ => None,
         });
     }

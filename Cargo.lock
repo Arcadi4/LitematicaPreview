@@ -2148,7 +2148,7 @@ dependencies = [
 [[package]]
 name = "litematica-preview-core"
 version = "0.2.2"
-source = "git+https://github.com/Arcadi4/litematica-preview-core?rev=9b1ab8690a584ddce95f7f1039ee7705d7ed2190#9b1ab8690a584ddce95f7f1039ee7705d7ed2190"
+source = "git+https://github.com/Arcadi4/litematica-preview-core?branch=fix%2Fregion-column-edges#32fb6ec035bcc7fa9a87a9fd4bc5ba416aa693f1"
 dependencies = [
  "flate2",
  "image",

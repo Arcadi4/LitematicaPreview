@@ -9,8 +9,9 @@
 //! delivers with no key behind it still arrives as a logical [`KeyEvent`].
 
 use rune::{
-    Align, Anim, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput, PhysicalKeyCode,
-    Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
+    Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
+    PhysicalKeyCode, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row,
+    text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
@@ -22,6 +23,7 @@ use crate::preferences::{
     MIN_FOV_DEGREES, MIN_SENSITIVITY, Mode, PreviewSettings, Theme, WorldSettings, key_chord,
     key_chord_from_physical,
 };
+use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
 use crate::view::instant_exit;
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
@@ -43,15 +45,17 @@ pub(crate) enum PreferencesSection {
     #[default]
     Appearance,
     Lighting,
+    Transitions,
     Controls,
     Performance,
     Updates,
 }
 
 impl PreferencesSection {
-    const ALL: [PreferencesSection; 5] = [
+    const ALL: [PreferencesSection; 6] = [
         PreferencesSection::Appearance,
         PreferencesSection::Lighting,
+        PreferencesSection::Transitions,
         PreferencesSection::Controls,
         PreferencesSection::Performance,
         PreferencesSection::Updates,
@@ -62,6 +66,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => "Appearance",
             PreferencesSection::Controls => "Controls",
             PreferencesSection::Lighting => "Lighting",
+            PreferencesSection::Transitions => "Transitions",
             PreferencesSection::Performance => "Performance",
             PreferencesSection::Updates => "Updates",
         }
@@ -72,6 +77,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => Icon::Color.glyph(),
             PreferencesSection::Controls => Icon::Keyboard.glyph(),
             PreferencesSection::Lighting => Icon::Sun.glyph(),
+            PreferencesSection::Transitions => Icon::Sparkle.glyph(),
             PreferencesSection::Performance => Icon::Gauge.glyph(),
             PreferencesSection::Updates => Icon::ArrowDownload.glyph(),
         }
@@ -162,6 +168,7 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let groups = match s.preferences_section {
         PreferencesSection::Appearance => return appearance(s, k),
+        PreferencesSection::Transitions => return transitions(s, k),
         PreferencesSection::Lighting => lighting(s, k),
         PreferencesSection::Controls => controls(s, k),
         PreferencesSection::Performance => performance(s, k),
@@ -353,6 +360,110 @@ fn appearance(s: &App, k: &Kit) -> El {
                 .items_center()
                 .child(footer),
         )
+}
+
+/// Effect mark of the first transition preview; each [`ColumnTransition::ALL`] entry
+/// follows in order.
+pub(crate) const TRANSITION_EFFECT: u32 = 4;
+pub(crate) const TRANSITION_STAGE: &str = "transition-stage";
+
+pub(crate) fn transition_pane_key(transition: ColumnTransition) -> &'static str {
+    match transition {
+        ColumnTransition::Rise => "transition-rise",
+        ColumnTransition::Grow => "transition-grow",
+    }
+}
+
+fn transition_title(transition: ColumnTransition) -> &'static str {
+    match transition {
+        ColumnTransition::Rise => "Rise",
+        ColumnTransition::Grow => "Grow",
+    }
+}
+
+fn choose_transition(s: &mut App, transition: ColumnTransition) {
+    if s.preferences.world.transition != transition {
+        s.preferences.world.transition = transition;
+        s.save_preferences();
+        s.request_frame();
+    }
+}
+
+/// Every transition playing live side by side; pressing one picks it.
+fn transitions(s: &App, k: &Kit) -> El {
+    let chosen = s.preferences.world.transition;
+    let mut stage = row()
+        .key(TRANSITION_STAGE)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0);
+    for (index, transition) in ColumnTransition::ALL.into_iter().enumerate() {
+        stage = stage.child(transition_pane(k, index, transition, transition == chosen));
+    }
+    col()
+        .w_full()
+        .h_full()
+        .px(24.0)
+        .pt(24.0)
+        .pb(20.0)
+        .child(stage)
+}
+
+fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: bool) -> El {
+    let title = transition_title(transition);
+    let heading = row().gap(6.0).center_y().child(
+        text(title)
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .a11y_hidden(),
+    );
+    let heading = if chosen {
+        heading.child(
+            icon(Icon::Checkmark.glyph(), 14.0)
+                .color(k.c.bg_accent)
+                .a11y_hidden(),
+        )
+    } else {
+        heading
+    };
+    let mut pane = col()
+        .key(transition_pane_key(transition))
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .border(
+            if chosen { 2.0 } else { 1.0 },
+            if chosen {
+                k.c.bg_accent
+            } else {
+                k.c.border_base
+            },
+        )
+        .child(
+            rune::effect(TRANSITION_EFFECT + index as u32)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .inert()
+                .a11y_hidden(),
+        );
+    if !chosen {
+        pane = pane.child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(k.radius.lg)
+                .fill(k.alpha(k.c.bg_base, 0.4))
+                .inert(),
+        );
+    }
+    pane.child(col().px(16.0).py(14.0).gap(2.0).inert().child(heading))
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("Use the {title} transition"))
+        .on_press(move |s: &mut App| choose_transition(s, transition))
 }
 
 fn lighting(s: &App, k: &Kit) -> Vec<El> {
@@ -1034,6 +1145,19 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
             set: |s, distance| s.preferences.set_world_distance(distance as u32),
         },
     );
+    let world_fog = toggle_setting(
+        k,
+        "world-fog",
+        "Distance fog",
+        "Soften distant terrain edges while keeping nearby cut faces clear.",
+        s.preferences.world.fog,
+        !world_enabled,
+        |s: &mut App| {
+            s.preferences.world.fog = !s.preferences.world.fog;
+            s.save_preferences();
+            s.request_frame();
+        },
+    );
     let world_memory_slider = slider_setting(
         k,
         Slider {
@@ -1089,7 +1213,12 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
             k,
             "world",
             Some("Minecraft worlds"),
-            vec![world_streaming, world_distance_slider, world_memory_slider],
+            vec![
+                world_streaming,
+                world_distance_slider,
+                world_fog,
+                world_memory_slider,
+            ],
             Some(world_footer),
         ),
     ]

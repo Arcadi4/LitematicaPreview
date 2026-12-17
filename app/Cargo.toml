@@ -39,7 +39,7 @@ image = { version = "0.25", default-features = false, features = [
 pollster = "1"
 parking_lot = "0.13"
 uuid = { version = "1", features = ["v4"] }
-litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", rev = "9b1ab8690a584ddce95f7f1039ee7705d7ed2190" }
+litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", branch = "fix/region-column-edges" }
 nucleation = { version = "0.17", features = ["meshing"] }
 directories = "6"
 url = "2"

@@ -1,7 +1,7 @@
 use litematica_preview::render;
 use rune::wgpu;
 
-use litematica_preview_core::{MeshBatch, MeshPart, PreviewInfo, Texture};
+use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, Texture};
 use render::camera::{Camera, FrameCamera};
 use render::pipelines::Pipelines;
 use render::scene::Scene;
@@ -80,6 +80,8 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             vertex_offset: 0,
             index_offset,
             index_size: 2,
+            cut_side: CutSide::None,
+            cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
         }],
@@ -506,6 +508,8 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
             index_size: 2,
             alpha_mode: 0,
             texture_index: 0,
+            cut_side: CutSide::None,
+            cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
         }],
@@ -640,6 +644,8 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
             index_size: 2,
             alpha_mode: 1,
             texture_index: 0,
+            cut_side: CutSide::None,
+            cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
         }],

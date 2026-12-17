@@ -1,4 +1,5 @@
 mod sky;
+mod transitions;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::wgpu;
 
 use crate::app::{App, GpuResources, VIEWPORT};
-use crate::preferences_ui::SKY;
+use crate::preferences_ui::{SKY, TRANSITION_STAGE};
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
 
 #[derive(Default)]
@@ -16,11 +17,14 @@ pub(crate) struct ViewerCompositor {
     device: Option<DeviceKey>,
     blit: Option<Blit>,
     sky: Option<sky::Sky>,
+    transitions: Option<transitions::TransitionStage>,
     gpu: Option<Arc<Mutex<GpuResources>>>,
+    terrain_moving: bool,
 }
 
 impl Compositor<App> for ViewerCompositor {
     fn render(&mut self, frame: &mut Frame<'_, App>) {
+        self.terrain_moving = false;
         if self
             .gpu
             .as_ref()
@@ -33,16 +37,26 @@ impl Compositor<App> for ViewerCompositor {
             self.device = Some(device_key);
             self.blit = None;
             self.sky = None;
+            self.transitions = None;
             frame.rt.state.set_gpu(frame.device, frame.queue);
         }
         if let Some((rect, _)) = frame.rt.presented(SKY) {
             self.blit = None;
+            self.transitions = None;
             self.sky
                 .get_or_insert_with(|| sky::Sky::new(frame.device, frame.queue))
                 .draw(frame, rect);
             return;
         }
         self.sky = None;
+        if let Some((rect, _)) = frame.rt.presented(TRANSITION_STAGE) {
+            self.blit = None;
+            self.transitions
+                .get_or_insert_with(|| transitions::TransitionStage::new(frame.device, frame.queue))
+                .draw(frame, rect);
+            return;
+        }
+        self.transitions = None;
         let viewport = frame
             .rt
             .presented(VIEWPORT)
@@ -62,6 +76,7 @@ impl Compositor<App> for ViewerCompositor {
             (width * scale).round() as u32,
             (height * scale).round() as u32,
         );
+        let reduced_motion = frame.rt.reduced_motion();
         let s = &mut frame.rt.state;
         let Some(scene) = s.gpu.lock().scene() else {
             self.blit = None;
@@ -71,6 +86,8 @@ impl Compositor<App> for ViewerCompositor {
         let resized = s.scene_size.replace(size) != Some(size);
         let capture = s.capture.take();
         let fov = if s.spectator { s.preferences.fov } else { 28.0 };
+        let fog = s.world_fog();
+        let transition = s.preferences.world.transition;
         let Some(tab) = s.active_tab_mut() else {
             frame.draw_ui();
             return;
@@ -80,7 +97,11 @@ impl Compositor<App> for ViewerCompositor {
             tab.camera.resize(width, height);
         }
         let mut scene = scene.lock();
+        scene.set_world_fog(fog);
+        scene.set_column_transition(transition);
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
+        // Time spent idle or decoding a column must not skip its entrance.
+        self.terrain_moving = scene.advance_terrain((frame.dt as f32).min(0.05), reduced_motion);
         let rendered = scene.encode(frame.encoder, size, &tab.camera);
         let (texture, changed) = match rendered {
             Ok(encoded) => encoded,
@@ -94,7 +115,7 @@ impl Compositor<App> for ViewerCompositor {
             }
         };
         let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
-        blit.bind(frame.device, &texture);
+        blit.bind(frame.device, 0, &texture);
         drop(scene);
         if let Some((capture, result)) = captured {
             match result {
@@ -108,11 +129,9 @@ impl Compositor<App> for ViewerCompositor {
         if !changed {
             frame.effects_unchanged();
         }
-        blit.slot.draw(
-            frame,
-            &blit.binding.as_ref().expect("bound preview texture").1,
-            |mark| (mark == SCENE_EFFECT).then_some(0),
-        );
+        let Blit { slot, bindings, .. } = blit;
+        let (_, binding) = bindings[0].as_ref().expect("bound preview texture");
+        slot.draw(frame, |mark| (mark == SCENE_EFFECT).then_some((binding, 0)));
     }
 
     fn partial_frames(&self) -> bool {
@@ -120,33 +139,38 @@ impl Compositor<App> for ViewerCompositor {
     }
 
     fn release_gpu(&mut self) {
+        self.terrain_moving = false;
         self.device = None;
         self.blit = None;
         self.sky = None;
+        self.transitions = None;
         if let Some(gpu) = &self.gpu {
             *gpu.lock() = GpuResources::default();
         }
     }
 
     fn animating(&self) -> bool {
-        self.sky.as_ref().is_some_and(|sky| sky.moving)
+        self.terrain_moving
+            || self.transitions.is_some()
+            || self.sky.as_ref().is_some_and(|sky| sky.moving)
     }
 
     fn draws_own(&self) -> bool {
-        self.blit.is_some() || self.sky.is_some()
+        self.blit.is_some() || self.sky.is_some() || self.transitions.is_some()
     }
 }
 
+/// Samples scene textures into their effect slots; each slot index binds its own texture.
 struct Blit {
     slot: SlotPipeline,
-    bindings: wgpu::BindGroupLayout,
+    layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    binding: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    bindings: Vec<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 impl Blit {
     fn new(device: &wgpu::Device) -> Self {
-        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("schematic target texture"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -171,7 +195,7 @@ impl Blit {
             device,
             "schematic viewport blit",
             include_str!("viewport.wgsl"),
-            &bindings,
+            &layout,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -180,19 +204,25 @@ impl Blit {
         });
         Self {
             slot,
-            bindings,
+            layout,
             sampler,
-            binding: None,
+            bindings: Vec::new(),
         }
     }
 
-    fn bind(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
-        if self.binding.as_ref().is_some_and(|(old, _)| old == view) {
+    fn bind(&mut self, device: &wgpu::Device, index: usize, view: &wgpu::TextureView) {
+        if index >= self.bindings.len() {
+            self.bindings.resize_with(index + 1, || None);
+        }
+        if self.bindings[index]
+            .as_ref()
+            .is_some_and(|(old, _)| old == view)
+        {
             return;
         }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.bindings,
+            layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -204,7 +234,7 @@ impl Blit {
                 },
             ],
         });
-        self.binding = Some((view.clone(), bind));
+        self.bindings[index] = Some((view.clone(), bind));
     }
 }
 
@@ -237,18 +267,19 @@ impl SlotPipeline {
         }
     }
 
-    fn draw(
+    /// Draws the UI, filling each effect slot whose mark `layer` maps to a bind group and
+    /// instance index.
+    fn draw<'b>(
         &mut self,
         frame: &mut Frame<'_, App>,
-        binding: &wgpu::BindGroup,
-        layer: impl Fn(u32) -> Option<u32>,
+        layer: impl Fn(u32) -> Option<(&'b wgpu::BindGroup, u32)>,
     ) {
         let clear = frame.rt.clear_color();
         frame.prepare_ui();
         frame
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {
-                let Some(index) = layer(site.mark) else {
+                let Some((binding, index)) = layer(site.mark) else {
                     return;
                 };
                 let [x, y, width, height] = site.instance.rect;
@@ -333,5 +364,6 @@ mod tests {
         assert!(slot.lock().scene().is_none());
         assert!(compositor.blit.is_none());
         assert!(compositor.sky.is_none());
+        assert!(compositor.transitions.is_none());
     }
 }

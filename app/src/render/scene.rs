@@ -1,14 +1,20 @@
 //! Live GPU geometry appended directly from Core mesh batches.
 
+pub(super) mod transition;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use crate::world::terrain::Patch;
-use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
+use crate::world::terrain::{CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, tile};
+use litematica_preview_core::{CutSide, MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
+pub use transition::ColumnTransition;
+use transition::Transitions;
+
+type Coord = (i32, i32, i32);
 
 /// Bytes per merged-quad instance: float3 min corner, u16x2 sizes, snorm8x4
 /// normal and unorm8x4 tint.
@@ -25,6 +31,8 @@ struct Part {
     /// Index width in bytes, used to slice the packed geometry buffer.
     index_size: u32,
     index_format: wgpu::IndexFormat,
+    /// Current packed index bytes of a tagged cut part.
+    cut_indices: Option<Vec<u8>>,
 }
 
 /// One Core batch's retained GPU geometry.
@@ -35,7 +43,7 @@ struct GeometryBatch {
     has_blend: bool,
     parts: Vec<Part>,
     /// Source chunk coordinate for streamed batches.
-    coord: Option<(i32, i32, i32)>,
+    coord: Option<Coord>,
     /// Source-space geometry bounds for frustum culling.
     bounds: ([f32; 3], [f32; 3]),
 }
@@ -47,6 +55,23 @@ struct TerrainPatch {
     instances: wgpu::Buffer,
     /// Texture slot and instance range pairs, in draw order.
     draws: Vec<(u32, std::ops::Range<u32>)>,
+}
+
+impl TerrainPatch {
+    fn upload(device: &wgpu::Device, queue: &wgpu::Queue, patch: &mut Patch) -> Self {
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain instances"),
+            size: patch.instances.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&instances, 0, &patch.instances);
+        Self {
+            bounds: patch.bounds,
+            instances,
+            draws: std::mem::take(&mut patch.draws),
+        }
+    }
 }
 
 /// The ground-grid geometry built once from the completed model bounds.
@@ -62,8 +87,11 @@ pub struct Scene {
     /// Stream-global texture slots; a slot fills with its first-use pixels.
     textures: Vec<Option<wgpu::BindGroup>>,
     batches: Vec<GeometryBatch>,
+    batch_by_coord: HashMap<Coord, usize>,
     /// Streamed merged-quad patches, independent of standard batch identities.
-    patches: HashMap<(i32, i32, i32), TerrainPatch>,
+    patches: HashMap<Coord, TerrainPatch>,
+    transitions: Transitions,
+    pending_cuts: HashMap<(Coord, usize), CutPartUpdate>,
     grid: Option<Grid>,
 }
 
@@ -74,7 +102,10 @@ impl Scene {
             queue,
             textures: Vec::new(),
             batches: Vec::new(),
+            batch_by_coord: HashMap::new(),
             patches: HashMap::new(),
+            transitions: Transitions::default(),
+            pending_cuts: HashMap::new(),
             grid: None,
         }
     }
@@ -121,6 +152,10 @@ impl Scene {
                     uniform_bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
+            if let Some(coord) = batch.chunk_coord {
+                let column = transition::cell(coord) as f32;
+                uniform_bytes[28..32].copy_from_slice(&column.to_le_bytes());
+            }
             let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh batch transform"),
                 size: PART_UNIFORM_BYTES,
@@ -132,6 +167,11 @@ impl Scene {
             let mut parts = Vec::with_capacity(batch.parts.len());
             for part in &batch.parts {
                 has_blend |= part.alpha_mode == 2;
+                let cut_indices = (part.cut_side != CutSide::None).then(|| {
+                    let start = part.index_offset;
+                    let end = start + (part.index_count * part.index_size) as usize;
+                    batch.geometry[start..end].to_vec()
+                });
                 parts.push(Part {
                     alpha_mode: part.alpha_mode,
                     texture_index: part.texture_index,
@@ -145,7 +185,12 @@ impl Scene {
                     } else {
                         wgpu::IndexFormat::Uint32
                     },
+                    cut_indices,
                 });
+            }
+            let batch_index = self.batches.len();
+            if let Some(coord) = batch.chunk_coord {
+                self.batch_by_coord.insert(coord, batch_index);
             }
             self.batches.push(GeometryBatch {
                 geometry,
@@ -314,25 +359,124 @@ impl Scene {
         pipelines: &Pipelines,
         batch: Option<&MeshBatch>,
         removed: &[(i32, i32, i32)],
-        patches: &mut [Patch],
+        update: &mut TerrainUpdate,
         permit: UploadPermit,
     ) -> Result<(), RenderError> {
         permit.check(&self.device).map_err(RenderError::Device)?;
         if let Some(batch) = batch {
             self.validate_batch(batch)?;
         }
-        for patch in patches.iter() {
+        for patch in update.patches.iter() {
             self.validate_patch(patch, batch)?;
         }
 
-        self.remove_coords(removed);
-        if let Some(batch) = batch {
-            self.write_batch(pipelines, batch);
+        if !removed.is_empty() {
+            self.apply_cut_updates(std::mem::take(&mut update.cuts));
+            self.transitions
+                .retire(&self.device, pipelines, removed, &mut self.batches);
+            self.rebuild_batch_index();
         }
-        for patch in patches {
-            self.replace_patch(patch);
+        if let Some(batch) = batch {
+            if let Some(coord) = batch.chunk_coord {
+                self.transitions.enter(&self.device, pipelines, coord);
+            }
+            self.write_batch(pipelines, batch);
+            self.apply_cut_updates(std::mem::take(&mut update.cuts));
+        }
+        for patch in &mut update.patches {
+            match patch.role {
+                Role::Merged => self.replace_patch(patch),
+                Role::Column => {
+                    self.transitions
+                        .column(&self.device, pipelines, patch, &self.queue);
+                }
+                Role::Seam => self.transitions.seam(&self.device, &self.queue, patch),
+            }
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    fn apply_cut_updates(&mut self, updates: Vec<CutUpdate>) {
+        for update in updates {
+            for part in update.parts {
+                let Some(current) = self.cut_part(update.coord, part.part_index) else {
+                    continue;
+                };
+                let same = cut_matches(current, &part);
+                let hide = part.index_count < current.index_count;
+                let key = (update.coord, part.part_index);
+                if same {
+                    self.pending_cuts.remove(&key);
+                    continue;
+                }
+                if hide && self.transitions.near(update.coord) {
+                    self.pending_cuts.insert(key, part);
+                } else {
+                    self.pending_cuts.remove(&key);
+                    self.write_cut_part(update.coord, &part);
+                }
+            }
+        }
+    }
+
+    fn flush_settled_cuts(&mut self) -> bool {
+        let keys: Vec<(Coord, usize)> = self.pending_cuts.keys().copied().collect();
+        let mut changed = false;
+        for key @ (coord, _) in keys {
+            if !self.batch_by_coord.contains_key(&coord) {
+                self.pending_cuts.remove(&key);
+                continue;
+            }
+            if !self.transitions.near(coord)
+                && let Some(part) = self.pending_cuts.remove(&key)
+            {
+                self.write_cut_part(coord, &part);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn cut_part(&self, coord: Coord, part_index: usize) -> Option<&Part> {
+        let batch = self.batch_by_coord.get(&coord)?;
+        self.batches.get(*batch)?.parts.get(part_index)
+    }
+
+    fn write_cut_part(&mut self, coord: Coord, update: &CutPartUpdate) {
+        let Some(batch) = self.batch_by_coord.get(&coord).copied() else {
+            return;
+        };
+        let Some(batch) = self.batches.get_mut(batch) else {
+            return;
+        };
+        let Some(part) = batch.parts.get_mut(update.part_index) else {
+            return;
+        };
+        part.index_count = update.index_count;
+        part.cut_indices = Some(update.indices.clone());
+        if !update.indices.is_empty() {
+            self.queue
+                .write_buffer(&batch.geometry, part.index_offset, &update.indices);
+        }
+    }
+
+    fn rebuild_batch_index(&mut self) {
+        self.batch_by_coord.clear();
+        for (index, batch) in self.batches.iter().enumerate() {
+            if let Some(coord) = batch.coord {
+                self.batch_by_coord.insert(coord, index);
+            }
+        }
+    }
+
+    pub(super) fn advance(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        let moved = self.transitions.advance(&self.queue, dt, reduced_motion);
+        let flushed = self.flush_settled_cuts();
+        moved || flushed
+    }
+
+    pub(super) fn animating(&self) -> bool {
+        !self.transitions.idle()
     }
 
     fn replace_patch(&mut self, patch: &mut Patch) {
@@ -340,21 +484,8 @@ impl Scene {
             self.patches.remove(&patch.coord);
             return;
         }
-        let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("terrain instances"),
-            size: patch.instances.len() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&instances, 0, &patch.instances);
-        self.patches.insert(
-            patch.coord,
-            TerrainPatch {
-                bounds: patch.bounds,
-                instances,
-                draws: std::mem::take(&mut patch.draws),
-            },
-        );
+        let gpu = TerrainPatch::upload(&self.device, &self.queue, patch);
+        self.patches.insert(patch.coord, gpu);
     }
 
     /// Drops every batch at a listed chunk coordinate. Dropping a batch
@@ -367,6 +498,9 @@ impl Scene {
         let before = self.batches.len();
         self.batches
             .retain(|batch| batch.coord.is_none_or(|coord| !coords.contains(&coord)));
+        self.rebuild_batch_index();
+        self.pending_cuts
+            .retain(|(coord, _), _| !coords.contains(coord));
         self.batches.len() != before
     }
 
@@ -423,6 +557,17 @@ impl Scene {
         pass: &mut wgpu::RenderPass,
         camera: &Camera,
     ) -> Result<(), RenderError> {
+        self.draw_frame(pipelines, pass, camera, false, ColumnTransition::default())
+    }
+
+    pub(super) fn draw_frame(
+        &self,
+        pipelines: &Pipelines,
+        pass: &mut wgpu::RenderPass,
+        camera: &Camera,
+        animate: bool,
+        transition: ColumnTransition,
+    ) -> Result<(), RenderError> {
         if camera.grid_visible()
             && let Some(grid) = self.grid.as_ref()
         {
@@ -432,76 +577,244 @@ impl Scene {
             pass.draw(0..grid.count, 0..1);
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
-        let frustum = camera.frustum();
-        self.draw_terrain(pipelines, pass, &frustum);
-        let mut pipeline = None;
-        let mut texture = None;
-        for blended in [false, true] {
-            for batch in &self.batches {
-                if (blended && !batch.has_blend)
-                    || !frustum.intersects_aabb(batch.bounds.0, batch.bounds.1)
-                {
-                    continue;
+        let transitions = (animate && self.transitions.has_tiles()).then_some(&self.transitions);
+        pass.set_bind_group(3, &pipelines.settled, &[]);
+        let mut draw = Draw {
+            pipelines,
+            frustum: camera.frustum(),
+            animating: transitions.is_some(),
+            interior: transition.shows_interior(),
+            pipeline: None,
+            texture: None,
+        };
+        let tile_motion = |coord: Option<Coord>| transitions.and_then(|t| t.binding(tile(coord?)));
+        let moving = |batch: &GeometryBatch| {
+            transitions.is_some_and(|t| batch.coord.is_some_and(|c| t.moving(c)))
+        };
+        for (key, patch) in &self.patches {
+            let motion = transitions.and_then(|t| t.binding(*key));
+            self.draw_patch(&mut draw, pass, patch, Role::Merged, motion);
+        }
+        for (patch, motion) in transitions.into_iter().flat_map(Transitions::seams) {
+            self.draw_patch(&mut draw, pass, patch, Role::Seam, Some(motion));
+        }
+        for batch in self.batches.iter().filter(|batch| !moving(batch)) {
+            self.draw_batch(&mut draw, pass, batch, tile_motion(batch.coord), false);
+        }
+        if let Some(transitions) = transitions {
+            for flight in self.flights(transitions, camera.eye_position()) {
+                if let Some(patch) = flight.terrain {
+                    self.draw_patch(&mut draw, pass, patch, Role::Column, Some(flight.motion));
                 }
-                let mut bound = false;
-                for part in &batch.parts {
-                    if (part.alpha_mode == 2) != blended {
-                        continue;
-                    }
-                    if !bound {
-                        pass.set_bind_group(1, &batch.transform, &[0]);
-                        bound = true;
-                    }
-                    let key = (batch.compact, part.alpha_mode);
-                    if pipeline != Some(key) {
-                        pass.set_pipeline(pipelines.scene_pipeline(batch.compact, part.alpha_mode));
-                        pipeline = Some(key);
-                    }
-                    if texture != Some(part.texture_index) {
-                        pass.set_bind_group(
-                            2,
-                            self.textures[part.texture_index as usize].as_ref(),
-                            &[],
-                        );
-                        texture = Some(part.texture_index);
-                    }
-                    pass.set_vertex_buffer(
-                        0,
-                        batch
-                            .geometry
-                            .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
-                    );
-                    pass.set_index_buffer(
-                        batch.geometry.slice(
-                            part.index_offset
-                                ..part.index_offset
-                                    + part.index_count as u64 * part.index_size as u64,
-                        ),
-                        part.index_format,
-                    );
-                    pass.draw_indexed(0..part.index_count, 0, 0..1);
+                if let Some(batch) = flight.batch {
+                    self.draw_batch(&mut draw, pass, batch, Some(flight.motion), false);
                 }
             }
+        }
+        let active = self
+            .batches
+            .iter()
+            .map(|batch| (batch, tile_motion(batch.coord)));
+        let leaving = transitions.into_iter().flat_map(Transitions::batches);
+        for (batch, motion) in active.chain(leaving) {
+            self.draw_batch(&mut draw, pass, batch, motion, true);
         }
         Ok(())
     }
 
-    fn draw_terrain(&self, pipelines: &Pipelines, pass: &mut wgpu::RenderPass, frustum: &Frustum) {
+    /// Columns in flight, farthest from `eye` first.
+    ///
+    /// They fade while still writing depth, so they draw after all settled
+    /// opaque geometry and back to front: anything drawn behind one later
+    /// fails the depth test and leaves a hole in the fade.
+    fn flights<'a>(&'a self, transitions: &'a Transitions, eye: [f32; 3]) -> Vec<Flight<'a>> {
+        let mut flights: Vec<_> = transitions
+            .columns()
+            .map(|(coord @ (x, _, z), terrain, batch, motion)| {
+                let dx = (x * 16 + 8) as f32 - eye[0];
+                let dz = (z * 16 + 8) as f32 - eye[2];
+                Flight {
+                    coord,
+                    distance: dx * dx + dz * dz,
+                    terrain,
+                    batch,
+                    motion,
+                }
+            })
+            .collect();
+        for batch in &self.batches {
+            let Some(coord) = batch.coord.filter(|&c| transitions.moving(c)) else {
+                continue;
+            };
+            if let Some(flight) = flights.iter_mut().find(|f| f.coord == coord) {
+                flight.batch = Some(batch);
+            }
+        }
+        flights.sort_unstable_by(|a, b| b.distance.total_cmp(&a.distance));
+        flights
+    }
+
+    fn draw_patch(
+        &self,
+        draw: &mut Draw,
+        pass: &mut wgpu::RenderPass,
+        patch: &TerrainPatch,
+        role: Role,
+        motion: Option<&wgpu::BindGroup>,
+    ) {
+        if !transition::in_view(&draw.frustum, patch.bounds, role == Role::Column) {
+            return;
+        }
+        let interior = draw.interior && role == Role::Column;
+        if draw.pipeline != Some(Bound::Terrain(interior)) {
+            pass.set_pipeline(if interior {
+                draw.pipelines.terrain_interior()
+            } else {
+                draw.pipelines.terrain_pipeline()
+            });
+            pass.set_bind_group(1, draw.pipelines.terrain_part(), &[0]);
+            draw.pipeline = Some(Bound::Terrain(interior));
+        }
+        if draw.animating {
+            pass.set_bind_group(3, motion.unwrap_or(&draw.pipelines.settled), &[]);
+        }
+        pass.set_vertex_buffer(0, patch.instances.slice(..));
+        for (texture_index, range) in &patch.draws {
+            draw.bind_texture(pass, &self.textures, *texture_index);
+            pass.draw(role.vertices(), range.clone());
+        }
+    }
+
+    fn draw_batch(
+        &self,
+        draw: &mut Draw,
+        pass: &mut wgpu::RenderPass,
+        batch: &GeometryBatch,
+        motion: Option<&wgpu::BindGroup>,
+        blended: bool,
+    ) {
+        if (blended && !batch.has_blend)
+            || !transition::in_view(&draw.frustum, batch.bounds, motion.is_some())
+        {
+            return;
+        }
         let mut bound = false;
-        for patch in self.patches.values() {
-            if patch.draws.is_empty() || !frustum.intersects_aabb(patch.bounds.0, patch.bounds.1) {
+        for part in &batch.parts {
+            if part.index_count == 0 || (part.alpha_mode == 2) != blended {
                 continue;
             }
             if !bound {
-                pass.set_pipeline(pipelines.terrain_pipeline());
-                pass.set_bind_group(1, pipelines.terrain_part(), &[0]);
+                pass.set_bind_group(1, &batch.transform, &[0]);
+                if draw.animating {
+                    pass.set_bind_group(3, motion.unwrap_or(&draw.pipelines.settled), &[]);
+                }
                 bound = true;
             }
-            pass.set_vertex_buffer(0, patch.instances.slice(..));
-            for (texture_index, range) in &patch.draws {
-                pass.set_bind_group(2, self.textures[*texture_index as usize].as_ref(), &[]);
-                pass.draw(0..6, range.start..range.end);
+            let key = Bound::Scene(batch.compact, part.alpha_mode);
+            if draw.pipeline != Some(key) {
+                pass.set_pipeline(
+                    draw.pipelines
+                        .scene_pipeline(batch.compact, part.alpha_mode),
+                );
+                draw.pipeline = Some(key);
             }
+            draw.bind_texture(pass, &self.textures, part.texture_index);
+            pass.set_vertex_buffer(
+                0,
+                batch
+                    .geometry
+                    .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
+            );
+            pass.set_index_buffer(
+                batch.geometry.slice(
+                    part.index_offset
+                        ..part.index_offset + part.index_count as u64 * part.index_size as u64,
+                ),
+                part.index_format,
+            );
+            pass.draw_indexed(0..part.index_count, 0, 0..1);
         }
+    }
+}
+
+/// A column in flight and the geometry it draws with; see [`Scene::flights`].
+struct Flight<'a> {
+    coord: Coord,
+    distance: f32,
+    terrain: Option<&'a TerrainPatch>,
+    batch: Option<&'a GeometryBatch>,
+    motion: &'a wgpu::BindGroup,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bound {
+    /// Whether the terrain pipeline draws back faces.
+    Terrain(bool),
+    Scene(bool, u32),
+}
+
+/// Render pass state carried across one frame's draws.
+struct Draw<'a> {
+    pipelines: &'a Pipelines,
+    frustum: Frustum,
+    animating: bool,
+    /// In-flight columns draw back faces; see [`ColumnTransition::shows_interior`].
+    interior: bool,
+    pipeline: Option<Bound>,
+    texture: Option<u32>,
+}
+
+impl Draw<'_> {
+    fn bind_texture(
+        &mut self,
+        pass: &mut wgpu::RenderPass,
+        textures: &[Option<wgpu::BindGroup>],
+        index: u32,
+    ) {
+        if self.texture != Some(index) {
+            pass.set_bind_group(2, textures[index as usize].as_ref(), &[]);
+            self.texture = Some(index);
+        }
+    }
+}
+
+fn cut_matches(part: &Part, update: &CutPartUpdate) -> bool {
+    part.index_count == update.index_count
+        && part.cut_indices.as_deref() == Some(update.indices.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(indices: Vec<u8>) -> Part {
+        Part {
+            alpha_mode: 2,
+            texture_index: 0,
+            vertex_offset: 0,
+            vertex_length: 0,
+            index_offset: 0,
+            index_count: 6,
+            index_size: 2,
+            index_format: wgpu::IndexFormat::Uint16,
+            cut_indices: Some(indices),
+        }
+    }
+
+    #[test]
+    fn equal_counts_with_different_cells_are_not_equal() {
+        let current = part(vec![0, 0, 1, 0, 2, 0]);
+        let same = CutPartUpdate {
+            part_index: 0,
+            index_count: 6,
+            indices: vec![0, 0, 1, 0, 2, 0],
+        };
+        let replaced = CutPartUpdate {
+            part_index: 0,
+            index_count: 6,
+            indices: vec![4, 0, 5, 0, 6, 0],
+        };
+        assert!(cut_matches(&current, &same));
+        assert!(!cut_matches(&current, &replaced));
     }
 }

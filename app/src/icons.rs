@@ -47,4 +47,5 @@ fluent_icons! {
     Gauge => "gauge",
     Color => "color",
     Sun => "weather_sunny",
+    Sparkle => "sparkle",
 }

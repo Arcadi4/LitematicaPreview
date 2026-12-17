@@ -11,6 +11,7 @@
 
 use crate::render::camera::FrameCamera;
 use crate::render::lighting::{FrameLighting, LIGHT_UNIFORM_BYTES};
+use crate::render::scene::ColumnTransition;
 use rune::wgpu;
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
@@ -128,10 +129,13 @@ pub struct Pipelines {
     scene_camera: wgpu::BindGroup,
     /// Identity part uniform: terrain positions are already absolute.
     terrain_part: wgpu::BindGroup,
+    motion_layout: wgpu::BindGroupLayout,
+    pub(super) settled: wgpu::BindGroup,
     clamp_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     grid_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
+    terrain_interior: wgpu::RenderPipeline,
     compact_back: wgpu::RenderPipeline,
     compact_nocull: wgpu::RenderPipeline,
     compact_blend: wgpu::RenderPipeline,
@@ -176,7 +180,7 @@ impl Pipelines {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -308,12 +312,27 @@ impl Pipelines {
             wgpu::AddressMode::Repeat,
         ));
 
+        let motion_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("column motion"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let (_, settled) = column_uniform(device, &motion_layout);
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[
                 Some(&camera_layout),
                 Some(&part_layout),
                 Some(&texture_layout),
+                Some(&motion_layout),
             ],
             immediate_size: 0,
         });
@@ -350,7 +369,7 @@ impl Pipelines {
         };
         let target = wgpu::ColorTargetState {
             format: surface_format,
-            blend: None,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         };
         let blend_target = wgpu::ColorTargetState {
@@ -469,6 +488,15 @@ impl Pipelines {
             0,
             multisample,
         );
+        let terrain_interior = scene_pipeline(
+            "opaque terrain interior",
+            &scene_layout,
+            "vertex_terrain",
+            TERRAIN_INSTANCE_LAYOUT,
+            None,
+            0,
+            multisample,
+        );
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&grid_layout),
@@ -496,7 +524,10 @@ impl Pipelines {
                 module: &grid,
                 entry_point: Some("fragment_grid"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target)],
+                targets: &[Some(wgpu::ColorTargetState {
+                    blend: None,
+                    ..target
+                })],
             }),
             multiview_mask: None,
             cache: None,
@@ -511,10 +542,13 @@ impl Pipelines {
             grid_camera,
             scene_camera,
             terrain_part,
+            motion_layout,
+            settled,
             clamp_sampler,
             repeat_sampler,
             grid_pipeline,
             terrain_pipeline,
+            terrain_interior,
             compact_back,
             compact_nocull,
             compact_blend,
@@ -522,6 +556,10 @@ impl Pipelines {
             float_nocull,
             float_blend,
         }
+    }
+
+    pub(super) fn column_motion(&self, device: &wgpu::Device) -> (wgpu::Buffer, wgpu::BindGroup) {
+        column_uniform(device, &self.motion_layout)
     }
 
     /// Uploads both camera uniforms, including the grid's zero offset.
@@ -532,7 +570,26 @@ impl Pipelines {
 
     /// Uploads the lighting used by the next scene pass.
     pub fn write_lighting(&self, queue: &wgpu::Queue, lighting: FrameLighting) {
-        queue.write_buffer(&self.light_buffer, 0, &lighting.encode());
+        self.write_environment(queue, lighting, None, ColumnTransition::default());
+    }
+
+    pub(super) fn write_environment(
+        &self,
+        queue: &wgpu::Queue,
+        lighting: FrameLighting,
+        fog_eye: Option<[f32; 3]>,
+        transition: ColumnTransition,
+    ) {
+        let mut bytes = lighting.encode();
+        if let Some([x, _, z]) = fog_eye {
+            bytes[20..24].copy_from_slice(&1.0_f32.to_le_bytes());
+            bytes[24..28].copy_from_slice(&x.to_le_bytes());
+            bytes[28..32].copy_from_slice(&z.to_le_bytes());
+        }
+        let [style, travel] = transition.uniform();
+        bytes[32..36].copy_from_slice(&style.to_le_bytes());
+        bytes[36..40].copy_from_slice(&travel.to_le_bytes());
+        queue.write_buffer(&self.light_buffer, 0, &bytes);
     }
 
     pub(crate) fn grid_camera(&self) -> &wgpu::BindGroup {
@@ -597,6 +654,12 @@ impl Pipelines {
         &self.terrain_pipeline
     }
 
+    /// [`Self::terrain_pipeline`] without back-face culling; see
+    /// [`ColumnTransition::shows_interior`].
+    pub(crate) fn terrain_interior(&self) -> &wgpu::RenderPipeline {
+        &self.terrain_interior
+    }
+
     /// The scene pipeline for a part's vertex stride and alpha mode.
     pub(crate) fn scene_pipeline(&self, compact: bool, alpha_mode: u32) -> &wgpu::RenderPipeline {
         match (compact, alpha_mode) {
@@ -608,4 +671,25 @@ impl Pipelines {
             (false, _) => &self.float_nocull,
         }
     }
+}
+
+fn column_uniform(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("column motion"),
+        size: super::scene::transition::UNIFORM_BYTES as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("column motion"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    (buffer, group)
 }

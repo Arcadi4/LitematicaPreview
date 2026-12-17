@@ -70,4 +70,5 @@ windows-sys = { version = "0.101", features = [
   "Win32_Security_Cryptography_Catalog",
   "Win32_Security_Cryptography_Sip",
   "Win32_Security_WinTrust",
+  "Win32_System_SystemInformation",
 ] }

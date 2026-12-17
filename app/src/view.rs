@@ -591,20 +591,40 @@ fn stage(s: &App, kit: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(model)
-        .child(export_controls(s, kit))
-        .child(
-            row()
-                .key("preview-footer")
-                .pin(Some(8.0), None, Some(12.0), Some(8.0))
-                .gap(12.0)
-                .center_y()
-                .child(view_controls(s, kit)),
-        );
+        .child(model);
+    if let Some(image) = s.placeholder() {
+        preview = preview.child(load_placeholder(image));
+    }
+    let mut preview = preview.child(export_controls(s, kit)).child(
+        row()
+            .key("preview-footer")
+            .pin(Some(8.0), None, Some(12.0), Some(8.0))
+            .gap(12.0)
+            .center_y()
+            .child(view_controls(s, kit)),
+    );
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
     }
     preview
+}
+
+/// The cached thumbnail shown dimmed until the first geometry of a cold load draws.
+fn load_placeholder(image: &rune::Image) -> El {
+    col()
+        .key("load-placeholder")
+        .transition(Transition::opacity())
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .inert()
+        .a11y_hidden()
+        .child(
+            el().size(192.0, 192.0)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                .layer_opacity(0.35),
+        )
 }
 
 fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
@@ -1070,6 +1090,16 @@ fn toasts(s: &App, kit: &Kit) -> El {
         region = region.toast(toast_entry(
             Toast::new("notice", notice.as_str())
                 .on_close(|s: &mut App| s.notice = None)
+                .build(kit),
+        ));
+    }
+    if s.page == Page::Viewer && s.source_changed {
+        region = region.toast(toast_entry(
+            Toast::new("source-changed", "This file changed on disk.")
+                .action(kit, "Reload", true, |s: &mut App, _: &mut Tx| {
+                    s.reload_source();
+                })
+                .on_close(|s: &mut App| s.source_changed = false)
                 .build(kit),
         ));
     }

@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, Tx, Waker, WheelEvent, wgpu};
@@ -64,37 +65,56 @@ impl StreamView {
 }
 
 #[derive(PartialEq, Eq)]
-struct SourceVersion {
-    file: FileVersion,
-    region_directory: Option<FileVersion>,
+enum CacheKey {
+    File(PathBuf),
+    World(PathBuf),
 }
 
-impl SourceVersion {
-    fn read(path: &Path) -> Option<Self> {
-        Some(Self {
-            file: file_version(path).ok()??,
-            region_directory: if world::region_path(path) {
-                Some(file_version(path.parent()?).ok()??)
-            } else {
-                None
-            },
-        })
+impl CacheKey {
+    fn for_path(path: &Path, streaming: bool) -> Self {
+        if streaming && world::region_path(path) {
+            Self::World(path.parent().unwrap().to_owned())
+        } else {
+            Self::File(path.to_owned())
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::World(path) => path,
+        }
     }
 }
 
+fn source_version(path: &Path) -> Result<FileVersion, String> {
+    file_version(path)
+        .map_err(|error| format!("Unable to inspect {}: {error}", path.display()))?
+        .ok_or_else(|| format!("{} was not found.", path.display()))
+}
+
 struct ParkedPreview {
-    tab: u64,
-    source: SourceVersion,
+    key: CacheKey,
+    source: Option<FileVersion>,
     scene: Arc<Mutex<LiveScene>>,
     preview: Preview,
     streamer: Option<world::Streamer>,
+    load_id: u64,
+    loading: bool,
+    visible: bool,
+    started: Option<Instant>,
+    cost: Duration,
+    priority: f64,
+    warning: Option<String>,
     bytes: usize,
 }
 
-// Reserve space for the pack and atlas even before the stream reports its first batch.
-const WORLD_RESERVE: usize = 256 << 20;
-const PARKED_BYTES: usize = 512 << 20;
-const PARKED_TABS: usize = 3;
+impl ParkedPreview {
+    fn reprice(&mut self, inflation: f64) {
+        const MIB: usize = 1 << 20;
+        let size = self.bytes.max(MIB) as f64 / MIB as f64;
+        self.priority = inflation + self.cost.as_secs_f64() / size;
+    }
+}
 
 /// Everything the window owns on Rune's GPU device, shared with the compositor so a device
 /// release drops it before Rune makes a replacement device.
@@ -104,6 +124,7 @@ pub(crate) struct GpuResources {
     factory: Option<LiveScene>,
     scene: Option<Arc<Mutex<LiveScene>>>,
     parked: VecDeque<ParkedPreview>,
+    inflation: f64,
 }
 
 impl GpuResources {
@@ -117,24 +138,37 @@ impl GpuResources {
         self.factory = Some(factory);
         self.scene = None;
         self.parked.clear();
+        self.inflation = 0.0;
     }
 
-    fn take_parked(&mut self, tab: u64) -> Option<ParkedPreview> {
-        let index = self.parked.iter().position(|entry| entry.tab == tab)?;
+    fn take_parked(&mut self, key: &CacheKey) -> Option<ParkedPreview> {
+        let index = self.parked.iter().position(|entry| entry.key == *key)?;
         self.parked.remove(index)
     }
 
+    fn park(&mut self, mut entry: ParkedPreview) {
+        entry.reprice(self.inflation);
+        self.parked.push_back(entry);
+        self.trim_parked();
+    }
+
     fn trim_parked(&mut self) {
-        let mut budget = PARKED_BYTES;
-        let mut keep = 0;
-        for entry in self.parked.iter().rev().take(PARKED_TABS) {
-            if entry.bytes > budget {
-                break;
-            }
-            budget -= entry.bytes;
-            keep += 1;
+        let budget = crate::memory::parked_budget();
+        self.parked
+            .retain(|entry| entry.loading || entry.bytes <= budget);
+        let mut bytes: u64 = self.parked.iter().map(|entry| entry.bytes as u64).sum();
+        while bytes > budget as u64 {
+            let (index, _) = self
+                .parked
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.loading)
+                .min_by(|(_, a), (_, b)| a.priority.total_cmp(&b.priority))
+                .unwrap();
+            let evicted = self.parked.remove(index).unwrap();
+            self.inflation = evicted.priority;
+            bytes -= evicted.bytes as u64;
         }
-        self.parked.drain(..self.parked.len() - keep);
     }
 
     pub(crate) fn device_queue(&self) -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -193,6 +227,34 @@ pub(crate) struct Tab {
     nearby_index: usize,
 }
 
+impl Tab {
+    fn apply_bounds(&mut self, min: [f32; 3], max: [f32; 3]) {
+        if self.interacted {
+            self.camera.update_model_bounds(min, max);
+        } else {
+            self.camera.set_model_bounds(min, max);
+        }
+    }
+
+    fn finish_file(&mut self, metadata: &Metadata) {
+        self.loaded = true;
+        self.layers = Some((metadata.min_layer, metadata.max_layer));
+        let bounds = Bounds {
+            min: metadata.min_layer,
+            max: metadata.max_layer,
+        };
+        let section = self.camera.section().unwrap_or_else(|| bounds.all());
+        self.camera.set_section(bounds.section(section));
+        self.apply_bounds(metadata.min, metadata.max);
+    }
+
+    fn frame_region(&mut self, focus: [f32; 3], radius: f32) {
+        let (min, max) = world::initial_bounds(focus, radius);
+        self.camera.set_model_bounds(min, max);
+        self.camera.set_section(None);
+    }
+}
+
 struct Nearby {
     paths: Vec<PathBuf>,
     directory: Option<PathBuf>,
@@ -246,12 +308,17 @@ pub(crate) struct App {
     /// Region group directories the user expanded; collapsed is the default.
     expanded_groups: HashSet<PathBuf>,
     pub(crate) browse_rows: Vec<browse::BrowseRow>,
+    browse_direction: isize,
     pub(crate) page: Page,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
     streamer: Option<world::Streamer>,
-    source: Option<SourceVersion>,
+    active_key: Option<CacheKey>,
+    source: Option<FileVersion>,
+    pub(crate) source_changed: bool,
+    scene_visible: bool,
+    cacheable: bool,
     mesh_settings: (bool, u32),
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
@@ -278,7 +345,10 @@ pub(crate) struct App {
     /// Parsed texture packs shared by both loaders and every region stream.
     parsed_packs: preview::PackCache,
     loader: Loader,
+    loader_job: Option<u64>,
     thumbnail_loader: Loader,
+    thumbnail_pending: Vec<PathBuf>,
+    thumbnail_job: u64,
     images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
@@ -288,7 +358,10 @@ pub(crate) struct App {
     dispatch: Option<Dispatch>,
     pending_paths: Vec<PathBuf>,
     next_tab: u64,
+    next_load: u64,
     load_id: u64,
+    load_started: Option<Instant>,
+    load_cost: Duration,
     last_poll: Option<f64>,
     movement: HashSet<Action>,
     started: bool,
@@ -345,7 +418,11 @@ impl App {
             active: None,
             preview: Preview::None,
             streamer: None,
+            active_key: None,
             source: None,
+            source_changed: false,
+            scene_visible: false,
+            cacheable: true,
             mesh_settings,
             world_enabled,
             stream_view: None,
@@ -354,6 +431,7 @@ impl App {
             sidebar: rune_kit::shell::PaneState::new(216.0).range(176.0, 320.0),
             expanded_groups: HashSet::new(),
             browse_rows: Vec::new(),
+            browse_direction: 1,
             capture: None,
             packs,
             pack_busy: false,
@@ -371,7 +449,10 @@ impl App {
             thumbnails: HashMap::new(),
             gpu: Arc::new(Mutex::new(GpuResources::default())),
             loader: Loader::new(parsed_packs.clone()),
+            loader_job: None,
             thumbnail_loader: Loader::new(parsed_packs.clone()),
+            thumbnail_pending: Vec::new(),
+            thumbnail_job: 0,
             parsed_packs,
             images: None,
             logo: None,
@@ -381,7 +462,10 @@ impl App {
             receive,
             dispatch: None,
             next_tab: 0,
+            next_load: 0,
             load_id: 0,
+            load_started: None,
+            load_cost: Duration::ZERO,
             last_poll: None,
             pending_paths: Vec::new(),
             movement: HashSet::new(),
@@ -558,6 +642,7 @@ impl App {
         let mut factory = LiveScene::new(device, queue);
         factory.set_lighting(self.preferences.lighting.frame());
         self.gpu.lock().install(device, queue, factory);
+        self.reap_loader();
         if self.active.is_some() {
             self.begin_preview();
         }
@@ -808,9 +893,23 @@ impl App {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        self.tabs.remove(index);
-        self.gpu.lock().take_parked(id);
+        let path = self.tabs.remove(index).path;
+        let region = self.preferences.world.enabled && world::region_path(&path);
+        let shared_world = region
+            && self
+                .tabs
+                .iter()
+                .any(|tab| tab.path.parent() == path.parent() && world::region_path(&tab.path));
+        {
+            let mut gpu = self.gpu.lock();
+            if region && !shared_world {
+                gpu.take_parked(&CacheKey::World(path.parent().unwrap().to_owned()));
+            }
+            gpu.take_parked(&CacheKey::File(path));
+        }
+        self.reap_loader();
         if self.active == Some(id) {
+            self.cacheable &= shared_world && self.streamer.is_some();
             if let Some(next) = self.tabs.get(index.min(self.tabs.len().saturating_sub(1))) {
                 self.activate(next.id, tx);
             } else {
@@ -823,7 +922,7 @@ impl App {
 
     pub(crate) fn home(&mut self) {
         self.tabs.clear();
-        self.gpu.lock().parked.clear();
+        self.clear_parked();
         self.active = None;
         self.expanded_groups.clear();
         self.browse_rows.clear();
@@ -904,6 +1003,7 @@ impl App {
     }
 
     fn browse_step(&mut self, delta: isize, tx: &mut Tx) -> bool {
+        self.browse_direction = delta.signum();
         let Some((paths, index)) = self.nearby() else {
             return false;
         };
@@ -918,11 +1018,38 @@ impl App {
         true
     }
 
-    /// One failure path: invalidate the generation, stop workers, clear the
-    /// scene, then show the error.
+    fn fresh_load(&mut self) -> u64 {
+        self.next_load += 1;
+        self.next_load
+    }
+
+    fn reap_loader(&mut self) {
+        if let Some(id) = self.loader_job
+            && id != self.load_id
+            && !self
+                .gpu
+                .lock()
+                .parked
+                .iter()
+                .any(|entry| entry.loading && entry.load_id == id)
+        {
+            self.loader.cancel();
+            self.loader_job = None;
+        }
+    }
+
+    fn clear_parked(&mut self) {
+        self.gpu.lock().parked.clear();
+        self.reap_loader();
+    }
+
     pub(crate) fn fail_preview(&mut self, message: String) {
-        self.load_id = self.load_id.wrapping_add(1);
-        self.loader.cancel();
+        self.load_id = self.fresh_load();
+        self.reap_loader();
+        self.active_key = None;
+        self.source = None;
+        self.source_changed = false;
+        self.scene_visible = false;
         self.streamer = None;
         self.stream_view = None;
         self.gpu.lock().set_scene(None);
@@ -931,42 +1058,62 @@ impl App {
     }
 
     fn park_preview(&mut self) {
-        let Some(tab) = self.active_tab().map(|tab| tab.id) else {
-            return;
-        };
-        let Some(source) = self.source.take() else {
-            return;
-        };
-        let mut bytes = match &self.preview {
-            Preview::Ready(metadata) => metadata.byte_length,
-            Preview::Loading(..) if self.streamer.is_some() => 0,
-            _ => return,
-        };
-        if bytes > PARKED_BYTES {
+        if !self.cacheable || self.active.is_none() {
             return;
         }
+        let loading = self.loader_job == Some(self.load_id);
+        let bytes = match &self.preview {
+            Preview::Ready(metadata) => metadata.byte_length,
+            Preview::Loading(..) if loading || self.streamer.is_some() => 0,
+            _ => return,
+        };
+        let Some(key) = self.active_key.take() else {
+            return;
+        };
         let mut gpu = self.gpu.lock();
         let Some(scene) = gpu.scene.take() else {
             return;
         };
         if let Some(streamer) = &self.streamer {
             streamer.set_paused(true);
-            bytes = bytes.max(WORLD_RESERVE);
         }
-        gpu.parked.push_back(ParkedPreview {
-            tab,
-            source,
+        let visible = scene.lock().has_visible_batch();
+        gpu.park(ParkedPreview {
+            key,
+            source: self.source.take(),
+            load_id: self.load_id,
+            loading,
+            visible,
+            started: self.load_started,
+            cost: self.load_cost,
+            priority: 0.0,
+            warning: None,
             scene,
             preview: std::mem::take(&mut self.preview),
             streamer: self.streamer.take(),
             bytes,
         });
-        gpu.trim_parked();
     }
 
     fn switch_preview(&mut self, id: u64) {
-        // Take the destination first: an A/B swap needs room for only one parked scene.
-        let cached = self.gpu.lock().take_parked(id);
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let key = CacheKey::for_path(&tab.path, self.preferences.world.enabled);
+        if self.streamer.is_some() && self.active_key.as_ref() == Some(&key) {
+            self.active = Some(id);
+            self.reset_preview_view();
+            self.focus_world();
+            self.check_source();
+            return;
+        }
+        let cached = {
+            let mut gpu = self.gpu.lock();
+            gpu.take_parked(&key).or_else(|| match key {
+                CacheKey::World(_) => gpu.take_parked(&CacheKey::File(tab.path.clone())),
+                CacheKey::File(_) => None,
+            })
+        };
         self.park_preview();
         self.active = Some(id);
         self.start_preview(cached);
@@ -976,49 +1123,46 @@ impl App {
         self.start_preview(None);
     }
 
-    fn start_preview(&mut self, cached: Option<ParkedPreview>) {
-        self.streamer = None;
+    fn reset_preview_view(&mut self) {
+        self.source_changed = false;
         self.stream_view = None;
         for tab in &mut self.tabs {
             tab.camera.settle_motion();
         }
-        self.loader.cancel();
-        self.thumbnail_loader.cancel();
         self.stop_flying();
-        self.load_id += 1;
-        self.gpu.lock().set_scene(None);
         self.scene_size = None;
         self.capture = None;
-        self.preview = Preview::None;
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
-        self.source = self
-            .active_tab()
-            .and_then(|tab| SourceVersion::read(&tab.path));
-        if let Some(entry) = cached.filter(|entry| self.source.as_ref() == Some(&entry.source)) {
-            entry
-                .scene
-                .lock()
-                .set_lighting(self.preferences.lighting.frame());
-            self.gpu.lock().set_scene(Some(entry.scene));
-            self.preview = entry.preview;
-            self.streamer = entry.streamer;
-            if let Some(streamer) = &self.streamer {
-                streamer.set_settings(self.preferences.world.clone());
-                streamer.set_paused(false);
-            } else {
-                self.queue_thumbnails();
-            }
+    }
+
+    fn start_preview(&mut self, cached: Option<ParkedPreview>) {
+        self.reset_preview_view();
+        self.cacheable = true;
+        if let Some(entry) = cached {
+            self.restore_preview(entry);
             return;
         }
+        self.load_id = self.fresh_load();
+        self.reap_loader();
+        self.load_started = None;
+        self.load_cost = Duration::ZERO;
+        self.active_key = None;
+        self.source = None;
+        self.scene_visible = false;
+        self.streamer = None;
+        self.preview = Preview::None;
+        self.gpu.lock().set_scene(None);
         let Some(tab) = self.active_tab_mut() else {
+            self.cancel_thumbnails();
             return;
         };
         tab.layers = None;
         tab.loaded = false;
         let path = tab.path.clone();
         if self.preferences.world.enabled && world::region_path(&path) {
+            self.cancel_thumbnails();
             self.preview = Preview::Loading("Loading region", 0, 0);
             let load_id = self.load_id;
             let region = path.clone();
@@ -1042,18 +1186,132 @@ impl App {
 
     fn load_file(&mut self, path: PathBuf) {
         self.preview = Preview::Loading("Opening schematic", 0, 0);
-        let forked = self.gpu.lock().factory().map(LiveScene::fork);
-        let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
+        self.active_key = Some(CacheKey::File(path.clone()));
+        self.submit_file(path, false);
+        self.queue_placeholder();
+    }
+
+    fn restore_preview(&mut self, entry: ParkedPreview) {
+        self.load_id = entry.load_id;
+        self.reap_loader();
+        self.active_key = Some(entry.key);
+        // A paused world does no work, so its reload cost resumes from the cost it had.
+        self.load_started = if entry.streamer.is_some() {
+            Some(
+                Instant::now()
+                    .checked_sub(entry.cost)
+                    .unwrap_or_else(Instant::now),
+            )
+        } else {
+            entry.started
+        };
+        self.load_cost = entry.cost;
+        self.source = entry.source;
+        self.scene_visible = entry.visible;
+        if entry.warning.is_some() {
+            self.notice = entry.warning;
+        }
+        {
+            let mut scene = entry.scene.lock();
+            scene.set_lighting(self.preferences.lighting.frame());
+            if entry.loading {
+                self.scene_visible = scene.has_visible_batch();
+            }
+            if let Some(tab) = self.active_tab_mut()
+                && !tab.loaded
+            {
+                if entry.streamer.is_none()
+                    && let Preview::Ready(metadata) = &entry.preview
+                {
+                    tab.finish_file(metadata);
+                } else if let Some((min, max)) = scene.model_bounds() {
+                    tab.apply_bounds(min, max);
+                }
+            }
+        }
+        self.gpu.lock().set_scene(Some(entry.scene));
+        self.preview = entry.preview;
+        self.streamer = entry.streamer;
+        if let Some(streamer) = &self.streamer {
+            streamer.set_settings(self.preferences.world.clone());
+            streamer.set_paused(false);
+            self.focus_world();
+        } else if matches!(self.preview, Preview::Ready(_)) {
+            self.queue_thumbnails();
+            self.schedule_preload();
+        }
+        if !entry.loading {
+            self.check_source();
+        }
+    }
+
+    pub(crate) fn check_source(&mut self) {
+        let Some(key) = &self.active_key else {
             return;
         };
-        let layers = match self.pack_library.layers() {
-            Ok(layers) => layers,
-            Err(error) => {
-                self.fail_preview(error);
-                return;
-            }
+        if self.active.is_none() || self.source.is_none() {
+            return;
+        }
+        let id = self.load_id;
+        let path = key.path().to_owned();
+        self.background(
+            move || source_version(&path),
+            move |s, result, _| s.apply_source_check(id, result.ok()),
+        );
+    }
+
+    fn apply_source_check(&mut self, id: u64, version: Option<FileVersion>) {
+        if self.load_id == id && self.source != version {
+            self.source_changed = true;
+        }
+    }
+
+    pub(crate) fn reload_source(&mut self) {
+        self.source_changed = false;
+        self.begin_preview();
+    }
+
+    pub(crate) fn placeholder(&self) -> Option<&rune::Image> {
+        if self.scene_visible || !matches!(self.preview, Preview::Loading(..) | Preview::None) {
+            return None;
+        }
+        self.thumbnails.get(&self.active_tab()?.path)
+    }
+
+    fn schedule_preload(&mut self) {
+        if self.loader_job.is_some() || self.dispatch.is_none() {
+            return;
+        }
+        let Some((paths, index)) = self.nearby() else {
+            return;
         };
-        let load_id = self.load_id;
+        let Some(candidate) = index
+            .checked_add_signed(self.browse_direction)
+            .and_then(|next| paths.get(next))
+        else {
+            return;
+        };
+        if candidate == &paths[index]
+            || (self.preferences.world.enabled && world::region_path(candidate))
+            || self
+                .gpu
+                .lock()
+                .parked
+                .iter()
+                .any(|entry| matches!(&entry.key, CacheKey::File(path) if path == candidate))
+        {
+            return;
+        }
+        self.submit_file(candidate.clone(), true);
+    }
+
+    fn submit_file(&mut self, path: PathBuf, preload: bool) {
+        let Some(dispatch) = self.dispatch.clone() else {
+            return;
+        };
+        let Some(forked) = self.gpu.lock().factory().map(LiveScene::fork) else {
+            return;
+        };
         let scene = Arc::new(Mutex::new(forked));
         let options = self.preferences.preview_options();
         let (max_texture_side, upload) = {
@@ -1063,9 +1321,51 @@ impl App {
                 scene.upload_window(usize::from(options.thread_count.unwrap_or(1))),
             )
         };
-        self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
+        let library = self.pack_library.clone();
+        let started = Instant::now();
+        let load_id = if preload {
+            self.fresh_load()
+        } else {
+            self.load_id
+        };
+        {
+            let mut gpu = self.gpu.lock();
+            gpu.parked.retain(|entry| !entry.loading);
+            if preload {
+                gpu.park(ParkedPreview {
+                    key: CacheKey::File(path.clone()),
+                    scene: Arc::clone(&scene),
+                    preview: Preview::Loading("Opening schematic", 0, 0),
+                    source: None,
+                    streamer: None,
+                    load_id,
+                    loading: true,
+                    visible: false,
+                    started: Some(started),
+                    cost: Duration::ZERO,
+                    priority: 0.0,
+                    bytes: 0,
+                    warning: None,
+                });
+            } else {
+                self.load_started = Some(started);
+                gpu.set_scene(Some(Arc::clone(&scene)));
+            }
+        }
+        self.loader_job = Some(load_id);
         self.loader.submit(move |packs, current| {
             let check = || current();
+            let sources = source_version(&path)
+                .and_then(|version| library.layers().map(|layers| (version, layers)));
+            let (version, layers) = match sources {
+                Ok(sources) => sources,
+                Err(error) => {
+                    if check().is_ok() {
+                        dispatch.update(move |s, _| s.finish_load(load_id, Err(error)));
+                    }
+                    return;
+                }
+            };
             let request = PreviewRequest {
                 path: &path,
                 layers: &layers,
@@ -1085,11 +1385,7 @@ impl App {
                             return false;
                         }
                         if let Some(tab) = s.active_tab_mut() {
-                            if tab.interacted {
-                                tab.camera.update_model_bounds(min, max);
-                            } else {
-                                tab.camera.set_model_bounds(min, max);
-                            }
+                            tab.apply_bounds(min, max);
                         }
                         true
                     });
@@ -1110,7 +1406,13 @@ impl App {
                         .map_err(|error| error.to_string())?;
                     if first_visible && !batch.parts.is_empty() {
                         first_visible = false;
-                        dispatch.update(move |s, _| s.load_id == load_id);
+                        dispatch.update(move |s, _| {
+                            if s.load_id != load_id {
+                                return false;
+                            }
+                            s.scene_visible = true;
+                            true
+                        });
                     }
                     Ok(())
                 },
@@ -1127,43 +1429,90 @@ impl App {
             .and_then(|metadata| {
                 upload.drain(&check)?;
                 scene.lock().finish(&metadata.info());
-                Ok(metadata)
+                Ok((metadata, version))
             });
             if check().is_err() {
                 return;
             }
-            dispatch.update(move |s, _| {
-                if s.load_id != load_id {
-                    return false;
-                }
-                match result {
-                    Ok(metadata) => {
-                        if let Some(tab) = s.active_tab_mut() {
-                            tab.loaded = true;
-                            tab.layers = Some((metadata.min_layer, metadata.max_layer));
-                            let bounds = Bounds {
-                                min: metadata.min_layer,
-                                max: metadata.max_layer,
-                            };
-                            let section = tab.camera.section().unwrap_or_else(|| bounds.all());
-                            tab.camera.set_section(bounds.section(section));
-                            if tab.interacted {
-                                tab.camera.update_model_bounds(metadata.min, metadata.max);
-                            } else {
-                                tab.camera.set_model_bounds(metadata.min, metadata.max);
-                            }
-                        }
-                        s.preview = Preview::Ready(metadata);
-                        s.queue_thumbnails();
-                    }
-                    Err(error) => s.fail_preview(error),
-                }
-                true
-            });
+            dispatch.update(move |s, _| s.finish_load(load_id, result));
         });
     }
 
+    fn finish_load(&mut self, id: u64, result: Result<(Metadata, FileVersion), String>) -> bool {
+        if self.loader_job == Some(id) {
+            self.loader_job = None;
+        }
+        if self.load_id == id {
+            match result {
+                Ok((metadata, version)) => {
+                    self.source = Some(version);
+                    self.load_cost = self.load_started.take().unwrap().elapsed();
+                    self.scene_visible = true;
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.finish_file(&metadata);
+                    }
+                    self.preview = Preview::Ready(metadata);
+                    self.queue_thumbnails();
+                    self.schedule_preload();
+                }
+                Err(error) => self.fail_preview(error),
+            }
+            return true;
+        }
+        let mut gpu = self.gpu.lock();
+        let Some(index) = gpu
+            .parked
+            .iter()
+            .position(|entry| entry.load_id == id && entry.loading)
+        else {
+            return false;
+        };
+        if let Ok((metadata, version)) = result {
+            let inflation = gpu.inflation;
+            let entry = &mut gpu.parked[index];
+            entry.loading = false;
+            entry.visible = true;
+            entry.source = Some(version);
+            entry.bytes = metadata.byte_length;
+            entry.cost = entry.started.take().unwrap().elapsed();
+            entry.preview = Preview::Ready(metadata);
+            entry.reprice(inflation);
+            gpu.trim_parked();
+        } else {
+            gpu.parked.remove(index);
+        }
+        drop(gpu);
+        self.reap_loader();
+        false
+    }
+
+    fn focus_world(&mut self) {
+        self.stream_view = None;
+        let radius = self.preferences.world.block_radius();
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.loaded || tab.interacted {
+            return;
+        }
+        let focus = world::region_focus(&tab.path).unwrap_or_else(|| tab.camera.look_target());
+        tab.frame_region(focus, radius);
+        let forward = tab.camera.forward();
+        if let Some(streamer) = &self.streamer {
+            streamer.set_view(focus, forward);
+        }
+    }
+
     fn begin_stream(&mut self, layout: world::Layout) {
+        self.load_started = Some(Instant::now());
+        self.active_key = Some(CacheKey::World(layout.directory.clone()));
+        self.source = match source_version(&layout.directory) {
+            Ok(version) => Some(version),
+            Err(error) => {
+                self.fail_preview(error);
+                return;
+            }
+        };
         self.preview = Preview::Loading("Loading region", 0, 0);
         let forked = self.gpu.lock().factory().map(LiveScene::fork);
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
@@ -1201,10 +1550,9 @@ impl App {
             })
             .unwrap_or(([0.0; 3], [0.0, 0.0, -1.0]));
         if initial {
-            let (min, max) = world::initial_bounds(focus, self.preferences.world.block_radius());
+            let radius = self.preferences.world.block_radius();
             if let Some(tab) = self.active_tab_mut() {
-                tab.camera.set_model_bounds(min, max);
-                tab.camera.set_section(None);
+                tab.frame_region(focus, radius);
             }
         }
         let options = self.preferences.preview_options();
@@ -1235,23 +1583,24 @@ impl App {
             .is_none_or(|stream| stream.load_id != load_id)
         {
             let mut gpu = self.gpu.lock();
-            if let Some(index) = gpu.parked.iter().position(|entry| {
-                entry
-                    .streamer
-                    .as_ref()
-                    .is_some_and(|stream| stream.load_id == load_id)
-            }) {
+            if let Some(index) = gpu.parked.iter().position(|entry| entry.load_id == load_id) {
                 match event {
                     Event::Failed { .. } => {
                         gpu.parked.remove(index);
                     }
                     Event::Paused { resident_bytes } => {
-                        gpu.parked[index].bytes = resident_bytes.max(WORLD_RESERVE);
+                        let inflation = gpu.inflation;
+                        let entry = &mut gpu.parked[index];
+                        entry.bytes = resident_bytes;
+                        entry.reprice(inflation);
                         gpu.trim_parked();
                     }
-                    _ => {}
+                    Event::Warning { message } => gpu.parked[index].warning = Some(message),
+                    Event::Info { .. } => {}
                 }
             }
+            drop(gpu);
+            self.reap_loader();
             return false;
         }
         match event {
@@ -1263,6 +1612,8 @@ impl App {
                 resident_bytes,
                 ..
             } => {
+                self.load_cost = self.load_started.unwrap().elapsed();
+                self.scene_visible |= info.part_count > 0;
                 let metadata = Metadata {
                     block_count: info.block_count,
                     block_entity_count: info.block_entity_count,
@@ -1308,6 +1659,23 @@ impl App {
         }
     }
 
+    fn cancel_thumbnails(&mut self) {
+        self.thumbnail_loader.cancel();
+        self.thumbnail_job += 1;
+        self.thumbnail_pending.clear();
+    }
+
+    fn queue_placeholder(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if self.thumbnails.contains_key(&tab.path) {
+            self.cancel_thumbnails();
+        } else {
+            self.submit_thumbnails(vec![tab.path.clone()], None);
+        }
+    }
+
     fn queue_thumbnails(&mut self) {
         self.trim_thumbnails();
         let Some(window) = self.thumbnail_window() else {
@@ -1325,19 +1693,49 @@ impl App {
             })
             .cloned()
             .collect();
-        if paths.is_empty() {
+        if paths
+            .iter()
+            .all(|path| self.thumbnail_pending.contains(path))
+        {
             return;
         }
-        let (Some((device, queue)), Some(dispatch)) =
-            (self.gpu.lock().device_queue(), self.dispatch.clone())
-        else {
+        let handles = self.gpu.lock().device_queue();
+        if handles.is_some() {
+            self.submit_thumbnails(paths, handles);
+        }
+    }
+
+    fn submit_thumbnails(
+        &mut self,
+        paths: Vec<PathBuf>,
+        handles: Option<(wgpu::Device, wgpu::Queue)>,
+    ) {
+        let Some(dispatch) = self.dispatch.clone() else {
             return;
         };
         let directory = self.cache_dir.clone();
-        let load_id = self.load_id;
+        self.thumbnail_job += 1;
+        let token = self.thumbnail_job;
+        self.thumbnail_pending.clone_from(&paths);
         self.thumbnail_loader.submit(move |packs, current| {
-            let Ok(cache) = ThumbnailCache::from_path(directory) else {
-                return;
+            let cache = ThumbnailCache::from_path(directory);
+            let lookup_only = handles.is_none();
+            let finish = || {
+                dispatch.update(move |s, _| {
+                    if s.thumbnail_job == token {
+                        s.thumbnail_pending.clear();
+                        if lookup_only
+                            && s.streamer.is_none()
+                            && matches!(s.preview, Preview::Ready(_))
+                        {
+                            s.queue_thumbnails();
+                        }
+                    }
+                    false
+                });
+            };
+            let Ok(cache) = cache else {
+                return finish();
             };
             let mut renderer = None;
             for path in paths {
@@ -1348,23 +1746,31 @@ impl App {
                     continue;
                 };
                 let png = cache.lookup(source.key()).or_else(|| {
+                    let (device, queue) = handles.as_ref()?;
                     let renderer = renderer
-                        .get_or_insert_with(|| ThumbnailRenderer::from_device(&device, &queue));
+                        .get_or_insert_with(|| ThumbnailRenderer::from_device(device, queue));
                     thumbnail(&source, &path, renderer, packs, &cache, current).ok()
                 });
                 if let Some(png) = png {
                     dispatch.update(move |s, _| {
-                        if s.load_id != load_id {
+                        if s.thumbnail_job == token {
+                            s.thumbnail_pending.retain(|pending| pending != &path);
+                        }
+                        let Some(images) = &s.images else {
+                            return false;
+                        };
+                        if s.active_tab()
+                            .is_none_or(|tab| !tab.nearby.paths.contains(&path))
+                        {
                             return false;
                         }
-                        if let Some(images) = &s.images {
-                            s.thumbnails
-                                .insert(path, images.load(Arc::<[u8]>::from(png)));
-                        }
+                        s.thumbnails
+                            .insert(path, images.load(Arc::<[u8]>::from(png)));
                         true
                     });
                 }
             }
+            finish();
         });
     }
 
@@ -1651,7 +2057,7 @@ impl App {
         self.request_frame();
     }
 
-    pub(crate) fn save_preferences(&mut self) {
+    fn apply_preview_preferences(&mut self) {
         if let Some(streamer) = &self.streamer {
             streamer.set_settings(self.preferences.world.clone());
         }
@@ -1660,19 +2066,31 @@ impl App {
             self.preferences.preview.chunking_enabled,
             self.preferences.preview.chunk_size,
         );
-        let mesh_changed = std::mem::replace(&mut self.mesh_settings, mesh) != mesh;
-        if mesh_changed || enabled != self.world_enabled {
-            self.gpu.lock().parked.clear();
-            self.world_enabled = enabled;
+        let chunks_changed = std::mem::replace(&mut self.mesh_settings, mesh) != mesh;
+        if chunks_changed && self.streamer.is_none() {
+            self.cacheable = false;
+        }
+        if std::mem::replace(&mut self.world_enabled, enabled) != enabled {
+            self.clear_parked();
             self.refresh_browser();
-            let streaming = self.streamer.is_some();
-            let region = self
-                .active_tab()
-                .is_some_and(|tab| world::region_path(&tab.path));
-            if self.active.is_some() && (mesh_changed || streaming || region) {
+            if self.streamer.is_some()
+                || self
+                    .active_tab()
+                    .is_some_and(|tab| world::region_path(&tab.path))
+            {
                 self.begin_preview();
             }
+        } else if chunks_changed {
+            self.gpu
+                .lock()
+                .parked
+                .retain(|entry| matches!(entry.key, CacheKey::World(_)));
+            self.reap_loader();
         }
+    }
+
+    pub(crate) fn save_preferences(&mut self) {
+        self.apply_preview_preferences();
         let next = (self.preferences.auto_update, self.preferences.update_source);
         if std::mem::replace(&mut self.update_choice, next) != next {
             self.update_epoch += 1;
@@ -1777,7 +2195,7 @@ impl App {
                 match result {
                     Ok(packs) => {
                         s.packs = packs;
-                        s.gpu.lock().parked.clear();
+                        s.clear_parked();
                         s.begin_preview();
                     }
                     Err(error) => s.notice = Some(error),
@@ -1974,10 +2392,8 @@ mod tests {
         app
     }
 
-    fn ready_app(section: Option<LayerRange>) -> App {
-        let mut app = app_with_layers(0, 63);
-        app.tabs[0].camera.set_section(section);
-        app.preview = Preview::Ready(Metadata {
+    fn metadata(bytes: usize) -> Metadata {
+        Metadata {
             block_count: 64,
             block_entity_count: 0,
             triangle_count: 128,
@@ -1986,10 +2402,19 @@ mod tests {
             min_layer: 0,
             max_layer: 63,
             geometry_byte_length: 0,
-            byte_length: 0,
+            byte_length: bytes,
             texture_count: 1,
             part_count: 1,
-        });
+        }
+    }
+
+    fn ready_app(section: Option<LayerRange>) -> App {
+        let mut app = app_with_layers(0, 63);
+        app.tabs[0].camera.set_section(section);
+        app.preview = Preview::Ready(metadata(0));
+        app.next_tab = 1;
+        app.load_id = app.fresh_load();
+        app.active_key = Some(CacheKey::File(app.tabs[0].path.clone()));
         app
     }
 
@@ -2009,63 +2434,164 @@ mod tests {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
     }
 
+    fn version() -> FileVersion {
+        source_version(&std::env::current_exe().unwrap()).unwrap()
+    }
+
+    fn parked(factory: &LiveScene, id: u64, bytes: usize, seconds: u64) -> ParkedPreview {
+        ParkedPreview {
+            key: CacheKey::File(format!("{id}.nbt").into()),
+            source: Some(version()),
+            scene: Arc::new(Mutex::new(factory.fork())),
+            preview: Preview::Ready(metadata(bytes)),
+            streamer: None,
+            load_id: id,
+            visible: true,
+            loading: false,
+            started: None,
+            cost: Duration::from_secs(seconds),
+            priority: 0.0,
+            warning: None,
+            bytes,
+        }
+    }
+
     #[test]
-    fn switching_tabs_reuses_gpu_geometry_until_the_source_changes() {
+    fn oversized_scene_does_not_displace_smaller_scenes() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
-        let path = std::env::temp_dir().join(format!("{}.schematic", uuid::Uuid::new_v4()));
-        std::fs::write(&path, b"first").unwrap();
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut resources = GpuResources::default();
+        let budget = crate::memory::parked_budget();
+        for id in 1..=3 {
+            resources.park(parked(&factory, id, budget / 3, 1));
+        }
+        resources.park(parked(&factory, 4, budget + 1, 100));
+        let ids: Vec<_> = resources.parked.iter().map(|entry| entry.load_id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+    }
+
+    #[test]
+    fn eviction_prefers_cheaper_reloads_in_either_park_order() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let bytes = crate::memory::parked_budget() / 2;
+        for order in [[1, 2], [2, 1]] {
+            let mut resources = GpuResources::default();
+            for id in order {
+                resources.park(parked(&factory, id, bytes, id));
+            }
+            resources.park(parked(&factory, 3, bytes, 3));
+            let ids: Vec<_> = resources.parked.iter().map(|entry| entry.load_id).collect();
+            assert_eq!(ids, [2, 3]);
+        }
+    }
+
+    #[test]
+    fn switching_tabs_restores_scene_and_section_without_a_new_load() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
         let mut app = ready_app(Some(LayerRange::new(3, 9)));
-        app.tabs[0].path = path.clone();
-        app.source = SourceVersion::read(&path);
-        app.next_tab = 1;
-        let other = app.add_tab(0, Arc::new(Nearby::new(vec![path.with_extension("nbt")])));
+        app.source = Some(version());
+        let id = app.load_id;
+        let other = app.add_tab(0, Arc::new(Nearby::new(vec!["other.nbt".into()])));
         let scene = Arc::new(Mutex::new(LiveScene::new(&gpu.device, &gpu.queue)));
         scene.lock().prepare([0.0; 3], [15.0; 3]);
         app.gpu.lock().set_scene(Some(Arc::clone(&scene)));
         app.switch_preview(other);
         assert!(app.gpu.lock().scene().is_none());
+        let next = app.next_load;
         app.switch_preview(0);
         assert!(Arc::ptr_eq(&scene, &app.gpu.lock().scene().unwrap()));
         assert!(matches!(app.preview, Preview::Ready(_)));
         assert_eq!(app.tabs[0].layers, Some((0, 63)));
         assert_eq!(app.tabs[0].camera.section(), Some(LayerRange::new(3, 9)));
-        app.switch_preview(other);
-        std::fs::write(&path, b"replacement").unwrap();
-        app.switch_preview(0);
-        assert!(app.gpu.lock().scene().is_none());
-        assert!(matches!(app.preview, Preview::Loading(..)));
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.load_id, id);
+        assert_eq!(app.next_load, next);
+        assert_eq!(app.loader_job, None);
     }
 
     #[test]
-    fn inactive_budget_evicts_the_least_recent_scene_and_home_releases_the_rest() {
+    fn parked_load_finishes_and_frames_a_new_tab_without_reloading() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
         let mut app = ready_app(None);
         let factory = LiveScene::new(&gpu.device, &gpu.queue);
-        let path = std::env::current_exe().unwrap();
-        let Preview::Ready(mut metadata) = std::mem::take(&mut app.preview) else {
-            unreachable!()
+        let id = app.fresh_load();
+        let mut entry = parked(&factory, id, 0, 0);
+        entry.preview = Preview::Loading("Opening schematic", 0, 0);
+        entry.loading = true;
+        entry.visible = false;
+        entry.source = None;
+        entry.started = Some(Instant::now());
+        let path = entry.key.path().to_owned();
+        app.gpu.lock().park(entry);
+        app.loader_job = Some(id);
+        let version = version();
+        assert!(!app.finish_load(id + 1, Ok((metadata(123), version))));
+        assert_eq!(app.loader_job, Some(id));
+        assert!(app.gpu.lock().parked[0].loading);
+        assert!(!app.finish_load(id, Ok((metadata(456), version))));
+        assert_eq!(app.loader_job, None);
+        {
+            let gpu = app.gpu.lock();
+            let entry = &gpu.parked[0];
+            assert!(!entry.loading && entry.visible);
+            assert!(matches!(entry.preview, Preview::Ready(_)));
+            assert!(entry.source == Some(version));
+            assert_eq!(entry.bytes, 456);
+        }
+        let tab = app.add_tab(0, Arc::new(Nearby::new(vec![path])));
+        app.switch_preview(tab);
+        assert_eq!(app.load_id, id);
+        assert!(app.active_tab().unwrap().loaded);
+        assert_eq!(app.active_tab().unwrap().layers, Some((0, 63)));
+    }
+
+    #[test]
+    fn changed_source_only_prompts_for_the_checked_load() {
+        let mut app = ready_app(None);
+        app.source = Some(version());
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, b"changed").unwrap();
+        let changed = source_version(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let previous = app.load_id;
+        app.load_id = app.fresh_load();
+        app.apply_source_check(previous, Some(changed));
+        assert!(!app.source_changed);
+        app.apply_source_check(app.load_id, Some(changed));
+        assert!(app.source_changed);
+    }
+
+    #[test]
+    fn chunk_change_invalidates_only_file_cache_and_keeps_active_preview() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
         };
-        metadata.byte_length = PARKED_BYTES / 2;
-        let scenes = [0, 1, 2].map(|id| {
-            app.tabs[0].id = id;
-            app.active = Some(id);
-            app.source = SourceVersion::read(&path);
-            app.preview = Preview::Ready(metadata.clone());
-            let scene = Arc::new(Mutex::new(factory.fork()));
-            let weak = Arc::downgrade(&scene);
-            app.gpu.lock().set_scene(Some(scene));
-            app.park_preview();
-            weak
-        });
-        assert!(scenes[0].upgrade().is_none());
-        assert!(scenes[1].upgrade().is_some() && scenes[2].upgrade().is_some());
-        app.home();
-        assert!(scenes.iter().all(|scene| scene.upgrade().is_none()));
+        let mut app = ready_app(None);
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut world = parked(&factory, 3, 1, 1);
+        world.key = CacheKey::World("region".into());
+        app.gpu.lock().park(world);
+        app.gpu.lock().park(parked(&factory, 2, 1, 1));
+        app.gpu
+            .lock()
+            .set_scene(Some(Arc::new(Mutex::new(factory))));
+        let id = app.load_id;
+        app.preferences.preview.chunk_size ^= 1;
+        app.apply_preview_preferences();
+        assert_eq!(app.load_id, id);
+        assert!(matches!(app.preview, Preview::Ready(_)));
+        app.park_preview();
+        let gpu = app.gpu.lock();
+        assert_eq!(gpu.parked.len(), 1);
+        assert!(matches!(gpu.parked[0].key, CacheKey::World(_)));
     }
 
     #[test]

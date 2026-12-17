@@ -44,9 +44,13 @@ impl Layout {
     /// Centre of the opened region, used as the first streaming focus while
     /// the camera has no model to frame yet.
     pub(crate) fn opened_focus(&self) -> Option<[f32; 3]> {
-        let (x, z) = region_coord(self.paths.get(self.opened)?)?;
-        Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
+        region_focus(self.paths.get(self.opened)?)
     }
+}
+
+pub(crate) fn region_focus(path: &Path) -> Option<[f32; 3]> {
+    let (x, z) = region_coord(path)?;
+    Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
 }
 
 pub(crate) fn region_path(path: &Path) -> bool {

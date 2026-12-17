@@ -18,6 +18,7 @@ use crate::render::capture::CaptureJob;
 use crate::render::context::{LiveScene, ThumbnailRenderer};
 use crate::section::{self, Bounds, Edge, LayerRange};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
+use crate::world::{self, Event};
 use crate::{formats, preferences_ui, preview_image, resources, update};
 
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
@@ -34,8 +35,33 @@ fn thumbnail_range(len: usize, index: usize) -> Range<usize> {
 }
 /// Seconds a notice toast stays up before it dismisses itself.
 const NOTICE_SECONDS: f64 = 5.0;
+/// Minimum interval between camera updates sent to the region worker.
+const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
+const STREAM_VIEW_BLOCKS: f32 = 8.0;
 
 type Handler = Box<dyn FnOnce(&mut App, &mut Tx) -> bool + Send>;
+
+#[derive(Clone, Copy)]
+struct StreamView {
+    at: f64,
+    column: (i32, i32),
+    focus: [f32; 3],
+    forward: [f32; 3],
+}
+
+impl StreamView {
+    fn changed(self, focus: [f32; 3], forward: [f32; 3], column: (i32, i32)) -> bool {
+        let dx = focus[0] - self.focus[0];
+        let dz = focus[2] - self.focus[2];
+        if column != self.column || dx * dx + dz * dz >= STREAM_VIEW_BLOCKS * STREAM_VIEW_BLOCKS {
+            return true;
+        }
+        let [x, _, z] = self.forward;
+        let [nx, _, nz] = forward;
+        let length = ((x * x + z * z) * (nx * nx + nz * nz)).sqrt();
+        x * nx + z * nz < 12.0_f32.to_radians().cos() * length
+    }
+}
 
 /// Everything the window owns on Rune's GPU device, shared with the compositor so a device
 /// release drops it before Rune makes a replacement device.
@@ -80,13 +106,13 @@ impl GpuResources {
 }
 
 #[derive(Clone)]
-struct Dispatch {
+pub(crate) struct Dispatch {
     send: Sender<Handler>,
     wake: Waker,
 }
 
 impl Dispatch {
-    fn update(&self, f: impl FnOnce(&mut App, &mut Tx) -> bool + Send + 'static) {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut App, &mut Tx) -> bool + Send + 'static) {
         if self.send.send(Box::new(f)).is_ok() {
             (self.wake)();
         }
@@ -106,6 +132,8 @@ pub(crate) struct Tab {
     pub path: PathBuf,
     pub camera: Camera,
     pub interacted: bool,
+    /// Whether the first preview payload has framed this tab.
+    pub loaded: bool,
     /// Inclusive source block layers in the loaded schematic.
     pub layers: Option<(i32, i32)>,
     nearby: Arc<Nearby>,
@@ -115,6 +143,8 @@ pub(crate) struct Tab {
 struct Nearby {
     paths: Vec<PathBuf>,
     directory: Option<PathBuf>,
+    /// Region files by directory, kept from path names alone so redraws never touch disk.
+    groups: Vec<browse::RegionGroup>,
 }
 
 impl Nearby {
@@ -124,7 +154,12 @@ impl Nearby {
             .and_then(|path| path.parent())
             .filter(|parent| paths.iter().all(|path| path.parent() == Some(*parent)))
             .map(Path::to_path_buf);
-        Self { paths, directory }
+        let groups = browse::region_groups(&paths);
+        Self {
+            paths,
+            directory,
+            groups,
+        }
     }
 }
 
@@ -155,10 +190,18 @@ pub(crate) struct App {
     notice_shown: Option<(String, f64)>,
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
+    /// Region group directories the user expanded; collapsed is the default.
+    expanded_groups: HashSet<PathBuf>,
+    pub(crate) browse_rows: Vec<browse::BrowseRow>,
     pub(crate) page: Page,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
+    streamer: Option<world::Streamer>,
+    /// Streaming switch at the last load, so toggling it reloads the tab.
+    world_enabled: bool,
+    /// Last view sent to the worker.
+    stream_view: Option<StreamView>,
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
@@ -224,6 +267,7 @@ impl App {
         let (send, receive) = mpsc::channel();
         let auto_check_pending = preferences.auto_update && !cfg!(debug_assertions);
         let update_choice = (preferences.auto_update, preferences.update_source);
+        let world_enabled = preferences.world.enabled;
         Self {
             preferences,
             preferences_path,
@@ -238,9 +282,14 @@ impl App {
             tabs: Vec::new(),
             active: None,
             preview: Preview::None,
+            streamer: None,
+            world_enabled,
+            stream_view: None,
             scene_size: None,
             preferences_section: preferences_ui::PreferencesSection::default(),
             sidebar: rune_kit::shell::PaneState::new(216.0).range(176.0, 320.0),
+            expanded_groups: HashSet::new(),
+            browse_rows: Vec::new(),
             capture: None,
             packs,
             pack_busy: false,
@@ -350,6 +399,43 @@ impl App {
             changed |= camera.advance(now);
             if camera.is_animating() {
                 tx.wake_after(std::time::Duration::from_millis(16));
+            }
+        }
+        if self.streamer.is_some()
+            && let Some(tab) = self.active_tab()
+            && (tab.loaded || tab.interacted)
+        {
+            let camera = &tab.camera;
+            let focus = if self.spectator {
+                camera.eye_position()
+            } else {
+                camera.look_target()
+            };
+            let forward = camera.forward();
+            let column = world::focus_column(focus);
+            let due = match self.stream_view {
+                None => true,
+                Some(sent) => {
+                    let changed = sent.changed(focus, forward, column);
+                    let elapsed = now - sent.at;
+                    if changed && elapsed < STREAM_VIEW_INTERVAL {
+                        tx.wake_after(std::time::Duration::from_secs_f64(
+                            STREAM_VIEW_INTERVAL - elapsed,
+                        ));
+                    }
+                    changed && elapsed >= STREAM_VIEW_INTERVAL
+                }
+            };
+            if due {
+                if let Some(streamer) = &self.streamer {
+                    streamer.set_view(focus, forward);
+                }
+                self.stream_view = Some(StreamView {
+                    at: now,
+                    column,
+                    focus,
+                    forward,
+                });
             }
         }
         changed
@@ -627,6 +713,7 @@ impl App {
             path: path.clone(),
             camera,
             interacted: false,
+            loaded: false,
             layers: None,
             nearby,
             nearby_index: index,
@@ -640,9 +727,10 @@ impl App {
             self.active = Some(id);
             self.begin_preview();
         }
+        self.refresh_browser();
         tx.scroll_into_view_in("tab-strip", format!("tab-{id}"));
-        if let Some((_, index)) = self.nearby() {
-            tx.scroll_into_view_in("schematic-browser", format!("browse-{index}"));
+        if let Some(key) = self.browse_selection_key() {
+            tx.scroll_into_view_in("schematic-browser", key);
         }
         tx.focus(VIEWPORT, false);
     }
@@ -657,6 +745,7 @@ impl App {
                 self.activate(next.id, tx);
             } else {
                 self.active = None;
+                self.browse_rows.clear();
                 self.begin_preview();
             }
         }
@@ -665,6 +754,8 @@ impl App {
     pub(crate) fn home(&mut self) {
         self.tabs.clear();
         self.active = None;
+        self.expanded_groups.clear();
+        self.browse_rows.clear();
         self.page = Page::Viewer;
         self.begin_preview();
     }
@@ -676,6 +767,53 @@ impl App {
 
     pub(crate) fn nearby_directory(&self) -> Option<&Path> {
         self.active_tab()?.nearby.directory.as_deref()
+    }
+
+    /// Region groups for the active tab when streaming is enabled, otherwise none.
+    pub(crate) fn nearby_groups(&self) -> &[browse::RegionGroup] {
+        if !self.preferences.world.enabled {
+            return &[];
+        }
+        self.active_tab()
+            .map_or(&[], |tab| tab.nearby.groups.as_slice())
+    }
+
+    pub(crate) fn region_group_expanded(&self, directory: &Path) -> bool {
+        self.expanded_groups.contains(directory)
+    }
+
+    /// Expands or collapses a region group.
+    pub(crate) fn toggle_region_group(&mut self, directory: PathBuf) {
+        if !self.expanded_groups.remove(&directory) {
+            self.expanded_groups.insert(directory);
+        }
+        self.refresh_browser();
+    }
+
+    fn refresh_browser(&mut self) {
+        let groups = self.nearby_groups();
+        if !groups.is_empty()
+            && let Some((paths, _)) = self.nearby()
+        {
+            self.browse_rows = browse::layout(paths, groups, |dir| self.region_group_expanded(dir));
+        } else {
+            self.browse_rows.clear();
+        }
+    }
+
+    /// The sidebar row to reveal for the selection: its file row when shown, or its
+    /// collapsed group row.
+    pub(crate) fn browse_selection_key(&self) -> Option<String> {
+        let (_, index) = self.nearby()?;
+        if let Some(group) = self
+            .nearby_groups()
+            .iter()
+            .find(|group| group.members.binary_search(&index).is_ok())
+            && !self.region_group_expanded(&group.directory)
+        {
+            return Some(browse::group_key(group));
+        }
+        Some(format!("browse-{index}"))
     }
 
     /// The sibling range whose thumbnails are rendered: [`THUMBNAIL_RADIUS`] either side of the
@@ -709,7 +847,21 @@ impl App {
         true
     }
 
+    /// One failure path: invalidate the generation, stop workers, clear the
+    /// scene, then show the error.
+    pub(crate) fn fail_preview(&mut self, message: String) {
+        self.load_id = self.load_id.wrapping_add(1);
+        self.loader.cancel();
+        self.streamer = None;
+        self.stream_view = None;
+        self.gpu.lock().set_scene(None);
+        self.preview = Preview::Failed(message);
+        self.request_frame();
+    }
+
     fn begin_preview(&mut self) {
+        self.streamer = None;
+        self.stream_view = None;
         for tab in &mut self.tabs {
             tab.camera.settle_motion();
         }
@@ -726,10 +878,17 @@ impl App {
         self.section_wheel_accum = 0.0;
         if let Some(tab) = self.active_tab_mut() {
             tab.layers = None;
+            tab.loaded = false;
         }
         let Some(path) = self.active_tab().map(|tab| tab.path.clone()) else {
             return;
         };
+        if self.preferences.world.enabled
+            && let Some(layout) = world::detect(&path)
+        {
+            self.begin_stream(layout);
+            return;
+        }
         self.preview = Preview::Loading("Opening schematic", 0, 0);
         let forked = self.gpu.lock().factory().map(LiveScene::fork);
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
@@ -738,7 +897,7 @@ impl App {
         let layers = match self.pack_library.layers() {
             Ok(layers) => layers,
             Err(error) => {
-                self.preview = Preview::Failed(error);
+                self.fail_preview(error);
                 return;
             }
         };
@@ -828,6 +987,7 @@ impl App {
                 match result {
                     Ok(metadata) => {
                         if let Some(tab) = s.active_tab_mut() {
+                            tab.loaded = true;
                             tab.layers = Some((metadata.min_layer, metadata.max_layer));
                             let bounds = Bounds {
                                 min: metadata.min_layer,
@@ -844,24 +1004,150 @@ impl App {
                         s.preview = Preview::Ready(metadata);
                         s.queue_thumbnails();
                     }
-                    Err(error) => {
-                        s.gpu.lock().set_scene(None);
-                        s.preview = Preview::Failed(error);
-                    }
+                    Err(error) => s.fail_preview(error),
                 }
                 true
             });
         });
     }
 
-    fn queue_thumbnails(&mut self) {
-        let Some(window) = self.thumbnail_window().map(|window| window.to_vec()) else {
+    fn begin_stream(&mut self, layout: world::Layout) {
+        self.preview = Preview::Loading("Loading region", 0, 0);
+        let forked = self.gpu.lock().factory().map(LiveScene::fork);
+        let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
             return;
         };
+        let layers = match self.pack_library.layers() {
+            Ok(layers) => layers,
+            Err(error) => {
+                self.fail_preview(error);
+                return;
+            }
+        };
+        let load_id = self.load_id;
+        let scene = Arc::new(Mutex::new(forked));
+        let atlas_side = scene.lock().max_texture_side().min(preview::MAX_ATLAS_SIDE);
+        let upload = scene.lock().upload_window(3);
+        self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
+        let initial = self
+            .active_tab()
+            .is_some_and(|tab| !tab.loaded && !tab.interacted);
+        let (focus, forward) = self
+            .active_tab()
+            .map(|tab| {
+                let focus = if self.spectator {
+                    tab.camera.eye_position()
+                } else {
+                    tab.camera.look_target()
+                };
+                let focus = if initial {
+                    layout.opened_focus().unwrap_or(focus)
+                } else {
+                    focus
+                };
+                (focus, tab.camera.forward())
+            })
+            .unwrap_or(([0.0; 3], [0.0, 0.0, -1.0]));
+        if initial {
+            let (min, max) = world::initial_bounds(focus, self.preferences.world.block_radius());
+            if let Some(tab) = self.active_tab_mut() {
+                tab.camera.set_model_bounds(min, max);
+                tab.camera.set_section(None);
+            }
+        }
+        let options = self.preferences.preview_options();
+        let start = world::Start {
+            load_id,
+            layout,
+            settings: self.preferences.world.clone(),
+            layers: &layers,
+            scene,
+            upload,
+            dispatch,
+            focus,
+            forward,
+            atlas_side,
+            thread_count: options.thread_count,
+        };
+        match world::Streamer::start(start) {
+            Ok(streamer) => self.streamer = Some(streamer),
+            Err(error) => self.fail_preview(error),
+        }
+    }
+
+    pub(crate) fn stream_event(&mut self, load_id: u64, event: Event) -> bool {
+        if self.load_id != load_id {
+            return false;
+        }
+        match event {
+            Event::Info {
+                info,
+                min_layer,
+                max_layer,
+                resident_bytes,
+                ..
+            } => {
+                let metadata = Metadata {
+                    block_count: info.block_count,
+                    block_entity_count: info.block_entity_count,
+                    triangle_count: info.triangle_count,
+                    min: info.min,
+                    max: info.max,
+                    min_layer,
+                    max_layer,
+                    geometry_byte_length: resident_bytes,
+                    byte_length: resident_bytes,
+                    texture_count: info.texture_count,
+                    part_count: info.part_count,
+                };
+                let bounded = info.part_count > 0
+                    && info
+                        .min
+                        .iter()
+                        .chain(info.max.iter())
+                        .all(|value| value.is_finite());
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.loaded = true;
+                    if bounded {
+                        tab.camera.update_model_bounds(info.min, info.max);
+                    }
+                }
+                if bounded {
+                    let scene = self.gpu.lock().scene();
+                    if let Some(scene) = scene {
+                        scene.lock().update_scene_bounds(&info);
+                    }
+                }
+                self.preview = Preview::Ready(metadata);
+                true
+            }
+            Event::Warning { message, .. } => {
+                self.notice = Some(message);
+                true
+            }
+            Event::Failed { message, .. } => {
+                self.fail_preview(message);
+                true
+            }
+        }
+    }
+
+    fn queue_thumbnails(&mut self) {
         self.trim_thumbnails();
-        let paths: Vec<_> = window
-            .into_iter()
-            .filter(|path| !self.thumbnails.contains_key(path))
+        let Some(window) = self.thumbnail_window() else {
+            return;
+        };
+        let groups = self.nearby_groups();
+        let paths: Vec<PathBuf> = window
+            .iter()
+            .filter(|path| !self.thumbnails.contains_key(*path))
+            .filter(|path| {
+                !(world::region_path(path)
+                    && groups
+                        .iter()
+                        .any(|group| path.parent() == Some(group.directory.as_path())))
+            })
+            .cloned()
             .collect();
         if paths.is_empty() {
             return;
@@ -914,8 +1200,16 @@ impl App {
         };
         let nearby = Arc::clone(&tab.nearby);
         let index = tab.nearby_index;
-        self.thumbnails
-            .retain(|path, _| nearby.paths.contains(path));
+        let streaming = self.preferences.world.enabled;
+        self.thumbnails.retain(|path, _| {
+            nearby.paths.contains(path)
+                && !(streaming
+                    && world::region_path(path)
+                    && nearby
+                        .groups
+                        .iter()
+                        .any(|group| path.parent() == Some(group.directory.as_path())))
+        });
         let excess = self.thumbnails.len().saturating_sub(RESIDENT_THUMBNAILS);
         if excess == 0 {
             return;
@@ -1182,6 +1476,21 @@ impl App {
     }
 
     pub(crate) fn save_preferences(&mut self) {
+        if let Some(streamer) = &self.streamer {
+            streamer.set_settings(self.preferences.world.clone());
+        }
+        let enabled = self.preferences.world.enabled;
+        if enabled != self.world_enabled {
+            self.world_enabled = enabled;
+            self.refresh_browser();
+            let streaming = self.streamer.is_some();
+            let region = self
+                .active_tab()
+                .is_some_and(|tab| world::detect(&tab.path).is_some());
+            if self.active.is_some() && (streaming || region) {
+                self.begin_preview();
+            }
+        }
         let next = (self.preferences.auto_update, self.preferences.update_source);
         if std::mem::replace(&mut self.update_choice, next) != next {
             self.update_epoch += 1;
@@ -1473,6 +1782,7 @@ mod tests {
             path,
             camera,
             interacted: false,
+            loaded: true,
             layers: Some((min, max)),
             nearby,
             nearby_index: 0,

@@ -948,7 +948,6 @@ impl App {
             streamer.set_paused(true);
             bytes = bytes.max(WORLD_RESERVE);
         }
-        scene.lock().park();
         gpu.parked.push_back(ParkedPreview {
             tab,
             source,

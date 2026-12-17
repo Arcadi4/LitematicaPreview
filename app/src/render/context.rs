@@ -1,11 +1,12 @@
 //! Reusable GPU scene rendering for the Rune-composited preview.
 //!
-//! A [`LiveScene`] owns the uploaded geometry, material pipelines and a
-//! reusable sRGB presentation texture. The host encodes one frame into its own
-//! command encoder and composites the returned texture view into Rune's
-//! compositor, so presentation never reads pixels back. [`LiveScene::capture`]
-//! renders the same scene into a one-shot capture target for PNG, JPEG and
-//! clipboard export on a background task.
+//! A [`LiveScene`] owns the uploaded geometry and material pipelines, and
+//! shares one sRGB presentation target with every scene forked from the same
+//! factory. The host encodes one frame into its own command encoder and
+//! composites the returned texture view into Rune's compositor, so presentation
+//! never reads pixels back. [`LiveScene::capture`] renders the same scene into
+//! a one-shot capture target for PNG, JPEG and clipboard export on a background
+//! task.
 //!
 //! Every target uses an `*Srgb` format, so blends and stores encode in linear
 //! space. The camera is owned by the host (one per preview tab); this module
@@ -20,8 +21,10 @@ use crate::render::scene::Scene;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use crate::world::terrain::Patch;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
+use parking_lot::Mutex;
 use rune::wgpu;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Opaque backdrop for browser thumbnails, which never expose transparency.
 const THUMBNAIL_CLEAR: [f64; 3] = [0.00335, 0.00518, 0.00802];
@@ -32,6 +35,13 @@ pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSr
 
 /// Depth attachment format shared by every scene pass.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+
+/// Source of unique scene identities within the process.
+static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_scene_id() -> u64 {
+    NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Errors the renderer can hand to the host.
 #[derive(Debug)]
@@ -65,8 +75,8 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-/// One device, one progressively uploaded scene and one reusable presentation
-/// texture.
+/// One device, one progressively uploaded scene and a handle to presentation
+/// targets shared with every scene forked from the same factory.
 ///
 /// Uploads only reserve staging credits and write GPU buffers; nothing is
 /// drawn or presented here. Each preview tab attaches its stream to its own
@@ -84,15 +94,12 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     lighting: FrameLighting,
-    /// Reused presentation target, replaced only when the effect size changes.
-    presentation: Option<PresentationTarget>,
-    depth_view: Option<wgpu::TextureView>,
-    /// MSAA attachment view (`samples` > 1 only).
-    color_view: Option<wgpu::TextureView>,
+    /// Presentation and attachment targets shared by every fork of one scene.
+    targets: Arc<Mutex<Targets>>,
+    /// Process-unique identity recorded in the shared frame cache.
+    id: u64,
     /// Bumped whenever the encoded image would change.
     revision: u64,
-    /// Size, camera and revision of the last encoded frame.
-    last_encoded: Option<EncodedFrame>,
 }
 
 /// Snapshot of the last encoded frame, used to skip redundant GPU work.
@@ -110,6 +117,18 @@ struct EncodedFrame {
 struct PresentationTarget {
     view: wgpu::TextureView,
     size: (u32, u32),
+}
+
+/// Presentation targets and the last encoded frame, shared by forked scenes.
+#[derive(Default)]
+struct Targets {
+    /// Reused presentation target, replaced only when the effect size changes.
+    presentation: Option<PresentationTarget>,
+    depth_view: Option<wgpu::TextureView>,
+    /// MSAA attachment view (`samples` > 1 only).
+    color_view: Option<wgpu::TextureView>,
+    /// Scene identity and snapshot of the frame currently in the presentation.
+    content: Option<(u64, EncodedFrame)>,
 }
 
 impl LiveScene {
@@ -137,20 +156,20 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: FrameLighting::default(),
-            presentation: None,
-            depth_view: None,
-            color_view: None,
+            targets: Arc::new(Mutex::new(Targets::default())),
+            id: next_scene_id(),
             revision: 0,
-            last_encoded: None,
         }
     }
 
-    /// Starts an empty scene on the same device, pipelines and error status.
+    /// Starts an empty scene on the same device, pipelines, error status and
+    /// shared presentation targets.
     ///
     /// Forking is cheap and installs no new callbacks, so a tab switch can
     /// hand a fresh scene to the new load while a cancelled job still drains
-    /// into the old one. The fork owns no geometry or presentation texture
-    /// until its own [`Self::prepare`] and [`Self::encode`] run.
+    /// into the old one. The fork owns no geometry until its own
+    /// [`Self::prepare`] runs, and its first [`Self::encode`] renders into the
+    /// targets shared with its parent.
     pub fn fork(&self) -> Self {
         Self {
             device: self.device.clone(),
@@ -163,11 +182,9 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: self.lighting,
-            presentation: None,
-            depth_view: None,
-            color_view: None,
+            targets: Arc::clone(&self.targets),
+            id: next_scene_id(),
             revision: 0,
-            last_encoded: None,
         }
     }
 
@@ -184,12 +201,6 @@ impl LiveScene {
             self.lighting = lighting;
             self.revision = self.revision.wrapping_add(1);
         }
-    }
-
-    /// The most recently encoded presentation view, if one exists. Its pixels
-    /// match [`Self::revision`] only until the next mutating call.
-    pub fn view(&self) -> Option<&wgpu::TextureView> {
-        self.presentation.as_ref().map(|target| &target.view)
     }
 
     /// Largest texture extent this device accepts.
@@ -214,9 +225,7 @@ impl LiveScene {
         self.scene = Some(Scene::new(self.device.clone(), self.queue.clone()));
         self.model_bounds = Some((min, max));
         self.has_visible_batch = false;
-        self.release_attachments();
         self.revision = self.revision.wrapping_add(1);
-        self.last_encoded = None;
     }
 
     /// Appends one live batch through its upload permit and flushes staging.
@@ -307,22 +316,13 @@ impl LiveScene {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub(crate) fn park(&mut self) {
-        self.release_attachments();
-        self.presentation = None;
-        self.last_encoded = None;
-    }
-
-    /// Drops all displayed geometry and its depth/MSAA attachments. The
-    /// size-stable presentation texture is kept for reuse; the next
-    /// [`Self::encode`] clears it.
+    /// Drops all displayed geometry. The shared presentation and attachment
+    /// targets are kept for the next [`Self::encode`], which clears them.
     pub fn clear(&mut self) {
         self.scene = None;
         self.model_bounds = None;
         self.has_visible_batch = false;
-        self.release_attachments();
         self.revision = self.revision.wrapping_add(1);
-        self.last_encoded = None;
     }
 
     /// Source or final model bounds, once [`Self::prepare`] or [`Self::finish`]
@@ -331,34 +331,45 @@ impl LiveScene {
         self.model_bounds
     }
 
-    /// Encodes the scene at `size` and returns the premultiplied sRGB view to
-    /// blit. Empty and loading scenes produce a transparent view, so the UI
-    /// backdrop shows through and readback can preserve coverage.
+    /// Whether any attached batch has drawable parts.
+    pub fn has_visible_batch(&self) -> bool {
+        self.has_visible_batch
+    }
+
+    /// Encodes the scene at `size` and returns an owned clone of the
+    /// premultiplied sRGB view to blit. Empty and loading scenes produce a
+    /// transparent view, so the UI backdrop shows through and readback can
+    /// preserve coverage.
     ///
-    /// The target has `TEXTURE_BINDING | COPY_SRC` usage, so the Rune
-    /// compositor samples it directly and exports can still copy it. The
-    /// texture is reused while the size is unchanged.
+    /// Presentation and depth/MSAA targets are shared with every fork. The
+    /// presentation target has `TEXTURE_BINDING | COPY_SRC` usage, so the Rune
+    /// compositor samples it directly and exports can still copy it; it is
+    /// replaced only when the size changes. Attachments are created lazily on
+    /// the first encode with a visible batch for the current size.
     ///
-    /// If the size, both camera frames, grid visibility and [`Self::revision`]
-    /// all match the last encoded frame, no commands are recorded and the
-    /// previous view is returned unchanged; the second item is then `false`.
+    /// If the shared presentation already holds this scene's frame at the same
+    /// size, both camera frames, grid visibility, lighting and
+    /// [`Self::revision`], no commands are recorded and the second item is
+    /// `false`. Encoding any other scene overwrites the cache.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         size: (u32, u32),
         camera: &Camera,
-    ) -> Result<(&wgpu::TextureView, bool), RenderError> {
+    ) -> Result<(wgpu::TextureView, bool), RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         let size = backing_size(size, self.max_texture_side());
         let grid = camera.frame_camera(true);
         let scene_frame = camera.frame_camera(false);
         let grid_visible = camera.grid_visible();
-        let unchanged = self
+        let mut targets = self.targets.lock();
+        let unchanged = targets
             .presentation
             .as_ref()
             .is_some_and(|target| target.size == size)
-            && self.last_encoded.is_some_and(|last| {
-                last.size == size
+            && targets.content.is_some_and(|(id, last)| {
+                id == self.id
+                    && last.size == size
                     && last.revision == self.revision
                     && last.grid == grid
                     && last.scene == scene_frame
@@ -367,48 +378,45 @@ impl LiveScene {
             });
         if unchanged {
             return Ok((
-                &self
+                targets
                     .presentation
                     .as_ref()
                     .expect("an unchanged frame has a presentation target")
-                    .view,
+                    .view
+                    .clone(),
                 false,
             ));
         }
-        self.ensure_presentation(size);
-        if self.has_visible_batch && self.depth_view.is_none() {
-            self.rebuild_attachments(size);
+        targets.ensure_presentation(&self.device, self.format, size);
+        if self.has_visible_batch && targets.depth_view.is_none() {
+            targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
         self.pipelines.write_lighting(&self.queue, self.lighting);
-        let target = &self
+        let target = targets
             .presentation
             .as_ref()
-            .expect("the presentation target was just ensured")
-            .view;
+            .expect("the presentation target was just ensured");
         self.encode_pass(
             encoder,
-            target,
-            self.depth_view.as_ref(),
-            self.color_view.as_ref(),
+            &target.view,
+            targets.depth_view.as_ref(),
+            targets.color_view.as_ref(),
             camera,
         )?;
-        self.last_encoded = Some(EncodedFrame {
-            size,
-            grid,
-            scene: scene_frame,
-            grid_visible,
-            lighting: self.lighting,
-            revision: self.revision,
-        });
-        Ok((
-            &self
-                .presentation
-                .as_ref()
-                .expect("the presentation target was just ensured")
-                .view,
-            true,
-        ))
+        let view = target.view.clone();
+        targets.content = Some((
+            self.id,
+            EncodedFrame {
+                size,
+                grid,
+                scene: scene_frame,
+                grid_visible,
+                lighting: self.lighting,
+                revision: self.revision,
+            },
+        ));
+        Ok((view, true))
     }
 
     /// Renders the scene into a one-shot capture target and submits the copy.
@@ -542,10 +550,17 @@ impl LiveScene {
         }
         Ok(())
     }
+}
 
+impl Targets {
     /// Reuses the presentation texture at `size`, replacing it (and dropping
-    /// stale attachments) only when the effect size changes.
-    fn ensure_presentation(&mut self, size: (u32, u32)) {
+    /// stale attachments and cached frame) only when the effect size changes.
+    fn ensure_presentation(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) {
         if self
             .presentation
             .as_ref()
@@ -553,9 +568,10 @@ impl LiveScene {
         {
             return;
         }
-        self.release_attachments();
-        self.last_encoded = None;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        self.depth_view = None;
+        self.color_view = None;
+        self.content = None;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview presentation"),
             size: wgpu::Extent3d {
                 width: size.0,
@@ -565,7 +581,7 @@ impl LiveScene {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.format,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
@@ -577,15 +593,16 @@ impl LiveScene {
         });
     }
 
-    fn rebuild_attachments(&mut self, size: (u32, u32)) {
-        let (depth, color) = attachments(&self.device, size, self.format, self.samples);
+    fn rebuild_attachments(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) {
+        let (depth, color) = attachments(device, size, format, samples);
         self.depth_view = Some(depth);
         self.color_view = color;
-    }
-
-    fn release_attachments(&mut self) {
-        self.depth_view = None;
-        self.color_view = None;
     }
 }
 
@@ -996,7 +1013,48 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use super::{backing_size, padded_stride};
+    use super::{LiveScene, backing_size, padded_stride};
+    use crate::render::camera::Camera;
+    use rune::wgpu;
+
+    fn encode_once(
+        device: &wgpu::Device,
+        scene: &mut LiveScene,
+        camera: &Camera,
+    ) -> (wgpu::TextureView, bool) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("shared targets test"),
+        });
+        let result = scene
+            .encode(&mut encoder, (64, 64), camera)
+            .expect("encoding a scene succeeds");
+        let _ = encoder.finish();
+        result
+    }
+
+    #[test]
+    fn forks_share_presentation_and_reencode_when_another_scene_overwrites_it() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut a = factory.fork();
+        let mut b = factory.fork();
+        let camera = Camera::new();
+
+        let (view_a1, changed_a1) = encode_once(&gpu.device, &mut a, &camera);
+        let (view_b, changed_b) = encode_once(&gpu.device, &mut b, &camera);
+        let (view_a2, changed_a2) = encode_once(&gpu.device, &mut a, &camera);
+        let (view_a3, changed_a3) = encode_once(&gpu.device, &mut a, &camera);
+
+        assert_eq!(view_a1, view_b);
+        assert_eq!(view_a1, view_a2);
+        assert_eq!(view_a2, view_a3);
+        assert!(changed_a1);
+        assert!(changed_b);
+        assert!(changed_a2);
+        assert!(!changed_a3);
+    }
 
     #[test]
     fn backing_size_preserves_supported_extents_and_bounds_oversized_targets() {

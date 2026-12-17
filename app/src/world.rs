@@ -137,6 +137,7 @@ pub(crate) struct Start<'a> {
     pub forward: [f32; 3],
     pub atlas_side: u32,
     pub thread_count: Option<u8>,
+    pub packs: preview::PackCache,
 }
 
 impl Streamer {
@@ -153,6 +154,7 @@ impl Streamer {
             forward: start.forward,
             atlas_side: start.atlas_side,
             thread_count: start.thread_count,
+            packs: start.packs,
         };
         let (commands, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -218,6 +220,7 @@ struct State {
     forward: [f32; 3],
     atlas_side: u32,
     thread_count: Option<u8>,
+    packs: preview::PackCache,
 }
 
 impl State {
@@ -251,11 +254,10 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             Ok(())
         }
     };
-    // The pack cache and the pack resolved from it must outlive the session.
-    let mut packs = preview::PackCache::new();
-    let pack = packs.resolve(&state.layers, &check)?;
+    // The resolved pack must outlive the session that borrows it.
+    let pack = state.packs.resolve(&state.layers, &check)?;
     // Atlas packing has no cancellation hook; it is the only phase that cannot stop early.
-    let atlas = PackAtlas::build(pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
+    let atlas = PackAtlas::build(&pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
     if state
         .layout
         .directory
@@ -281,7 +283,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         },
         limits: preview::stream_decode_limits(),
     };
-    let core = RegionSession::open_columns(&state.layout.paths, pack, atlas, options, &check)
+    let core = RegionSession::open_columns(&state.layout.paths, &pack, atlas, options, &check)
         .map_err(|error| {
             format!(
                 "Could not open the region files in {}: {error}",

@@ -275,6 +275,8 @@ pub(crate) struct App {
     pub(crate) demos: Vec<PathBuf>,
     pub(crate) thumbnails: HashMap<PathBuf, rune::Image>,
     pub(crate) gpu: Arc<Mutex<GpuResources>>,
+    /// Parsed texture packs shared by both loaders and every region stream.
+    parsed_packs: preview::PackCache,
     loader: Loader,
     thumbnail_loader: Loader,
     images: Option<rune::ImageCache>,
@@ -320,6 +322,7 @@ impl App {
                 Vec::new()
             });
         let (send, receive) = mpsc::channel();
+        let parsed_packs = preview::PackCache::new();
         let auto_check_pending = preferences.auto_update && !cfg!(debug_assertions);
         let update_choice = (preferences.auto_update, preferences.update_source);
         let world_enabled = preferences.world.enabled;
@@ -367,8 +370,9 @@ impl App {
             demos: Vec::new(),
             thumbnails: HashMap::new(),
             gpu: Arc::new(Mutex::new(GpuResources::default())),
-            loader: Loader::new(),
-            thumbnail_loader: Loader::new(),
+            loader: Loader::new(parsed_packs.clone()),
+            thumbnail_loader: Loader::new(parsed_packs.clone()),
+            parsed_packs,
             images: None,
             logo: None,
             cache_dir,
@@ -1195,6 +1199,7 @@ impl App {
             forward,
             atlas_side,
             thread_count: options.thread_count,
+            packs: self.parsed_packs.clone(),
         };
         match world::Streamer::start(start) {
             Ok(streamer) => self.streamer = Some(streamer),
@@ -1870,7 +1875,7 @@ fn thumbnail(
     source: &ThumbnailSource,
     path: &Path,
     renderer: &mut ThumbnailRenderer,
-    packs: &mut preview::PackCache,
+    packs: &preview::PackCache,
     cache: &ThumbnailCache,
     current: &dyn Fn() -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {

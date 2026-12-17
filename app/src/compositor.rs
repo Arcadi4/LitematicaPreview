@@ -94,7 +94,7 @@ impl Compositor<App> for ViewerCompositor {
             }
         };
         let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
-        blit.bind(frame.device, texture);
+        blit.bind(frame.device, &texture);
         drop(scene);
         if let Some((capture, result)) = captured {
             match result {

@@ -72,12 +72,12 @@ fn hash_file_checked(
 
 /// Cheap identity used to detect a source changing underneath a job.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FileVersion {
+pub(crate) struct FileVersion {
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
-fn file_version(path: &Path) -> io::Result<Option<FileVersion>> {
+pub(crate) fn file_version(path: &Path) -> io::Result<Option<FileVersion>> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(Some(FileVersion {
             len: metadata.len(),

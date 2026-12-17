@@ -39,13 +39,13 @@ fn run() -> Result<(), String> {
     options.validate()?;
 
     let metrics = if args.loads == 1 {
-        let mut packs = PackCache::default();
-        measure(&args.fixture, options, &mut packs)?
+        let packs = PackCache::default();
+        measure(&args.fixture, options, &packs)?
     } else {
-        let mut packs = PackCache::with_base(preview::vanilla_pack()?);
+        let packs = PackCache::with_base(preview::vanilla_pack()?);
         let mut metrics = None;
         for _ in 0..args.loads {
-            metrics = Some(measure(&args.fixture, options, &mut packs)?);
+            metrics = Some(measure(&args.fixture, options, &packs)?);
         }
         metrics.ok_or("--loads must be at least 1")?
     };
@@ -96,11 +96,7 @@ fn value<T: std::str::FromStr>(
         .map_err(|_| format!("{flag} has an invalid value. {USAGE}"))
 }
 
-fn measure(
-    fixture: &Path,
-    options: PreviewOptions,
-    packs: &mut PackCache,
-) -> Result<Metrics, String> {
+fn measure(fixture: &Path, options: PreviewOptions, packs: &PackCache) -> Result<Metrics, String> {
     let start = Instant::now();
     let mut decode_at = None;
     let mut first_batch_at = None;

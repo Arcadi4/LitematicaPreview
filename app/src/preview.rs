@@ -166,12 +166,18 @@ pub fn validate_texture_pack(name: &str, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("The texture pack “{name}” could not be used: {error}"))
 }
 
-/// Parsed packs reused across loader jobs. The embedded base parses once. The
-/// overlay rebuilds only when the ordered layer paths change.
-#[derive(Default)]
+/// Parsed packs shared by every loader and region stream; clones share one cache.
+/// The embedded base parses once. The overlay rebuilds only when the ordered layer
+/// paths change, and a resolve in progress makes concurrent resolvers wait for its result.
+#[derive(Clone, Default)]
 pub struct PackCache {
+    inner: Arc<parking_lot::Mutex<PackCacheState>>,
+}
+
+#[derive(Default)]
+struct PackCacheState {
     base: Option<Arc<ResourcePackSource>>,
-    overlay: Option<(Vec<PathBuf>, ResourcePackSource)>,
+    overlay: Option<(Vec<PathBuf>, Arc<ResourcePackSource>)>,
 }
 
 impl PackCache {
@@ -182,56 +188,37 @@ impl PackCache {
     /// Seeds the cache with an already parsed base pack so a caller can keep
     /// that parse outside a measured window.
     pub fn with_base(base: Arc<ResourcePackSource>) -> Self {
-        Self {
-            base: Some(base),
-            overlay: None,
-        }
-    }
-
-    fn base(&mut self) -> Result<&ResourcePackSource, String> {
-        if self.base.is_none() {
-            self.base = Some(vanilla_pack()?);
-        }
-        self.base
-            .as_deref()
-            .ok_or_else(|| "The bundled block resources are unavailable.".to_string())
+        let cache = Self::default();
+        cache.inner.lock().base = Some(base);
+        cache
     }
 
     pub(crate) fn resolve(
-        &mut self,
+        &self,
         layers: &[PackLayer],
         current: &impl Fn() -> Result<(), String>,
-    ) -> Result<&ResourcePackSource, String> {
+    ) -> Result<Arc<ResourcePackSource>, String> {
         current()?;
-        self.base()?;
+        let mut state = self.inner.lock();
+        let base = match &state.base {
+            Some(base) => Arc::clone(base),
+            None => Arc::clone(state.base.insert(vanilla_pack()?)),
+        };
         if layers.is_empty() {
-            self.overlay = None;
-            return self
-                .base
-                .as_deref()
-                .ok_or_else(|| "The bundled block resources are unavailable.".to_string());
+            return Ok(base);
         }
         let key: Vec<PathBuf> = layers.iter().map(|layer| layer.path.clone()).collect();
-        if self
-            .overlay
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != &key)
+        if let Some((cached, overlay)) = &state.overlay
+            && cached == &key
         {
-            self.overlay = None;
-            let merged = compose_resource_packs(
-                self.base
-                    .as_deref()
-                    .ok_or("The bundled block resources are unavailable.")?,
-                layers,
-                |layer| read_resource_pack(&layer.path, current),
-            )?;
-            self.overlay = Some((key, merged));
+            return Ok(Arc::clone(overlay));
         }
-        Ok(&self
-            .overlay
-            .as_ref()
-            .ok_or("The texture pack stack is unavailable.")?
-            .1)
+        state.overlay = None;
+        let merged = Arc::new(compose_resource_packs(&base, layers, |layer| {
+            read_resource_pack(&layer.path, current)
+        })?);
+        state.overlay = Some((key, Arc::clone(&merged)));
+        Ok(merged)
     }
 }
 
@@ -240,7 +227,7 @@ impl PackCache {
 /// `current` is polled throughout so a superseded load stops promptly.
 pub fn decode(
     request: PreviewRequest<'_>,
-    packs: &mut PackCache,
+    packs: &PackCache,
     current: impl Fn() -> Result<(), String>,
     prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
     mut consume: impl FnMut(MeshBatch) -> Result<(), String>,
@@ -289,7 +276,7 @@ pub fn decode(
         }
         let mut stream = MeshStream::new(
             &source,
-            pack,
+            &pack,
             &config,
             usize::from(options.thread_count.unwrap_or(1)),
             &current,
@@ -353,10 +340,7 @@ pub fn decode(
         progress("upload", completed, total);
         Ok(metadata)
     }));
-    result.unwrap_or_else(|panic| {
-        *packs = PackCache::default();
-        Err(panic_message(panic))
-    })
+    result.unwrap_or_else(|panic| Err(panic_message(panic)))
 }
 
 /// Foreground previews keep the historical representation limits.
@@ -468,7 +452,7 @@ mod tests {
             name: "Vanilla copy".into(),
             path: root.join("../assets/pack.zip"),
         };
-        let mut packs = PackCache::default();
+        let packs = PackCache::default();
         let mut batches = 0;
         let metadata = decode(
             PreviewRequest {
@@ -482,7 +466,7 @@ mod tests {
                 max_texture_side: MAX_ATLAS_SIDE,
                 solid: false,
             },
-            &mut packs,
+            &packs,
             || Ok(()),
             |_, _| Ok(()),
             |_| {
@@ -501,7 +485,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let schematic = root.join("../fixtures/demos/Cottage.litematic");
         let run = |solid| {
-            let mut packs = PackCache::default();
+            let packs = PackCache::default();
             decode(
                 PreviewRequest {
                     path: &schematic,
@@ -514,7 +498,7 @@ mod tests {
                     max_texture_side: MAX_ATLAS_SIDE,
                     solid,
                 },
-                &mut packs,
+                &packs,
                 || Ok(()),
                 |_, _| Ok(()),
                 |_| Ok(()),
@@ -544,7 +528,7 @@ mod tests {
             name: "Broken".into(),
             path: custom.clone(),
         }];
-        let mut packs = PackCache::default();
+        let packs = PackCache::default();
         let current = || Ok(());
         assert!(packs.resolve(&[], &current).is_ok());
         let error = match packs.resolve(&layers, &current) {

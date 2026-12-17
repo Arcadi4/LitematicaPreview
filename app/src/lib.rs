@@ -13,6 +13,7 @@ pub mod update;
 mod app;
 mod compositor;
 mod icons;
+mod memory;
 mod preferences_ui;
 mod section;
 mod view;
@@ -123,7 +124,9 @@ pub fn run() -> Result<(), String> {
         .modifier_keys()
         .srgb_blend(false)
         .on_focus(|s, focused, _| {
-            if !focused {
+            if focused {
+                s.check_source();
+            } else {
                 s.stop_flying();
             }
         })

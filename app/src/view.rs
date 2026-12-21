@@ -17,7 +17,7 @@ use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::section::{self, Bounds, LayerRange, Overlay};
-use crate::{preferences_ui, preview, update};
+use crate::{preferences_ui, preview, resources, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 pub(crate) const LIGHTING_SCENE: &str = "lighting-scene";
@@ -397,7 +397,12 @@ fn sidebar(s: &App, kit: &Kit) -> El {
             s.browse_rows.len()
         };
         let rows_kit = kit.clone();
-        sidebar = sidebar.row_height(32.0).virtual_rows(
+        let height = if all.first().is_some_and(|path| s.demos.contains(path)) {
+            48.0
+        } else {
+            32.0
+        };
+        sidebar = sidebar.row_height(height).virtual_rows(
             count,
             |s: &App, at| match s.browse_rows.get(at) {
                 Some(BrowseRow::Group(id)) => browse::group_key(&s.nearby_groups()[*id]).into(),
@@ -409,9 +414,9 @@ fn sidebar(s: &App, kit: &Kit) -> El {
                     region_group_row(s, &s.nearby_groups()[*id], &rows_kit)
                 }
                 Some(BrowseRow::File { index, grouped }) => {
-                    browse_file_row(s, *index, *grouped, &rows_kit)
+                    browse_file_row(s, *index, *grouped, height, &rows_kit)
                 }
-                None => browse_file_row(s, at, false, &rows_kit),
+                None => browse_file_row(s, at, false, height, &rows_kit),
             },
         );
     } else {
@@ -480,18 +485,37 @@ fn sidebar(s: &App, kit: &Kit) -> El {
     browser
 }
 
-fn browse_file_row(s: &App, at: usize, grouped: bool, kit: &Kit) -> El {
+fn browse_file_row(s: &App, at: usize, grouped: bool, height: f32, kit: &Kit) -> El {
     let Some((paths, selected)) = s.nearby() else {
         return col();
     };
     let Some(path) = paths.get(at) else {
         return col();
     };
-    let mut row = SidebarRow::new(title(path))
-        .height(30.0)
-        .depth(u8::from(grouped))
-        .selected(at == selected)
-        .on_select(move |s: &mut App, tx: &mut Tx| s.browse_at(at, tx));
+    let mut row = if let Some(demo) = resources::demo_for_path(&s.demos, path) {
+        SidebarRow::new(demo.name)
+            .subtitle(format!("by {}", demo.author))
+            .trailing(
+                IconButton::new(Icon::Open.glyph())
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .label(format!("Open credits for {}", demo.name))
+                    .help(demo.url)
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        if let Err(error) = tx.open_url(demo.url) {
+                            s.notice = Some(error.to_string());
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("demo-credit-{at}")),
+            )
+    } else {
+        SidebarRow::new(title(path))
+    }
+    .height(height - 2.0)
+    .depth(u8::from(grouped))
+    .selected(at == selected)
+    .on_select(move |s: &mut App, tx: &mut Tx| s.browse_at(at, tx));
     if grouped {
         // A region file's whole-file thumbnail would misrepresent the streamed world.
         row = row.icon(Icon::Cube.glyph());
@@ -502,7 +526,7 @@ fn browse_file_row(s: &App, at: usize, grouped: bool, kit: &Kit) -> El {
     }
     col()
         .w_full()
-        .h(32.0)
+        .h(height)
         .pb(2.0)
         .child(row.build(kit).w_full().help(path.display().to_string()))
 }

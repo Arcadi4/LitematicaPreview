@@ -20,24 +20,46 @@ pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
 pub(crate) const APP_ICON: &[u8] = asset!("assets/icon.png");
 
-const DEMOS: &[(&str, &[u8])] = &[
-    (
-        "中世纪小屋 by Linvin_.litematic",
-        asset!("fixtures/demos/中世纪小屋 by Linvin_.litematic"),
-    ),
-    (
-        "CMIS 5.0 by Civic Dude.litematic",
-        asset!("fixtures/demos/CMIS 5.0 by Civic Dude.litematic"),
-    ),
-    (
-        "YAMS 2.3 MB.litematic",
-        asset!("fixtures/demos/YAMS 2.3 MB.litematic"),
-    ),
-    (
-        "IrisSundae230710.litematic",
-        asset!("fixtures/demos/IrisSundae230710.litematic"),
-    ),
+pub(crate) struct Demo {
+    pub name: &'static str,
+    pub author: &'static str,
+    pub url: &'static str,
+    bytes: &'static [u8],
+}
+
+const DEMOS: &[Demo] = &[
+    Demo {
+        name: "Medieval Cottage",
+        author: "Linvin_",
+        url: "https://github.com/Linvin-1233",
+        bytes: asset!("fixtures/demos/中世纪小屋 by Linvin_.litematic"),
+    },
+    Demo {
+        name: "CMIS 5.0",
+        author: "Civic Dude",
+        url: "https://www.youtube.com/watch?v=bvo-P9Nj71Y",
+        bytes: asset!("fixtures/demos/CMIS 5.0 by Civic Dude.litematic"),
+    },
+    Demo {
+        name: "YAMS 2.3 MB",
+        author: "skyzy & team",
+        url: "https://storagecatalog.org/archives/LS006-Yams-v2-3/",
+        bytes: asset!("fixtures/demos/YAMS 2.3 MB.litematic"),
+    },
+    Demo {
+        name: "Iris Sundae",
+        author: "LAS",
+        url: "https://lzalien.org/",
+        bytes: asset!("fixtures/demos/IrisSundae230710.litematic"),
+    },
 ];
+
+pub(crate) fn demo_for_path(paths: &[PathBuf], path: &Path) -> Option<&'static Demo> {
+    paths
+        .iter()
+        .zip(DEMOS)
+        .find_map(|(p, demo)| (p == path).then_some(demo))
+}
 
 /// Materializes the embedded demos into `directory` and returns their real
 /// paths in deterministic order. A file is rewritten atomically only when it
@@ -51,9 +73,9 @@ pub fn demos(directory: &Path) -> Result<Vec<PathBuf>, String> {
         )
     })?;
     let mut paths = Vec::with_capacity(DEMOS.len());
-    for &(name, bytes) in DEMOS {
-        let path = directory.join(name);
-        write_if_changed(&path, bytes)?;
+    for demo in DEMOS {
+        let path = directory.join(format!("{} by {}.litematic", demo.name, demo.author));
+        write_if_changed(&path, demo.bytes)?;
         paths.push(path);
     }
     Ok(paths)

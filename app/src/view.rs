@@ -323,8 +323,13 @@ fn welcome(s: &App, kit: &Kit) -> El {
         );
     if !s.demos.is_empty() {
         let demos = s.demos.clone();
+        let label = if demos.len() == 1 {
+            "Try a schematic"
+        } else {
+            "Try the examples"
+        };
         content = content.child(
-            Button::new("Try the examples")
+            Button::new(label)
                 .icon(Icon::BoxMultiple.glyph())
                 .variant(ButtonVariant::GhostMuted)
                 .on_press(move |s: &mut App| s.open_paths(demos.clone()))

@@ -20,24 +20,10 @@ pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
 pub(crate) const APP_ICON: &[u8] = asset!("assets/icon.png");
 
-const DEMOS: &[(&str, &[u8])] = &[
-    (
-        "Cottage.litematic",
-        asset!("fixtures/demos/Cottage.litematic"),
-    ),
-    ("Archway.schem", asset!("fixtures/demos/Archway.schem")),
-    (
-        "Watchtower.schematic",
-        asset!("fixtures/demos/Watchtower.schematic"),
-    ),
-    ("Bloom.nbt", asset!("fixtures/demos/Bloom.nbt")),
-    ("Bridge.snbt", asset!("fixtures/demos/Bridge.snbt")),
-    (
-        "Pyramid.mcstructure",
-        asset!("fixtures/demos/Pyramid.mcstructure"),
-    ),
-    ("Garden.nusn", asset!("fixtures/demos/Garden.nusn")),
-];
+const DEMOS: &[(&str, &[u8])] = &[(
+    "中世纪小屋 by Linvin_.litematic",
+    asset!("fixtures/demos/中世纪小屋 by Linvin_.litematic"),
+)];
 
 /// Materializes the embedded demos into `directory` and returns their real
 /// paths in deterministic order. A file is rewritten atomically only when it

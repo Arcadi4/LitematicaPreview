@@ -54,7 +54,8 @@ fn landscape(path: &Path) -> Option<&'static Landscape> {
     if !MESHING.swap(true, Ordering::Relaxed) {
         let path = path.to_owned();
         std::thread::spawn(move || {
-            let landscape = Landscape::mesh(&path);
+            let landscape = crate::resources::world_demo(&path, true)
+                .and_then(|region| Landscape::mesh(&region));
             if let Err(error) = &landscape {
                 eprintln!("The transition preview landscape failed to mesh: {error}");
             }

@@ -1,3 +1,4 @@
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,18 +59,26 @@ pub fn demos(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-// minecraft-worldgen 0.1.7, Java 26.3, seed 88. Chunks X 8..56, Z 8..24, Y >= 48.
-pub(crate) fn world_demo(directory: &Path) -> Result<PathBuf, String> {
-    let region = directory.join("Woodlands/region");
-    std::fs::create_dir_all(&region)
+pub(crate) fn world_demo(region: &Path, preview_only: bool) -> Result<PathBuf, String> {
+    const START: &str = "r.1.0.mca";
+    let mut archive = zip::ZipArchive::new(Cursor::new(asset!("fixtures/demos/Woodlands.zip")))
+        .map_err(|error| format!("Unable to open Woodlands: {error}"))?;
+    std::fs::create_dir_all(region)
         .map_err(|error| format!("Unable to create {}: {error}", region.display()))?;
-    let coast = region.join("r.1.0.mca");
-    write_if_changed(
-        &region.join("r.0.0.mca"),
-        asset!("fixtures/demos/Woodlands/region/r.0.0.mca"),
-    )?;
-    write_if_changed(&coast, asset!("fixtures/demos/Woodlands/region/r.1.0.mca"))?;
-    Ok(coast)
+    let mut bytes = Vec::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|error| error.to_string())?;
+        let name = file.name().map_err(|error| error.to_string())?;
+        if preview_only && name != START {
+            continue;
+        }
+        let path = region.join(name.as_ref());
+        bytes.clear();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| format!("Unable to read {}: {error}", path.display()))?;
+        write_if_changed(&path, &bytes)?;
+    }
+    Ok(region.join(START))
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {

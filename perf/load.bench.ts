@@ -12,6 +12,6 @@ export default bench({
   cases: {
     Concrete: load("fixtures/pressure/Concrete.litematic"),
     Atrium: load("fixtures/pressure/Atrium.litematic"),
-    Garden: load("fixtures/demos/Garden.nusn"),
+    Cottage: load("fixtures/demos/中世纪小屋 by Linvin_.litematic"),
   },
 })

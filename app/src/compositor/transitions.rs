@@ -49,7 +49,10 @@ impl TransitionStage {
                 *aim += (target - *aim) * follow;
             }
         }
-        if let Err(error) = self.previews.advance(dt, reduced_motion) {
+        let Some(path) = &rt.state.world_demo else {
+            return;
+        };
+        if let Err(error) = self.previews.advance(dt, reduced_motion, path) {
             eprintln!("The transition previews failed to stream: {error}");
         }
         for (index, (transition, pane)) in ColumnTransition::ALL.into_iter().zip(panes).enumerate()

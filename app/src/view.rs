@@ -285,7 +285,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
         )
         .transition(reveal())
         .enter_delay(stagger.delay(2, 5));
-    let mut content = col()
+    let content = col()
         .w_full()
         .max_w(640.0)
         .gap(20.0)
@@ -306,7 +306,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
                         .color(kit.c.text_base),
                 )
                 .child(
-                    text("Drop schematics anywhere to preview them offline")
+                    text("Drop schematics or worlds anywhere to preview them offline")
                         .font(kit.ty.ui)
                         .color(kit.c.text_muted),
                 ),
@@ -321,34 +321,28 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .transition(reveal())
                 .enter_delay(stagger.delay(3, 5)),
         );
+    let mut examples = row().gap(8.0).items_center();
     if !s.demos.is_empty() {
-        let demos = s.demos.clone();
-        let label = if demos.len() == 1 {
-            "Try a schematic"
-        } else {
-            "Try the examples"
-        };
-        content = content.child(
-            Button::new(label)
+        examples = examples.child(
+            Button::new("Explore schematics")
                 .icon(Icon::BoxMultiple.glyph())
                 .variant(ButtonVariant::GhostMuted)
-                .on_press(move |s: &mut App| s.open_paths(demos.clone()))
+                .on_press(|s: &mut App| s.open_paths(s.demos.clone()))
                 .build(kit)
-                .key("welcome-examples")
-                .transition(reveal())
-                .enter_delay(stagger.delay(4, 5)),
+                .key("welcome-examples"),
         );
     }
-    content = content.child(
+    let examples = examples.child(
         Button::new("Explore a world")
-            .icon(Icon::Cube.glyph())
+            .icon(Icon::Globe.glyph())
             .variant(ButtonVariant::GhostMuted)
             .on_press(App::open_world_demo)
             .build(kit)
-            .key("welcome-world")
-            .transition(reveal())
-            .enter_delay(stagger.delay(4, 5)),
+            .key("welcome-world"),
     );
+    let examples = examples
+        .transition(reveal())
+        .enter_delay(stagger.delay(4, 5));
     col()
         .key("welcome")
         .w_full()
@@ -357,7 +351,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
         .min_w(0.0)
         .padding(24.0)
         .center()
-        .child(content)
+        .child(content.child(examples))
         .child(
             text(format!("Version {}", env!("CARGO_PKG_VERSION")))
                 .font(kit.ty.small)

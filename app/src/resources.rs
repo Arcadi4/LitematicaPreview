@@ -33,6 +33,10 @@ const DEMOS: &[(&str, &[u8])] = &[
         "YAMS 2.3 MB.litematic",
         asset!("fixtures/demos/YAMS 2.3 MB.litematic"),
     ),
+    (
+        "IrisSundae230710.litematic",
+        asset!("fixtures/demos/IrisSundae230710.litematic"),
+    ),
 ];
 
 /// Materializes the embedded demos into `directory` and returns their real

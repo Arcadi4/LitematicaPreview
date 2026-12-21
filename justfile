@@ -6,14 +6,14 @@ set positional-arguments
 
 app := "litematica-preview"
 
-# A local core checkout overrides the pinned dependency for development.
+# A local core checkout overrides the crates.io dependency for development.
 # The path is TOML-escaped, then shell-quoted as one argument. `--locked` is
 # dropped while the override is active because the lock cannot describe it.
 core_path := env("LP_CORE_PATH", "")
 core_patch := if core_path == "" {
     ""
 } else {
-    "--config=" + quote('patch."https://github.com/Arcadi4/litematica-preview-core".litematica-preview-core.path="' + replace(replace(core_path, "\\", "\\\\"), "\"", "\\\"") + '"')
+    "--config=patch.crates-io.litematica-preview-core.path=" + quote("\"" + replace(replace(core_path, "\\", "\\\\"), "\"", "\\\"") + "\"")
 }
 locked := if core_path == "" { "--locked" } else { "" }
 

@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn solid_meshing_keeps_hidden_faces_for_section_caps() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let schematic = root.join("../fixtures/demos/Cottage.litematic");
+        let schematic = root.join("../fixtures/demos/中世纪小屋 by Linvin_.litematic");
         let run = |solid| {
             let packs = PackCache::default();
             decode(

@@ -58,6 +58,20 @@ pub fn demos(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+// minecraft-worldgen 0.1.7, Java 26.3, seed 88. Chunks X 8..56, Z 8..24, Y >= 48.
+pub(crate) fn world_demo(directory: &Path) -> Result<PathBuf, String> {
+    let region = directory.join("Woodlands/region");
+    std::fs::create_dir_all(&region)
+        .map_err(|error| format!("Unable to create {}: {error}", region.display()))?;
+    let coast = region.join("r.1.0.mca");
+    write_if_changed(
+        &region.join("r.0.0.mca"),
+        asset!("fixtures/demos/Woodlands/region/r.0.0.mca"),
+    )?;
+    write_if_changed(&coast, asset!("fixtures/demos/Woodlands/region/r.1.0.mca"))?;
+    Ok(coast)
+}
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     match std::fs::read(path) {
         Ok(existing) if existing == bytes => return Ok(()),

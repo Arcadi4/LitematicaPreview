@@ -334,6 +334,19 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .enter_delay(stagger.delay(4, 5)),
         );
     }
+    if let Some(path) = &s.world_demo {
+        let path = path.clone();
+        content = content.child(
+            Button::new("Explore a world")
+                .icon(Icon::Cube.glyph())
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(move |s: &mut App| s.open_paths(vec![path.clone()]))
+                .build(kit)
+                .key("welcome-world")
+                .transition(reveal())
+                .enter_delay(stagger.delay(4, 5)),
+        );
+    }
     col()
         .key("welcome")
         .w_full()

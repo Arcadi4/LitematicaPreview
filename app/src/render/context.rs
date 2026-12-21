@@ -18,7 +18,7 @@ use crate::render::lighting::FrameLighting;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::Scene;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
-use crate::world::terrain::Patch;
+use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 use std::sync::Arc;
@@ -245,14 +245,14 @@ impl LiveScene {
         &mut self,
         batch: Option<&MeshBatch>,
         removed: &[(i32, i32, i32)],
-        patches: &mut [Patch],
+        update: &mut TerrainUpdate,
         permit: UploadPermit,
     ) -> Result<(), RenderError> {
         let scene = self
             .scene
             .as_mut()
             .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
-        scene.update_terrain(&self.pipelines, batch, removed, patches, permit)?;
+        scene.update_terrain(&self.pipelines, batch, removed, update, permit)?;
         self.has_visible_batch = scene.has_visible_batch();
         self.revision = self.revision.wrapping_add(1);
         Ok(())
@@ -921,7 +921,8 @@ impl ThumbnailRenderer {
 
 /// Requests the platform adapter and device used by a headless thumbnail
 /// renderer.
-fn request_headless_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
+pub(crate) fn request_headless_device()
+-> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
     let (backends, backend_label) = headless_backend();
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = backends;

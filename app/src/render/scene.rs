@@ -6,7 +6,7 @@ use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use crate::world::terrain::Patch;
+use crate::world::terrain::{Patch, TerrainUpdate};
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 
@@ -62,6 +62,7 @@ pub struct Scene {
     /// Stream-global texture slots; a slot fills with its first-use pixels.
     textures: Vec<Option<wgpu::BindGroup>>,
     batches: Vec<GeometryBatch>,
+    batch_by_coord: HashMap<(i32, i32, i32), usize>,
     /// Streamed merged-quad patches, independent of standard batch identities.
     patches: HashMap<(i32, i32, i32), TerrainPatch>,
     grid: Option<Grid>,
@@ -74,6 +75,7 @@ impl Scene {
             queue,
             textures: Vec::new(),
             batches: Vec::new(),
+            batch_by_coord: HashMap::new(),
             patches: HashMap::new(),
             grid: None,
         }
@@ -146,6 +148,9 @@ impl Scene {
                         wgpu::IndexFormat::Uint32
                     },
                 });
+            }
+            if let Some(coord) = batch.chunk_coord {
+                self.batch_by_coord.insert(coord, self.batches.len());
             }
             self.batches.push(GeometryBatch {
                 geometry,
@@ -314,14 +319,14 @@ impl Scene {
         pipelines: &Pipelines,
         batch: Option<&MeshBatch>,
         removed: &[(i32, i32, i32)],
-        patches: &mut [Patch],
+        update: &mut TerrainUpdate,
         permit: UploadPermit,
     ) -> Result<(), RenderError> {
         permit.check(&self.device).map_err(RenderError::Device)?;
         if let Some(batch) = batch {
             self.validate_batch(batch)?;
         }
-        for patch in patches.iter() {
+        for patch in &update.patches {
             self.validate_patch(patch, batch)?;
         }
 
@@ -329,7 +334,16 @@ impl Scene {
         if let Some(batch) = batch {
             self.write_batch(pipelines, batch);
         }
-        for patch in patches {
+        for cut in &update.cuts {
+            let batch = &mut self.batches[self.batch_by_coord[&cut.coord]];
+            let part = &mut batch.parts[cut.part_index];
+            part.index_count = (cut.indices.len() / part.index_size as usize) as u32;
+            if !cut.indices.is_empty() {
+                self.queue
+                    .write_buffer(&batch.geometry, part.index_offset, &cut.indices);
+            }
+        }
+        for patch in &mut update.patches {
             self.replace_patch(patch);
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
@@ -367,6 +381,14 @@ impl Scene {
         let before = self.batches.len();
         self.batches
             .retain(|batch| batch.coord.is_none_or(|coord| !coords.contains(&coord)));
+        if self.batches.len() != before {
+            self.batch_by_coord.clear();
+            for (index, batch) in self.batches.iter().enumerate() {
+                if let Some(coord) = batch.coord {
+                    self.batch_by_coord.insert(coord, index);
+                }
+            }
+        }
         self.batches.len() != before
     }
 
@@ -445,7 +467,7 @@ impl Scene {
                 }
                 let mut bound = false;
                 for part in &batch.parts {
-                    if (part.alpha_mode == 2) != blended {
+                    if part.index_count == 0 || (part.alpha_mode == 2) != blended {
                         continue;
                     }
                     if !bound {

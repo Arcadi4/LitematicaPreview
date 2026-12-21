@@ -362,8 +362,8 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             let victims = admission.trim(&session, &wanted.nearest, budget);
             if !victims.is_empty() {
                 session.core.release(&victims);
-                let mut patches = session.terrain.remove(&victims);
-                upload(state, None, &victims, &mut patches, &check)?;
+                let mut update = session.terrain.remove(&victims);
+                upload(state, None, &victims, &mut update, &check)?;
                 info_dirty = true;
             }
             reconcile_due = resident_bytes(&session) > budget && admission.order.len() > 1;
@@ -386,8 +386,8 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                         .chunk_coord
                         .expect("region batches have a grid coordinate");
                     admission.loaded(coord);
-                    let mut patches = session.terrain.insert(coord, &mut batch);
-                    upload(state, Some(&batch), &[], &mut patches, &check)?;
+                    let mut update = session.terrain.insert(coord, &mut batch);
+                    upload(state, Some(&batch), &[], &mut update, &check)?;
                     seen_geometry = true;
                     info_dirty = true;
                 }
@@ -479,10 +479,19 @@ fn upload(
     state: &State,
     batch: Option<&MeshBatch>,
     removed: &[Coord],
-    patches: &mut [terrain::Patch],
+    update: &mut terrain::TerrainUpdate,
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut bytes: usize = patches.iter().map(|patch| patch.instances.len()).sum();
+    let mut bytes: usize = update
+        .patches
+        .iter()
+        .map(|patch| patch.instances.len())
+        .sum();
+    bytes += update
+        .cuts
+        .iter()
+        .map(|cut| cut.indices.len())
+        .sum::<usize>();
     if let Some(batch) = batch {
         bytes += batch.geometry.len();
         bytes += batch.textures.iter().map(|t| t.pixels.len()).sum::<usize>();
@@ -492,7 +501,7 @@ fn upload(
     state
         .scene
         .lock()
-        .update_terrain(batch, removed, patches, permit)
+        .update_terrain(batch, removed, update, permit)
         .map_err(|error| error.to_string())
 }
 

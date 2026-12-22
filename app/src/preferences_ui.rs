@@ -66,7 +66,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => "Appearance",
             PreferencesSection::Controls => "Controls",
             PreferencesSection::Lighting => "Lighting",
-            PreferencesSection::Transitions => "Transitions",
+            PreferencesSection::Transitions => "View & transitions",
             PreferencesSection::Performance => "Performance",
             PreferencesSection::Updates => "Updates",
         }
@@ -168,7 +168,7 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let groups = match s.preferences_section {
         PreferencesSection::Appearance => return appearance(s, k),
-        PreferencesSection::Transitions => return transitions(s, k),
+        PreferencesSection::Transitions => projection_and_transitions(s, k),
         PreferencesSection::Lighting => lighting(s, k),
         PreferencesSection::Controls => controls(s, k),
         PreferencesSection::Performance => performance(s, k),
@@ -389,25 +389,65 @@ fn choose_transition(s: &mut App, transition: ColumnTransition) {
     }
 }
 
-/// Every transition playing live side by side; pressing one picks it.
-fn transitions(s: &App, k: &Kit) -> El {
+fn projection_and_transitions(s: &App, k: &Kit) -> Vec<El> {
+    let projection = group(
+        k,
+        "projection",
+        Some("Projection"),
+        vec![
+            toggle_setting(
+                k,
+                "schematic-orthographic",
+                "Orthographic view for schematics",
+                "Show blocks at the same scale regardless of distance.",
+                s.preferences.schematic_orthographic,
+                false,
+                |s| {
+                    s.preferences.schematic_orthographic = !s.preferences.schematic_orthographic;
+                    s.save_preferences();
+                },
+            ),
+            toggle_setting(
+                k,
+                "world-orthographic",
+                "Orthographic view for streamed worlds",
+                "Apply the same scale to terrain and the transition previews below.",
+                s.preferences.world_orthographic,
+                false,
+                |s| {
+                    s.preferences.world_orthographic = !s.preferences.world_orthographic;
+                    s.save_preferences();
+                    s.request_frame();
+                },
+            ),
+        ],
+        Some(note(
+            k,
+            "Turn off orthographic view to use perspective. Spectator mode always uses perspective.",
+        )),
+    );
+
     let chosen = s.preferences.world.transition;
     let mut stage = row()
         .key(TRANSITION_STAGE)
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .h(288.0)
+        .padding(12.0)
         .gap(12.0);
     for (index, transition) in ColumnTransition::ALL.into_iter().enumerate() {
         stage = stage.child(transition_pane(k, index, transition, transition == chosen));
     }
-    col()
-        .w_full()
-        .h_full()
-        .px(24.0)
-        .pt(24.0)
-        .pb(20.0)
-        .child(stage)
+    let transitions = group(
+        k,
+        "transitions",
+        Some("Chunk transitions"),
+        vec![stage],
+        Some(note(
+            k,
+            "Select a preview to choose how chunks appear and disappear.",
+        )),
+    );
+    vec![projection, transitions]
 }
 
 fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: bool) -> El {

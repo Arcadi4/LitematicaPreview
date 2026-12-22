@@ -170,10 +170,13 @@ impl Preview {
         let mut scene = LiveScene::new(device, queue);
         scene.set_column_transition(transition);
         scene.set_world_fog(true);
+        let mut camera = Camera::new();
+        // Keep the miniature's narrow perspective independent of spectator FOV.
+        camera.set_fov(28.0);
         Self {
             transition,
             scene,
-            camera: Camera::new(),
+            camera,
             stage: None,
             fitted: None,
         }
@@ -264,6 +267,7 @@ impl TransitionPreviews {
         &mut self,
         dt: f32,
         reduced_motion: bool,
+        orthographic: bool,
         path: &Path,
     ) -> Result<(), String> {
         let Some(landscape) = landscape(path) else {
@@ -272,6 +276,10 @@ impl TransitionPreviews {
         self.clock += dt;
         for preview in &mut self.previews {
             preview.sync(landscape, self.clock)?;
+            if preview.camera.is_orthographic() != orthographic {
+                preview.camera.set_orthographic(orthographic);
+                preview.fitted = None;
+            }
             preview.scene.advance_terrain(dt, reduced_motion);
         }
         Ok(())

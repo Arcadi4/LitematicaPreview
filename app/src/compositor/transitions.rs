@@ -7,8 +7,7 @@ use crate::preferences_ui::{TRANSITION_EFFECT, transition_pane_key};
 use crate::render::scene::ColumnTransition;
 use crate::world::demo::TransitionPreviews;
 
-/// The transitions preferences page: every [`ColumnTransition`] playing live in its pane,
-/// the camera leaning toward the pointer.
+/// The live transition previews in View & transitions. Both cameras lean toward the pointer.
 pub(super) struct TransitionStage {
     previews: TransitionPreviews,
     blit: Blit,
@@ -49,10 +48,12 @@ impl TransitionStage {
                 *aim += (target - *aim) * follow;
             }
         }
-        if let Err(error) = self
-            .previews
-            .advance(dt, reduced_motion, &rt.state.world_demo_dir)
-        {
+        if let Err(error) = self.previews.advance(
+            dt,
+            reduced_motion,
+            rt.state.preferences.world_orthographic,
+            &rt.state.world_demo_dir,
+        ) {
             eprintln!("The transition previews failed to stream: {error}");
         }
         for (index, (transition, pane)) in ColumnTransition::ALL.into_iter().zip(panes).enumerate()

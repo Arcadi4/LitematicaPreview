@@ -2,7 +2,7 @@
 
 pub(super) mod transition;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
@@ -486,22 +486,6 @@ impl Scene {
         }
         let gpu = TerrainPatch::upload(&self.device, &self.queue, patch);
         self.patches.insert(patch.coord, gpu);
-    }
-
-    /// Drops every batch at a listed chunk coordinate. Dropping a batch
-    /// releases its geometry buffers. Returns whether anything was removed.
-    pub fn remove_coords(&mut self, coords: &[(i32, i32, i32)]) -> bool {
-        if coords.is_empty() {
-            return false;
-        }
-        let coords: HashSet<(i32, i32, i32)> = coords.iter().copied().collect();
-        let before = self.batches.len();
-        self.batches
-            .retain(|batch| batch.coord.is_none_or(|coord| !coords.contains(&coord)));
-        self.rebuild_batch_index();
-        self.pending_cuts
-            .retain(|(coord, _), _| !coords.contains(coord));
-        self.batches.len() != before
     }
 
     /// Whether any attached standard batch or terrain patch can still draw.

@@ -26,8 +26,8 @@ use rune::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// The shipped vertical field of view, in degrees.
-pub const DEFAULT_FOV_DEGREES: f32 = 28.0;
+/// The shipped spectator field of view, in vertical degrees.
+pub const DEFAULT_FOV_DEGREES: f32 = 70.0;
 /// The shipped spectator look multiplier.
 pub const DEFAULT_SENSITIVITY: f32 = 1.0;
 /// Narrowest and widest accepted field of view, matching the camera's own clamp.
@@ -689,11 +689,14 @@ pub struct Preferences {
     pub theme: Theme,
     /// Spectator look multiplier applied on top of Rune's camera base speed.
     pub sensitivity: f32,
-    /// Vertical field of view in degrees.
+    /// Vertical field of view in spectator mode, in degrees.
     pub fov: f32,
+    /// Orbit projections. Spectator mode always uses perspective.
+    pub schematic_orthographic: bool,
+    pub world_orthographic: bool,
     /// Reverses both axes of mouse orbit, pan, and spectator look.
     pub invert_mouse: bool,
-    /// Reverses the mouse wheel's zoom and layer-step directions.
+    /// Reverses the wheel for zoom, layer steps, and spectator flight speed.
     pub invert_scroll: bool,
     pub auto_update: bool,
     pub update_source: crate::update::Source,
@@ -715,6 +718,8 @@ impl Default for Preferences {
             theme: Theme::System,
             sensitivity: DEFAULT_SENSITIVITY,
             fov: DEFAULT_FOV_DEGREES,
+            schematic_orthographic: false,
+            world_orthographic: true,
             invert_mouse: false,
             invert_scroll: false,
             auto_update: true,

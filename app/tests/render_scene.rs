@@ -228,7 +228,7 @@ fn render_pixels(
     let target = device.create_texture(&descriptor);
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene regression depth"),
-        format: wgpu::TextureFormat::Depth24Plus,
+        format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         ..descriptor
     });
@@ -256,7 +256,7 @@ fn render_pixels(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -337,7 +337,7 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
         &queue,
         1,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth32Float,
     );
     let status = DeviceStatus::new(device.clone());
     let uploads = Arc::new(UploadWindow::with_device(&status, 1));
@@ -529,7 +529,7 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
     };
     let camera = FrameCamera {
         view_projection: [
-            0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 1.0,
         ],
         offset: [0.0; 3],
         section: [1.0, 1.0, 1.0, 0.0],
@@ -547,7 +547,7 @@ fn section_clip_uses_block_cells_not_shifted_integers() {
         &gpu.queue,
         1,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth32Float,
     );
     let status = DeviceStatus::new(gpu.device.clone());
     let uploads = Arc::new(UploadWindow::with_device(&status, 1));
@@ -681,7 +681,7 @@ fn quantized_upper_bottom_face_is_not_kept_at_the_cut() {
         &gpu.queue,
         1,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth32Float,
     );
     let status = DeviceStatus::new(gpu.device.clone());
     let uploads = Arc::new(UploadWindow::with_device(&status, 1));

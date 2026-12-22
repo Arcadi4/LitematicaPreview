@@ -1,8 +1,7 @@
 //! Column-major vector and matrix helpers uploaded directly to WGSL
 //! `mat4x4<f32>`.
 //!
-//! Perspective matrices use wgpu clip space: `z` is in `[0, 1]`, with near
-//! mapping to 0 and far to 1.
+//! Reversed wgpu depth: the near plane maps to 1, the far limit to 0.
 
 /// A 3-component vector.
 pub type Vec3 = [f32; 3];
@@ -54,16 +53,27 @@ pub fn mul3(v: Vec3, scale: f32) -> Vec3 {
     [v[0] * scale, v[1] * scale, v[2] * scale]
 }
 
-/// Right-handed perspective matrix; `near` maps to 0 and `far` to 1.
+/// Right-handed infinite perspective. At distance `d`, depth is `near / d`.
 /// `fov_y_radians` is the vertical field of view; `aspect` is width over height.
-pub fn perspective(fov_y_radians: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+pub fn perspective(fov_y_radians: f32, aspect: f32, near: f32) -> Mat4 {
     let f = 1.0 / (fov_y_radians / 2.0).tan();
     let mut m = [0.0f32; 16];
     m[0] = f / aspect;
     m[5] = f;
-    m[10] = far / (near - far);
     m[11] = -1.0;
-    m[14] = near * far / (near - far);
+    m[14] = near;
+    m
+}
+
+/// Right-handed parallel projection. A negative `near` includes space behind
+/// the eye, so orbiting through the model need not clip its front.
+pub fn orthographic(span_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let mut m = [0.0; 16];
+    m[0] = 2.0 / (span_y * aspect);
+    m[5] = 2.0 / span_y;
+    m[10] = 1.0 / (far - near);
+    m[14] = far / (far - near);
+    m[15] = 1.0;
     m
 }
 
@@ -120,17 +130,18 @@ mod tests {
     }
 
     #[test]
-    fn perspective_maps_near_and_far_to_zero_and_one() {
-        let m = perspective(28.0f32.to_radians(), 1.5, 0.01, 0.24);
-        let near = [0.0, 0.0, -0.01, 1.0];
-        let far = [0.0, 0.0, -0.24, 1.0];
-        let (nc, fc) = (transform(&m, near), transform(&m, far));
-        assert!(nc[3] > 0.0 && fc[3] > 0.0);
-        assert!((nc[2] / nc[3]).abs() < 1e-6, "near must map to z = 0");
-        assert!(
-            ((fc[2] / fc[3]) - 1.0).abs() < 1e-4,
-            "far must map to z = 1"
-        );
+    fn perspective_keeps_distant_surfaces_in_front_of_the_clear_depth() {
+        let m = perspective(28.0f32.to_radians(), 1.5, 0.05);
+        let depth = |distance: f32| {
+            let clip = transform(&m, [0.0, 0.0, -distance, 1.0]);
+            assert!(clip[3] > 0.0);
+            clip[2] / clip[3]
+        };
+        assert_eq!(depth(0.05), 1.0);
+        assert!(depth(0.025) > 1.0);
+        assert_eq!(depth(0.1), 0.5);
+        assert!(depth(1_000_000.0) > depth(1_000_001.0));
+        assert!(depth(1_000_001.0) > 0.0);
     }
 
     #[test]
@@ -175,7 +186,7 @@ mod tests {
     #[test]
     fn look_at_centres_an_off_axis_target_throughout_an_orbit() {
         let target = [3.0, -2.0, 5.0];
-        let projection = perspective(28.0f32.to_radians(), 1.5, 0.1, 100.0);
+        let projection = perspective(28.0f32.to_radians(), 1.5, 0.1);
         for (yaw, pitch) in [(0.0f32, 0.0f32), (0.7, 0.6), (-1.2, -0.4), (2.4, 1.2)] {
             let eye = [
                 target[0] + 10.0 * pitch.cos() * yaw.sin(),

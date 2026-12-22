@@ -67,14 +67,15 @@ fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
         .filter(|p| p.role == Role::Merged)
         .flat_map(|p| p.instances.as_chunks::<24>().0)
     {
-        let z = f32::from_le_bytes(instance[8..12].try_into().unwrap());
-        if z == 31.5 && instance[18] != 0 {
+        let chunk_z = i32::from_le_bytes(instance[4..8].try_into().unwrap());
+        let z = chunk_z * WIDTH + i32::from(instance[9]);
+        if z == 32 && instance[18] != 0 {
             assert_eq!(instance[18], 127);
             assert_eq!(instance[14], 1);
-            exposed.push(f32::from_le_bytes(instance[4..8].try_into().unwrap()));
+            exposed.push(i16::from_le_bytes(instance[10..12].try_into().unwrap()));
         }
     }
-    assert_eq!(exposed, [-3.5, -1.5]);
+    assert_eq!(exposed, [-3, -1]);
     let restored = terrain.remove(&[(0, 0, 2)]);
     let near = restored
         .patches
@@ -107,7 +108,7 @@ fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
     let [face] = seam.instances.as_chunks::<24>().0 else {
         panic!("one cancelled face");
     };
-    assert_eq!(f32::from_le_bytes(face[0..4].try_into().unwrap()), 15.5);
+    assert_eq!(face[8], 0, "the seam lies on the entering column's -X edge");
     assert_eq!(face[16], 127, "the near column's +X wall");
     assert!(
         terrain

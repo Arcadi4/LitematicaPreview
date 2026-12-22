@@ -622,7 +622,12 @@ fn controls(s: &App, k: &Kit) -> Vec<El> {
     vec![
         camera(s, k),
         bindings(s, k, Mode::Preview, None),
-        bindings(s, k, Mode::Spectator, None),
+        bindings(
+            s,
+            k,
+            Mode::Spectator,
+            Some(note(k, "Use the mouse wheel to adjust flight speed.")),
+        ),
     ]
 }
 
@@ -646,7 +651,7 @@ fn camera(s: &App, k: &Kit) -> El {
         k,
         "invert-scroll",
         "Invert mouse scroll",
-        "Reverse the mouse wheel's zoom and layer-step directions.",
+        "Reverse scrolling for zoom, layer selection, and flight speed.",
         s.preferences.invert_scroll,
         false,
         |s: &mut App| {

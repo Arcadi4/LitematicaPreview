@@ -29,7 +29,7 @@ fn dx12_startup_pipelines_validate() {
             &queue,
             samples,
             wgpu::TextureFormat::Bgra8UnormSrgb,
-            wgpu::TextureFormat::Depth24Plus,
+            wgpu::TextureFormat::Depth32Float,
         );
         let error = pollster::block_on(errors.pop());
         assert!(

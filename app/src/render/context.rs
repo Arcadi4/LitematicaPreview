@@ -34,7 +34,7 @@ const THUMBNAIL_CLEAR: [f64; 3] = [0.00335, 0.00518, 0.00802];
 pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
 /// Depth attachment format shared by every scene pass.
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Source of unique scene identities within the process.
 static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
@@ -414,7 +414,7 @@ impl LiveScene {
         self.pipelines.write_environment(
             &self.queue,
             self.lighting,
-            self.fog.then(|| camera.eye_position()),
+            self.fog.then_some(camera),
             self.transition,
         );
         let target = targets
@@ -569,7 +569,7 @@ impl LiveScene {
             depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
@@ -686,11 +686,15 @@ fn attachments(
     (depth, color)
 }
 
-/// Uses 4x MSAA when the WebGPU guarantees it for the target format; 1x
-/// otherwise.
+/// Use 4x MSAA only when both attachments support it.
 fn preferred_samples(device: &wgpu::Device) -> u32 {
-    let features = TARGET_FORMAT.guaranteed_format_features(device.features());
-    if features.flags.sample_count_supported(4) {
+    let features = device.features();
+    if [TARGET_FORMAT, DEPTH_FORMAT].into_iter().all(|format| {
+        format
+            .guaranteed_format_features(features)
+            .flags
+            .sample_count_supported(4)
+    }) {
         4
     } else {
         1
@@ -779,7 +783,7 @@ fn capture_scene_thumbnail(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,

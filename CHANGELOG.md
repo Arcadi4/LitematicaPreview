@@ -2,6 +2,8 @@
 
 ## Improvements
 
+- Open streamed worlds in an orthographic view, pan across terrain and use Home to return to the opened region. Choose the projection for schematics and worlds separately in Preferences → View & transitions.
+- Zoom toward the pointer and switch to isometric, top or front views. In spectator mode, scroll to adjust flight speed.
 - Scroll the mouse wheel the Windows way by default: rolling the wheel up zooms in and steps the layer rail up. Turn on "Invert mouse scroll" in Preferences to reverse both.
 
 # v1.0.0-rc.3

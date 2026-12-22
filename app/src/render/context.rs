@@ -281,18 +281,6 @@ impl LiveScene {
         Ok(())
     }
 
-    /// Drops the geometry of every listed chunk and stops drawing a scene that
-    /// has no visible batch left.
-    pub fn remove_batches(&mut self, chunks: &[(i32, i32, i32)]) {
-        let Some(scene) = self.scene.as_mut() else {
-            return;
-        };
-        if scene.remove_coords(chunks) {
-            self.has_visible_batch = scene.has_visible_batch();
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
     /// Adopts the current model bounds while streaming; streamed scenes keep
     /// no ground grid.
     pub fn update_scene_bounds(&mut self, info: &PreviewInfo) {

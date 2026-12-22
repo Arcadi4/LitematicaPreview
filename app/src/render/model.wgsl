@@ -212,8 +212,8 @@ fn vertex_compact(
     return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, tint);
 }
 
-// 28-byte wide vertex: float3 absolute position, float2 uv, SNORM8x4 normal,
-// UNORM8x4 color. The part uniforms are 0/1, so the position passes through.
+// 28-byte wide vertex: float3 position relative to the part origin, float2 uv,
+// SNORM8x4 normal, UNORM8x4 color.
 @vertex
 fn vertex_float(
     @location(0) position: vec3<f32>,

@@ -64,7 +64,7 @@ impl StreamView {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum CacheKey {
     File(PathBuf),
     World(PathBuf),
@@ -79,9 +79,10 @@ impl CacheKey {
         }
     }
 
-    fn path(&self) -> &Path {
+    fn version(&self) -> Result<FileVersion, String> {
         match self {
-            Self::File(path) | Self::World(path) => path,
+            Self::File(path) => source_version(path),
+            Self::World(directory) => world::source_version(directory),
         }
     }
 }
@@ -1253,9 +1254,9 @@ impl App {
             return;
         }
         let id = self.load_id;
-        let path = key.path().to_owned();
+        let key = key.clone();
         self.background(
-            move || source_version(&path),
+            move || key.version(),
             move |s, result, _| s.apply_source_check(id, result.ok()),
         );
     }
@@ -1506,13 +1507,6 @@ impl App {
     fn begin_stream(&mut self, layout: world::Layout) {
         self.load_started = Some(Instant::now());
         self.active_key = Some(CacheKey::World(layout.directory.clone()));
-        self.source = match source_version(&layout.directory) {
-            Ok(version) => Some(version),
-            Err(error) => {
-                self.fail_preview(error);
-                return;
-            }
-        };
         self.preview = Preview::Loading("Loading region", 0, 0);
         let forked = self.gpu.lock().factory().map(LiveScene::fork);
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
@@ -1596,6 +1590,7 @@ impl App {
                         gpu.trim_parked();
                     }
                     Event::Warning { message } => gpu.parked[index].warning = Some(message),
+                    Event::Source(version) => gpu.parked[index].source = Some(version),
                     Event::Info { .. } => {}
                 }
             }
@@ -1605,6 +1600,10 @@ impl App {
         }
         match event {
             Event::Paused { .. } => false,
+            Event::Source(version) => {
+                self.source = Some(version);
+                false
+            }
             Event::Info {
                 info,
                 min_layer,
@@ -2529,7 +2528,7 @@ mod tests {
         entry.visible = false;
         entry.source = None;
         entry.started = Some(Instant::now());
-        let path = entry.key.path().to_owned();
+        let path = PathBuf::from(format!("{id}.nbt"));
         app.gpu.lock().park(entry);
         app.loader_job = Some(id);
         let version = version();

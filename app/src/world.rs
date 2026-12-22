@@ -18,6 +18,7 @@ use litematica_preview_core::{
 };
 use parking_lot::Mutex;
 
+use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer};
 use crate::render::context::LiveScene;
@@ -91,6 +92,22 @@ pub(crate) fn detect(path: &Path) -> Option<Layout> {
     })
 }
 
+/// Identity of every region file in `directory`. Minecraft rewrites them in place, which
+/// leaves the directory's own metadata unchanged.
+pub(crate) fn source_version(directory: &Path) -> Result<FileVersion, String> {
+    let inspect = |error| format!("Unable to inspect {}: {error}", directory.display());
+    let mut version = FileVersion::default();
+    for entry in fs::read_dir(directory).map_err(inspect)? {
+        let path = entry.map_err(inspect)?.path();
+        if region_coord(&path).is_some()
+            && let Some(file) = file_version(&path).map_err(inspect)?
+        {
+            version = version.merge(file);
+        }
+    }
+    Ok(version)
+}
+
 fn region_coord(path: &Path) -> Option<(i32, i32)> {
     let mut parts = path.file_name()?.to_str()?.split('.');
     if !parts.next()?.eq_ignore_ascii_case("r") {
@@ -105,6 +122,7 @@ fn region_coord(path: &Path) -> Option<(i32, i32)> {
 }
 
 pub(crate) enum Event {
+    Source(FileVersion),
     Paused {
         resident_bytes: usize,
     },
@@ -258,6 +276,10 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             Ok(())
         }
     };
+    emit(
+        state,
+        Event::Source(source_version(&state.layout.directory)?),
+    );
     // The resolved pack must outlive the session that borrows it.
     let pack = state.packs.resolve(&state.layers, &check)?;
     // Atlas packing has no cancellation hook; it is the only phase that cannot stop early.

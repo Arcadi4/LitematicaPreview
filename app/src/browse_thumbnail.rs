@@ -71,10 +71,20 @@ fn hash_file_checked(
 }
 
 /// Cheap identity used to detect a source changing underneath a job.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FileVersion {
     len: u64,
     modified: Option<std::time::SystemTime>,
+}
+
+impl FileVersion {
+    /// One identity for two sources: their total size and newest modification time.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            len: self.len.wrapping_add(other.len),
+            modified: self.modified.max(other.modified),
+        }
+    }
 }
 
 pub(crate) fn file_version(path: &Path) -> io::Result<Option<FileVersion>> {

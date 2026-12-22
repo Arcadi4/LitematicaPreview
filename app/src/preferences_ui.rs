@@ -77,7 +77,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => Icon::Color.glyph(),
             PreferencesSection::Controls => Icon::Keyboard.glyph(),
             PreferencesSection::Lighting => Icon::Sun.glyph(),
-            PreferencesSection::WorldPreviews => Icon::Sparkle.glyph(),
+            PreferencesSection::WorldPreviews => Icon::Globe.glyph(),
             PreferencesSection::Performance => Icon::Gauge.glyph(),
             PreferencesSection::Updates => Icon::ArrowDownload.glyph(),
         }

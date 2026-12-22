@@ -872,6 +872,20 @@ mod tests {
     }
 
     #[test]
+    fn rewriting_a_region_in_place_changes_the_world_version() {
+        let root = temp_dir("version");
+        let region = root.join("region");
+        let first = region_file(&region, "r.0.0.mca");
+        region_file(&region, "r.1.0.mca");
+        let before = source_version(&region).unwrap();
+        fs::write(region.join("notes.txt"), b"unrelated").unwrap();
+        assert!(source_version(&region).unwrap() == before);
+        fs::write(&first, b"saved").unwrap();
+        assert!(source_version(&region).unwrap() != before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_non_region_parent_is_not_a_layout() {
         let root = temp_dir("parent");
         let directory = root.join("schematics");

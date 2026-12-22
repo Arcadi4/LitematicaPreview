@@ -2612,6 +2612,70 @@ mod tests {
     }
 
     #[test]
+    fn a_background_load_can_be_discarded_until_its_tab_opens() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut resources = GpuResources::default();
+        for id in [1, 2] {
+            let mut entry = parked(&factory, id, 0, 0);
+            entry.loading = true;
+            resources.park(entry);
+        }
+        assert!(resources.discard_loading(1));
+        assert!(!resources.discard_loading(1));
+        resources
+            .take_parked(&CacheKey::File("2.nbt".into()))
+            .unwrap();
+        assert!(!resources.discard_loading(2));
+    }
+
+    #[test]
+    fn closing_the_last_tab_releases_cached_previews() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut app = ready_app(None);
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        app.gpu.lock().park(parked(&factory, 2, 1, 1));
+        app.close_tab(0, &mut Tx::default());
+        assert!(app.gpu.lock().parked.is_empty());
+    }
+
+    #[test]
+    fn toggling_streaming_reframes_region_tabs_and_keeps_schematics() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut app = ready_app(None);
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let region = PathBuf::from("world/region/r.0.1.mca");
+        for (id, key) in [
+            (2, CacheKey::File("2.nbt".into())),
+            (3, CacheKey::File(region.clone())),
+            (4, CacheKey::World("world/region".into())),
+        ] {
+            let mut entry = parked(&factory, id, 1, 1);
+            entry.key = key;
+            app.gpu.lock().park(entry);
+        }
+        app.add_tab(0, Arc::new(Nearby::new(vec![region])));
+        app.tabs[1].camera.set_model_bounds([500.0; 3], [600.0; 3]);
+        app.tabs[1].interacted = true;
+        app.tabs[1].finish_file(&metadata(0));
+        app.preferences.world.enabled ^= true;
+        app.apply_preview_preferences();
+
+        assert!(app.tabs[0].loaded && matches!(app.preview, Preview::Ready(_)));
+        assert!(!app.tabs[1].loaded && app.tabs[1].layers.is_none());
+        let ids: Vec<_> = app.gpu.lock().parked.iter().map(|e| e.load_id).collect();
+        assert_eq!(ids, [2]);
+        app.tabs[1].finish_file(&metadata(0));
+        assert_eq!(app.tabs[1].camera.look_target(), [7.5; 3]);
+    }
+
+    #[test]
     fn changed_source_only_prompts_for_the_checked_load() {
         let mut app = ready_app(None);
         app.source = Some(version());

@@ -1740,6 +1740,12 @@ impl App {
         self.streamer.is_some() && self.preferences.world.fog
     }
 
+    pub(crate) fn world_sun(&self) -> Option<u32> {
+        self.streamer
+            .is_some()
+            .then_some(self.preferences.world.sun_minute)
+    }
+
     fn begin_stream(&mut self, layout: world::Layout) {
         self.load_started = Some(Instant::now());
         self.active_key = Some(CacheKey::World(layout.directory.clone()));

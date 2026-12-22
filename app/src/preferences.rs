@@ -534,6 +534,8 @@ pub struct WorldSettings {
     /// Render radius in 16-block columns around the camera focus.
     pub render_distance: u32,
     pub fog: bool,
+    /// Minute of the day that places the sun.
+    pub sun_minute: u32,
     /// Resident geometry and decoded chunk budget in MiB.
     pub memory_mb: u32,
     pub transition: ColumnTransition,
@@ -545,6 +547,7 @@ impl Default for WorldSettings {
             enabled: true,
             render_distance: 24,
             fog: true,
+            sun_minute: 14 * 60 + 30,
             memory_mb: 256,
             transition: ColumnTransition::default(),
         }
@@ -558,6 +561,9 @@ impl WorldSettings {
     pub const MAX_DISTANCE: u32 = 48;
     pub const MIN_MEMORY_MB: u32 = 64;
     pub const MAX_MEMORY_MB: u32 = 2048;
+    /// Closer to sunrise and sunset, shadows grow longer than the loaded terrain.
+    pub const MIN_SUN_MINUTE: u32 = 7 * 60;
+    pub const MAX_SUN_MINUTE: u32 = 17 * 60;
 
     /// Streaming radius in blocks.
     pub fn block_radius(&self) -> f32 {
@@ -571,6 +577,9 @@ impl WorldSettings {
         self.memory_mb = self
             .memory_mb
             .clamp(Self::MIN_MEMORY_MB, Self::MAX_MEMORY_MB);
+        self.sun_minute = self
+            .sun_minute
+            .clamp(Self::MIN_SUN_MINUTE, Self::MAX_SUN_MINUTE);
         self
     }
 }

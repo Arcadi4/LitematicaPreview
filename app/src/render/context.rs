@@ -13,10 +13,11 @@
 //! only consumes it. Scene state lives in [`crate::render::scene::Scene`];
 //! camera math lives in [`crate::render::camera::Camera`].
 
-use crate::render::camera::{Camera, FrameCamera};
+use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
+use crate::render::sun::ShadowView;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
@@ -93,6 +94,10 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     fog: bool,
+    /// Minute of the day that places the sun over a streamed world.
+    sun: Option<u32>,
+    /// Seconds of terrain motion so far; ages the shadow map.
+    clock: f32,
     transition: ColumnTransition,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
@@ -112,6 +117,19 @@ struct EncodedFrame {
     revision: u64,
 }
 
+/// Seconds between shadow redraws while columns move.
+const SHADOW_INTERVAL: f32 = 0.1;
+
+/// What the shared shadow map currently holds.
+#[derive(Clone, Copy)]
+struct ShadowContent {
+    scene: u64,
+    revision: u64,
+    animate: bool,
+    view: ShadowView,
+    drawn: f32,
+}
+
 /// A size-stable sRGB texture the Rune compositor samples.
 struct PresentationTarget {
     view: wgpu::TextureView,
@@ -128,6 +146,7 @@ struct Targets {
     color_view: Option<wgpu::TextureView>,
     /// Scene identity and snapshot of the frame currently in the presentation.
     content: Option<(u64, EncodedFrame)>,
+    shadow: Option<ShadowContent>,
 }
 
 impl LiveScene {
@@ -155,6 +174,8 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            sun: None,
+            clock: 0.0,
             transition: ColumnTransition::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
@@ -182,6 +203,8 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            sun: None,
+            clock: 0.0,
             transition: self.transition,
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
@@ -324,6 +347,13 @@ impl LiveScene {
         }
     }
 
+    pub(crate) fn set_world_sun(&mut self, minute: Option<u32>) {
+        if self.sun != minute {
+            self.sun = minute;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn set_column_transition(&mut self, transition: ColumnTransition) {
         if self.transition != transition {
             self.transition = transition;
@@ -335,6 +365,7 @@ impl LiveScene {
         let Some(scene) = &mut self.scene else {
             return false;
         };
+        self.clock += dt;
         if scene.advance(dt, reduced_motion) {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -397,8 +428,13 @@ impl LiveScene {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
-        self.pipelines
-            .write_environment(&self.queue, self.fog.then_some(camera), self.transition);
+        let sun = self.encode_shadow(encoder, &mut targets.shadow, camera, true);
+        self.pipelines.write_environment(
+            &self.queue,
+            self.fog.then_some(camera),
+            self.transition,
+            sun.as_ref().map(|(view, frame)| (view, frame)),
+        );
         let target = targets
             .presentation
             .as_ref()
@@ -479,13 +515,18 @@ impl LiveScene {
             camera.frame_camera(true),
             camera.frame_camera(false),
         );
-        self.pipelines
-            .write_environment(&self.queue, None, ColumnTransition::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
+        let sun = self.encode_shadow(&mut encoder, &mut self.targets.lock().shadow, camera, false);
+        self.pipelines.write_environment(
+            &self.queue,
+            None,
+            ColumnTransition::default(),
+            sun.as_ref().map(|(view, frame)| (view, frame)),
+        );
         self.encode_pass(
             &mut encoder,
             &view,
@@ -521,6 +562,58 @@ impl LiveScene {
             stride,
             self.format,
         ))
+    }
+
+    /// Redraws the shared shadow map when `content` is out of date, and returns the sun's
+    /// view for the scene pass. `None` without a sun.
+    fn encode_shadow(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        content: &mut Option<ShadowContent>,
+        camera: &Camera,
+        animate: bool,
+    ) -> Option<(ShadowView, FrameCamera)> {
+        let scene = self.scene.as_ref()?;
+        let view = ShadowView::new(self.sun?, camera)?;
+        let frame = view.frame(camera.frame_camera(false).offset);
+        let moving = animate && scene.animating();
+        let current = content.is_some_and(|last| {
+            last.scene == self.id
+                && last.animate == animate
+                && last.view == view
+                && (last.revision == self.revision
+                    || moving && self.clock - last.drawn < SHADOW_INTERVAL)
+        });
+        if !current {
+            *content = Some(ShadowContent {
+                scene: self.id,
+                revision: self.revision,
+                animate,
+                view,
+                drawn: self.clock,
+            });
+            let map = self
+                .pipelines
+                .begin_shadow(&self.device, &self.queue, &frame);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sun shadows"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: map,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let frustum = Frustum::from_view_projection(&frame.view_projection, frame.offset);
+            scene.draw_shadows(&self.pipelines, &mut pass, camera, frustum, animate);
+        }
+        Some((view, frame))
     }
 
     /// Encodes the clear and scene into `target`, resolving MSAA when enabled.

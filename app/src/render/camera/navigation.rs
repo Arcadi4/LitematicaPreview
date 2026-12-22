@@ -120,6 +120,19 @@ impl Camera {
         2.0 * self.distance * self.half_fov_tan()
     }
 
+    /// Radius around [`Self::focus`] that holds the terrain in view. `None` outside worlds.
+    pub(crate) fn ground_reach(&self) -> Option<f32> {
+        /// Hills above and below the focus shift where the view meets the ground.
+        const RELIEF: f32 = 64.0;
+        let radius = self.world?.radius;
+        if !self.is_orthographic() {
+            return Some(radius);
+        }
+        let half = self.span() * 0.5;
+        let depth = half / self.minimum_pitch().max(self.pitch).sin();
+        Some(((half * self.aspect).hypot(depth) + RELIEF).min(radius))
+    }
+
     pub(crate) fn aspect(&self) -> f32 {
         self.aspect
     }

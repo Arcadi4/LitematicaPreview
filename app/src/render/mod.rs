@@ -5,4 +5,5 @@ pub mod context;
 pub mod math;
 pub mod pipelines;
 pub mod scene;
+mod sun;
 pub mod upload;

@@ -110,7 +110,7 @@ pub(crate) struct Frustum {
 
 impl Frustum {
     /// Gribb/Hartmann extraction for wgpu clip space (`z` in `[0, 1]`).
-    fn from_view_projection(matrix: &Mat4, offset: Vec3) -> Self {
+    pub(super) fn from_view_projection(matrix: &Mat4, offset: Vec3) -> Self {
         let row = |index: usize| {
             [
                 matrix[index],

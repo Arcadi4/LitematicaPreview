@@ -28,10 +28,16 @@ struct Environment {
     fog: vec4<f32>,
     // `ColumnTransition::uniform`: style, then blocks a moving column travels.
     motion: vec4<f32>,
+    // Render-relative positions to shadow map clip space.
+    sun_projection: mat4x4<f32>,
+    // Direction toward the sun, then blocks per shadow texel; 0 without a sun.
+    sun: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> environment: Environment;
+@group(0) @binding(2) var shadow_map: texture_depth_2d;
+@group(0) @binding(3) var shadow_sampler: sampler_comparison;
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
@@ -157,8 +163,8 @@ fn render_origin(chunk: vec2<i32>) -> vec2<f32> {
     return vec2<f32>(chunk * 16 + vec2<i32>(whole)) + fract(camera.offset.xz);
 }
 
-fn project(position: vec3<f32>, drop: f32) -> vec4<f32> {
-    return camera.view_projection * vec4<f32>(position - vec3<f32>(0, drop * environment.motion.y, 0), 1.0);
+fn settle(position: vec3<f32>, drop: f32) -> vec3<f32> {
+    return position - vec3<f32>(0, drop * environment.motion.y, 0);
 }
 
 struct VertexOutput {
@@ -174,6 +180,8 @@ struct VertexOutput {
     @location(5) @interpolate(flat) role: u32,
     @location(6) @interpolate(flat) opacity: f32,
     @location(7) @interpolate(flat) chunk: vec2<i32>,
+    // Position relative to the render origin.
+    @location(8) relative: vec3<f32>,
 };
 
 fn mesh_vertex(
@@ -187,7 +195,8 @@ fn mesh_vertex(
     let drop = displacement(cell_index(chunk));
     let origin = render_origin(chunk);
     let local = part.origin + delta;
-    output.position = project(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
+    output.relative = settle(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
+    output.position = camera.view_projection * vec4<f32>(output.relative, 1.0);
     output.opacity = 1.0 - drop;
     output.tex_uv = tex_uv;
     output.normal = normal;
@@ -256,7 +265,8 @@ fn vertex_terrain(
     let role = vertex_index / 6u;
     let cell = cell_index(chunk);
     let drop = select(0.0, displacement(cell), role == ROLE_COLUMN);
-    output.position = project(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
+    output.relative = settle(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
+    output.position = camera.view_projection * vec4<f32>(output.relative, 1.0);
     output.opacity = 1.0 - drop;
     if role == ROLE_SEAM {
         // Seams bind the entering column's patch, so the face's own column
@@ -290,6 +300,54 @@ fn face_light(normal: vec3<f32>) -> f32 {
         return FACE_BLENDED;
     }
     return dot(normal * normal, vec3<f32>(FACE_X, select(FACE_DOWN, FACE_UP, normal.y > 0.0), FACE_Z));
+}
+
+// Share of a face's light that remains in shadow.
+const SHADE: f32 = 0.5;
+
+// Shadow map coverage around a point, 1 in full sun.
+fn sun_exposure(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
+    // The offset keeps a face from shadowing itself across texel steps.
+    let lifted = relative + normal * environment.sun.w * 1.5;
+    let clip = (environment.sun_projection * vec4<f32>(lifted, 1.0)).xyz;
+    if any(abs(clip.xy) >= vec2<f32>(1.0)) {
+        return 1.0;
+    }
+    let uv = clip.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    var lit = 0.0;
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(vec2<i32>(x, y)) * texel, clip.z);
+        }
+    }
+    return lit / 9.0;
+}
+
+fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if environment.sun.w == 0.0 {
+        return 1.0;
+    }
+    let steep = abs(normal);
+    // Plants are crossed sprites, and blended faces are unsorted; neither has a dark side.
+    let flat = alpha_mode == 2u || max(steep.x, max(steep.y, steep.z)) < 0.9;
+    let facing = select(smoothstep(0.0, 0.2, dot(normal, environment.sun.xyz)), 1.0, flat);
+    let lift = select(normal, vec3<f32>(0.0, 1.0, 0.0), flat);
+    return mix(SHADE, 1.0, min(facing, sun_exposure(relative, lift)));
+}
+
+// Depth-only pass from the sun.
+@fragment
+fn fragment_shadow(input: VertexOutput) {
+    let alpha = textureSample(block_texture, block_sampler, input.tex_uv).a * input.tint.a;
+    let owner = floor((input.local_xz + 0.5 - input.normal.xz * 0.25) / 16.0);
+    let index = cell_index(input.chunk + vec2<i32>(owner));
+    if input.opacity == 0.0 || (input.role == ROLE_MERGED && displacement(index) > 0.0) {
+        discard;
+    }
+    if alpha_mode == 1u && alpha < 0.5 {
+        discard;
+    }
 }
 
 @fragment
@@ -351,7 +409,7 @@ fn fragment_scene(
             mist = 1.0 - input.opacity;
         }
     }
-    var color = base.rgb * face_light(normal);
+    var color = base.rgb * face_light(normal) * sunlight(input.relative, normal);
     if environment.fog.x > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
         var ray = environment.fog.yz;

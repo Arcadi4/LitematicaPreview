@@ -619,6 +619,45 @@ fn section_clip_uses_block_cells_not_shifted_integers() {
     );
 }
 
+#[test]
+fn faces_meeting_at_a_block_edge_differ_in_brightness() {
+    let Some(gpu) = rune::Gpu::test_headless() else {
+        return;
+    };
+    let pipelines = Pipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        1,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Depth32Float,
+    );
+    let status = DeviceStatus::new(gpu.device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
+    let brightness = |normal: [i8; 3]| {
+        let (mut batch, camera) = quad(true, 0, 255);
+        for vertex in 0..4 {
+            let at = vertex * batch.vertex_stride as usize + 16;
+            batch.geometry[at..at + 3].copy_from_slice(&normal.map(|axis| axis as u8));
+        }
+        let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+        let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
+        scene.attach_batch(&pipelines, &batch, permit).unwrap();
+        uploads.drain(&|| Ok(())).unwrap();
+        let bounds = (batch.info.min, batch.info.max);
+        let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera, bounds);
+        image.iter().step_by(4).copied().max().unwrap()
+    };
+    let axes = [[127, 0, 0], [0, 127, 0], [0, 0, 127]];
+    let sides = axes.map(|axis| [brightness(axis), brightness(axis.map(|value: i8| -value))]);
+    for (first, second) in [(0, 1), (1, 2), (0, 2)] {
+        for a in sides[first] {
+            for b in sides[second] {
+                assert!(a.abs_diff(b) >= 15, "adjacent faces blend: {sides:?}");
+            }
+        }
+    }
+}
+
 /// Two horizontal quads at the same cut: the top face of layer 2, and the
 /// bottom face of layer 3 quantized just below the boundary. Both use the
 /// no-cull cutout pipeline, so only the section classifier can reject the

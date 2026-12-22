@@ -915,6 +915,7 @@ impl App {
                 self.activate(next.id, tx);
             } else {
                 self.active = None;
+                self.clear_parked();
                 self.browse_rows.clear();
                 self.begin_preview();
             }

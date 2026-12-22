@@ -286,13 +286,18 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut admission = Admission::new(wanted.nearest.len());
     let (min, max) = initial_bounds(focus, settings.block_radius());
     state.scene.lock().prepare(min, max);
-    if let Some(texture) = session.core.take_atlas() {
+    // The session never releases the atlas, so terrain gets the whole budget on top of it.
+    let atlas_bytes = if let Some(texture) = session.core.take_atlas() {
         state
             .scene
             .lock()
             .upload_texture(&texture)
             .map_err(|error| error.to_string())?;
-    }
+        texture.pixels.len()
+    } else {
+        0
+    };
+    budget = budget.saturating_add(atlas_bytes);
 
     let mut last_info = Instant::now()
         .checked_sub(INFO_INTERVAL)
@@ -351,7 +356,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             return Ok(());
         }
         if settings_dirty {
-            budget = budget_bytes(&settings);
+            budget = budget_bytes(&settings).saturating_add(atlas_bytes);
         }
         if settings_dirty || view_dirty {
             wanted = desired(focus, forward, settings.block_radius());

@@ -9,9 +9,9 @@
 //! delivers with no key behind it still arrives as a logical [`KeyEvent`].
 
 use rune::{
-    Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
-    PhysicalKeyCode, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row,
-    text,
+    Align, Anim, Color, Cursor, Drag, El, Key, KeyEvent, LineCap, LiveRegion, Mods, Phase,
+    PhysicalInput, PhysicalKeyCode, Shadow, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
+    col, el, icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
@@ -359,6 +359,12 @@ pub(crate) const PREVIEW_EFFECT: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewPane {
+    Sun,
+    Choice(PreviewChoice),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewChoice {
     World(bool),
     Schematic(bool),
     Transition(ColumnTransition),
@@ -366,15 +372,17 @@ pub(crate) enum PreviewPane {
 
 impl PreferencesSection {
     pub(crate) fn panes(self) -> &'static [PreviewPane] {
+        use PreviewChoice::*;
         use PreviewPane::*;
         match self {
             Self::WorldPreviews => &[
-                World(true),
-                World(false),
-                Transition(ColumnTransition::Rise),
-                Transition(ColumnTransition::Grow),
+                Choice(World(true)),
+                Choice(World(false)),
+                Sun,
+                Choice(Transition(ColumnTransition::Rise)),
+                Choice(Transition(ColumnTransition::Grow)),
             ],
-            Self::Controls => &[Schematic(true), Schematic(false)],
+            Self::Controls => &[Choice(Schematic(true)), Choice(Schematic(false))],
             _ => &[],
         }
     }
@@ -382,13 +390,15 @@ impl PreferencesSection {
 
 impl PreviewPane {
     pub(crate) fn key(self) -> &'static str {
+        use PreviewChoice::*;
         match self {
-            Self::World(true) => "world-orthographic",
-            Self::World(false) => "world-perspective",
-            Self::Schematic(true) => "schematic-orthographic",
-            Self::Schematic(false) => "schematic-perspective",
-            Self::Transition(ColumnTransition::Rise) => "transition-rise",
-            Self::Transition(ColumnTransition::Grow) => "transition-grow",
+            Self::Sun => "world-sun",
+            Self::Choice(World(true)) => "world-orthographic",
+            Self::Choice(World(false)) => "world-perspective",
+            Self::Choice(Schematic(true)) => "schematic-orthographic",
+            Self::Choice(Schematic(false)) => "schematic-perspective",
+            Self::Choice(Transition(ColumnTransition::Rise)) => "transition-rise",
+            Self::Choice(Transition(ColumnTransition::Grow)) => "transition-grow",
         }
     }
 
@@ -405,7 +415,9 @@ impl PreviewPane {
             .inert()
             .a11y_hidden()
     }
+}
 
+impl PreviewChoice {
     fn selected(self, s: &App) -> bool {
         match self {
             Self::World(ortho) => s.preferences.world_orthographic == ortho,
@@ -436,17 +448,121 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         vec![preview_row(
             s,
             k,
-            ColumnTransition::ALL.map(PreviewPane::Transition),
+            ColumnTransition::ALL.map(PreviewChoice::Transition),
         )],
         Some(note(k, "Choose how chunks appear and disappear.")),
     );
+    let sun = group(
+        k,
+        "sun",
+        Some("Sun"),
+        vec![row().w_full().h(256.0).padding(12.0).child(sun_pane(s, k))],
+        Some(note(
+            k,
+            "Drag across the picture to change the time of day and the shadows in streamed worlds.",
+        )),
+    );
     vec![
-        projection(s, k, PreviewPane::World, "World projection"),
+        projection(s, k, PreviewChoice::World, "World projection"),
+        sun,
         transitions,
     ]
 }
 
-fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewPane, title: &str) -> El {
+/// The sun's path across [`sun_pane`], in fractions of the pane.
+struct SunPath;
+
+impl SunPath {
+    const SUNRISE: f32 = 6.0 * 60.0;
+    const DAYLIGHT: f32 = 12.0 * 60.0;
+    const REACH: f32 = 0.48;
+
+    fn point(minute: f32) -> [f32; 2] {
+        let (sin, cos) =
+            ((minute - Self::SUNRISE) / Self::DAYLIGHT * std::f32::consts::PI).sin_cos();
+        [0.5 - cos * Self::REACH, 0.62 - sin * 0.5]
+    }
+
+    /// The selectable minute whose point lies nearest to `x`, in five-minute steps.
+    fn minute(x: f32) -> u32 {
+        let angle = ((0.5 - x) / Self::REACH).clamp(-1.0, 1.0).acos();
+        let minute = Self::SUNRISE + angle / std::f32::consts::PI * Self::DAYLIGHT;
+        ((minute / 5.0).round() as u32 * 5)
+            .clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE)
+    }
+}
+
+fn set_sun(s: &mut App, minute: u32) {
+    s.preferences.world.sun_minute =
+        minute.clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
+    s.request_frame();
+}
+
+/// Woodlands seen toward the south, so the sun crosses the picture from left to right.
+fn sun_pane(s: &App, k: &Kit) -> El {
+    const STEP: i32 = 15;
+    let minute = s.preferences.world.sun_minute;
+    let (first, last) = (WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
+    let time = format!("{}:{:02}", minute / 60, minute % 60);
+    let path: Vec<_> = (first..=last)
+        .step_by(20)
+        .map(|minute| SunPath::point(minute as f32))
+        .collect();
+    let sun = SunPath::point(minute as f32);
+    // A round-capped dot keeps its shape when the path stretches with the pane.
+    let dot = [sun[0] + 1e-4, sun[1]];
+    let light = Color::srgb(0xffd15c);
+    let shape = Shape::new()
+        .view_box(1.0, 1.0)
+        .stroke(path, 1.5, k.alpha(k.c.text_base, 0.35))
+        .segment(sun, dot, 34.0, LineCap::Round, k.alpha(light, 0.22))
+        .segment(sun, dot, 18.0, LineCap::Round, light);
+    preview_pane(s, k, PreviewPane::Sun, false, pane_title(k, &time))
+        .child(
+            el().key("sun-path")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .inert()
+                .a11y_hidden()
+                .shape(shape),
+        )
+        .cursor(Cursor::ResizeColumn)
+        .role("slider")
+        .label("Time of day")
+        .description("Moves the sun and the shadows in streamed worlds.")
+        .range_value(f64::from(minute), f64::from(first), f64::from(last))
+        .range_step(f64::from(STEP))
+        .a11y_value(time)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, k.c.border_focus)
+        .on_step(|s: &mut App, steps, _| {
+            let minute = s.preferences.world.sun_minute;
+            set_sun(s, minute.saturating_add_signed(steps * STEP));
+            s.save_preferences();
+        })
+        .on_step_limit(move |s: &mut App, end, _| {
+            set_sun(s, if end { last } else { first });
+            s.save_preferences();
+        })
+        .on_drag(|s: &mut App, drag: &mut Drag, tx: &mut Tx| {
+            match drag.phase {
+                Phase::Down => drag.data = s.preferences.world.sun_minute as f32,
+                Phase::Up => {
+                    if drag.cancelled() {
+                        set_sun(s, drag.data as u32);
+                    }
+                    s.save_preferences();
+                    return;
+                }
+                Phase::Move => {}
+            }
+            set_sun(s, SunPath::minute(drag.x / drag.w));
+            tx.instant();
+        })
+}
+
+fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewChoice, title: &str) -> El {
     group(
         k,
         "projection",
@@ -459,7 +575,7 @@ fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewPane, title: &str) -> E
     )
 }
 
-fn preview_row(s: &App, k: &Kit, panes: impl IntoIterator<Item = PreviewPane>) -> El {
+fn preview_row(s: &App, k: &Kit, panes: impl IntoIterator<Item = PreviewChoice>) -> El {
     row()
         .w_full()
         .h(256.0)
@@ -468,41 +584,22 @@ fn preview_row(s: &App, k: &Kit, panes: impl IntoIterator<Item = PreviewPane>) -
         .children(panes.into_iter().map(|pane| preview_choice(s, k, pane)))
 }
 
-fn preview_choice(s: &App, k: &Kit, choice: PreviewPane) -> El {
-    let chosen = choice.selected(s);
-    let title = match choice {
-        PreviewPane::World(true) | PreviewPane::Schematic(true) => "Orthographic",
-        PreviewPane::World(false) | PreviewPane::Schematic(false) => "Perspective",
-        PreviewPane::Transition(ColumnTransition::Rise) => "Rise",
-        PreviewPane::Transition(ColumnTransition::Grow) => "Grow",
-    };
-    let label = match choice {
-        PreviewPane::World(_) => format!("{title} view for streamed worlds"),
-        PreviewPane::Schematic(_) => format!("{title} view for schematics"),
-        PreviewPane::Transition(_) => format!("Use the {title} transition"),
-    };
-    let heading = row().gap(6.0).center_y().child(
-        text(title)
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base)
-            .a11y_hidden(),
-    );
-    let heading = if chosen {
-        heading.child(
-            icon(Icon::Checkmark.glyph(), 14.0)
-                .color(k.c.bg_accent)
-                .a11y_hidden(),
-        )
-    } else {
-        heading
-    };
-    let pane = col()
-        .key(choice.key())
+fn pane_title(k: &Kit, title: &str) -> El {
+    text(title)
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base)
+        .a11y_hidden()
+}
+
+/// A live picture with `heading` in its corner.
+fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) -> El {
+    col()
+        .key(pane.key())
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .radius(k.radius.lg)
-        .child(choice.effect(s.preferences_section))
+        .child(pane.effect(s.preferences_section))
         .child(
             el().absolute(0.0, 0.0)
                 .w_full()
@@ -517,30 +614,56 @@ fn preview_choice(s: &App, k: &Kit, choice: PreviewPane) -> El {
                         k.c.border_base
                     },
                 ),
-        );
-    pane.child(
-        col().px(12.0).py(10.0).inert().child(
-            col()
-                .radius(k.radius.md)
-                .px(7.0)
-                .py(4.0)
-                .fill(k.alpha(k.c.bg_base, 0.9))
-                .child(heading),
-        ),
-    )
-    .cursor(Cursor::Pointer)
-    .role("button")
-    .focusable(true)
-    .focus_ring(2.0, 2.0, k.c.border_focus)
-    .a11y_selected(chosen)
-    .label(label)
-    .on_press(move |s: &mut App| choice.choose(s))
+        )
+        .child(
+            row().px(12.0).py(10.0).inert().child(
+                col()
+                    .radius(k.radius.md)
+                    .px(7.0)
+                    .py(4.0)
+                    .fill(k.alpha(k.c.bg_base, 0.9))
+                    .child(heading),
+            ),
+        )
+}
+
+fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> El {
+    let chosen = choice.selected(s);
+    let title = match choice {
+        PreviewChoice::World(true) | PreviewChoice::Schematic(true) => "Orthographic",
+        PreviewChoice::World(false) | PreviewChoice::Schematic(false) => "Perspective",
+        PreviewChoice::Transition(ColumnTransition::Rise) => "Rise",
+        PreviewChoice::Transition(ColumnTransition::Grow) => "Grow",
+    };
+    let label = match choice {
+        PreviewChoice::World(_) => format!("{title} view for streamed worlds"),
+        PreviewChoice::Schematic(_) => format!("{title} view for schematics"),
+        PreviewChoice::Transition(_) => format!("Use the {title} transition"),
+    };
+    let heading = row().gap(6.0).center_y().child(pane_title(k, title));
+    let heading = if chosen {
+        heading.child(
+            icon(Icon::Checkmark.glyph(), 14.0)
+                .color(k.c.bg_accent)
+                .a11y_hidden(),
+        )
+    } else {
+        heading
+    };
+    preview_pane(s, k, PreviewPane::Choice(choice), chosen, heading)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, k.c.border_focus)
+        .a11y_selected(chosen)
+        .label(label)
+        .on_press(move |s: &mut App| choice.choose(s))
 }
 
 fn controls(s: &App, k: &Kit) -> Vec<El> {
     vec![
         camera(s, k),
-        projection(s, k, PreviewPane::Schematic, "Schematic projection"),
+        projection(s, k, PreviewChoice::Schematic, "Schematic projection"),
         bindings(s, k, Mode::Preview, None),
         bindings(
             s,
@@ -1700,7 +1823,7 @@ mod tests {
         runtime.frame(1.0);
         press(&mut runtime, "Perspective view for streamed worlds");
         press(&mut runtime, "Perspective view for streamed worlds");
-        runtime.wheel(700.0, 300.0, -240.0);
+        runtime.wheel(700.0, 300.0, -560.0);
         for _ in 0..30 {
             runtime.frame(1.0 / 60.0);
         }
@@ -1710,6 +1833,49 @@ mod tests {
         assert!(saved.schematic_orthographic);
         assert!(!saved.world_orthographic);
         assert_eq!(saved.world.transition, ColumnTransition::Grow);
+    }
+
+    #[test]
+    fn dragging_the_sun_follows_the_pointer_and_saves_the_time() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::WorldPreviews;
+        app.preferences_path = std::env::temp_dir().join(format!(
+            "litematica-preview-sun-{}.json",
+            std::process::id()
+        ));
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 900.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let pane = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("Time of day"))
+            .expect("the sun picture is drawn");
+        let [x, y, w, h] = pane.rect;
+        let minute = |runtime: &Runtime<App>| runtime.state.preferences.world.sun_minute;
+        let y = y + h * 0.5;
+
+        runtime.pointer_move(x + w * 0.5, y);
+        runtime.pointer_down(x + w * 0.5, y);
+        runtime.frame(0.0);
+        assert_eq!(minute(&runtime), 12 * 60);
+        for at in [0.2, 0.4, 0.8] {
+            runtime.pointer_move(x + w * at, y);
+            runtime.frame(0.0);
+            let [sun, _] = SunPath::point(minute(&runtime) as f32);
+            assert!((sun - at).abs() < 0.02, "the sun is at {sun}, not {at}");
+        }
+        runtime.pointer_move(x + w * 2.0, y);
+        runtime.pointer_up(x + w * 2.0, y);
+        runtime.frame(0.0);
+        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
+        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        assert_eq!(saved.world.sun_minute, WorldSettings::MAX_SUN_MINUTE);
     }
 
     #[test]

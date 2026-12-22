@@ -198,6 +198,8 @@ pub(crate) struct Preview {
     stage: Option<Stage>,
     sample: &'static Sample,
     fitted: Option<(u32, u32)>,
+    /// Fills the width with terrain below an open sky, instead of showing the whole sample.
+    close_up: bool,
 }
 
 struct Stage {
@@ -253,7 +255,13 @@ impl Preview {
             stage,
             sample,
             fitted: None,
+            close_up: false,
         })
+    }
+
+    pub(crate) fn set_sun(&mut self, minute: u32) {
+        self.close_up = true;
+        self.scene.set_world_sun(Some(minute));
     }
 
     pub(crate) fn advance(
@@ -316,17 +324,25 @@ impl Preview {
         orientation: [f32; 2],
     ) -> Result<wgpu::TextureView, String> {
         self.camera.set_orthographic(orthographic);
-        if self.fitted.replace(size) != Some(size) {
+        let refit = self.fitted.replace(size) != Some(size);
+        if refit {
             self.camera.resize(size.0 as f32, size.1 as f32);
             self.camera.fit();
             if self.camera.is_world() {
-                let span = 140.0 / self.camera.aspect().min(1.25);
+                let span = if self.close_up {
+                    76.0 / self.camera.aspect()
+                } else {
+                    140.0 / self.camera.aspect().min(1.25)
+                };
                 self.camera.zoom(span / self.camera.span());
             } else {
                 self.camera.zoom(0.93);
             }
         }
         self.camera.set_orientation(orientation[0], orientation[1]);
+        if refit && self.close_up {
+            self.camera.pan(0.0, size.1 as f32 * 0.5);
+        }
         let (view, _) = self
             .scene
             .encode(encoder, size, &self.camera)

@@ -3,7 +3,7 @@ use rune::wgpu;
 
 use super::Blit;
 use crate::app::App;
-use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewPane};
+use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewChoice, PreviewPane};
 use crate::world::demo::{Preview, Sample};
 
 pub(super) struct PreviewStage {
@@ -68,13 +68,19 @@ impl PreviewStage {
             {
                 continue;
             }
+            let world = &rt.state.preferences.world;
             let (orthographic, transition) = match pane {
-                PreviewPane::Schematic(ortho) | PreviewPane::World(ortho) => (ortho, None),
-                PreviewPane::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
+                PreviewPane::Sun => (rt.state.preferences.world_orthographic, None),
+                PreviewPane::Choice(
+                    PreviewChoice::Schematic(ortho) | PreviewChoice::World(ortho),
+                ) => (ortho, None),
+                PreviewPane::Choice(PreviewChoice::Transition(t)) => {
+                    (rt.state.preferences.world_orthographic, Some(t))
+                }
             };
             if self.previews[index].is_none() {
                 let sample = match pane {
-                    PreviewPane::Schematic(_) => {
+                    PreviewPane::Choice(PreviewChoice::Schematic(_)) => {
                         let Some(path) = rt.state.demos.first() else {
                             continue;
                         };
@@ -107,10 +113,16 @@ impl PreviewStage {
             } else {
                 0.0
             };
-            let orientation = [
-                std::f32::consts::FRAC_PI_4 + orbit + self.aim[0] * 0.35,
-                0.52 - self.aim[1] * 0.16,
-            ];
+            let orientation = if pane == PreviewPane::Sun {
+                preview.set_sun(world.sun_minute);
+                // Toward the south, where the sun crosses from left to right.
+                [std::f32::consts::PI, 0.62]
+            } else {
+                [
+                    std::f32::consts::FRAC_PI_4 + orbit + self.aim[0] * 0.35,
+                    0.52 - self.aim[1] * 0.16,
+                ]
+            };
             let size = (
                 (width * scale).round().max(1.0) as u32,
                 (height * scale).round().max(1.0) as u32,

@@ -864,6 +864,12 @@ impl App {
         self.activate(id, tx);
     }
 
+    fn new_camera(&self) -> Camera {
+        let mut camera = Camera::new();
+        camera.set_grid(self.grid);
+        camera
+    }
+
     fn add_tab(&mut self, index: usize, nearby: Arc<Nearby>) -> u64 {
         let path = &nearby.paths[index];
         if let Some(tab) = self.tabs.iter_mut().find(|tab| &tab.path == path) {
@@ -873,8 +879,7 @@ impl App {
         }
         let id = self.next_tab;
         self.next_tab += 1;
-        let mut camera = Camera::new();
-        camera.set_grid(self.grid);
+        let camera = self.new_camera();
         self.tabs.push(Tab {
             id,
             tab_token: id.to_string(),
@@ -2109,8 +2114,28 @@ impl App {
         if chunks_changed && self.streamer.is_none() {
             self.cacheable = false;
         }
-        if std::mem::replace(&mut self.world_enabled, enabled) != enabled {
-            self.clear_parked();
+        let toggled = std::mem::replace(&mut self.world_enabled, enabled) != enabled;
+        if chunks_changed {
+            self.oversized.clear();
+        }
+        if toggled || chunks_changed {
+            self.gpu.lock().parked.retain(|entry| match &entry.key {
+                CacheKey::World(_) => !toggled,
+                CacheKey::File(path) => !chunks_changed && !(toggled && world::region_path(path)),
+            });
+            self.reap_loader();
+        }
+        if toggled {
+            // A region opened alone sits at its own origin, so its framing never fits the world.
+            let camera = self.new_camera();
+            for tab in &mut self.tabs {
+                if world::region_path(&tab.path) {
+                    tab.camera = camera.clone();
+                    tab.interacted = false;
+                    tab.loaded = false;
+                    tab.layers = None;
+                }
+            }
             self.refresh_browser();
             if self.streamer.is_some()
                 || self
@@ -2119,12 +2144,6 @@ impl App {
             {
                 self.begin_preview();
             }
-        } else if chunks_changed {
-            self.gpu
-                .lock()
-                .parked
-                .retain(|entry| matches!(entry.key, CacheKey::World(_)));
-            self.reap_loader();
         }
     }
 

@@ -757,6 +757,7 @@ impl App {
         };
         if panning && camera.is_world() {
             camera.pan_ground(from, [from[0] + dx * sign, from[1] + dy * sign], height);
+            self.ground_pivot(height);
         } else if panning {
             camera.pan(dx * sign, dy * sign);
         } else {
@@ -774,8 +775,22 @@ impl App {
 
     pub(crate) fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
         let hit = self.pick(point);
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        let height = hit.map_or(camera.focus()[1], |hit| hit[1]);
+        camera.zoom_at(factor, point, hit);
+        if camera.is_world() {
+            self.ground_pivot(height);
+        }
+    }
+
+    /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
+    fn ground_pivot(&mut self, height: f64) {
+        let Some(tab) = self.active_tab() else { return };
+        let hit = self.pick(tab.camera.viewport_center());
         if let Some(camera) = self.camera_mut() {
-            camera.zoom_at(factor, point, hit);
+            camera.ground_pivot(hit, height);
         }
     }
 

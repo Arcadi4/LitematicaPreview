@@ -187,6 +187,18 @@ impl Camera {
         self.target = hit;
     }
 
+    /// Slides the pivot along the view axis to `hit`, or to `height` without one. The picture
+    /// stays the same, but the pivot no longer keeps a height left over from other terrain.
+    pub(crate) fn ground_pivot(&mut self, hit: Option<Point>, height: f64) {
+        let forward = self.forward();
+        let along = ((height - self.target[1]) / f64::from(forward[1])) as f32;
+        if let Some(hit) = hit {
+            self.anchor_orbit(hit);
+        } else if self.is_orthographic() || self.distance + along > 1.0 {
+            self.anchor_orbit(offset(self.target, forward, along));
+        }
+    }
+
     pub(crate) fn zoom_at(&mut self, factor: f32, pixel: [f32; 2], hit: Option<Point>) {
         self.zoom_about(factor, hit.unwrap_or_else(|| self.plane_point(pixel)));
     }

@@ -190,7 +190,7 @@ fn viewer(s: &App, kit: &Kit) -> El {
         viewer = viewer.child(
             stage_caption(s, kit)
                 .unwrap_or_else(|| preview_metadata(s, kit))
-                .absolute(12.0, 12.0),
+                .absolute(8.0, 8.0),
         );
     }
     if s.dropping {
@@ -626,7 +626,7 @@ fn stage(s: &App, kit: &Kit) -> El {
             .pin(Some(8.0), None, Some(12.0), Some(8.0))
             .gap(12.0)
             .center_y()
-            .child(view_controls(s, kit)),
+            .child(viewport_overlay(kit).child(view_controls(s, kit))),
     );
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
@@ -970,6 +970,14 @@ fn stage_caption(s: &App, kit: &Kit) -> Option<El> {
     Some(caption)
 }
 
+fn viewport_overlay(kit: &Kit) -> El {
+    row()
+        .center_y()
+        .padding(4.0)
+        .radius(6.0)
+        .fill(kit.alpha(kit.c.bg_base, 0.9))
+}
+
 fn view_controls(s: &App, kit: &Kit) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
@@ -1103,11 +1111,10 @@ fn view_controls(s: &App, kit: &Kit) -> El {
 
 fn export_controls(s: &App, kit: &Kit) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
-    row()
+    viewport_overlay(kit)
         .key("export-controls")
         .pin(None, Some(8.0), Some(8.0), None)
         .gap(2.0)
-        .center_y()
         .child(
             IconButton::new(Icon::Copy.glyph())
                 .variant(IconButtonVariant::GhostMuted)
@@ -1142,10 +1149,12 @@ fn preview_metadata(s: &App, kit: &Kit) -> El {
         Preview::Failed(_) => "Preview unavailable".into(),
         Preview::None => "Preparing preview…".into(),
     };
-    text(counts)
-        .key("preview-metadata")
-        .font(kit.ty.small)
-        .color(kit.c.text_weak)
+    viewport_overlay(kit).inert().child(
+        text(counts)
+            .key("preview-metadata")
+            .font(kit.ty.small)
+            .color(kit.c.text_muted),
+    )
 }
 
 fn toast_entry(toast: El) -> El {

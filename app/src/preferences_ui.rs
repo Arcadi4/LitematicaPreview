@@ -1847,6 +1847,7 @@ mod tests {
         drag(&mut runtime, [w * 0.5, h * 0.9], [80.0, 0.0]);
         assert_eq!(minute(&runtime), start, "looking around keeps the time");
         assert_ne!(runtime.state.diorama.sun(), sun);
+        assert!(!runtime.state.preferences_path.exists());
 
         let from = runtime.state.diorama.sun();
         // The grab point is off centre, and the sun must not jump under it.
@@ -1857,6 +1858,25 @@ mod tests {
         let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
         std::fs::remove_file(&runtime.state.preferences_path).unwrap();
         assert_eq!(saved.world.sun_minute, minute(&runtime));
+
+        // Grab the sun while it still glides to the chosen time.
+        runtime.state.preferences.world.sun_minute = 1020;
+        runtime.state.diorama = crate::diorama::Diorama::new(720);
+        runtime.state.diorama.resize([w, h]);
+        let [sx, sy] = runtime.state.diorama.sun();
+        runtime.pointer_move(x + sx, y + sy);
+        runtime.pointer_down(x + sx, y + sy);
+        runtime.frame(0.0);
+        runtime.pointer_move(x + sx - 40.0, y + sy);
+        runtime.frame(0.0);
+        assert_ne!(minute(&runtime), 1020);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.0);
+        assert_eq!(minute(&runtime), 1020, "a cancelled drag keeps the time");
+        assert!(!runtime.state.preferences_path.exists());
     }
 
     #[test]

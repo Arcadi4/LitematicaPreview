@@ -614,6 +614,52 @@ fn a_block_shades_what_lies_behind_it_from_the_sun() {
 }
 
 #[test]
+fn a_sinking_column_does_not_shade_itself() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the sinking shadow test");
+        return;
+    };
+    let factory = LiveScene::new(&device, &queue);
+    // Brightness of a leaving block's top between two redraws of the shadow map.
+    let tops = |sun: Option<f32>| {
+        let mut scene = factory.fork();
+        let window = scene.upload_window(1);
+        let mut terrain = Terrain::default();
+        let mut camera = Camera::new();
+        camera.resize(128.0, 128.0);
+        camera.set_world([0.0, -8.0, 15.0], 48.0, true);
+        camera.set_orientation(0.0, std::f32::consts::FRAC_PI_2);
+        scene.prepare([-8.5, -8.5, -8.5], [8.5, 8.5, 32.5]);
+        scene.set_world_sun(sun);
+        let coord = (0, 0, 0);
+        let mut batch = stone([0, -8, 15]);
+        batch.chunk_coord = Some(coord);
+        let mut patches = terrain.insert(coord, &mut batch);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(Some(&batch), &[], &mut patches, permit)
+            .unwrap();
+        scene.advance_terrain(1.0, true);
+        animated_frame(&device, &queue, &mut scene, &camera, 0.0);
+        let mut patches = terrain.remove(&[coord]);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(None, &[coord], &mut patches, permit)
+            .unwrap();
+        [0.0, 0.03, 0.03].map(|dt| {
+            let image = animated_frame(&device, &queue, &mut scene, &camera, dt);
+            image.rgba()[(64 * 128 + 64) * 4]
+        })
+    };
+    let open = tops(None);
+    assert!(open[2] > 0, "the column is still visible");
+    assert_eq!(tops(Some(12.0 * 60.0)), open);
+}
+
+#[test]
 fn translucent_cut_cancel_waits_for_the_entering_neighbour_to_settle() {
     use crate::render::camera::Camera;
     use crate::render::context::{LiveScene, request_headless_device};

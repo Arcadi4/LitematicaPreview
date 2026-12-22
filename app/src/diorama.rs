@@ -163,15 +163,16 @@ impl Diorama {
         self.hot = false;
     }
 
-    /// Follows a drag, and returns the time it chooses while it holds the sun.
-    pub(crate) fn drag(&mut self, drag: &mut Drag) -> Option<f32> {
+    /// Follows a drag from the `chosen` time, and returns the time it chooses while it holds
+    /// the sun. A cancelled drag returns the time it started from.
+    pub(crate) fn drag(&mut self, drag: &mut Drag, chosen: u32) -> Option<f32> {
         self.resize([drag.w, drag.h]);
         self.rest = 0.0;
         let point = [drag.x, drag.y];
         match (drag.phase, self.gesture) {
             (Phase::Down, _) => {
                 self.spin = [0.0; 2];
-                drag.data = self.minute;
+                drag.data = chosen as f32;
                 self.gesture = if self.reaches_sun(point) {
                     let sun = self.sun();
                     Gesture::Sun([sun[0] - point[0], sun[1] - point[1]])

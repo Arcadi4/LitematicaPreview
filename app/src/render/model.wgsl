@@ -316,12 +316,14 @@ fn sun_exposure(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
     if any(abs(clip.xy) >= vec2<f32>(1.0)) {
         return 1.0;
     }
+    // Behind the map's far side, only recorded casters shade; the cleared depth is 0.
+    let depth = max(clip.z, 0.0);
     let uv = clip.xy * vec2<f32>(0.5, -0.5) + 0.5;
     let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
     var lit = 0.0;
     for (var x = -1; x <= 1; x++) {
         for (var y = -1; y <= 1; y++) {
-            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(vec2<i32>(x, y)) * texel, clip.z);
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(vec2<i32>(x, y)) * texel, depth);
         }
     }
     return lit / 9.0;

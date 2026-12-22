@@ -10,7 +10,6 @@
 //!   translucent layers still stack in blend order.
 
 use crate::render::camera::{Camera, FrameCamera};
-use crate::render::lighting::{FrameLighting, LIGHT_UNIFORM_BYTES};
 use crate::render::scene::ColumnTransition;
 use rune::wgpu;
 
@@ -19,6 +18,8 @@ use rune::wgpu;
 pub const CAMERA_UNIFORM_BYTES: u64 = 96;
 /// Batch origin and extent, each followed by one horizontal chunk coordinate.
 pub const PART_UNIFORM_BYTES: u64 = 32;
+/// The shader `Environment` struct: two 16-byte `vec4`s.
+const ENVIRONMENT_UNIFORM_BYTES: u64 = 32;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
 /// UNORM8x4 color — the attribute offsets from core's `MeshPart` packing.
@@ -134,7 +135,7 @@ pub struct Pipelines {
     /// Grid uses a zero offset; scene geometry is relative to the render origin.
     grid_camera_buffer: wgpu::Buffer,
     scene_camera_buffer: wgpu::Buffer,
-    light_buffer: wgpu::Buffer,
+    environment_buffer: wgpu::Buffer,
     grid_camera: wgpu::BindGroup,
     scene_camera: wgpu::BindGroup,
     /// Terrain carries its own transform per instance, but shares the part layout.
@@ -246,13 +247,12 @@ impl Pipelines {
         };
         let grid_camera_buffer = create_camera("grid camera uniform");
         let scene_camera_buffer = create_camera("scene camera uniform");
-        let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene lighting uniform"),
-            size: LIGHT_UNIFORM_BYTES,
+        let environment_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene environment uniform"),
+            size: ENVIRONMENT_UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&light_buffer, 0, &FrameLighting::default().encode());
         let grid_camera = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("grid camera bind group"),
             layout: &camera_layout,
@@ -263,7 +263,7 @@ impl Pipelines {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: light_buffer.as_entire_binding(),
+                    resource: environment_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -277,7 +277,7 @@ impl Pipelines {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: light_buffer.as_entire_binding(),
+                    resource: environment_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -548,7 +548,7 @@ impl Pipelines {
             texture_layout,
             grid_camera_buffer,
             scene_camera_buffer,
-            light_buffer,
+            environment_buffer,
             grid_camera,
             scene_camera,
             terrain_part,
@@ -578,19 +578,14 @@ impl Pipelines {
         queue.write_buffer(&self.scene_camera_buffer, 0, &scene.encode());
     }
 
-    /// Uploads the lighting used by the next scene pass.
-    pub fn write_lighting(&self, queue: &wgpu::Queue, lighting: FrameLighting) {
-        self.write_environment(queue, lighting, None, ColumnTransition::default());
-    }
-
+    /// Uploads the fog and column motion used by the next scene pass.
     pub(super) fn write_environment(
         &self,
         queue: &wgpu::Queue,
-        lighting: FrameLighting,
         fog: Option<&Camera>,
         transition: ColumnTransition,
     ) {
-        let mut bytes = lighting.encode();
+        let mut bytes = [0u8; ENVIRONMENT_UNIFORM_BYTES as usize];
         if let Some(camera) = fog {
             // Perspective rays diverge from the eye; parallel rays share one direction.
             let (mode, [x, _, z]) = if camera.is_orthographic() {
@@ -598,14 +593,14 @@ impl Pipelines {
             } else {
                 (1.0_f32, camera.render_eye())
             };
-            bytes[20..24].copy_from_slice(&mode.to_le_bytes());
-            bytes[24..28].copy_from_slice(&x.to_le_bytes());
-            bytes[28..32].copy_from_slice(&z.to_le_bytes());
+            bytes[0..4].copy_from_slice(&mode.to_le_bytes());
+            bytes[4..8].copy_from_slice(&x.to_le_bytes());
+            bytes[8..12].copy_from_slice(&z.to_le_bytes());
         }
         let [style, travel] = transition.uniform();
-        bytes[32..36].copy_from_slice(&style.to_le_bytes());
-        bytes[36..40].copy_from_slice(&travel.to_le_bytes());
-        queue.write_buffer(&self.light_buffer, 0, &bytes);
+        bytes[16..20].copy_from_slice(&style.to_le_bytes());
+        bytes[20..24].copy_from_slice(&travel.to_le_bytes());
+        queue.write_buffer(&self.environment_buffer, 0, &bytes);
     }
 
     pub(crate) fn grid_camera(&self) -> &wgpu::BindGroup {

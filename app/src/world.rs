@@ -131,6 +131,8 @@ pub(crate) enum Event {
         min_layer: i32,
         max_layer: i32,
         resident_bytes: usize,
+        /// The first view has finished loading.
+        settled: bool,
     },
     Warning {
         message: String,
@@ -350,6 +352,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         .unwrap_or_else(Instant::now);
     let mut warnings = Warnings::default();
     let mut seen_geometry = false;
+    let mut settled = false;
     let mut settings_dirty = false;
     let mut reconcile_due = true;
     let mut info_dirty = false;
@@ -383,7 +386,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     );
                 }
                 Err(Some(std::sync::mpsc::RecvTimeoutError::Timeout)) => {
-                    if maybe_info(state, &session, &mut last_info, seen_geometry) {
+                    if maybe_info(state, &session, &mut last_info, seen_geometry, settled) {
                         info_dirty = false;
                     }
                     continue;
@@ -488,7 +491,11 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         for message in warnings.merge(session.core.take_warnings()) {
             emit(state, Event::Warning { message });
         }
-        if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry) {
+        if !settled && !reconcile_due && session.core.pending() == 0 && admission.complete() {
+            settled = true;
+            info_dirty = true;
+        }
+        if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry, settled) {
             info_dirty = false;
         }
         if !seen_geometry && session.core.pending() == 0 && admission.complete() {
@@ -630,6 +637,7 @@ fn maybe_info(
     session: &Resident<'_>,
     last: &mut Instant,
     seen_geometry: bool,
+    settled: bool,
 ) -> bool {
     if last.elapsed() < INFO_INTERVAL {
         return false;
@@ -647,6 +655,7 @@ fn maybe_info(
             min_layer,
             max_layer,
             resident_bytes: resident_bytes(session),
+            settled,
         },
     );
     true

@@ -1196,13 +1196,12 @@ impl App {
         self.load_id = entry.load_id;
         self.reap_loader();
         self.active_key = Some(entry.key);
-        // A paused world does no work, so its reload cost resumes from the cost it had.
+        // A paused world does no work, so an unfinished load resumes from the cost it had.
         self.load_started = if entry.streamer.is_some() {
-            Some(
-                Instant::now()
-                    .checked_sub(entry.cost)
-                    .unwrap_or_else(Instant::now),
-            )
+            entry.started.map(|_| {
+                let now = Instant::now();
+                now.checked_sub(entry.cost).unwrap_or(now)
+            })
         } else {
             entry.started
         };
@@ -1609,9 +1608,14 @@ impl App {
                 min_layer,
                 max_layer,
                 resident_bytes,
-                ..
+                settled,
             } => {
-                self.load_cost = self.load_started.unwrap().elapsed();
+                if let Some(started) = self.load_started {
+                    self.load_cost = started.elapsed();
+                    if settled {
+                        self.load_started = None;
+                    }
+                }
                 self.scene_visible |= info.part_count > 0;
                 let metadata = Metadata {
                     block_count: info.block_count,

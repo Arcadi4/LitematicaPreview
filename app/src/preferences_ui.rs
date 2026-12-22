@@ -45,7 +45,7 @@ pub(crate) enum PreferencesSection {
     #[default]
     Appearance,
     Lighting,
-    Transitions,
+    WorldPreviews,
     Controls,
     Performance,
     Updates,
@@ -55,7 +55,7 @@ impl PreferencesSection {
     const ALL: [PreferencesSection; 6] = [
         PreferencesSection::Appearance,
         PreferencesSection::Lighting,
-        PreferencesSection::Transitions,
+        PreferencesSection::WorldPreviews,
         PreferencesSection::Controls,
         PreferencesSection::Performance,
         PreferencesSection::Updates,
@@ -66,7 +66,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => "Appearance",
             PreferencesSection::Controls => "Controls",
             PreferencesSection::Lighting => "Lighting",
-            PreferencesSection::Transitions => "View & transitions",
+            PreferencesSection::WorldPreviews => "World Previews",
             PreferencesSection::Performance => "Performance",
             PreferencesSection::Updates => "Updates",
         }
@@ -77,7 +77,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => Icon::Color.glyph(),
             PreferencesSection::Controls => Icon::Keyboard.glyph(),
             PreferencesSection::Lighting => Icon::Sun.glyph(),
-            PreferencesSection::Transitions => Icon::Sparkle.glyph(),
+            PreferencesSection::WorldPreviews => Icon::Sparkle.glyph(),
             PreferencesSection::Performance => Icon::Gauge.glyph(),
             PreferencesSection::Updates => Icon::ArrowDownload.glyph(),
         }
@@ -168,7 +168,7 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let groups = match s.preferences_section {
         PreferencesSection::Appearance => return appearance(s, k),
-        PreferencesSection::Transitions => projection_and_transitions(s, k),
+        PreferencesSection::WorldPreviews => world_previews(s, k),
         PreferencesSection::Lighting => lighting(s, k),
         PreferencesSection::Controls => controls(s, k),
         PreferencesSection::Performance => performance(s, k),
@@ -362,96 +362,132 @@ fn appearance(s: &App, k: &Kit) -> El {
         )
 }
 
-/// Effect mark of the first transition preview; each [`ColumnTransition::ALL`] entry
-/// follows in order.
-pub(crate) const TRANSITION_EFFECT: u32 = 4;
-pub(crate) const TRANSITION_STAGE: &str = "transition-stage";
+pub(crate) const PREVIEW_EFFECT: u32 = 4;
 
-pub(crate) fn transition_pane_key(transition: ColumnTransition) -> &'static str {
-    match transition {
-        ColumnTransition::Rise => "transition-rise",
-        ColumnTransition::Grow => "transition-grow",
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewPane {
+    World(bool),
+    Schematic(bool),
+    Transition(ColumnTransition),
+}
+
+impl PreferencesSection {
+    pub(crate) fn panes(self) -> &'static [PreviewPane] {
+        use PreviewPane::*;
+        match self {
+            Self::WorldPreviews => &[
+                World(true),
+                World(false),
+                Transition(ColumnTransition::Rise),
+                Transition(ColumnTransition::Grow),
+            ],
+            Self::Controls => &[Schematic(true), Schematic(false)],
+            _ => &[],
+        }
     }
 }
 
-fn transition_title(transition: ColumnTransition) -> &'static str {
-    match transition {
-        ColumnTransition::Rise => "Rise",
-        ColumnTransition::Grow => "Grow",
+impl PreviewPane {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::World(true) => "world-orthographic",
+            Self::World(false) => "world-perspective",
+            Self::Schematic(true) => "schematic-orthographic",
+            Self::Schematic(false) => "schematic-perspective",
+            Self::Transition(ColumnTransition::Rise) => "transition-rise",
+            Self::Transition(ColumnTransition::Grow) => "transition-grow",
+        }
     }
-}
 
-fn choose_transition(s: &mut App, transition: ColumnTransition) {
-    if s.preferences.world.transition != transition {
-        s.preferences.world.transition = transition;
+    fn effect(self, section: PreferencesSection) -> El {
+        let index = section
+            .panes()
+            .iter()
+            .position(|p| *p == self)
+            .expect("pane on current page");
+        rune::effect(PREVIEW_EFFECT + index as u32)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .inert()
+            .a11y_hidden()
+    }
+
+    fn selected(self, s: &App) -> bool {
+        match self {
+            Self::World(ortho) => s.preferences.world_orthographic == ortho,
+            Self::Schematic(ortho) => s.preferences.schematic_orthographic == ortho,
+            Self::Transition(t) => s.preferences.world.transition == t,
+        }
+    }
+
+    fn choose(self, s: &mut App) {
+        if self.selected(s) {
+            return;
+        }
+        match self {
+            Self::World(ortho) => s.preferences.world_orthographic = ortho,
+            Self::Schematic(ortho) => s.preferences.schematic_orthographic = ortho,
+            Self::Transition(t) => s.preferences.world.transition = t,
+        }
         s.save_preferences();
         s.request_frame();
     }
 }
 
-fn projection_and_transitions(s: &App, k: &Kit) -> Vec<El> {
-    let projection = group(
-        k,
-        "projection",
-        Some("Projection"),
-        vec![
-            toggle_setting(
-                k,
-                "schematic-orthographic",
-                "Orthographic view for schematics",
-                "Show blocks at the same scale regardless of distance.",
-                s.preferences.schematic_orthographic,
-                false,
-                |s| {
-                    s.preferences.schematic_orthographic = !s.preferences.schematic_orthographic;
-                    s.save_preferences();
-                },
-            ),
-            toggle_setting(
-                k,
-                "world-orthographic",
-                "Orthographic view for streamed worlds",
-                "Apply the same scale to terrain and the transition previews below.",
-                s.preferences.world_orthographic,
-                false,
-                |s| {
-                    s.preferences.world_orthographic = !s.preferences.world_orthographic;
-                    s.save_preferences();
-                    s.request_frame();
-                },
-            ),
-        ],
-        Some(note(
-            k,
-            "Turn off orthographic view to use perspective. Spectator mode always uses perspective.",
-        )),
-    );
-
-    let chosen = s.preferences.world.transition;
-    let mut stage = row()
-        .key(TRANSITION_STAGE)
-        .w_full()
-        .h(288.0)
-        .padding(12.0)
-        .gap(12.0);
-    for (index, transition) in ColumnTransition::ALL.into_iter().enumerate() {
-        stage = stage.child(transition_pane(k, index, transition, transition == chosen));
-    }
+fn world_previews(s: &App, k: &Kit) -> Vec<El> {
     let transitions = group(
         k,
         "transitions",
         Some("Chunk transitions"),
-        vec![stage],
-        Some(note(
+        vec![preview_row(
+            s,
             k,
-            "Select a preview to choose how chunks appear and disappear.",
-        )),
+            ColumnTransition::ALL.map(PreviewPane::Transition),
+        )],
+        Some(note(k, "Choose how chunks appear and disappear.")),
     );
-    vec![projection, transitions]
+    vec![
+        projection(s, k, PreviewPane::World, "World projection"),
+        transitions,
+    ]
 }
 
-fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: bool) -> El {
-    let title = transition_title(transition);
+fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewPane, title: &str) -> El {
+    group(
+        k,
+        "projection",
+        Some(title),
+        vec![preview_row(s, k, [pane(true), pane(false)])],
+        Some(note(
+            k,
+            "Orthographic keeps distant blocks the same size. Spectator mode always uses perspective.",
+        )),
+    )
+}
+
+fn preview_row(s: &App, k: &Kit, panes: impl IntoIterator<Item = PreviewPane>) -> El {
+    row()
+        .w_full()
+        .h(256.0)
+        .padding(12.0)
+        .gap(12.0)
+        .children(panes.into_iter().map(|pane| preview_choice(s, k, pane)))
+}
+
+fn preview_choice(s: &App, k: &Kit, choice: PreviewPane) -> El {
+    let chosen = choice.selected(s);
+    let title = match choice {
+        PreviewPane::World(true) | PreviewPane::Schematic(true) => "Orthographic",
+        PreviewPane::World(false) | PreviewPane::Schematic(false) => "Perspective",
+        PreviewPane::Transition(ColumnTransition::Rise) => "Rise",
+        PreviewPane::Transition(ColumnTransition::Grow) => "Grow",
+    };
+    let label = match choice {
+        PreviewPane::World(_) => format!("{title} view for streamed worlds"),
+        PreviewPane::Schematic(_) => format!("{title} view for schematics"),
+        PreviewPane::Transition(_) => format!("Use the {title} transition"),
+    };
     let heading = row().gap(6.0).center_y().child(
         text(title)
             .font(k.ty.ui_medium)
@@ -467,43 +503,45 @@ fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: 
     } else {
         heading
     };
-    let mut pane = col()
-        .key(transition_pane_key(transition))
+    let pane = col()
+        .key(choice.key())
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .radius(k.radius.lg)
-        .border(
-            if chosen { 2.0 } else { 1.0 },
-            if chosen {
-                k.c.bg_accent
-            } else {
-                k.c.border_base
-            },
-        )
+        .child(choice.effect(s.preferences_section))
         .child(
-            rune::effect(TRANSITION_EFFECT + index as u32)
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .inert()
-                .a11y_hidden(),
-        );
-    if !chosen {
-        pane = pane.child(
             el().absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
+                .inert()
                 .radius(k.radius.lg)
-                .fill(k.alpha(k.c.bg_base, 0.4))
-                .inert(),
+                .border(
+                    if chosen { 2.0 } else { 1.0 },
+                    if chosen {
+                        k.c.bg_accent
+                    } else {
+                        k.c.border_base
+                    },
+                ),
         );
-    }
-    pane.child(col().px(16.0).py(14.0).gap(2.0).inert().child(heading))
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(format!("Use the {title} transition"))
-        .on_press(move |s: &mut App| choose_transition(s, transition))
+    pane.child(
+        col().px(12.0).py(10.0).inert().child(
+            col()
+                .radius(k.radius.md)
+                .px(7.0)
+                .py(4.0)
+                .fill(k.alpha(k.c.bg_base, 0.9))
+                .child(heading),
+        ),
+    )
+    .cursor(Cursor::Pointer)
+    .role("button")
+    .focusable(true)
+    .focus_ring(2.0, 2.0, k.c.border_focus)
+    .a11y_selected(chosen)
+    .label(label)
+    .on_press(move |s: &mut App| choice.choose(s))
 }
 
 fn lighting(s: &App, k: &Kit) -> Vec<El> {
@@ -661,6 +699,7 @@ fn lighting(s: &App, k: &Kit) -> Vec<El> {
 fn controls(s: &App, k: &Kit) -> Vec<El> {
     vec![
         camera(s, k),
+        projection(s, k, PreviewPane::Schematic, "Schematic projection"),
         bindings(s, k, Mode::Preview, None),
         bindings(
             s,
@@ -1794,21 +1833,21 @@ mod tests {
     }
 
     #[test]
-    fn projection_switches_save_independently_alongside_the_transition_choice() {
+    fn projection_previews_save_independently_alongside_the_transition_choice() {
         use rune::{Env, Runtime};
 
         use crate::app::Page;
 
         let mut app = test_app();
         app.page = Page::Preferences;
-        app.preferences_section = PreferencesSection::Transitions;
+        app.preferences_section = PreferencesSection::Controls;
         app.preferences.world.transition = ColumnTransition::Rise;
         app.preferences_path = std::env::temp_dir().join(format!(
             "litematica-preview-projection-{}.json",
             std::process::id()
         ));
         let mut runtime =
-            Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+            Runtime::new(app, crate::view::view, (1120.0, 520.0), Env::new(true, 1.0));
         runtime.frame(0.0);
 
         press(&mut runtime, "Orthographic view for schematics");
@@ -1816,8 +1855,15 @@ mod tests {
         assert!(saved.schematic_orthographic);
         assert!(saved.world_orthographic);
 
+        press(&mut runtime, "World Previews");
+        runtime.frame(1.0);
+        press(&mut runtime, "Perspective view for streamed worlds");
+        press(&mut runtime, "Perspective view for streamed worlds");
+        runtime.wheel(700.0, 300.0, -240.0);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
         press(&mut runtime, "Use the Grow transition");
-        press(&mut runtime, "Orthographic view for streamed worlds");
         let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
         std::fs::remove_file(&runtime.state.preferences_path).unwrap();
         assert!(saved.schematic_orthographic);

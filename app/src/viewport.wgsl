@@ -7,9 +7,11 @@ struct Vertex {
 @group(0) @binding(1) var filtering: sampler;
 
 @vertex
-fn vs(@builtin(vertex_index) index: u32) -> Vertex {
+fn vs(@builtin(vertex_index) index: u32, @builtin(instance_index) crop: u32) -> Vertex {
     let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-    return Vertex(vec4<f32>(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0), uv);
+    let margins = unpack2x16unorm(crop);
+    let v = mix(margins.x, 1.0 - margins.y, uv.y);
+    return Vertex(vec4<f32>(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0), vec2<f32>(uv.x, v));
 }
 
 @fragment

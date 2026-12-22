@@ -1,12 +1,8 @@
-//! Live previews of each [`ColumnTransition`] for the preferences page.
-//!
-//! The centre of the bundled world sample stays loaded while the outer ring
-//! enters and leaves on a shared clock.
+//! Preference panes share the decoded samples but render into independent GPU targets.
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 use litematica_preview_core::{
     MeshBatch, PackAtlas, PreviewOptions, RegionSession, RegionSessionOptions, RegionStep, Texture,
@@ -31,42 +27,88 @@ const ENTER_STEP: f32 = 0.15;
 const LEAVE_START: f32 = 3.6;
 const LEAVE_STEP: f32 = 0.1;
 const CORE_STEP: f32 = 0.07;
-/// Camera distance relative to the fitted view; the landscape overfills it slightly.
-const FRAMING: f32 = 0.7;
-/// Radians per second the camera circles the landscape.
-const ORBIT: f32 = 0.12;
 
-/// The meshed landscape, shared by every preview.
-struct Landscape {
-    columns: Vec<MeshBatch>,
+pub(crate) struct Sample {
+    batches: Vec<MeshBatch>,
     textures: Vec<Texture>,
     min: [f32; 3],
     max: [f32; 3],
-    /// Column order of the loop: centre outward, then around the ring.
-    order: Vec<Coord>,
+    ring: Option<Vec<Coord>>,
 }
 
-static LANDSCAPE: OnceLock<Option<Landscape>> = OnceLock::new();
-static MESHING: AtomicBool = AtomicBool::new(false);
+struct Cache {
+    start: Once,
+    ready: OnceLock<Result<Sample, String>>,
+}
 
-/// The landscape once its worker has meshed it; the first call starts the worker.
-fn landscape(path: &Path) -> Option<&'static Landscape> {
-    if !MESHING.swap(true, Ordering::Relaxed) {
-        let path = path.to_owned();
-        std::thread::spawn(move || {
-            let landscape = crate::resources::world_demo(&path, true)
-                .and_then(|region| Landscape::mesh(&region));
-            if let Err(error) = &landscape {
-                eprintln!("The transition preview landscape failed to mesh: {error}");
-            }
-            let _ = LANDSCAPE.set(landscape.ok());
-        });
+impl Cache {
+    const fn new() -> Self {
+        Self {
+            start: Once::new(),
+            ready: OnceLock::new(),
+        }
     }
-    LANDSCAPE.get()?.as_ref()
+
+    fn load(
+        &'static self,
+        path: &Path,
+        mesh: fn(&Path) -> Result<Sample, String>,
+    ) -> Option<&'static Result<Sample, String>> {
+        self.start.call_once(|| {
+            let path = path.to_owned();
+            std::thread::spawn(move || {
+                let result = mesh(&path);
+                if let Err(error) = &result {
+                    eprintln!("Failed to prepare preference preview: {error}");
+                }
+                let _ = self.ready.set(result);
+            });
+        });
+        self.ready.get()
+    }
 }
 
-impl Landscape {
-    fn mesh(path: &Path) -> Result<Self, String> {
+impl Sample {
+    pub(crate) fn cottage(path: &Path) -> Option<&'static Result<Self, String>> {
+        static CACHE: Cache = Cache::new();
+        CACHE.load(path, Self::mesh_schematic)
+    }
+
+    pub(crate) fn woodlands(path: &Path) -> Option<&'static Result<Self, String>> {
+        static CACHE: Cache = Cache::new();
+        CACHE.load(path, Self::mesh_world)
+    }
+
+    fn mesh_schematic(path: &Path) -> Result<Self, String> {
+        let mut batches = Vec::new();
+        let metadata = preview::decode(
+            preview::PreviewRequest {
+                path,
+                layers: &[],
+                options: PreviewOptions::default(),
+                max_texture_side: preview::MAX_ATLAS_SIDE,
+                solid: false,
+            },
+            &preview::PackCache::new(),
+            || Ok(()),
+            |_, _| Ok(()),
+            |batch| {
+                batches.push(batch);
+                Ok(())
+            },
+            |_, _, _| {},
+        )?;
+        Ok(Self {
+            batches,
+            textures: Vec::new(),
+            min: metadata.min,
+            max: metadata.max,
+            ring: None,
+        })
+    }
+
+    fn mesh_world(directory: &Path) -> Result<Self, String> {
+        let path = crate::resources::world_demo(directory, true)?;
         let pack = preview::vanilla_pack()?;
         let atlas = PackAtlas::build(&pack, preview::MAX_ATLAS_SIDE)?;
         let options = RegionSessionOptions {
@@ -76,11 +118,16 @@ impl Landscape {
             },
             limits: preview::stream_decode_limits(),
         };
-        let mut session =
-            RegionSession::open_columns(&[path.to_owned()], &pack, atlas, options, &|| Ok(()))
-                .map_err(|error| error.to_string())?;
+        let mut session = RegionSession::open_columns(
+            std::slice::from_ref(&path),
+            &pack,
+            atlas,
+            options,
+            &|| Ok(()),
+        )
+        .map_err(|error| error.to_string())?;
         let mut textures: Vec<_> = session.take_atlas().into_iter().collect();
-        let (cx, cz) = focus_column(region_focus(path).ok_or("Invalid demo region name")?);
+        let (cx, cz) = focus_column(region_focus(&path).ok_or("Invalid demo region name")?);
         let mut order: Vec<_> = (cx - RADIUS..=cx + RADIUS)
             .flat_map(|x| (cz - RADIUS..=cz + RADIUS).map(move |z| (x, 0, z)))
             .collect();
@@ -106,18 +153,16 @@ impl Landscape {
         }
         let info = session.info();
         Ok(Self {
-            columns,
+            batches: columns,
             textures,
             min: info.min,
             max: info.max,
-            order,
+            ring: Some(order),
         })
     }
 
-    /// Whether the column at `index` in [`Self::order`] is resident at
-    /// `clock` seconds into the loop.
-    fn wanted(&self, index: usize, clock: f32) -> bool {
-        let core = self.order.len().min(9);
+    fn wanted(index: usize, clock: f32) -> bool {
+        let core = 9;
         if index < core {
             return clock >= index as f32 * CORE_STEP;
         }
@@ -148,14 +193,11 @@ fn copy(batch: &MeshBatch) -> MeshBatch {
     }
 }
 
-/// One preview: its own scene and pipelines, so several can encode in one
-/// frame without sharing uniforms.
-struct Preview {
-    transition: ColumnTransition,
+pub(crate) struct Preview {
     scene: LiveScene,
     camera: Camera,
     stage: Option<Stage>,
-    /// Pane size the camera last fitted the landscape to.
+    sample: &'static Sample,
     fitted: Option<(u32, u32)>,
 }
 
@@ -166,53 +208,75 @@ struct Stage {
 }
 
 impl Preview {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, transition: ColumnTransition) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sample: &'static Sample,
+        transition: Option<ColumnTransition>,
+    ) -> Result<Self, String> {
         let mut scene = LiveScene::new(device, queue);
-        scene.set_column_transition(transition);
-        scene.set_world_fog(true);
+        scene.prepare(sample.min, sample.max);
+        for texture in &sample.textures {
+            scene
+                .upload_texture(texture)
+                .map_err(|error| error.to_string())?;
+        }
         let mut camera = Camera::new();
-        // Keep the miniature's narrow perspective independent of spectator FOV.
-        camera.set_fov(28.0);
-        Self {
-            transition,
+        if sample.ring.is_some() {
+            let center = std::array::from_fn(|i| (sample.min[i] + sample.max[i]) * 0.5);
+            camera.set_world(center, 256.0, true);
+            scene.set_world_fog(true);
+        } else {
+            camera.set_model_bounds(sample.min, sample.max);
+        }
+        let window = scene.upload_window(4);
+        let stage = if let Some(transition) = transition {
+            scene.set_column_transition(transition);
+            Some(Stage {
+                terrain: Terrain::default(),
+                resident: HashSet::new(),
+                window,
+            })
+        } else {
+            for batch in &sample.batches {
+                let bytes = batch.geometry.len()
+                    + batch.textures.iter().map(|t| t.pixels.len()).sum::<usize>();
+                let permit = window.acquire(bytes, &|| Ok(()))?;
+                scene
+                    .attach(batch, permit)
+                    .map_err(|error| error.to_string())?;
+            }
+            None
+        };
+        Ok(Self {
             scene,
             camera,
-            stage: None,
+            stage,
+            sample,
             fitted: None,
-        }
+        })
     }
 
-    fn ensure_stage(&mut self, landscape: &Landscape) {
-        if self.stage.is_some() {
-            return;
-        }
-        let (min, max) = (landscape.min, landscape.max);
-        self.scene.prepare(min, max);
-        for texture in &landscape.textures {
-            let _ = self.scene.upload_texture(texture);
-        }
-        self.camera.set_model_bounds(min, max);
-        self.stage = Some(Stage {
-            terrain: Terrain::default(),
-            resident: HashSet::new(),
-            window: self.scene.upload_window(4),
-        });
-    }
-
-    fn sync(&mut self, landscape: &Landscape, clock: f32) -> Result<(), String> {
-        self.ensure_stage(landscape);
-        let (Some(stage), scene) = (self.stage.as_mut(), &mut self.scene) else {
+    pub(crate) fn advance(
+        &mut self,
+        clock: f32,
+        dt: f32,
+        reduced_motion: bool,
+    ) -> Result<(), String> {
+        let (Some(stage), Some(order)) = (&mut self.stage, &self.sample.ring) else {
             return Ok(());
         };
-        let wanted: HashSet<Coord> = landscape
-            .order
-            .iter()
-            .enumerate()
-            .filter(|&(index, _)| landscape.wanted(index, clock))
-            .map(|(_, coord)| *coord)
-            .collect();
-        let leaving: Vec<Coord> = stage.resident.difference(&wanted).copied().collect();
-        let entering: Vec<Coord> = wanted.difference(&stage.resident).copied().collect();
+        let scene = &mut self.scene;
+        let mut leaving = Vec::new();
+        let mut entering = Vec::new();
+        for (index, &coord) in order.iter().enumerate() {
+            let wanted = reduced_motion || Sample::wanted(index, clock);
+            match (wanted, stage.resident.contains(&coord)) {
+                (true, false) => entering.push(coord),
+                (false, true) => leaving.push(coord),
+                _ => {}
+            }
+        }
         let current = || Ok(());
         if !leaving.is_empty() {
             for coord in &leaving {
@@ -225,8 +289,9 @@ impl Preview {
                 .map_err(|error| error.to_string())?;
         }
         for coord in entering {
-            let Some(source) = landscape
-                .columns
+            let Some(source) = self
+                .sample
+                .batches
                 .iter()
                 .find(|batch| batch.chunk_coord == Some(coord))
             else {
@@ -240,92 +305,35 @@ impl Preview {
                 .update_terrain(Some(&batch), &[], &mut update, permit)
                 .map_err(|error| error.to_string())?;
         }
-        Ok(())
-    }
-}
-
-/// Every [`ColumnTransition`] previewed on one shared clock.
-pub(crate) struct TransitionPreviews {
-    clock: f32,
-    previews: Vec<Preview>,
-}
-
-impl TransitionPreviews {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        Self {
-            clock: 0.0,
-            previews: ColumnTransition::ALL
-                .map(|transition| Preview::new(device, queue, transition))
-                .into(),
-        }
-    }
-
-    /// Steps the shared loop and every preview's column motion by `dt`
-    /// seconds. The clock holds until the landscape has meshed, so the first
-    /// frames show the centre loading.
-    pub(crate) fn advance(
-        &mut self,
-        dt: f32,
-        reduced_motion: bool,
-        orthographic: bool,
-        path: &Path,
-    ) -> Result<(), String> {
-        let Some(landscape) = landscape(path) else {
-            return Ok(());
-        };
-        self.clock += dt;
-        for preview in &mut self.previews {
-            preview.sync(landscape, self.clock)?;
-            if preview.camera.is_orthographic() != orthographic {
-                preview.camera.set_orthographic(orthographic);
-                preview.fitted = None;
-            }
-            preview.scene.advance_terrain(dt, reduced_motion);
-        }
+        scene.advance_terrain(dt, reduced_motion);
         Ok(())
     }
 
-    /// Encodes `transition`'s preview at `size`, circling the landscape and
-    /// leaning toward `aim` (each axis in `-1..=1`). `None` until the
-    /// landscape has meshed.
     pub(crate) fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        transition: ColumnTransition,
+        orthographic: bool,
         size: (u32, u32),
         lighting: FrameLighting,
-        aim: [f32; 2],
-        reduced_motion: bool,
-    ) -> Result<Option<wgpu::TextureView>, String> {
-        let orbit = if reduced_motion {
-            0.0
-        } else {
-            self.clock * ORBIT
-        };
-        let Some(preview) = self
-            .previews
-            .iter_mut()
-            .find(|preview| preview.transition == transition)
-        else {
-            return Ok(None);
-        };
-        if preview.stage.is_none() {
-            return Ok(None);
+        orientation: [f32; 2],
+    ) -> Result<wgpu::TextureView, String> {
+        self.camera.set_orthographic(orthographic);
+        if self.fitted.replace(size) != Some(size) {
+            self.camera.resize(size.0 as f32, size.1 as f32);
+            self.camera.fit();
+            if self.camera.is_world() {
+                let span = 140.0 / self.camera.aspect().min(1.25);
+                self.camera.zoom(span / self.camera.span());
+            } else {
+                self.camera.zoom(0.93);
+            }
         }
-        if preview.fitted.replace(size) != Some(size) {
-            preview.camera.resize(size.0 as f32, size.1 as f32);
-            preview.camera.fit();
-            preview.camera.zoom(FRAMING);
-        }
-        preview.camera.set_orientation(
-            std::f32::consts::FRAC_PI_4 + orbit + aim[0] * 0.35,
-            0.58 - aim[1] * 0.2,
-        );
-        preview.scene.set_lighting(lighting);
-        let (view, _) = preview
+        self.camera.set_orientation(orientation[0], orientation[1]);
+        self.scene.set_lighting(lighting);
+        let (view, _) = self
             .scene
-            .encode(encoder, size, &preview.camera)
+            .encode(encoder, size, &self.camera)
             .map_err(|error| error.to_string())?;
-        Ok(Some(view))
+        Ok(view)
     }
 }

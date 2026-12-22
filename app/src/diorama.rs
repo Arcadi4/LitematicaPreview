@@ -280,3 +280,77 @@ impl Diorama {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nearest_time_follows_the_sun_from_every_side() {
+        for yaw in [0.0, 0.62, 1.9, 3.1, 4.6] {
+            let mut diorama = Diorama::new(12 * 60);
+            diorama.view = [yaw, 0.4];
+            diorama.turn([0.0; 2]);
+            // Small steps, as a pointer takes them, starting where the sun is.
+            for minute in (720..=1020).chain((420..=1020).rev()).step_by(6) {
+                let target = diorama.project(minute as f32);
+                diorama.minute = diorama.nearest(target);
+                let [x, y] = diorama.sun();
+                let miss = (x - target[0]).hypot(y - target[1]);
+                assert!(miss < 6.0, "yaw {yaw}, minute {minute}: {miss} points off");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_time_is_reached_and_a_spin_dies_out() {
+        let mut diorama = Diorama::new(870);
+        diorama.spin = [4.0, 0.0];
+        diorama.inside = true;
+        for _ in 0..240 {
+            diorama.advance(1.0 / 60.0, 480, false);
+        }
+        assert_eq!(diorama.minute(), 480.0);
+        let view = diorama.view;
+        diorama.advance(1.0 / 60.0, 480, false);
+        assert!((diorama.view[0] - view[0]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reduced_motion_jumps_to_the_time_and_then_rests() {
+        let mut diorama = Diorama::new(870);
+        assert!(!diorama.advance(1.0 / 60.0, 480, true));
+        assert_eq!(diorama.minute(), 480.0);
+        assert_eq!(diorama.view, HOME);
+    }
+
+    #[test]
+    fn the_sun_is_drawn_where_the_pointer_can_take_it() {
+        use crate::render::context::{LiveScene, request_headless_device};
+        use crate::world::terrain::tests::animated_frame;
+
+        let Ok((device, queue, _)) = request_headless_device() else {
+            eprintln!("No headless adapter for the sun test");
+            return;
+        };
+        let mut scene = LiveScene::new(&device, &queue);
+        for (minute, yaw) in [(450, 0.62), (720, 2.4), (960, 4.0)] {
+            let mut diorama = Diorama::new(minute);
+            diorama.place([800.0, 70.0, -400.0]);
+            diorama.resize([128.0, 128.0]);
+            diorama.view = [yaw, 0.4];
+            diorama.turn([0.0; 2]);
+            scene.set_daylight(diorama.daylight((128, 128), 1.0));
+            let image = animated_frame(&device, &queue, &mut scene, diorama.camera(), 0.0);
+            // Only the sun is yellow: bright in red and green, short of blue.
+            let yellow = |[x, y]: [f32; 2]| {
+                let at = (y as usize * 128 + x as usize) * 4;
+                let [r, g, b, _] = image.rgba().as_chunks::<4>().0[at / 4];
+                r > 220 && g > 170 && r > b.saturating_add(20)
+            };
+            let sun = diorama.sun();
+            assert!(yellow(sun), "no sun at {sun:?}, {minute}, yaw {yaw}");
+            assert!(!yellow([sun[0], 127.0]));
+        }
+    }
+}

@@ -153,6 +153,15 @@ impl GpuResources {
         self.trim_parked();
     }
 
+    /// Drops a load that finishes in the background. False once it belongs to the active tab.
+    fn discard_loading(&mut self, load_id: u64) -> bool {
+        self.parked
+            .iter()
+            .position(|entry| entry.loading && entry.load_id == load_id)
+            .and_then(|index| self.parked.remove(index))
+            .is_some()
+    }
+
     fn trim_parked(&mut self) {
         let budget = crate::memory::parked_budget();
         self.parked
@@ -347,6 +356,8 @@ pub(crate) struct App {
     parsed_packs: preview::PackCache,
     loader: Loader,
     loader_job: Option<u64>,
+    /// Files whose scenes outgrew the parked budget, so they are not preloaded again.
+    oversized: HashMap<PathBuf, FileVersion>,
     thumbnail_loader: Loader,
     thumbnail_pending: Vec<PathBuf>,
     thumbnail_job: u64,
@@ -451,6 +462,7 @@ impl App {
             gpu: Arc::new(Mutex::new(GpuResources::default())),
             loader: Loader::new(parsed_packs.clone()),
             loader_job: None,
+            oversized: HashMap::new(),
             thumbnail_loader: Loader::new(parsed_packs.clone()),
             thumbnail_pending: Vec::new(),
             thumbnail_job: 0,
@@ -1042,6 +1054,7 @@ impl App {
 
     fn clear_parked(&mut self) {
         self.gpu.lock().parked.clear();
+        self.oversized.clear();
         self.reap_loader();
     }
 
@@ -1354,6 +1367,8 @@ impl App {
             }
         }
         self.loader_job = Some(load_id);
+        let gpu = Arc::clone(&self.gpu);
+        let rejected = self.oversized.get(&path).copied();
         self.loader.submit(move |packs, current| {
             let check = || current();
             let sources = source_version(&path)
@@ -1367,6 +1382,11 @@ impl App {
                     return;
                 }
             };
+            if rejected == Some(version) && gpu.lock().discard_loading(load_id) {
+                let error = Err("The preview does not fit the cache.".into());
+                dispatch.update(move |s, _| s.finish_load(load_id, error));
+                return;
+            }
             let request = PreviewRequest {
                 path: &path,
                 layers: &layers,
@@ -1375,6 +1395,8 @@ impl App {
                 solid: true,
             };
             let mut first_visible = true;
+            let mut total = 0_usize;
+            let mut oversized = None;
             let result = preview::decode(
                 request,
                 packs,
@@ -1399,6 +1421,12 @@ impl App {
                         .fold(batch.geometry.len(), |size, texture| {
                             size.saturating_add(texture.pixels.len())
                         });
+                    total = total.saturating_add(bytes);
+                    if total > crate::memory::parked_budget() && gpu.lock().discard_loading(load_id)
+                    {
+                        oversized = Some(version);
+                        return Err("The preview does not fit the cache.".into());
+                    }
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
                     scene
@@ -1426,8 +1454,15 @@ impl App {
                         true
                     });
                 },
-            )
-            .and_then(|metadata| {
+            );
+            if let Some(version) = oversized {
+                let path = path.clone();
+                dispatch.update(move |s, _| {
+                    s.oversized.insert(path, version);
+                    false
+                });
+            }
+            let result = result.and_then(|metadata| {
                 upload.drain(&check)?;
                 scene.lock().finish(&metadata.info());
                 Ok((metadata, version))

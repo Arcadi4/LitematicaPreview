@@ -24,7 +24,7 @@ Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It 
 ## Highlights
 
 - Open several schematics in one window with tabs. Open a folder or a single file to browse nearby schematics with cached thumbnails.
-- Orbit, pan and zoom toward the pointer. Choose orthographic or perspective projection separately for schematics and worlds in Preferences → View & transitions.
+- Orbit, pan and zoom toward the pointer. In Preferences, compare orthographic and perspective views side by side. Choose a view for worlds under **World Previews** and for schematics under **Controls**.
 - Press V to fly, scroll to change speed and press Escape to return to orbit. Adjust key bindings, field of view and mouse sensitivity in Preferences.
 - Adjust ambient light, sunlight, and sun direction in Preferences against a live schematic preview.
 - Copy the preview or save it as PNG or JPEG. Stack Minecraft Java resource packs in priority order, with bundled textures as the fallback.

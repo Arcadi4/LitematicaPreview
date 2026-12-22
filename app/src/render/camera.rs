@@ -1069,6 +1069,38 @@ mod tests {
     }
 
     #[test]
+    fn grounding_the_pivot_after_a_zoom_keeps_the_picture() {
+        for ortho in [false, true] {
+            let mut camera = Camera::new();
+            camera.resize(960.0, 540.0);
+            camera.set_world([256.0, 64.0, 256.0], 384.0, ortho);
+            let at_height = |camera: &Camera, pixel, height: f64| {
+                let (origin, ray) = camera.ray(pixel);
+                offset(
+                    origin,
+                    ray,
+                    ((height - origin[1]) / f64::from(ray[1])) as f32,
+                )
+            };
+            let pointer = [600.0, 200.0];
+            for factor in [[0.8; 12], [1.25; 12], [1.25; 12]].concat() {
+                let peak = at_height(&camera, pointer, 122.0);
+                camera.zoom_at(factor, pointer, Some(peak));
+                let ground = at_height(&camera, camera.viewport_center(), 64.0);
+                for (hit, height) in [(None, 122.0), (Some(ground), 64.0)] {
+                    let before = project(&camera, peak.map(|v| v as f32));
+                    camera.ground_pivot(hit, height);
+                    let after = project(&camera, peak.map(|v| v as f32));
+                    assert!((camera.focus()[1] - height).abs() < 1e-3);
+                    for i in 0..2 {
+                        assert!((before[i] - after[i]).abs() < 1e-3, "{before:?} {after:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flight_preserves_the_eye_across_lens_and_viewport_changes_far_from_spawn() {
         let mut camera = Camera::new();
         camera.set_world([25_000_000.0, 82.0, -25_000_000.0], 384.0, true);

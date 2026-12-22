@@ -3106,6 +3106,59 @@ mod tests {
     }
 
     #[test]
+    fn a_region_generated_only_in_a_corner_opens_even_from_an_empty_view() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let region = root.join("region");
+        let opened = resources::world_demo(&region, true).unwrap();
+        let mut bytes = std::fs::read(&opened).unwrap();
+        for (chunk, location) in bytes[..4096].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if chunk % 32 >= 4 || chunk / 32 < 28 {
+                *location = [0; 4];
+            }
+        }
+        std::fs::write(&opened, bytes).unwrap();
+        let sibling = region.join("r.0.0.mca");
+        std::fs::write(&sibling, [0; 8192]).unwrap();
+        assert_eq!(world::start_focus(&opened), Some([568.0, 64.0, 456.0]));
+        assert_eq!(world::start_focus(&sibling), world::region_focus(&sibling));
+
+        let nearby = Arc::new(Nearby::new(vec![opened, sibling]));
+        for empty_view in [false, true] {
+            let mut app = App::new();
+            app.preferences.world = Default::default();
+            app.preferences.world.enabled = true;
+            app.world_enabled = true;
+            app.started = true;
+            app.setup(Arc::new(|| ()));
+            app.set_gpu(&gpu.device, &gpu.queue);
+            let id = app.add_tab(0, Arc::clone(&nearby));
+            if empty_view {
+                app.tabs[0]
+                    .camera
+                    .set_world([768.0, 64.0, 256.0], 384.0, true);
+            }
+            app.switch_preview(id);
+            let start = Instant::now();
+            while !matches!(app.preview, Preview::Ready(_)) || app.load_started.is_some() {
+                if let Preview::Failed(error) = &app.preview {
+                    panic!("empty view {empty_view}: {error}");
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "timed out");
+                app.poll(start.elapsed().as_secs_f64(), &mut Tx::default());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.source.is_some());
+            let id = app.add_tab(1, Arc::clone(&nearby));
+            app.switch_preview(id);
+            assert!(app.active_tab().unwrap().loaded);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn streaming_view_tracks_the_footprint_and_not_only_the_column() {
         let mut camera = Camera::new();
         camera.set_world([8.0, 64.0, 8.0], 384.0, true);

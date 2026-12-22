@@ -401,7 +401,7 @@ impl LiveScene {
     /// the first encode with a visible batch for the current size.
     ///
     /// If the shared presentation already holds this scene's frame at the same
-    /// size, both camera frames, grid visibility and
+    /// size, both camera frames, grid visibility, daylight and
     /// [`Self::revision`], no commands are recorded and the second item is
     /// `false`. Encoding any other scene overwrites the cache.
     pub fn encode(
@@ -490,8 +490,9 @@ impl LiveScene {
     ///
     /// The caller waits for [`CaptureJob::finish`] on a background task. The
     /// presentation texture, its MSAA/depth attachments and the host camera
-    /// are untouched; only the shared camera uniforms are rewritten, and the
-    /// next scene pass rewrites them again before it draws.
+    /// are untouched; only the shared camera and environment uniforms and the
+    /// shadow map are rewritten, and the next scene pass refreshes them before
+    /// it draws.
     pub fn capture(&self, size: (u32, u32), camera: &Camera) -> Result<CaptureJob, RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         if !self.has_visible_batch || self.scene.is_none() {

@@ -1251,6 +1251,15 @@ mod tests {
     }
 
     #[test]
+    fn old_preferences_keep_their_field_of_view_and_gain_per_view_projections() {
+        let loaded: Preferences = serde_json::from_str(r#"{"fov":28}"#).unwrap();
+        let loaded = loaded.normalized();
+        assert_eq!(loaded.fov, 28.0);
+        assert!(!loaded.schematic_orthographic);
+        assert!(loaded.world_orthographic);
+    }
+
+    #[test]
     fn world_from_disk_is_clamped_to_the_slider_ranges() {
         let json = r#"{"world":{"enabled":false,"renderDistance":1,"memoryMb":9000}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();

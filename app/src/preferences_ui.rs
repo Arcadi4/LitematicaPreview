@@ -1780,6 +1780,51 @@ mod tests {
         );
     }
 
+    fn press(runtime: &mut rune::Runtime<App>, label: &str) {
+        let control = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("the {label} control is drawn"));
+        let x = control.rect[0] + control.rect[2] * 0.5;
+        let y = control.rect[1] + control.rect[3] * 0.5;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+    }
+
+    #[test]
+    fn projection_switches_save_independently_alongside_the_transition_choice() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Transitions;
+        app.preferences.world.transition = ColumnTransition::Rise;
+        app.preferences_path = std::env::temp_dir().join(format!(
+            "litematica-preview-projection-{}.json",
+            std::process::id()
+        ));
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+
+        press(&mut runtime, "Orthographic view for schematics");
+        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
+        assert!(saved.schematic_orthographic);
+        assert!(saved.world_orthographic);
+
+        press(&mut runtime, "Use the Grow transition");
+        press(&mut runtime, "Orthographic view for streamed worlds");
+        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
+        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        assert!(saved.schematic_orthographic);
+        assert!(!saved.world_orthographic);
+        assert_eq!(saved.world.transition, ColumnTransition::Grow);
+    }
+
     #[test]
     fn the_controls_section_toggles_mouse_input_preferences() {
         use rune::{Env, Runtime};
@@ -1796,24 +1841,12 @@ mod tests {
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let toggle = |runtime: &mut Runtime<App>, label: &str| {
-            let control = runtime
-                .elements()
-                .into_iter()
-                .find(|e| e.label.as_deref() == Some(label))
-                .unwrap_or_else(|| panic!("the {label} control is drawn"));
-            let x = control.rect[0] + control.rect[2] * 0.5;
-            let y = control.rect[1] + control.rect[3] * 0.5;
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(0.0);
-        };
 
         assert!(!runtime.state.preferences.invert_mouse);
         assert!(!runtime.state.preferences.invert_scroll);
 
-        toggle(&mut runtime, "Invert mouse input");
-        toggle(&mut runtime, "Invert mouse scroll");
+        press(&mut runtime, "Invert mouse input");
+        press(&mut runtime, "Invert mouse scroll");
         assert!(runtime.state.preferences.invert_mouse);
         assert!(runtime.state.preferences.invert_scroll);
     }

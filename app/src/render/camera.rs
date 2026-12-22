@@ -1007,6 +1007,108 @@ mod tests {
     }
 
     #[test]
+    fn orthographic_scale_matches_at_pivot_and_does_not_shrink_with_depth() {
+        let mut camera = model_camera();
+        camera.resize(900.0, 600.0);
+        let point = add3(camera.look_target(), camera.plane().0);
+        let perspective = project(&camera, point);
+        camera.set_orthographic(true);
+        let near = project(&camera, point);
+        let far = project(&camera, add3(point, camera.forward()));
+        assert!((near[0] - perspective[0]).abs() < 1e-5);
+        assert!((near[0] - far[0]).abs() < 1e-5);
+        assert!(near[2] > far[2]);
+        camera.set_orthographic(false);
+        assert_projection_eq(project(&camera, point), perspective);
+    }
+
+    #[test]
+    fn vertical_and_front_views_have_stable_axes() {
+        let mut camera = model_camera();
+        camera.preset(Preset::Top);
+        let center = camera.look_target();
+        assert_vec_near(camera.forward(), [0.0, -1.0, 0.0]);
+        assert!(project(&camera, add3(center, [1.0, 0.0, 0.0]))[0] > 0.0);
+        assert!(project(&camera, add3(center, [0.0, 0.0, -1.0]))[1] > 0.0);
+        camera.preset(Preset::Front);
+        assert_vec_near(camera.forward(), [0.0, 0.0, -1.0]);
+        camera.orbit(0.0, -500.0);
+        assert_vec_near(camera.forward(), [0.0, 1.0, 0.0]);
+        assert!(project(&camera, add3(center, [1.0, 0.0, 0.0]))[0] > 0.0);
+    }
+
+    #[test]
+    fn world_drag_keeps_the_picked_roof_under_the_cursor_in_both_projections() {
+        for ortho in [false, true] {
+            let mut camera = Camera::new();
+            camera.resize(960.0, 540.0);
+            camera.set_world([256.0, 64.0, 256.0], 384.0, ortho);
+            let start = [343.0, 221.0];
+            let end = [454.0, 300.0];
+            let (origin, ray) = camera.ray(start);
+            let hit = offset(origin, ray, ((78.0 - origin[1]) / f64::from(ray[1])) as f32);
+            camera.pan_ground(start, end, 78.0);
+            assert_eq!(camera.focus()[1], 64.0);
+            let pixel = |cam: &Camera| {
+                let [x, y, _] = project(cam, hit.map(|v| v as f32));
+                [(1.0 + x) * 480.0, (1.0 - y) * 270.0]
+            };
+            for factor in [1.0, 0.25, 2.0] {
+                camera.zoom_at(factor, end, Some(hit));
+                let actual = pixel(&camera);
+                for i in 0..2 {
+                    assert!((actual[i] - end[i]).abs() < 0.01, "{actual:?}");
+                }
+            }
+            camera.orbit(0.0, -1000.0);
+            assert!(camera.forward()[1] < -0.3);
+            camera.fit();
+            assert_eq!(camera.focus(), [256.0, 64.0, 256.0]);
+            assert!((camera.span() * camera.aspect() - 128.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn flight_preserves_the_eye_across_lens_and_viewport_changes_far_from_spawn() {
+        let mut camera = Camera::new();
+        camera.set_world([25_000_000.0, 82.0, -25_000_000.0], 384.0, true);
+        let start = camera.eye64();
+        camera.enter_flight(70.0);
+        camera.set_fov(55.0);
+        camera.resize(1500.0, 900.0);
+        assert!(!camera.is_orthographic());
+        assert_eq!(camera.eye64(), start);
+        let before = camera.render_eye();
+        camera.fly_move(1.0, 0.0, 0.0, 1.0 / 60.0);
+        let after = camera.render_eye();
+        let motion = length3(sub3(before, after));
+        assert!(motion > 0.001 && motion < 0.1);
+        let eye = camera.eye64();
+        let hit = offset(eye, camera.forward(), 7.0);
+        camera.leave_flight(|_, _| Some(hit));
+        assert!(camera.is_orthographic());
+        for i in 0..3 {
+            assert!((camera.eye64()[i] - eye[i]).abs() < 1e-5);
+            assert!((camera.focus()[i] - hit[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn repeated_zoom_commands_accumulate_and_reverse_before_landing() {
+        let mut camera = model_camera();
+        let initial = camera.distance;
+        camera.animate_zoom(0.5, 0.0);
+        camera.advance(ZOOM_DURATION * 0.5);
+        camera.animate_zoom(0.5, ZOOM_DURATION * 0.5);
+        camera.settle_motion();
+        assert!((camera.distance / initial - 0.25).abs() < 1e-6);
+        camera.animate_zoom(2.0, 1.0);
+        camera.animate_zoom(2.0, 1.0);
+        camera.settle_motion();
+        assert!((camera.distance - initial).abs() < 1e-5);
+    }
+
+    #[test]
     fn fly_move_strafes_right_and_rises_on_world_up() {
         let mut camera = model_camera();
         camera.yaw = 0.0;

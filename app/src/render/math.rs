@@ -145,6 +145,14 @@ mod tests {
     }
 
     #[test]
+    fn orthographic_keeps_scale_across_the_eye_and_reverses_depth() {
+        let m = orthographic(8.0, 1.5, -4.0, 12.0);
+        for (z, depth) in [(4.0, 1.0), (-4.0, 0.5), (-12.0, 0.0)] {
+            assert_eq!(transform(&m, [6.0, -4.0, z, 1.0]), [1.0, -1.0, depth, 1.0]);
+        }
+    }
+
+    #[test]
     fn multiply_applies_the_right_hand_transform_first() {
         let scale: Mat4 = [
             2.0, 0.0, 0.0, 0.0, //

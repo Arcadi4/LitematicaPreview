@@ -439,19 +439,33 @@ fn animated_alpha(
     camera: &crate::render::camera::Camera,
     dt: f32,
 ) -> Vec<u8> {
+    alpha(&animated_frame(device, queue, scene, camera, dt))
+}
+
+fn alpha(image: &crate::preview_image::PreviewImage) -> Vec<u8> {
+    image.rgba().iter().skip(3).step_by(4).copied().collect()
+}
+
+fn animated_frame(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    scene: &mut crate::render::context::LiveScene,
+    camera: &crate::render::camera::Camera,
+    dt: f32,
+) -> crate::preview_image::PreviewImage {
     scene.advance_terrain(dt, false);
     let mut encoder = device.create_command_encoder(&Default::default());
     let (view, _) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
-    read_alpha(device, queue, encoder, view.texture())
+    read_frame(device, queue, encoder, view.texture())
 }
 
-/// Submits `encoder` and reads back the alpha of its 128 pixel wide target.
-fn read_alpha(
+/// Submits `encoder` and reads back its 128 pixel wide target.
+fn read_frame(
     device: &rune::wgpu::Device,
     queue: &rune::wgpu::Queue,
     mut encoder: rune::wgpu::CommandEncoder,
     texture: &rune::wgpu::Texture,
-) -> Vec<u8> {
+) -> crate::preview_image::PreviewImage {
     use crate::render::capture::CaptureJob;
     use crate::render::context::TARGET_FORMAT;
     use rune::wgpu;
@@ -475,7 +489,7 @@ fn read_alpha(
         texture.size(),
     );
     let submission = queue.submit(Some(encoder.finish()));
-    let image = CaptureJob::new(
+    CaptureJob::new(
         device.clone(),
         pixels,
         submission,
@@ -485,8 +499,70 @@ fn read_alpha(
         TARGET_FORMAT,
     )
     .finish()
-    .unwrap();
-    image.rgba().iter().skip(3).step_by(4).copied().collect()
+    .unwrap()
+}
+
+#[test]
+fn translated_columns_keep_the_same_seam_motion_and_fog() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the terrain origin test");
+        return;
+    };
+    let factory = LiveScene::new(&device, &queue);
+    let render = |shift: i32| {
+        let mut scene = factory.fork();
+        let window = scene.upload_window(1);
+        let mut terrain = Terrain::default();
+        let mut camera = Camera::new();
+        let x = (shift * WIDTH) as f32;
+        let z = -x;
+        camera.resize(128.0, 128.0);
+        camera.set_world([x + 32.0, 0.0, z + 8.0], 48.0, false);
+        scene.prepare([x + 15.5, -8.5, z - 0.5], [x + 47.5, 7.5, z + 15.5]);
+        scene.set_world_fog(true);
+        // The second column enters across a tile boundary. Translating by
+        // whole chunks must not change the transition, wall or fog samples.
+        for i in [1, 2] {
+            let coord = (shift + i, 0, -shift);
+            let mut batch = stone([coord.0 * WIDTH, -8, coord.2 * WIDTH]);
+            batch.extent = [16.0; 3];
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            let permit = window.acquire(4096, &|| Ok(())).unwrap();
+            scene
+                .update_terrain(Some(&batch), &[], &mut patches, permit)
+                .unwrap();
+            if i == 1 {
+                scene.advance_terrain(1.0, false);
+            }
+        }
+        let entering = animated_frame(&device, &queue, &mut scene, &camera, 0.22);
+        // In plan view every ray points straight down. No edge recedes,
+        // even when the projected eye lies in the middle of a patch.
+        camera.set_orthographic(true);
+        camera.set_orientation(0.0, std::f32::consts::FRAC_PI_2);
+        let top = animated_frame(&device, &queue, &mut scene, &camera, 1.0);
+        scene.set_world_fog(false);
+        let clear = animated_frame(&device, &queue, &mut scene, &camera, 0.0);
+        assert!(
+            top.rgba() == clear.rgba(),
+            "vertical rays produced edge fog"
+        );
+        entering
+    };
+    let near = render(0);
+    let far = render(400_000);
+    assert!(
+        near.rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| (1..255).contains(&p[3]))
+    );
+    assert!(near.rgba() == far.rgba(), "the translated frame changed");
 }
 
 #[test]
@@ -581,7 +657,7 @@ fn a_cut_change_leaves_a_frame_recorded_before_it_alone() {
     scene
         .update_terrain(None, &[right], &mut update, permit)
         .unwrap();
-    let recorded = read_alpha(&device, &queue, encoder, &texture);
+    let recorded = alpha(&read_frame(&device, &queue, encoder, &texture));
 
     let both = animated_alpha(&device, &queue, &mut scene, &camera, 1.0);
     show(&mut scene, &mut terrain, right, cover());

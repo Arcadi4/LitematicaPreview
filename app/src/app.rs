@@ -1673,6 +1673,7 @@ impl App {
         self.stream_view = None;
         let radius = self.preferences.world.block_radius();
         let ortho = self.preferences.world_orthographic;
+        let ready = matches!(self.preview, Preview::Ready(_));
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1682,6 +1683,14 @@ impl App {
             tab.interacted = false;
             tab.camera.set_world(focus, radius, ortho);
         }
+        // Terrain that is already resident sends no event to finish this tab's setup.
+        tab.loaded |= ready;
+        if !tab.interacted {
+            self.resolve_home(true);
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         if let Some(streamer) = &self.streamer {
             streamer.set_view(view);

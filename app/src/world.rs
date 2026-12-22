@@ -4,6 +4,7 @@ pub(crate) mod terrain;
 
 use std::collections::HashSet;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,7 +210,9 @@ struct State {
 }
 
 fn worker(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) {
-    if let Err(message) = stream(state, commands, cancel)
+    let result = catch_unwind(AssertUnwindSafe(|| stream(state, commands, cancel)))
+        .unwrap_or_else(|panic| Err(preview::panic_message(panic)));
+    if let Err(message) = result
         && !cancel.load(Ordering::Relaxed)
     {
         emit(state, Event::Failed { message });

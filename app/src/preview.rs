@@ -386,7 +386,7 @@ pub(crate) fn stream_decode_limits() -> DecodeLimits {
     limits
 }
 
-fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
     let detail = panic
         .downcast_ref::<String>()
         .map(String::as_str)

@@ -585,6 +585,25 @@ impl Camera {
         (right, cross3(right, self.forward()))
     }
 
+    /// Right and up vectors across half the perspective view at distance 1.
+    pub(crate) fn lens(&self) -> [Vec3; 2] {
+        let (right, up) = self.plane();
+        let tan = self.half_fov_tan();
+        [mul3(right, tan * self.aspect), mul3(up, tan)]
+    }
+
+    /// Where a point in front of the eye appears, from -1 to 1 rightward and upward.
+    pub(crate) fn project(&self, point: Vec3) -> [f32; 2] {
+        let FrameCamera {
+            view_projection: m,
+            offset,
+            ..
+        } = self.frame_camera(false);
+        let [x, y, z] = add3(point, offset);
+        let row = |i: usize| m[i] * x + m[4 + i] * y + m[8 + i] * z + m[12 + i];
+        [row(0) / row(3), row(1) / row(3)]
+    }
+
     /// Distance that fits the bounds with `FIT_PADDING`.
     fn fitting_distance(&self) -> f32 {
         if let Some(world) = self.world {

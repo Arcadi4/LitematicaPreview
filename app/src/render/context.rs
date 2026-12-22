@@ -15,6 +15,7 @@
 
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
+use crate::render::daylight::{Daylight, DaylightFrame};
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::sun::ShadowView;
@@ -95,7 +96,9 @@ pub struct LiveScene {
     has_visible_batch: bool,
     fog: bool,
     /// Minute of the day that places the sun over a streamed world.
-    sun: Option<u32>,
+    sun: Option<f32>,
+    /// Surroundings drawn with the scene. Not part of the shadow map's content.
+    daylight: Option<(Daylight, DaylightFrame)>,
     /// Seconds of terrain motion so far; ages the shadow map.
     clock: f32,
     transition: ColumnTransition,
@@ -115,6 +118,7 @@ struct EncodedFrame {
     scene: FrameCamera,
     grid_visible: bool,
     revision: u64,
+    daylight: Option<DaylightFrame>,
 }
 
 /// Seconds between shadow redraws while columns move.
@@ -175,6 +179,7 @@ impl LiveScene {
             has_visible_batch: false,
             fog: false,
             sun: None,
+            daylight: None,
             clock: 0.0,
             transition: ColumnTransition::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
@@ -204,6 +209,7 @@ impl LiveScene {
             has_visible_batch: false,
             fog: false,
             sun: None,
+            daylight: None,
             clock: 0.0,
             transition: self.transition,
             targets: Arc::clone(&self.targets),
@@ -347,10 +353,21 @@ impl LiveScene {
         }
     }
 
-    pub(crate) fn set_world_sun(&mut self, minute: Option<u32>) {
+    pub(crate) fn set_world_sun(&mut self, minute: Option<f32>) {
         if self.sun != minute {
             self.sun = minute;
             self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Surrounds the live view with a sky and an orbiting sun. Captures leave them out.
+    pub(crate) fn set_daylight(&mut self, frame: DaylightFrame) {
+        match &mut self.daylight {
+            Some((_, current)) => *current = frame,
+            None => {
+                let daylight = Daylight::new(&self.device, self.samples, self.format, DEPTH_FORMAT);
+                self.daylight = Some((daylight, frame));
+            }
         }
     }
 
@@ -398,6 +415,7 @@ impl LiveScene {
         let grid = camera.frame_camera(true);
         let scene_frame = camera.frame_camera(false);
         let grid_visible = camera.grid_visible();
+        let daylight = self.daylight.as_ref().map(|(_, frame)| *frame);
         let mut targets = self.targets.lock();
         let unchanged = targets
             .presentation
@@ -410,6 +428,7 @@ impl LiveScene {
                     && last.grid == grid
                     && last.scene == scene_frame
                     && last.grid_visible == grid_visible
+                    && last.daylight == daylight
             });
         if unchanged {
             return Ok((
@@ -423,11 +442,16 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        let visible = self.has_visible_batch || self.scene.as_ref().is_some_and(Scene::animating);
+        let visible = self.has_visible_batch
+            || daylight.is_some()
+            || self.scene.as_ref().is_some_and(Scene::animating);
         if visible && targets.depth_view.is_none() {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
+        if let Some((daylight, frame)) = &self.daylight {
+            daylight.write(&self.queue, frame);
+        }
         let sun = self.encode_shadow(encoder, &mut targets.shadow, camera, true);
         self.pipelines.write_environment(
             &self.queue,
@@ -456,6 +480,7 @@ impl LiveScene {
                 scene: scene_frame,
                 grid_visible,
                 revision: self.revision,
+                daylight,
             },
         ));
         Ok((view, true))
@@ -653,10 +678,17 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let daylight = self.daylight.as_ref().filter(|_| animate);
+        if let Some((daylight, _)) = daylight {
+            daylight.draw_behind(&mut pass);
+        }
         if let Some(scene) = &self.scene
             && (self.has_visible_batch || (animate && scene.animating()))
         {
             scene.draw_frame(&self.pipelines, &mut pass, camera, animate, self.transition)?;
+        }
+        if let Some((daylight, frame)) = daylight {
+            daylight.draw_around(&mut pass, frame);
         }
         Ok(())
     }

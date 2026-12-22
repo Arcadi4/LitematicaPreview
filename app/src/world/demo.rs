@@ -11,6 +11,7 @@ use rune::wgpu;
 
 use super::terrain::Terrain;
 use super::{Coord, WIDTH, focus_column, region_focus};
+use crate::diorama::Diorama;
 use crate::preview;
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
@@ -68,6 +69,10 @@ impl Cache {
 }
 
 impl Sample {
+    pub(crate) fn centre(&self) -> [f32; 3] {
+        std::array::from_fn(|i| (self.min[i] + self.max[i]) * 0.5)
+    }
+
     pub(crate) fn cottage(path: &Path) -> Option<&'static Result<Self, String>> {
         static CACHE: Cache = Cache::new();
         CACHE.load(path, Self::mesh_schematic)
@@ -198,8 +203,6 @@ pub(crate) struct Preview {
     stage: Option<Stage>,
     sample: &'static Sample,
     fitted: Option<(u32, u32)>,
-    /// Fills the width with terrain below an open sky, instead of showing the whole sample.
-    close_up: bool,
 }
 
 struct Stage {
@@ -224,8 +227,7 @@ impl Preview {
         }
         let mut camera = Camera::new();
         if sample.ring.is_some() {
-            let center = std::array::from_fn(|i| (sample.min[i] + sample.max[i]) * 0.5);
-            camera.set_world(center, 256.0, true);
+            camera.set_world(sample.centre(), 256.0, true);
             scene.set_world_fog(true);
         } else {
             camera.set_model_bounds(sample.min, sample.max);
@@ -255,13 +257,25 @@ impl Preview {
             stage,
             sample,
             fitted: None,
-            close_up: false,
         })
     }
 
-    pub(crate) fn set_sun(&mut self, minute: u32) {
-        self.close_up = true;
-        self.scene.set_world_sun(Some(minute));
+    /// Draws the sample as the island `diorama` looks at.
+    pub(crate) fn encode_diorama(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        diorama: &Diorama,
+        size: (u32, u32),
+        scale: f32,
+    ) -> Result<wgpu::TextureView, String> {
+        self.scene.set_world_fog(false);
+        self.scene.set_world_sun(Some(diorama.minute()));
+        self.scene.set_daylight(diorama.daylight(size, scale));
+        let (view, _) = self
+            .scene
+            .encode(encoder, size, diorama.camera())
+            .map_err(|error| error.to_string())?;
+        Ok(view)
     }
 
     pub(crate) fn advance(
@@ -324,25 +338,17 @@ impl Preview {
         orientation: [f32; 2],
     ) -> Result<wgpu::TextureView, String> {
         self.camera.set_orthographic(orthographic);
-        let refit = self.fitted.replace(size) != Some(size);
-        if refit {
+        if self.fitted.replace(size) != Some(size) {
             self.camera.resize(size.0 as f32, size.1 as f32);
             self.camera.fit();
             if self.camera.is_world() {
-                let span = if self.close_up {
-                    76.0 / self.camera.aspect()
-                } else {
-                    140.0 / self.camera.aspect().min(1.25)
-                };
+                let span = 140.0 / self.camera.aspect().min(1.25);
                 self.camera.zoom(span / self.camera.span());
             } else {
                 self.camera.zoom(0.93);
             }
         }
         self.camera.set_orientation(orientation[0], orientation[1]);
-        if refit && self.close_up {
-            self.camera.pan(0.0, size.1 as f32 * 0.5);
-        }
         let (view, _) = self
             .scene
             .encode(encoder, size, &self.camera)

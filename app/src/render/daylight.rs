@@ -1,0 +1,223 @@
+//! Sky, clouds and an orbiting block sun around a scene. They share its depth buffer, so
+//! terrain hides what passes behind it.
+
+use rune::wgpu;
+
+use crate::render::camera::Camera;
+use crate::render::math::{Vec3, add3, sub3};
+use crate::render::sun;
+
+const VALUES: usize = 44;
+/// Line pieces around the full orbit; see `PIECES` in daylight.wgsl.
+const PIECES: u32 = 192;
+const CUBE_VERTICES: u32 = 36;
+
+pub(crate) struct DaylightView {
+    /// The orbit's centre in source space.
+    pub centre: Vec3,
+    pub orbit: f32,
+    pub minute: f32,
+    pub first: f32,
+    pub last: f32,
+    pub clock: f32,
+    /// How strongly the sun responds to the pointer, from 0 to 1.
+    pub glow: f32,
+    /// In pixels.
+    pub size: [f32; 2],
+    pub scale: f32,
+}
+
+/// The shader `Daylight` struct.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct DaylightFrame {
+    values: [f32; VALUES],
+    hours: u32,
+}
+
+impl DaylightFrame {
+    pub(crate) fn new(camera: &Camera, view: &DaylightView) -> Self {
+        let frame = camera.frame_camera(false);
+        let [right, up] = camera.lens();
+        let centre = add3(view.centre, frame.offset);
+        let eye = sub3(camera.render_eye(), centre);
+        let rows = [
+            (right, view.clock),
+            (up, view.scale),
+            (camera.forward(), view.glow),
+            (eye, view.orbit),
+            (centre, sun::angle(view.minute)),
+            (sun::direction(sun::NOON), 0.0),
+            (
+                [view.size[0], view.size[1], sun::angle(view.first)],
+                sun::angle(view.last),
+            ),
+        ];
+        let mut values = [0.0; VALUES];
+        values[..16].copy_from_slice(&frame.view_projection);
+        for (slot, (vector, scalar)) in values[16..].chunks_mut(4).zip(rows) {
+            slot[..3].copy_from_slice(&vector);
+            slot[3] = scalar;
+        }
+        Self {
+            values,
+            hours: ((view.last - view.first) / 60.0) as u32 + 1,
+        }
+    }
+}
+
+pub(super) struct Daylight {
+    uniform: wgpu::Buffer,
+    binding: wgpu::BindGroup,
+    sky: wgpu::RenderPipeline,
+    path: wgpu::RenderPipeline,
+    hour: wgpu::RenderPipeline,
+    sun: wgpu::RenderPipeline,
+    halo: wgpu::RenderPipeline,
+    corners: wgpu::RenderPipeline,
+}
+
+impl Daylight {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        samples: u32,
+        color: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("daylight.wgsl"));
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("daylight uniform"),
+            size: (VALUES * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("daylight"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("daylight"),
+            layout: &bindings,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("daylight"),
+            bind_group_layouts: &[Some(&bindings)],
+            immediate_size: 0,
+        });
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let add = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let keep = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::SrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let mask = wgpu::BlendState {
+            color: keep,
+            alpha: keep,
+        };
+        let pipeline = |vertex: &str, fragment: &str, blend, tested: bool, solid: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fragment),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vertex),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth,
+                    depth_write_enabled: Some(solid),
+                    // Depth is reversed, as in the scene passes.
+                    depth_compare: Some(if tested {
+                        wgpu::CompareFunction::Greater
+                    } else {
+                        wgpu::CompareFunction::Always
+                    }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            sky: pipeline("vertex_screen", "fragment_sky", over, false, false),
+            path: pipeline("vertex_path", "fragment_path", over, true, false),
+            hour: pipeline("vertex_hour", "fragment_hour", over, true, true),
+            sun: pipeline("vertex_sun", "fragment_sun", over, true, true),
+            halo: pipeline("vertex_halo", "fragment_halo", add, true, false),
+            corners: pipeline("vertex_screen", "fragment_corners", mask, false, false),
+            uniform,
+            binding,
+        }
+    }
+
+    pub(super) fn write(&self, queue: &wgpu::Queue, frame: &DaylightFrame) {
+        let mut bytes = [0u8; VALUES * 4];
+        for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(frame.values) {
+            *slot = value.to_le_bytes();
+        }
+        queue.write_buffer(&self.uniform, 0, &bytes);
+    }
+
+    /// Fills the target behind the scene.
+    pub(super) fn draw_behind(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_bind_group(0, &self.binding, &[]);
+        pass.set_pipeline(&self.sky);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Adds the orbit and the sun after the scene has written its depth.
+    pub(super) fn draw_around(&self, pass: &mut wgpu::RenderPass, frame: &DaylightFrame) {
+        pass.set_bind_group(0, &self.binding, &[]);
+        for (pipeline, vertices, instances) in [
+            (&self.hour, CUBE_VERTICES, frame.hours),
+            (&self.path, 6, PIECES),
+            (&self.halo, 6, 1),
+            (&self.sun, CUBE_VERTICES, 1),
+            (&self.corners, 3, 1),
+        ] {
+            pass.set_pipeline(pipeline);
+            pass.draw(0..vertices, 0..instances);
+        }
+    }
+}

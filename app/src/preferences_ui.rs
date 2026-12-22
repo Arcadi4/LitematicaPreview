@@ -9,9 +9,9 @@
 //! delivers with no key behind it still arrives as a logical [`KeyEvent`].
 
 use rune::{
-    Align, Anim, Color, Cursor, Drag, El, Key, KeyEvent, LineCap, LiveRegion, Mods, Phase,
-    PhysicalInput, PhysicalKeyCode, Shadow, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
-    col, el, icon, row, text,
+    Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
+    PhysicalKeyCode, PointerEvent, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el,
+    icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
@@ -376,9 +376,9 @@ impl PreferencesSection {
         use PreviewPane::*;
         match self {
             Self::WorldPreviews => &[
+                Sun,
                 Choice(World(true)),
                 Choice(World(false)),
-                Sun,
                 Choice(Transition(ColumnTransition::Rise)),
                 Choice(Transition(ColumnTransition::Grow)),
             ],
@@ -456,40 +456,17 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         k,
         "sun",
         Some("Sun"),
-        vec![row().w_full().h(256.0).padding(12.0).child(sun_pane(s, k))],
+        vec![row().w_full().h(400.0).child(sun_pane(s, k))],
         Some(note(
             k,
-            "Drag across the picture to change the time of day and the shadows in streamed worlds.",
+            "Drag the sun to change the time of day and the shadows in streamed worlds. Drag anywhere else to look around, and double-click to return.",
         )),
     );
     vec![
-        projection(s, k, PreviewChoice::World, "World projection"),
         sun,
+        projection(s, k, PreviewChoice::World, "World projection"),
         transitions,
     ]
-}
-
-/// The sun's path across [`sun_pane`], in fractions of the pane.
-struct SunPath;
-
-impl SunPath {
-    const SUNRISE: f32 = 6.0 * 60.0;
-    const DAYLIGHT: f32 = 12.0 * 60.0;
-    const REACH: f32 = 0.48;
-
-    fn point(minute: f32) -> [f32; 2] {
-        let (sin, cos) =
-            ((minute - Self::SUNRISE) / Self::DAYLIGHT * std::f32::consts::PI).sin_cos();
-        [0.5 - cos * Self::REACH, 0.62 - sin * 0.5]
-    }
-
-    /// The selectable minute whose point lies nearest to `x`, in five-minute steps.
-    fn minute(x: f32) -> u32 {
-        let angle = ((0.5 - x) / Self::REACH).clamp(-1.0, 1.0).acos();
-        let minute = Self::SUNRISE + angle / std::f32::consts::PI * Self::DAYLIGHT;
-        ((minute / 5.0).round() as u32 * 5)
-            .clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE)
-    }
 }
 
 fn set_sun(s: &mut App, minute: u32) {
@@ -498,36 +475,18 @@ fn set_sun(s: &mut App, minute: u32) {
     s.request_frame();
 }
 
-/// Woodlands seen toward the south, so the sun crosses the picture from left to right.
+/// The [`crate::diorama::Diorama`], with the whole pane as its slider.
 fn sun_pane(s: &App, k: &Kit) -> El {
     const STEP: i32 = 15;
     let minute = s.preferences.world.sun_minute;
     let (first, last) = (WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
     let time = format!("{}:{:02}", minute / 60, minute % 60);
-    let path: Vec<_> = (first..=last)
-        .step_by(20)
-        .map(|minute| SunPath::point(minute as f32))
-        .collect();
-    let sun = SunPath::point(minute as f32);
-    // A round-capped dot keeps its shape when the path stretches with the pane.
-    let dot = [sun[0] + 1e-4, sun[1]];
-    let light = Color::srgb(0xffd15c);
-    let shape = Shape::new()
-        .view_box(1.0, 1.0)
-        .stroke(path, 1.5, k.alpha(k.c.text_base, 0.35))
-        .segment(sun, dot, 34.0, LineCap::Round, k.alpha(light, 0.22))
-        .segment(sun, dot, 18.0, LineCap::Round, light);
     preview_pane(s, k, PreviewPane::Sun, false, pane_title(k, &time))
-        .child(
-            el().key("sun-path")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .inert()
-                .a11y_hidden()
-                .shape(shape),
-        )
-        .cursor(Cursor::ResizeColumn)
+        .cursor(if s.diorama.holding() {
+            Cursor::Grabbing
+        } else {
+            Cursor::Grab
+        })
         .role("slider")
         .label("Time of day")
         .description("Moves the sun and the shadows in streamed worlds.")
@@ -545,19 +504,24 @@ fn sun_pane(s: &App, k: &Kit) -> El {
             set_sun(s, if end { last } else { first });
             s.save_preferences();
         })
-        .on_drag(|s: &mut App, drag: &mut Drag, tx: &mut Tx| {
-            match drag.phase {
-                Phase::Down => drag.data = s.preferences.world.sun_minute as f32,
-                Phase::Up => {
-                    if drag.cancelled() {
-                        set_sun(s, drag.data as u32);
-                    }
-                    s.save_preferences();
-                    return;
-                }
-                Phase::Move => {}
+        .on_pointer_move_local(|s: &mut App, at: PointerEvent, _| {
+            s.diorama.hover([at.x, at.y]);
+            s.request_frame();
+        })
+        .on_hover_change(|s: &mut App, inside, _| {
+            if !inside {
+                s.diorama.leave();
+                s.request_frame();
             }
-            set_sun(s, SunPath::minute(drag.x / drag.w));
+        })
+        .on_drag(|s: &mut App, drag: &mut Drag, tx: &mut Tx| {
+            if let Some(minute) = s.diorama.drag(drag) {
+                set_sun(s, (minute / 5.0).round() as u32 * 5);
+            }
+            if drag.phase == Phase::Up {
+                s.save_preferences();
+            }
+            s.request_frame();
             tx.instant();
         })
 }
@@ -1819,14 +1783,18 @@ mod tests {
         assert!(saved.schematic_orthographic);
         assert!(saved.world_orthographic);
 
+        let scroll = |runtime: &mut Runtime<App>, by: f32| {
+            runtime.wheel(700.0, 300.0, by);
+            for _ in 0..30 {
+                runtime.frame(1.0 / 60.0);
+            }
+        };
         press(&mut runtime, "World Previews");
         runtime.frame(1.0);
+        scroll(&mut runtime, -480.0);
         press(&mut runtime, "Perspective view for streamed worlds");
         press(&mut runtime, "Perspective view for streamed worlds");
-        runtime.wheel(700.0, 300.0, -560.0);
-        for _ in 0..30 {
-            runtime.frame(1.0 / 60.0);
-        }
+        scroll(&mut runtime, -560.0);
         press(&mut runtime, "Use the Grow transition");
         let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
         std::fs::remove_file(&runtime.state.preferences_path).unwrap();
@@ -1848,8 +1816,12 @@ mod tests {
             "litematica-preview-sun-{}.json",
             std::process::id()
         ));
-        let mut runtime =
-            Runtime::new(app, crate::view::view, (1120.0, 900.0), Env::new(true, 1.0));
+        let mut runtime = Runtime::new(
+            app,
+            crate::view::view,
+            (1120.0, 1000.0),
+            Env::new(true, 1.0),
+        );
         runtime.frame(0.0);
         let pane = runtime
             .elements()
@@ -1858,24 +1830,33 @@ mod tests {
             .expect("the sun picture is drawn");
         let [x, y, w, h] = pane.rect;
         let minute = |runtime: &Runtime<App>| runtime.state.preferences.world.sun_minute;
-        let y = y + h * 0.5;
-
-        runtime.pointer_move(x + w * 0.5, y);
-        runtime.pointer_down(x + w * 0.5, y);
-        runtime.frame(0.0);
-        assert_eq!(minute(&runtime), 12 * 60);
-        for at in [0.2, 0.4, 0.8] {
-            runtime.pointer_move(x + w * at, y);
+        let start = minute(&runtime);
+        runtime.state.diorama = crate::diorama::Diorama::new(start);
+        runtime.state.diorama.resize([w, h]);
+        let drag = |runtime: &mut Runtime<App>, from: [f32; 2], by: [f32; 2]| {
+            runtime.pointer_move(x + from[0], y + from[1]);
+            runtime.pointer_down(x + from[0], y + from[1]);
             runtime.frame(0.0);
-            let [sun, _] = SunPath::point(minute(&runtime) as f32);
-            assert!((sun - at).abs() < 0.02, "the sun is at {sun}, not {at}");
-        }
-        runtime.pointer_move(x + w * 2.0, y);
-        runtime.pointer_up(x + w * 2.0, y);
-        runtime.frame(0.0);
+            runtime.pointer_move(x + from[0] + by[0], y + from[1] + by[1]);
+            runtime.frame(0.0);
+            runtime.pointer_up(x + from[0] + by[0], y + from[1] + by[1]);
+            runtime.frame(0.0);
+        };
+
+        let sun = runtime.state.diorama.sun();
+        drag(&mut runtime, [w * 0.5, h * 0.9], [80.0, 0.0]);
+        assert_eq!(minute(&runtime), start, "looking around keeps the time");
+        assert_ne!(runtime.state.diorama.sun(), sun);
+
+        let from = runtime.state.diorama.sun();
+        // The grab point is off centre, and the sun must not jump under it.
+        drag(&mut runtime, [from[0] + 9.0, from[1] - 6.0], [0.0, 0.0]);
+        assert!(minute(&runtime).abs_diff(start) <= 5);
+        drag(&mut runtime, from, [2000.0, 400.0]);
+        assert_ne!(minute(&runtime), start);
         let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
         std::fs::remove_file(&runtime.state.preferences_path).unwrap();
-        assert_eq!(saved.world.sun_minute, WorldSettings::MAX_SUN_MINUTE);
+        assert_eq!(saved.world.sun_minute, minute(&runtime));
     }
 
     #[test]

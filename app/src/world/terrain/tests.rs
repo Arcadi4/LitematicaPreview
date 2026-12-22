@@ -446,7 +446,7 @@ fn alpha(image: &crate::preview_image::PreviewImage) -> Vec<u8> {
     image.rgba().iter().skip(3).step_by(4).copied().collect()
 }
 
-fn animated_frame(
+pub(crate) fn animated_frame(
     device: &rune::wgpu::Device,
     queue: &rune::wgpu::Queue,
     scene: &mut crate::render::context::LiveScene,
@@ -576,7 +576,7 @@ fn a_block_shades_what_lies_behind_it_from_the_sun() {
     };
     let factory = LiveScene::new(&device, &queue);
     // Brightness at the top of a block, seen from straight above.
-    let top = |sun: Option<u32>, casters: &[[i32; 3]]| {
+    let top = |sun: Option<f32>, casters: &[[i32; 3]]| {
         let mut scene = factory.fork();
         let window = scene.upload_window(1);
         let mut terrain = Terrain::default();
@@ -602,7 +602,7 @@ fn a_block_shades_what_lies_behind_it_from_the_sun() {
         assert!(image.rgba() == export.finish().unwrap().rgba());
         image.rgba()[(64 * 128 + 64) * 4]
     };
-    let noon = Some(12 * 60);
+    let noon = Some(12.0 * 60.0);
     let open = top(noon, &[]);
     assert_eq!(open, top(None, &[]), "sunlit tops keep their brightness");
     // The noon sun leans south, so the caster stands high to the south.
@@ -610,7 +610,7 @@ fn a_block_shades_what_lies_behind_it_from_the_sun() {
     assert!(top(noon, &south) < open - 20);
     assert_eq!(top(None, &south), open);
     // By mid-afternoon the sun has moved west, and the same shadow falls elsewhere.
-    assert_eq!(top(Some(15 * 60), &south), open);
+    assert_eq!(top(Some(15.0 * 60.0), &south), open);
 }
 
 #[test]

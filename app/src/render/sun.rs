@@ -13,10 +13,17 @@ const TILT: f32 = PI / 6.0;
 const RELIEF: f64 = 512.0;
 /// Centre steps per radius. Each step spans whole texels, so shadow edges hold still.
 const STEPS: f64 = 16.0;
+/// Minute of the day at which the sun stands highest.
+pub(crate) const NOON: f32 = 12.0 * 60.0;
 
-/// Unit vector toward the sun, which rises in the east at 6:00 and sets in the west at 18:00.
-fn direction(minute: u32) -> Vec3 {
-    let (sin, cos) = ((minute as f32 / 60.0 - 6.0) / 12.0 * PI).sin_cos();
+/// Radians the sun has travelled since it rose in the east at 6:00. It sets at 18:00.
+pub(crate) fn angle(minute: f32) -> f32 {
+    (minute / 60.0 - 6.0) / 12.0 * PI
+}
+
+/// Unit vector toward the sun.
+pub(crate) fn direction(minute: f32) -> Vec3 {
+    let (sin, cos) = angle(minute).sin_cos();
     [cos, sin * TILT.cos(), sin * TILT.sin()]
 }
 
@@ -38,7 +45,7 @@ pub(super) struct ShadowView {
 
 impl ShadowView {
     /// `None` outside streamed worlds.
-    pub fn new(minute: u32, camera: &Camera) -> Option<Self> {
+    pub fn new(minute: f32, camera: &Camera) -> Option<Self> {
         let reach = camera.ground_reach()?;
         let toward = direction(minute);
         let right = normalize3(cross3([0.0, 1.0, 0.0], toward));
@@ -115,7 +122,7 @@ mod tests {
     #[test]
     fn small_pans_reuse_the_shadow_map() {
         let views: Vec<_> = (0..32)
-            .map(|x| ShadowView::new(600, &world([x as f32 * 0.25, 64.0, 0.0])).unwrap())
+            .map(|x| ShadowView::new(600.0, &world([x as f32 * 0.25, 64.0, 0.0])).unwrap())
             .collect();
         let changes = views.windows(2).filter(|pair| pair[0] != pair[1]).count();
         assert!(changes <= 2, "{changes} redraws over eight blocks");
@@ -128,7 +135,7 @@ mod tests {
             let camera = world(focus);
             let reach = camera.ground_reach().unwrap() - 1.0;
             for minute in (420..=1020).step_by(60) {
-                let view = ShadowView::new(minute, &camera).unwrap();
+                let view = ShadowView::new(minute as f32, &camera).unwrap();
                 for [x, z] in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]] {
                     let point = [focus[0] + x * reach, focus[1], focus[2] + z * reach];
                     let [x, y, depth] = project(&view, &camera, point);
@@ -142,7 +149,7 @@ mod tests {
     #[test]
     fn blocks_nearer_the_sun_have_greater_depth() {
         let camera = world([0.0, 64.0, 0.0]);
-        for minute in [420, 720, 1020] {
+        for minute in [420.0, 720.0, 1020.0] {
             let view = ShadowView::new(minute, &camera).unwrap();
             let low = project(&view, &camera, [0.0, 64.0, 0.0]);
             let high = project(&view, &camera, [0.0, 80.0, 0.0]);

@@ -33,14 +33,6 @@ pub fn normalize3(v: Vec3) -> Vec3 {
     }
 }
 
-pub fn scale_and_add3(out: Vec3, direction: Vec3, scale: f32) -> Vec3 {
-    [
-        out[0] + direction[0] * scale,
-        out[1] + direction[1] * scale,
-        out[2] + direction[2] * scale,
-    ]
-}
-
 pub fn sub3(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }

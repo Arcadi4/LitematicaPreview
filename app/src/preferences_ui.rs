@@ -518,7 +518,7 @@ fn sun_pane(s: &App, k: &Kit) -> El {
             if let Some(minute) = s.diorama.drag(drag, s.preferences.world.sun_minute) {
                 set_sun(s, (minute / 5.0).round() as u32 * 5);
             }
-            if drag.phase == Phase::Up {
+            if drag.phase == Phase::Up && s.preferences.world.sun_minute as f32 != drag.data {
                 s.save_preferences();
             }
             s.request_frame();

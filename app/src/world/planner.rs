@@ -14,10 +14,13 @@ fn in_radius(x: f64, z: f64, radius_squared: f64) -> bool {
     dx * dx + dz * dz < radius_squared
 }
 
+/// Columns to request, most useful first: those in or near the view, then the rest of the
+/// radius when `whole` is set.
 pub(super) fn plan(
     view: &View,
     previous_focus: [f64; 3],
     radius: f32,
+    whole: bool,
     resident: impl Fn(Column) -> bool,
 ) -> Vec<Column> {
     let (cx, cz) = focus_column(view.focus);
@@ -73,6 +76,8 @@ pub(super) fn plan(
                     let ahead = (u * vx + v * vz).max(0.0);
                     distance -= 0.6 * ahead * ahead;
                     3
+                } else if whole {
+                    4
                 } else {
                     continue;
                 }
@@ -132,10 +137,10 @@ mod tests {
             forward: camera.forward(),
             frustum: camera.frustum(),
         };
-        let narrow = plan(&view, eye, 128.0, |_| false);
+        let narrow = plan(&view, eye, 128.0, false, |_| false);
         camera.resize(4.0, 1.0);
         view.frustum = camera.frustum();
-        let wide = plan(&view, eye, 128.0, |_| false);
+        let wide = plan(&view, eye, 128.0, false, |_| false);
         let (x, z) = focus_column(eye);
         assert!(!narrow.contains(&(x + 4, z - 4)));
         assert!(wide.contains(&(x + 4, z - 4)));
@@ -148,7 +153,7 @@ mod tests {
         let (x, z) = focus_column(view.focus);
         for y in [-1024.0, 64.0, 4096.0] {
             view.focus[1] = y;
-            let wanted = plan(&view, view.focus, 64.0, |_| false);
+            let wanted = plan(&view, view.focus, 64.0, false, |_| false);
             assert!(wanted.contains(&(x, z - 4)));
             assert!(!wanted.contains(&(x, z - 5)));
         }
@@ -158,14 +163,14 @@ mod tests {
     fn turn_replaces_distant_requests_but_keeps_the_local_ring() {
         let north = spectator(0.0);
         let (x, z) = focus_column(north.focus);
-        let wanted = plan(&north, north.focus, 96.0, |_| false);
+        let wanted = plan(&north, north.focus, 96.0, false, |_| false);
         assert_eq!(wanted[0], (x, z));
         assert!(rank(&wanted, (x, z + 1)) < rank(&wanted, (x, z - 4)));
         assert!(rank(&wanted, (x, z - 4)) < rank(&wanted, (x, z + 2)));
         assert!(!wanted.contains(&(x, z + 4)));
         let south = spectator(std::f32::consts::PI);
         let (x, z) = focus_column(south.focus);
-        let wanted = plan(&south, south.focus, 96.0, |_| false);
+        let wanted = plan(&south, south.focus, 96.0, false, |_| false);
         assert!(wanted.contains(&(x, z + 4)));
         assert!(!wanted.contains(&(x, z - 4)));
     }
@@ -176,7 +181,7 @@ mod tests {
         let [x, y, z] = view.focus;
         let (cx, cz) = focus_column(view.focus);
         for sign in [-1, 1] {
-            let wanted = plan(&view, [x - f64::from(sign), y, z], 96.0, |_| false);
+            let wanted = plan(&view, [x - f64::from(sign), y, z], 96.0, false, |_| false);
             let leading = rank(&wanted, (cx + 2 * sign, cz + 1));
             assert!(rank(&wanted, (cx, cz - 4)) < leading);
             assert!(leading < rank(&wanted, (cx - 2 * sign, cz + 1)));
@@ -188,7 +193,7 @@ mod tests {
         let mut view = spectator(0.0);
         let (x, z) = focus_column(view.eye);
         view.focus[2] -= 4.0 * SIZE;
-        let wanted = plan(&view, view.focus, 96.0, |_| false);
+        let wanted = plan(&view, view.focus, 96.0, false, |_| false);
         assert_eq!(wanted[0], (x, z - 4));
         assert!(rank(&wanted, (x, z)) < rank(&wanted, (x, z - 2)));
         assert!(!wanted.contains(&(x, z - 11)));
@@ -202,7 +207,7 @@ mod tests {
         assert!(in_radius(24.0, 24.0, 32.0_f64.powi(2)));
         assert!(!in_radius(40.0, 0.0, 32.0_f64.powi(2)));
         assert_eq!(
-            plan(&view, view.focus, 32.0, |_| false)[0],
+            plan(&view, view.focus, 32.0, false, |_| false)[0],
             focus_column(view.focus)
         );
     }

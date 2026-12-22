@@ -1677,7 +1677,7 @@ impl App {
             return;
         };
         if !tab.camera.is_world()
-            && let Some(focus) = world::region_focus(&tab.path)
+            && let Some(focus) = world::start_focus(&tab.path)
         {
             tab.interacted = false;
             tab.camera.set_world(focus, radius, ortho);

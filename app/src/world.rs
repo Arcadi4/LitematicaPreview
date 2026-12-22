@@ -7,6 +7,7 @@ pub(crate) mod terrain;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,16 +48,38 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// Centre of the opened region, used as the first streaming focus while
-    /// the camera has no model to frame yet.
+    /// Where the first view looks; see [`start_focus`].
     pub(crate) fn opened_focus(&self) -> Option<[f32; 3]> {
-        region_focus(self.paths.get(self.opened)?)
+        start_focus(self.paths.get(self.opened)?)
     }
 }
 
 pub(crate) fn region_focus(path: &Path) -> Option<[f32; 3]> {
     let (x, z) = region_coord(path)?;
     Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
+}
+
+/// The region's centre, or the saved chunk nearest to it when the centre was never generated.
+pub(crate) fn start_focus(path: &Path) -> Option<[f32; 3]> {
+    let [x, y, z] = region_focus(path)?;
+    // The file starts with one location per chunk, zeroed for chunks that were never saved.
+    let mut locations = [0; 4096];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut locations));
+    if read.is_err() {
+        return Some([x, y, z]);
+    }
+    let nearest = locations
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, location)| **location != [0; 4])
+        .map(|(index, _)| [index % 32, index / 32].map(|chunk| chunk as f32 * WIDTH as f32 - 248.0))
+        .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])));
+    match nearest {
+        Some([dx, dz]) if dx.abs().max(dz.abs()) > WIDTH as f32 * 0.5 => Some([x + dx, y, z + dz]),
+        _ => Some([x, y, z]),
+    }
 }
 
 pub(crate) fn region_path(path: &Path) -> bool {
@@ -374,6 +397,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut warnings = Warnings::default();
     let mut seen_geometry = false;
     let mut settled = false;
+    let mut searching = false;
     let mut settings_dirty = false;
     let mut reconcile_due = true;
     let mut info_dirty = false;
@@ -446,7 +470,8 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         if settings_dirty || view_dirty {
             let radius = settings.block_radius();
             let resident = |(x, z)| session.core.is_resident((x, 0, z));
-            nearest = planner::plan(&view, planned_focus, radius, resident);
+            let whole = searching && !seen_geometry;
+            nearest = planner::plan(&view, planned_focus, radius, whole, resident);
             admission.retarget(&nearest, settings_dirty, resident);
             planned_focus = view.focus;
             session.heights.write().set_bounds(view.focus, radius);
@@ -520,15 +545,22 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         for message in warnings.merge(session.core.take_warnings()) {
             emit(state, Event::Warning { message });
         }
-        if !settled && !reconcile_due && session.core.pending() == 0 && admission.complete() {
+        let complete = !reconcile_due && session.core.pending() == 0 && admission.complete();
+        if complete && seen_geometry && !settled {
             settled = true;
             info_dirty = true;
         }
         if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry, settled) {
             info_dirty = false;
         }
-        if !seen_geometry && session.core.pending() == 0 && admission.complete() {
-            return Err("The region files contain no visible chunks around the camera.".into());
+        if complete && !seen_geometry {
+            if searching {
+                return Err("The region files contain no visible chunks around the camera.".into());
+            }
+            // Terrain may lie just outside an empty view.
+            searching = true;
+            view_dirty = true;
+            reconcile_due = true;
         }
     }
 }

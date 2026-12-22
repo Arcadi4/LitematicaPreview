@@ -566,6 +566,54 @@ fn translated_columns_keep_the_same_seam_motion_and_fog() {
 }
 
 #[test]
+fn a_block_shades_what_lies_behind_it_from_the_sun() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the shadow test");
+        return;
+    };
+    let factory = LiveScene::new(&device, &queue);
+    // Brightness at the top of a block, seen from straight above.
+    let top = |sun: Option<u32>, casters: &[[i32; 3]]| {
+        let mut scene = factory.fork();
+        let window = scene.upload_window(1);
+        let mut terrain = Terrain::default();
+        let mut camera = Camera::new();
+        camera.resize(128.0, 128.0);
+        camera.set_world([0.0, -8.0, 15.0], 48.0, true);
+        camera.set_orientation(0.0, std::f32::consts::FRAC_PI_2);
+        scene.prepare([-8.5, -8.5, -8.5], [8.5, 8.5, 32.5]);
+        scene.set_world_sun(sun);
+        for &[x, y, z] in [[0, -8, 15]].iter().chain(casters) {
+            let coord = (x.div_euclid(WIDTH), 0, z.div_euclid(WIDTH));
+            let mut batch = stone([x, y, z]);
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            let permit = window.acquire(4096, &|| Ok(())).unwrap();
+            scene
+                .update_terrain(Some(&batch), &[], &mut patches, permit)
+                .unwrap();
+        }
+        scene.advance_terrain(1.0, true);
+        let image = animated_frame(&device, &queue, &mut scene, &camera, 0.0);
+        let export = scene.capture((128, 128), &camera).unwrap();
+        assert!(image.rgba() == export.finish().unwrap().rgba());
+        image.rgba()[(64 * 128 + 64) * 4]
+    };
+    let noon = Some(12 * 60);
+    let open = top(noon, &[]);
+    assert_eq!(open, top(None, &[]), "sunlit tops keep their brightness");
+    // The noon sun leans south, so the caster stands high to the south.
+    let south = [[0, 4, 22]];
+    assert!(top(noon, &south) < open - 20);
+    assert_eq!(top(None, &south), open);
+    // By mid-afternoon the sun has moved west, and the same shadow falls elsewhere.
+    assert_eq!(top(Some(15 * 60), &south), open);
+}
+
+#[test]
 fn translucent_cut_cancel_waits_for_the_entering_neighbour_to_settle() {
     use crate::render::camera::Camera;
     use crate::render::context::{LiveScene, request_headless_device};

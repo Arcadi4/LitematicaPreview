@@ -6,7 +6,7 @@
 - Zoom toward the pointer and switch to isometric, top or front views. In spectator mode, scroll to adjust flight speed.
 - Scroll the mouse wheel the Windows way by default: rolling the wheel up zooms in and steps the layer rail up. Turn on "Invert mouse scroll" in Preferences to reverse both.
 - See the edges of blocks from every angle, including from behind and below. The Lighting preferences are gone because no adjustment is needed.
-- See hills, trees and cliffs in streamed worlds by the shadows they cast, even from straight above. Drag the sun in Preferences → World Previews to change the time of day.
+- See hills, trees and cliffs in streamed worlds by the shadows they cast, even from straight above. Grab the sun above a floating island in Preferences → World Previews to change the time of day. A low sun gives warm light.
 
 # v1.0.0-rc.3
 

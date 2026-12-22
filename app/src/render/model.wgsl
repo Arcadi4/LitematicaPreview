@@ -180,7 +180,8 @@ struct VertexOutput {
     @location(5) @interpolate(flat) role: u32,
     @location(6) @interpolate(flat) opacity: f32,
     @location(7) @interpolate(flat) chunk: vec2<i32>,
-    // Position relative to the render origin.
+    // Settled position relative to the render origin. The shadow map can be older than a
+    // column's motion, so a moving column would shade itself at its drawn position.
     @location(8) relative: vec3<f32>,
 };
 
@@ -195,8 +196,8 @@ fn mesh_vertex(
     let drop = displacement(cell_index(chunk));
     let origin = render_origin(chunk);
     let local = part.origin + delta;
-    output.relative = settle(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
-    output.position = camera.view_projection * vec4<f32>(output.relative, 1.0);
+    output.relative = vec3<f32>(origin.x, camera.offset.y, origin.y) + local;
+    output.position = camera.view_projection * vec4<f32>(settle(output.relative, drop), 1.0);
     output.opacity = 1.0 - drop;
     output.tex_uv = tex_uv;
     output.normal = normal;
@@ -265,8 +266,8 @@ fn vertex_terrain(
     let role = vertex_index / 6u;
     let cell = cell_index(chunk);
     let drop = select(0.0, displacement(cell), role == ROLE_COLUMN);
-    output.relative = settle(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
-    output.position = camera.view_projection * vec4<f32>(output.relative, 1.0);
+    output.relative = vec3<f32>(origin.x, camera.offset.y, origin.y) + local;
+    output.position = camera.view_projection * vec4<f32>(settle(output.relative, drop), 1.0);
     output.opacity = 1.0 - drop;
     if role == ROLE_SEAM {
         // Seams bind the entering column's patch, so the face's own column

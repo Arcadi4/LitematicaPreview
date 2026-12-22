@@ -304,6 +304,9 @@ fn face_light(normal: vec3<f32>) -> f32 {
 
 // Share of a face's light that remains in shadow.
 const SHADE: f32 = 0.5;
+// A low sun gives warm light and leaves cool shadows. Both are neutral with the sun high.
+const LOW_SUN = vec3<f32>(1.0, 0.77, 0.52);
+const LOW_SHADE = vec3<f32>(0.90, 0.95, 1.12);
 
 // Shadow map coverage around a point, 1 in full sun.
 fn sun_exposure(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
@@ -324,16 +327,19 @@ fn sun_exposure(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
     return lit / 9.0;
 }
 
-fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
+fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     if environment.sun.w == 0.0 {
-        return 1.0;
+        return vec3<f32>(1.0);
     }
     let steep = abs(normal);
     // Plants are crossed sprites, and blended faces are unsorted; neither has a dark side.
     let flat = alpha_mode == 2u || max(steep.x, max(steep.y, steep.z)) < 0.9;
     let facing = select(smoothstep(0.0, 0.2, dot(normal, environment.sun.xyz)), 1.0, flat);
     let lift = select(normal, vec3<f32>(0.0, 1.0, 0.0), flat);
-    return mix(SHADE, 1.0, min(facing, sun_exposure(relative, lift)));
+    let low = 1.0 - smoothstep(0.2, 0.6, environment.sun.y);
+    let lit = mix(vec3<f32>(1.0), LOW_SUN, low);
+    let shade = SHADE * mix(vec3<f32>(1.0), LOW_SHADE, low);
+    return mix(shade, lit, min(facing, sun_exposure(relative, lift)));
 }
 
 // Depth-only pass from the sun.

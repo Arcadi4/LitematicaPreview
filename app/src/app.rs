@@ -96,6 +96,7 @@ fn source_version(path: &Path) -> Result<FileVersion, String> {
 struct ParkedPreview {
     key: CacheKey,
     source: Option<FileVersion>,
+    noticed: Option<Option<FileVersion>>,
     scene: Arc<Mutex<LiveScene>>,
     preview: Preview,
     streamer: Option<world::Streamer>,
@@ -327,6 +328,9 @@ pub(crate) struct App {
     active_key: Option<CacheKey>,
     source: Option<FileVersion>,
     pub(crate) source_changed: bool,
+    /// The change last reported for this preview, so a closed notice stays closed until the
+    /// next one. A version of `None` means the file is gone.
+    noticed: Option<Option<FileVersion>>,
     scene_visible: bool,
     cacheable: bool,
     mesh_settings: (bool, u32),
@@ -433,6 +437,7 @@ impl App {
             active_key: None,
             source: None,
             source_changed: false,
+            noticed: None,
             scene_visible: false,
             cacheable: true,
             mesh_settings,
@@ -1101,6 +1106,8 @@ impl App {
         gpu.park(ParkedPreview {
             key,
             source: self.source.take(),
+            // A notice left open comes back with its preview.
+            noticed: self.noticed.take().filter(|_| !self.source_changed),
             load_id: self.load_id,
             loading,
             visible,
@@ -1144,7 +1151,6 @@ impl App {
     }
 
     fn reset_preview_view(&mut self) {
-        self.source_changed = false;
         self.stream_view = None;
         for tab in &mut self.tabs {
             tab.camera.settle_motion();
@@ -1159,6 +1165,8 @@ impl App {
 
     fn start_preview(&mut self, cached: Option<ParkedPreview>) {
         self.reset_preview_view();
+        self.source_changed = false;
+        self.noticed = None;
         self.cacheable = true;
         if let Some(entry) = cached {
             self.restore_preview(entry);
@@ -1226,6 +1234,7 @@ impl App {
         };
         self.load_cost = entry.cost;
         self.source = entry.source;
+        self.noticed = entry.noticed;
         self.scene_visible = entry.visible;
         if entry.warning.is_some() {
             self.notice = entry.warning;
@@ -1280,13 +1289,15 @@ impl App {
     }
 
     fn apply_source_check(&mut self, id: u64, version: Option<FileVersion>) {
-        if self.load_id == id && self.source != version {
+        if self.load_id == id
+            && self.source != version
+            && self.noticed.replace(version) != Some(version)
+        {
             self.source_changed = true;
         }
     }
 
     pub(crate) fn reload_source(&mut self) {
-        self.source_changed = false;
         self.begin_preview();
     }
 
@@ -1356,6 +1367,7 @@ impl App {
                     scene: Arc::clone(&scene),
                     preview: Preview::Loading("Opening schematic", 0, 0),
                     source: None,
+                    noticed: None,
                     streamer: None,
                     load_id,
                     loading: true,
@@ -2507,6 +2519,7 @@ mod tests {
         ParkedPreview {
             key: CacheKey::File(format!("{id}.nbt").into()),
             source: Some(version()),
+            noticed: None,
             scene: Arc::new(Mutex::new(factory.fork())),
             preview: Preview::Ready(metadata(bytes)),
             streamer: None,
@@ -2696,6 +2709,42 @@ mod tests {
         assert!(!app.source_changed);
         app.apply_source_check(app.load_id, Some(changed));
         assert!(app.source_changed);
+    }
+
+    #[test]
+    fn a_closed_change_notice_returns_only_for_the_next_change() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut app = ready_app(None);
+        app.source = Some(version());
+        app.active_key = Some(CacheKey::File("shown.nbt".into()));
+        app.cacheable = true;
+        app.gpu
+            .lock()
+            .set_scene(Some(Arc::new(Mutex::new(factory.fork()))));
+        let saved = |len| Some(version().merge(FileVersion::with_len(len)));
+        let check = |app: &mut App, version| {
+            app.apply_source_check(app.load_id, version);
+            std::mem::take(&mut app.source_changed)
+        };
+        assert!(check(&mut app, saved(1)));
+        assert!(!check(&mut app, saved(1)), "closed, then focused again");
+
+        app.park_preview();
+        let entry = app.gpu.lock().parked.pop_back().unwrap();
+        app.start_preview(Some(entry));
+        assert!(!check(&mut app, saved(1)), "closed, then shown again");
+        assert!(check(&mut app, saved(2)), "saved again");
+        assert!(check(&mut app, None), "deleted");
+        assert!(!check(&mut app, None));
+
+        app.source_changed = true;
+        app.park_preview();
+        let entry = app.gpu.lock().parked.pop_back().unwrap();
+        app.start_preview(Some(entry));
+        assert!(check(&mut app, None), "left open");
     }
 
     #[test]

@@ -78,6 +78,14 @@ pub(crate) struct FileVersion {
 }
 
 impl FileVersion {
+    #[cfg(test)]
+    pub(crate) fn with_len(len: u64) -> Self {
+        Self {
+            len,
+            modified: None,
+        }
+    }
+
     /// One identity for two sources: their total size and newest modification time.
     pub(crate) fn merge(self, other: Self) -> Self {
         Self {

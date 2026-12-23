@@ -43,15 +43,9 @@ const CANCELLED: &str = "The region stream was cancelled.";
 
 pub(crate) struct Layout {
     pub paths: Vec<PathBuf>,
-    pub opened: usize,
     pub directory: PathBuf,
-}
-
-impl Layout {
     /// Where the first view looks; see [`start_focus`].
-    pub(crate) fn opened_focus(&self) -> Option<[f32; 3]> {
-        start_focus(self.paths.get(self.opened)?)
-    }
+    pub focus: [f32; 3],
 }
 
 pub(crate) fn region_focus(path: &Path) -> Option<[f32; 3]> {
@@ -109,14 +103,13 @@ pub(crate) fn detect(path: &Path) -> Option<Layout> {
         })
         .collect();
     paths.sort_by_cached_key(|path| region_coord(path));
-    if paths.len() < 2 {
+    if paths.len() < 2 || !paths.iter().any(|entry| entry == path) {
         return None;
     }
-    let opened = paths.iter().position(|entry| entry == path)?;
     Some(Layout {
         paths,
-        opened,
         directory: directory.to_path_buf(),
+        focus: start_focus(path)?,
     })
 }
 
@@ -920,9 +913,10 @@ mod tests {
         let second = region_file(&region, "r.1.0.mca");
         let layout = detect(&second).expect("two region files make a layout");
         assert_eq!(layout.paths, vec![first.clone(), second.clone()]);
-        assert_eq!(layout.opened, 1);
+        assert_eq!(layout.focus, [768.0, 64.0, 256.0]);
         assert_eq!(layout.directory, region);
-        assert_eq!(detect(&first).expect("the sibling opens too").opened, 0);
+        let sibling = detect(&first).expect("the sibling opens too");
+        assert_eq!(sibling.focus, [256.0, 64.0, 256.0]);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1033,7 +1027,6 @@ mod tests {
         region_file(&region, "r.1.0.mca");
         let layout = detect(&first).expect("case-insensitive region files detect");
         assert_eq!(layout.paths.len(), 2);
-        assert_eq!(layout.opened, 0);
         let _ = fs::remove_dir_all(root);
     }
 }

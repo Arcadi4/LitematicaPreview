@@ -1692,11 +1692,13 @@ impl App {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        let mut unframed = None;
         if !tab.camera.is_world()
-            && let Some(focus) = world::start_focus(&tab.path)
+            && let Some(focus) = world::region_focus(&tab.path)
         {
             tab.interacted = false;
             tab.camera.set_world(focus, radius, ortho);
+            unframed = Some((tab.id, tab.path.clone(), focus));
         }
         // Terrain that is already resident sends no event to finish this tab's setup.
         tab.loaded |= ready;
@@ -1709,6 +1711,34 @@ impl App {
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         if let Some(streamer) = &self.streamer {
             streamer.set_view(view);
+        }
+        if let Some((id, path, centre)) = unframed {
+            self.background(
+                move || Ok(world::start_focus(&path)),
+                move |s, focus, _| {
+                    if let Ok(Some(focus)) = focus
+                        && focus != centre
+                    {
+                        s.reframe_region(id, focus);
+                    }
+                },
+            );
+        }
+    }
+
+    /// Moves a region tab nobody has touched yet to terrain that exists.
+    fn reframe_region(&mut self, id: u64, focus: [f32; 3]) {
+        let radius = self.preferences.world.block_radius();
+        let ortho = self.preferences.world_orthographic;
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.interacted || !tab.camera.is_world() {
+            return;
+        }
+        tab.camera.set_world(focus, radius, ortho);
+        if self.streamer.is_some() && self.active == Some(id) {
+            self.focus_world();
         }
     }
 
@@ -1743,11 +1773,7 @@ impl App {
         };
         if !tab.camera.is_world() {
             tab.interacted = false;
-            tab.camera.set_world(
-                layout.opened_focus().expect("detected region"),
-                radius,
-                ortho,
-            );
+            tab.camera.set_world(layout.focus, radius, ortho);
         }
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         let options = self.preferences.preview_options();
@@ -3134,13 +3160,13 @@ mod tests {
             app.started = true;
             app.setup(Arc::new(|| ()));
             app.set_gpu(&gpu.device, &gpu.queue);
-            let id = app.add_tab(0, Arc::clone(&nearby));
+            let sparse = app.add_tab(0, Arc::clone(&nearby));
             if empty_view {
                 app.tabs[0]
                     .camera
                     .set_world([768.0, 64.0, 256.0], 384.0, true);
             }
-            app.switch_preview(id);
+            app.switch_preview(sparse);
             let start = Instant::now();
             while !matches!(app.preview, Preview::Ready(_)) || app.load_started.is_some() {
                 if let Preview::Failed(error) = &app.preview {
@@ -3154,6 +3180,16 @@ mod tests {
             let id = app.add_tab(1, Arc::clone(&nearby));
             app.switch_preview(id);
             assert!(app.active_tab().unwrap().loaded);
+
+            // A region shown for the first time beside its loaded neighbour.
+            app.tabs[0].camera = app.new_camera();
+            app.tabs[0].interacted = false;
+            app.switch_preview(sparse);
+            while app.tabs[0].camera.focus()[0] != 568.0 {
+                assert!(start.elapsed() < Duration::from_secs(60), "not reframed");
+                app.poll(start.elapsed().as_secs_f64(), &mut Tx::default());
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         let _ = std::fs::remove_dir_all(root);
     }

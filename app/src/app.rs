@@ -1374,8 +1374,15 @@ impl App {
         self.loader_job = Some(load_id);
         let gpu = Arc::clone(&self.gpu);
         let rejected = self.oversized.get(&path).copied();
+        // The window owns the scene, so a busy loader cannot hold on to a lost device.
+        let scene = Arc::downgrade(&scene);
         self.loader.submit(move |packs, current| {
             let check = || current();
+            let scene = || {
+                scene
+                    .upgrade()
+                    .ok_or_else(|| String::from("The preview was closed."))
+            };
             let sources = source_version(&path)
                 .and_then(|version| library.layers().map(|layers| (version, layers)));
             let (version, layers) = match sources {
@@ -1407,7 +1414,7 @@ impl App {
                 packs,
                 check,
                 |min, max| {
-                    scene.lock().prepare(min, max);
+                    scene()?.lock().prepare(min, max);
                     dispatch.update(move |s, _| {
                         if s.load_id != load_id {
                             return false;
@@ -1434,7 +1441,7 @@ impl App {
                     }
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
-                    scene
+                    scene()?
                         .lock()
                         .attach(&batch, permit)
                         .map_err(|error| error.to_string())?;
@@ -1469,7 +1476,7 @@ impl App {
             }
             let result = result.and_then(|metadata| {
                 upload.drain(&check)?;
-                scene.lock().finish(&metadata.info());
+                scene()?.lock().finish(&metadata.info());
                 Ok((metadata, version))
             });
             if check().is_err() {

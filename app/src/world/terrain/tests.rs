@@ -606,6 +606,63 @@ fn a_block_shades_what_lies_behind_it_from_the_sun() {
 }
 
 #[test]
+fn images_do_not_depend_on_what_freed_memory_held() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, ThumbnailRenderer, request_headless_device};
+    use rune::wgpu;
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the reused memory test");
+        return;
+    };
+    let (min, max) = ([-0.5; 3], [0.5; 3]);
+    let render = || {
+        let mut scene = LiveScene::new(&device, &queue);
+        let window = scene.upload_window(1);
+        let mut camera = Camera::new();
+        camera.set_model_bounds(min, max);
+        camera.resize(128.0, 128.0);
+        scene.prepare(min, max);
+        let mut batch = stone([0; 3]);
+        batch.chunk_coord = Some((0, 0, 0));
+        let mut patches = Terrain::default().insert((0, 0, 0), &mut batch);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(Some(&batch), &[], &mut patches, permit)
+            .unwrap();
+        let export = scene.capture((128, 128), &camera).unwrap();
+
+        let mut thumbnails = ThumbnailRenderer::from_device(&device, &queue);
+        thumbnails.prepare(min, max);
+        thumbnails
+            .attach_checked(&stone([0; 3]), || Ok(()))
+            .unwrap();
+        let thumbnail = thumbnails.begin_capture_checked(128, || Ok(())).unwrap();
+        [export, thumbnail].map(|job| job.finish().unwrap().rgba().to_vec())
+    };
+    let clean = render();
+    assert!(clean.iter().all(|rgba| rgba.iter().any(|&byte| byte > 0)));
+
+    let junk = 1.0e6_f32.to_le_bytes().repeat(1024);
+    let used: Vec<_> = (0..256)
+        .map(|_| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: junk.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, &junk);
+            buffer
+        })
+        .collect();
+    queue.submit([]);
+    drop(used);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert!(render() == clean);
+}
+
+#[test]
 fn a_sinking_column_does_not_shade_itself() {
     use crate::render::camera::Camera;
     use crate::render::context::{LiveScene, request_headless_device};

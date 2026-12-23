@@ -18,6 +18,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::render::lighting::FrameLighting;
+use crate::render::scene::ColumnTransition;
 use litematica_preview_core::PreviewOptions;
 use rune::{
     Chord, ChordKey, ChordMod, Key, KeyEvent, KeyPlatform, Modifier, Mods, PhysicalKeyCode,
@@ -624,8 +625,10 @@ pub struct WorldSettings {
     pub enabled: bool,
     /// Render radius in 16-block columns around the camera focus.
     pub render_distance: u32,
+    pub fog: bool,
     /// Resident geometry and decoded chunk budget in MiB.
     pub memory_mb: u32,
+    pub transition: ColumnTransition,
 }
 
 impl Default for WorldSettings {
@@ -633,7 +636,9 @@ impl Default for WorldSettings {
         Self {
             enabled: true,
             render_distance: 24,
+            fog: true,
             memory_mb: 256,
+            transition: ColumnTransition::default(),
         }
     }
 }
@@ -1246,6 +1251,7 @@ mod tests {
         let loaded: Preferences = serde_json::from_str(json).unwrap();
         let loaded = loaded.normalized();
         assert!(!loaded.world.enabled);
+        assert!(loaded.world.fog);
         assert_eq!(loaded.world.render_distance, WorldSettings::MIN_DISTANCE);
         assert_eq!(loaded.world.memory_mb, WorldSettings::MAX_MEMORY_MB);
 
@@ -1259,11 +1265,19 @@ mod tests {
 
     #[test]
     fn world_from_disk_keeps_saved_radius_and_budget() {
-        let json = r#"{"world":{"enabled":true,"renderDistance":17,"memoryMb":512}}"#;
+        let json = r#"{"world":{"enabled":true,"renderDistance":17,"memoryMb":512,"fog":false}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();
         let loaded = loaded.normalized();
         assert_eq!(loaded.world.block_radius(), 272.0);
         assert_eq!(loaded.world.memory_mb, 512);
+        assert!(!loaded.world.fog);
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert!(
+            !serde_json::from_str::<Preferences>(&saved)
+                .unwrap()
+                .world
+                .fog
+        );
     }
 
     #[test]

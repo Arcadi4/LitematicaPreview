@@ -17,7 +17,7 @@ use crate::render::camera::{Camera, FrameCamera};
 use crate::render::capture::CaptureJob;
 use crate::render::lighting::FrameLighting;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
-use crate::render::scene::Scene;
+use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
@@ -94,6 +94,8 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     lighting: FrameLighting,
+    fog: bool,
+    transition: ColumnTransition,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
     /// Process-unique identity recorded in the shared frame cache.
@@ -156,6 +158,8 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: FrameLighting::default(),
+            fog: false,
+            transition: ColumnTransition::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
             revision: 0,
@@ -182,6 +186,8 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             lighting: self.lighting,
+            fog: false,
+            transition: self.transition,
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
             revision: 0,
@@ -324,6 +330,30 @@ impl LiveScene {
         self.has_visible_batch
     }
 
+    pub(crate) fn set_world_fog(&mut self, fog: bool) {
+        if self.fog != fog {
+            self.fog = fog;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn set_column_transition(&mut self, transition: ColumnTransition) {
+        if self.transition != transition {
+            self.transition = transition;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        let Some(scene) = &mut self.scene else {
+            return false;
+        };
+        if scene.advance(dt, reduced_motion) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        scene.animating()
+    }
+
     /// Encodes the scene at `size` and returns an owned clone of the
     /// premultiplied sRGB view to blit. Empty and loading scenes produce a
     /// transparent view, so the UI backdrop shows through and readback can
@@ -376,11 +406,17 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        if self.has_visible_batch && targets.depth_view.is_none() {
+        let visible = self.has_visible_batch || self.scene.as_ref().is_some_and(Scene::animating);
+        if visible && targets.depth_view.is_none() {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
-        self.pipelines.write_lighting(&self.queue, self.lighting);
+        self.pipelines.write_environment(
+            &self.queue,
+            self.lighting,
+            self.fog.then(|| camera.eye_position()),
+            self.transition,
+        );
         let target = targets
             .presentation
             .as_ref()
@@ -391,6 +427,7 @@ impl LiveScene {
             targets.depth_view.as_ref(),
             targets.color_view.as_ref(),
             camera,
+            true,
         )?;
         let view = target.view.clone();
         targets.content = Some((
@@ -467,7 +504,14 @@ impl LiveScene {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
-        self.encode_pass(&mut encoder, &view, Some(&depth), color.as_ref(), camera)?;
+        self.encode_pass(
+            &mut encoder,
+            &view,
+            Some(&depth),
+            color.as_ref(),
+            camera,
+            false,
+        )?;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -505,6 +549,7 @@ impl LiveScene {
         depth: Option<&wgpu::TextureView>,
         color: Option<&wgpu::TextureView>,
         camera: &Camera,
+        animate: bool,
     ) -> Result<(), RenderError> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("schematic render"),
@@ -533,8 +578,10 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if let Some(scene) = self.scene.as_ref().filter(|_| self.has_visible_batch) {
-            scene.draw(&self.pipelines, &mut pass, camera)?;
+        if let Some(scene) = &self.scene
+            && (self.has_visible_batch || (animate && scene.animating()))
+        {
+            scene.draw_frame(&self.pipelines, &mut pass, camera, animate, self.transition)?;
         }
         Ok(())
     }

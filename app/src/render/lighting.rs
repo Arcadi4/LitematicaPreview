@@ -2,8 +2,8 @@
 
 use crate::render::math::Vec3;
 
-/// Uniform byte length of the shader `Light` struct: two 16-byte `vec4`s.
-pub const LIGHT_UNIFORM_BYTES: u64 = 32;
+/// Uniform byte length of the shader `Light` struct: three 16-byte `vec4`s.
+pub const LIGHT_UNIFORM_BYTES: u64 = 48;
 
 /// Per-frame lighting values for the schematic scene pass.
 #[derive(Clone, Copy, Debug, PartialEq)]

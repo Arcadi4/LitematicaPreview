@@ -1,5 +1,6 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
+pub(crate) mod demo;
 pub(crate) mod terrain;
 
 use std::collections::HashSet;
@@ -576,7 +577,8 @@ fn upload(
     bytes += update
         .cuts
         .iter()
-        .map(|cut| cut.indices.len())
+        .flat_map(|update| &update.parts)
+        .map(|part| part.indices.len())
         .sum::<usize>();
     if let Some(batch) = batch {
         bytes += batch.geometry.len();
@@ -774,8 +776,11 @@ fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32) -> Desired {
             let coord = (bx + dx, bz + dz);
             let x = (coord.0 as f32 + 0.5) * size - focus[0];
             let z = (coord.1 as f32 + 0.5) * size - focus[2];
-            let squared = x * x + z * z;
-            if squared <= limit {
+            // A column's edge can fall inside the fog even when its centre is outside.
+            let edge_x = (x.abs() - 0.5 * size).max(0.0);
+            let edge_z = (z.abs() - 0.5 * size).max(0.0);
+            if edge_x * edge_x + edge_z * edge_z < limit {
+                let squared = x * x + z * z;
                 let ahead = x * fx + z * fz;
                 let score = if dx == 0 && dz == 0 {
                     f32::NEG_INFINITY
@@ -909,6 +914,30 @@ mod tests {
         assert_eq!(released, [(3, 0, 0), (1, 0, 0)]);
         assert_eq!(admission.order, [(0, 0)]);
         assert_eq!(admission.limit, 1);
+    }
+
+    #[test]
+    fn turning_in_place_reorders_pending_columns_without_changing_the_radius() {
+        let focus = [-8.0, 64.0, 8.0];
+        let radius = WorldSettings::default().block_radius();
+        let east = desired(focus, [1.0, 0.0, 0.0], radius);
+        let west = desired(focus, [-1.0, 0.0, 0.0], radius);
+        assert_eq!(east.nearest[..2], [(-1, 0), (0, 0)]);
+        assert_eq!(west.nearest[..2], [(-1, 0), (-2, 0)]);
+        let columns = |d: Desired| d.nearest.into_iter().collect::<HashSet<_>>();
+        let visible = columns(west);
+        let edge = -1 - (radius / WIDTH as f32) as i32;
+        assert!(visible.contains(&(edge, 0)));
+        assert!(!visible.contains(&(edge - 1, 0)));
+        assert_eq!(visible, columns(east));
+    }
+
+    #[test]
+    fn render_circle_includes_partial_columns_at_diagonal_edges() {
+        let wanted = desired([0.0; 3], [0.0, 0.0, 1.0], 32.0);
+        assert!(wanted.nearest.contains(&(1, 1)));
+        assert!(wanted.nearest.contains(&(-2, -2)));
+        assert!(!wanted.nearest.contains(&(2, 0)));
     }
 
     #[test]

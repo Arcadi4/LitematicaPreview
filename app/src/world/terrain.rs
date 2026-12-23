@@ -9,10 +9,38 @@ use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInf
 use super::{Coord, WIDTH, WORLD_LAYERS};
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
-const SPAN: i32 = 4;
+pub(crate) const SPAN: i32 = 4;
+// Cap temporary column geometry even during mass eviction.
+pub(crate) const MOTION_BYTES: u64 = 8 << 20;
+
+pub(crate) fn tile((x, y, z): Coord) -> Coord {
+    // Center patches on grid intersections, including the world origin.
+    let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
+    (base(x), y, base(z))
+}
+
+/// How the renderer draws a [`Patch`]; each role owns one six-vertex range of
+/// `vertex_terrain` in `model.wgsl`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Role {
+    /// A stationary tile with cut faces cancelled between resident columns.
+    Merged,
+    /// One closed column, drawn only while it rises or sinks.
+    Column,
+    /// Neighbouring cut faces an entering column cancelled, drawn until it settles.
+    Seam,
+}
+
+impl Role {
+    pub(crate) fn vertices(self) -> Range<u32> {
+        let start = self as u32 * 6;
+        start..start + 6
+    }
+}
 
 pub(crate) struct Patch {
     pub coord: Coord,
+    pub role: Role,
     pub bounds: ([f32; 3], [f32; 3]),
     pub instances: Vec<u8>,
     pub draws: Vec<(u32, Range<u32>)>,
@@ -26,7 +54,12 @@ pub(crate) struct TerrainUpdate {
 
 pub(crate) struct CutUpdate {
     pub coord: Coord,
+    pub parts: Vec<CutPartUpdate>,
+}
+
+pub(crate) struct CutPartUpdate {
     pub part_index: usize,
+    pub index_count: u32,
     pub indices: Vec<u8>,
 }
 
@@ -86,66 +119,149 @@ impl Terrain {
     }
 
     pub fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> TerrainUpdate {
-        let mut chunk = Chunk::extract(coord, batch);
+        let chunk = Chunk::extract(coord, batch);
         if chunk.faces.is_empty() && chunk.cut_parts.is_empty() {
             return TerrainUpdate::default();
-        }
-        let mut cuts = Vec::new();
-        for side in 0..4 {
-            let at = neighbour(coord, side);
-            if let Some(other) = self.chunks.get_mut(&at) {
-                chunk.cover(coord, side, other, &mut cuts);
-                self.replaced
-                    .add(other.cover(at, side ^ 1, &chunk, &mut cuts));
-            }
         }
         self.replaced.add(chunk.replaced);
         self.retained += chunk.bytes();
         let mut dirty = HashSet::new();
-        self.mark(coord, &chunk, &mut dirty);
+        if !chunk.faces.is_empty() {
+            self.mark(coord, &chunk, &mut dirty);
+        }
+        let seam = self.seam(coord, &chunk);
+        let has_faces = !chunk.faces.is_empty();
         self.chunks.insert(coord, chunk);
+        let mut updates = if dirty.is_empty() {
+            Vec::new()
+        } else {
+            self.rebuild(dirty)
+        };
+        if has_faces {
+            updates.push(Patch::column(coord, &self.chunks[&coord]));
+        }
+        if !seam.instances.is_empty() {
+            updates.push(seam);
+        }
+        let cuts = self.cut_updates_near(coord);
         TerrainUpdate {
-            patches: self.rebuild(dirty),
+            patches: updates,
             cuts,
         }
+    }
+
+    fn seam(&mut self, coord: Coord, chunk: &Chunk) -> Patch {
+        self.scratch.clear();
+        for (side, mask) in chunk.cuts.iter().enumerate() {
+            if mask.is_empty() {
+                continue;
+            }
+            let at = neighbour(coord, side);
+            if let Some(other) = self.chunks.get(&at) {
+                other.cut_faces(at, side ^ 1, mask, &mut self.scratch);
+            }
+        }
+        merge(&mut self.scratch, 0);
+        merge(&mut self.scratch, 1);
+        let mut patch = Patch::pack(coord, &self.scratch);
+        patch.role = Role::Seam;
+        patch
     }
 
     pub fn remove(&mut self, coords: &[Coord]) -> TerrainUpdate {
         let mut dirty = HashSet::new();
+        let mut leaving = Vec::new();
+        let mut remaining = MOTION_BYTES as usize;
+        let mut affected = HashSet::new();
+        let mut cuts = Vec::new();
         for &coord in coords {
             if let Some(chunk) = self.chunks.remove(&coord) {
                 self.replaced.subtract(chunk.replaced);
                 self.retained -= chunk.bytes();
-                self.mark(coord, &chunk, &mut dirty);
-            }
-        }
-        let mut cuts = Vec::new();
-        for &coord in coords {
-            for side in 0..4 {
-                let at = neighbour(coord, side);
-                if let Some(other) = self.chunks.get_mut(&at) {
-                    self.replaced
-                        .subtract(other.restore(at, side ^ 1, &mut cuts));
+                if !chunk.faces.is_empty() {
+                    self.mark(coord, &chunk, &mut dirty);
+                }
+                if !chunk.cut_parts.is_empty() {
+                    cuts.push(chunk.full_cut_update(coord));
+                }
+                affected.insert(coord);
+                for side in 0..4 {
+                    affected.insert(neighbour(coord, side));
+                }
+                let bytes = chunk.faces.len() * 24;
+                if !chunk.faces.is_empty() && bytes <= remaining {
+                    remaining -= bytes;
+                    leaving.push(Patch::column(coord, &chunk));
                 }
             }
         }
+        let mut updates = if dirty.is_empty() {
+            Vec::new()
+        } else {
+            self.rebuild(dirty)
+        };
+        updates.append(&mut leaving);
+        for at in affected {
+            if let Some(chunk) = self.chunks.get(&at)
+                && !chunk.cut_parts.is_empty()
+            {
+                cuts.push(self.cut_update(at, chunk));
+            }
+        }
         TerrainUpdate {
-            patches: self.rebuild(dirty),
+            patches: updates,
             cuts,
         }
     }
 
-    // Limit re-uploads and keep frustum tests local even in dense terrain.
-    fn tile((x, y, z): Coord) -> Coord {
-        let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
-        (base(x), y, base(z))
+    fn cut_updates_near(&self, coord: Coord) -> Vec<CutUpdate> {
+        let mut coords = vec![coord];
+        for side in 0..4 {
+            coords.push(neighbour(coord, side));
+        }
+        coords
+            .into_iter()
+            .filter_map(|at| {
+                let chunk = self.chunks.get(&at)?;
+                (!chunk.cut_parts.is_empty()).then(|| self.cut_update(at, chunk))
+            })
+            .collect()
+    }
+
+    fn cut_update(&self, coord: Coord, chunk: &Chunk) -> CutUpdate {
+        let mut parts = Vec::with_capacity(chunk.cut_parts.len());
+        for part in &chunk.cut_parts {
+            let other = self.chunks.get(&neighbour(coord, part.side));
+            let opaque = other.map_or(&[][..], |chunk| chunk.cuts[part.side ^ 1].as_slice());
+            let same = other
+                .and_then(|chunk| chunk.cut_masks[part.side ^ 1].get(&part.group))
+                .map_or(&[][..], Vec::as_slice);
+            let quad_bytes = 6 * part.index_size;
+            let mut indices = Vec::with_capacity(part.original.len());
+            let mut index_count = 0;
+            for (quad, cell) in part.quads.iter().enumerate() {
+                let covered = cell.bits != 0
+                    && ((mask_bits(opaque, cell.row, cell.bits)
+                        | mask_bits(same, cell.row, cell.bits))
+                        & cell.bits)
+                        == cell.bits;
+                if covered {
+                    continue;
+                }
+                indices.extend_from_slice(&part.original[quad * quad_bytes..][..quad_bytes]);
+                index_count += 6;
+            }
+            parts.push(CutPartUpdate {
+                part_index: part.part_index,
+                index_count,
+                indices,
+            });
+        }
+        CutUpdate { coord, parts }
     }
 
     fn mark(&self, coord: Coord, chunk: &Chunk, dirty: &mut HashSet<Coord>) {
-        if chunk.faces.is_empty() {
-            return;
-        }
-        dirty.insert(Self::tile(coord));
+        dirty.insert(tile(coord));
         for side in 0..4 {
             if chunk.cuts[side].is_empty() {
                 continue;
@@ -156,7 +272,7 @@ impl Terrain {
                 .get(&other)
                 .is_some_and(|chunk| !chunk.cuts[side ^ 1].is_empty())
             {
-                dirty.insert(Self::tile(other));
+                dirty.insert(tile(other));
             }
         }
     }
@@ -207,7 +323,7 @@ fn neighbour((x, y, z): Coord, side: usize) -> Coord {
 struct Chunk {
     faces: Box<[Quad]>,
     cuts: [Vec<u16>; 4],
-    cut_masks: HashMap<(usize, CutGroup), Vec<u16>>,
+    cut_masks: [HashMap<CutGroup, Vec<u16>>; 4],
     cut_parts: Vec<CutPart>,
     replaced: Counts,
 }
@@ -216,45 +332,14 @@ struct CutPart {
     part_index: usize,
     side: usize,
     group: CutGroup,
-    cells: Vec<CutCell>,
+    index_size: usize,
+    quads: Vec<CutQuad>,
     original: Vec<u8>,
-    hidden: usize,
 }
 
-#[derive(Clone, Copy, Default)]
-struct CutCell {
-    row: u16,
-    bit: u16,
-}
-
-impl CutCell {
-    fn decode(batch: &MeshBatch, bytes: &[u8], (x, _, z): Coord, side: usize) -> Self {
-        let (axis, column, horizontal) = if side < 2 { (0, x, z) } else { (2, z, x) };
-        let plane = (column + (side & 1) as i32) * WIDTH;
-        // The two windings of a water wall share a cell. Its top can slope
-        // or fall below half a block, so only the bottom identifies the row.
-        let low = |axis: usize| {
-            let offset = axis * 2;
-            let value = bytes
-                .as_chunks::<VERTEX_STRIDE>()
-                .0
-                .iter()
-                .map(|v| u16::from_le_bytes([v[offset], v[offset + 1]]))
-                .min()
-                .unwrap();
-            let position = batch.origin[axis] + f32::from(value) * (batch.extent[axis] / 65535.0);
-            (position + 0.5).round() as i32
-        };
-        let row = low(1) - WORLD_LAYERS.0;
-        let cell = low(2 - axis) - horizontal * WIDTH;
-        if !(0..HEIGHT).contains(&row) || !(0..WIDTH).contains(&cell) || low(axis) != plane {
-            return Self::default();
-        }
-        Self {
-            row: row as u16,
-            bit: 1 << cell,
-        }
-    }
+struct CutQuad {
+    row: usize,
+    bits: u16,
 }
 
 impl Chunk {
@@ -267,14 +352,18 @@ impl Chunk {
                 .sum::<usize>()
             + self
                 .cut_masks
-                .values()
+                .iter()
+                .flat_map(HashMap::values)
                 .map(|mask| size_of_val(mask.as_slice()))
                 .sum::<usize>()
-            + size_of_val(self.cut_parts.as_slice())
             + self
                 .cut_parts
                 .iter()
-                .map(|part| size_of_val(part.cells.as_slice()) + part.original.len())
+                .map(|part| {
+                    size_of::<CutPart>()
+                        + part.quads.len() * size_of::<CutQuad>()
+                        + part.original.len()
+                })
                 .sum::<usize>()
     }
 
@@ -337,146 +426,97 @@ impl Chunk {
         batch.info.part_count = batch.parts.len() as u32;
         replaced.quads = faces.len();
         replaced.bytes = original - kept + replaced.parts * size_of::<MeshPart>();
-        let mut chunk = Self {
+        let mut cut_masks: [HashMap<CutGroup, Vec<u16>>; 4] = Default::default();
+        let mut cut_parts = Vec::new();
+        if aligned && stride == VERTEX_STRIDE {
+            for (part_index, part) in batch.parts.iter().enumerate() {
+                if part.alpha_mode != 2
+                    || part.cut_group == CutGroup::None
+                    || !part.vertex_count.is_multiple_of(4)
+                    || part.index_count != part.vertex_count / 4 * 6
+                    || !matches!(part.index_size, 2 | 4)
+                {
+                    continue;
+                }
+                let Some(expected_side) = cut_side_index(part.cut_side) else {
+                    continue;
+                };
+                let end = part.index_offset + (part.index_count * part.index_size) as usize;
+                let Some(original) = batch.geometry.get(part.index_offset..end) else {
+                    continue;
+                };
+                let first = part.vertex_offset;
+                let mut quads = Vec::with_capacity((part.vertex_count / 4) as usize);
+                for quad in 0..(part.vertex_count / 4) as usize {
+                    let at = first + quad * 4 * VERTEX_STRIDE;
+                    let cell = batch
+                        .geometry
+                        .get(at..at + 4 * VERTEX_STRIDE)
+                        .and_then(|bytes| {
+                            let face =
+                                Quad::decode(bytes, batch.origin, batch.extent, part.texture_index);
+                            cut_cell(&face, coord, expected_side)
+                        });
+                    let Some((row, bits)) = cell else {
+                        quads.push(CutQuad { row: 0, bits: 0 });
+                        continue;
+                    };
+                    let mask = cut_masks[expected_side]
+                        .entry(part.cut_group)
+                        .or_insert_with(|| vec![0; HEIGHT as usize]);
+                    mask[row] |= bits;
+                    quads.push(CutQuad { row, bits });
+                }
+                cut_parts.push(CutPart {
+                    part_index,
+                    side: expected_side,
+                    group: part.cut_group,
+                    index_size: part.index_size as usize,
+                    quads,
+                    original: original.to_vec(),
+                });
+            }
+        }
+        Self {
             faces: faces.into_boxed_slice(),
             cuts,
-            cut_masks: HashMap::new(),
-            cut_parts: Vec::new(),
+            cut_masks,
+            cut_parts,
             replaced,
-        };
-        if aligned && stride == VERTEX_STRIDE {
-            chunk.extract_cuts(coord, batch);
-        }
-        chunk
-    }
-
-    // Part indices must refer to the compacted batch uploaded to the GPU.
-    fn extract_cuts(&mut self, coord: Coord, batch: &MeshBatch) {
-        for (part_index, part) in batch.parts.iter().enumerate() {
-            let side = match part.cut_side {
-                CutSide::NegX => 0,
-                CutSide::PosX => 1,
-                CutSide::NegZ => 2,
-                CutSide::PosZ => 3,
-                CutSide::None => continue,
-            };
-            if part.alpha_mode != 2 || part.cut_group == CutGroup::None {
-                continue;
-            }
-            let mask = self
-                .cut_masks
-                .entry((side, part.cut_group))
-                .or_insert_with(|| vec![0; HEIGHT as usize]);
-            let cells = batch.geometry[part.vertex_offset..part.index_offset]
-                .as_chunks::<{ 4 * VERTEX_STRIDE }>()
-                .0
-                .iter()
-                .map(|bytes| {
-                    let cell = CutCell::decode(batch, bytes, coord, side);
-                    mask[cell.row as usize] |= cell.bit;
-                    cell
-                })
-                .collect();
-            let end = part.index_offset + (part.index_count * part.index_size) as usize;
-            self.cut_parts.push(CutPart {
-                part_index,
-                side,
-                group: part.cut_group,
-                cells,
-                original: batch.geometry[part.index_offset..end].to_vec(),
-                hidden: 0,
-            });
         }
     }
 
-    fn cover(
-        &mut self,
-        coord: Coord,
-        side: usize,
-        other: &Chunk,
-        updates: &mut Vec<CutUpdate>,
-    ) -> Counts {
-        let mut hidden = Counts::default();
-        let opaque = &other.cuts[side ^ 1];
-        for part in self.cut_parts.iter_mut().filter(|part| part.side == side) {
-            let same = other.cut_masks.get(&(side ^ 1, part.group));
-            if same.is_none() && opaque.is_empty() {
-                continue;
-            }
-            let covered = |cell: &CutCell| {
-                let row = cell.row as usize;
-                (opaque.get(row).copied().unwrap_or(0) | same.map_or(0, |mask| mask[row]))
-                    & cell.bit
-                    != 0
-            };
-            let Some(first) = part.cells.iter().position(covered) else {
-                continue;
-            };
-            let quad_bytes = part.original.len() / part.cells.len();
-            let mut indices = Vec::new();
-            indices.extend_from_slice(&part.original[..first * quad_bytes]);
-            for (i, cell) in part.cells.iter().enumerate().skip(first + 1) {
-                if !covered(cell) {
-                    indices.extend_from_slice(&part.original[i * quad_bytes..][..quad_bytes]);
-                }
-            }
-            part.hidden = part.cells.len() - indices.len() / quad_bytes;
-            hidden.quads += part.hidden;
-            hidden.parts += usize::from(indices.is_empty());
-            updates.push(CutUpdate {
-                coord,
+    fn full_cut_update(&self, coord: Coord) -> CutUpdate {
+        let parts = self
+            .cut_parts
+            .iter()
+            .map(|part| CutPartUpdate {
                 part_index: part.part_index,
-                indices,
-            });
-        }
-        self.replaced.add(hidden);
-        hidden
-    }
-
-    fn restore(&mut self, coord: Coord, side: usize, updates: &mut Vec<CutUpdate>) -> Counts {
-        let mut restored = Counts::default();
-        for part in &mut self.cut_parts {
-            if part.side != side || part.hidden == 0 {
-                continue;
-            }
-            restored.quads += part.hidden;
-            restored.parts += usize::from(part.hidden == part.cells.len());
-            part.hidden = 0;
-            updates.push(CutUpdate {
-                coord,
-                part_index: part.part_index,
+                index_count: part.quads.len() as u32 * 6,
                 indices: part.original.clone(),
-            });
-        }
-        self.replaced.subtract(restored);
-        restored
+            })
+            .collect();
+        CutUpdate { coord, parts }
     }
 
     fn visible(&self, coord: Coord, masks: [&[u16]; 4], out: &mut Vec<Quad>) {
         for &face in &self.faces {
-            let Some((side, base)) = face.cut(coord) else {
-                out.push(face);
-                continue;
-            };
-            let mask = masks[side];
-            if mask.is_empty() {
-                out.push(face);
-                continue;
-            }
-            // Opposite greedy rectangles need not have the same subdivision.
-            let bits = face.row_bits(base[0]);
-            for v in face.lo[1]..face.hi[1] {
-                let mut exposed = bits & !mask[(v - base[1]) as usize];
-                while exposed != 0 {
-                    let start = exposed.trailing_zeros();
-                    let end = start + (exposed >> start).trailing_ones();
-                    out.push(Quad {
-                        lo: [base[0] + start as i32, v],
-                        hi: [base[0] + end as i32, v + 1],
-                        ..face
-                    });
-                    exposed &= (u32::MAX << end) as u16;
+            match face.cut(coord) {
+                Some((side, base)) if !masks[side].is_empty() => {
+                    face.split(base, masks[side], false, out);
                 }
+                _ => out.push(face),
+            }
+        }
+    }
+
+    /// The parts of this column's cut faces on `side` that `mask` covers.
+    fn cut_faces(&self, coord: Coord, side: usize, mask: &[u16], out: &mut Vec<Quad>) {
+        for &face in &self.faces {
+            if let Some((cut, base)) = face.cut(coord)
+                && cut == side
+            {
+                face.split(base, mask, true, out);
             }
         }
     }
@@ -518,6 +558,27 @@ impl Quad {
         ((1_u32 << (self.hi[0] - origin)) - (1_u32 << (self.lo[0] - origin))) as u16
     }
 
+    /// Splits a cut face into the row runs `mask` covers, or leaves exposed
+    /// when `covered` is false. Opposite greedy rectangles need not have the
+    /// same subdivision.
+    fn split(self, base: [i32; 2], mask: &[u16], covered: bool, out: &mut Vec<Quad>) {
+        let bits = self.row_bits(base[0]);
+        for v in self.lo[1]..self.hi[1] {
+            let row = mask[(v - base[1]) as usize];
+            let mut selected = bits & if covered { row } else { !row };
+            while selected != 0 {
+                let start = selected.trailing_zeros();
+                let end = start + (selected >> start).trailing_ones();
+                out.push(Quad {
+                    lo: [base[0] + start as i32, v],
+                    hi: [base[0] + end as i32, v + 1],
+                    ..self
+                });
+                selected &= (u32::MAX << end) as u16;
+            }
+        }
+    }
+
     fn cut(self, (x, _, z): Coord) -> Option<(usize, [i32; 2])> {
         let (side, n, u) = if self.normal[0] != 0 {
             (0, x, z)
@@ -540,6 +601,38 @@ fn axes(normal: [u8; 4]) -> [usize; 3] {
     } else {
         [2, 0, 1]
     }
+}
+
+fn cut_side_index(side: CutSide) -> Option<usize> {
+    match side {
+        CutSide::NegX => Some(0),
+        CutSide::PosX => Some(1),
+        CutSide::NegZ => Some(2),
+        CutSide::PosZ => Some(3),
+        CutSide::None => None,
+    }
+}
+
+fn cut_cell(face: &Quad, (x, _, z): Coord, side: usize) -> Option<(usize, u16)> {
+    let (axis, chunk_axis, horizontal) = if side < 2 { (0, x, z) } else { (2, z, x) };
+    if face.normal[axis] == 0 {
+        return None;
+    }
+    let plane = (chunk_axis + i32::from(side % 2 == 1)) * WIDTH;
+    if face.plane != plane {
+        return None;
+    }
+    let base = [horizontal * WIDTH, WORLD_LAYERS.0];
+    let row = face.lo[1] - base[1];
+    if !(0..HEIGHT).contains(&row) || face.hi[1] - face.lo[1] != 1 {
+        return None;
+    }
+    let bits = face.row_bits(base[0]);
+    (bits != 0).then_some((row as usize, bits))
+}
+
+fn mask_bits(mask: &[u16], row: usize, bits: u16) -> u16 {
+    mask.get(row).copied().unwrap_or(0) & bits
 }
 
 fn merge(faces: &mut Vec<Quad>, axis: usize) {
@@ -566,6 +659,14 @@ fn merge(faces: &mut Vec<Quad>, axis: usize) {
 }
 
 impl Patch {
+    // Translating a merged rectangle would also move its stationary neighbours.
+    // Use the original closed column only while it is in flight.
+    fn column(coord: Coord, chunk: &Chunk) -> Self {
+        let mut patch = Self::pack(coord, &chunk.faces);
+        patch.role = Role::Column;
+        patch
+    }
+
     fn pack(coord: Coord, faces: &[Quad]) -> Self {
         let mut instances = Vec::with_capacity(24 * faces.len());
         let mut draws: Vec<(u32, Range<u32>)> = Vec::new();
@@ -599,6 +700,7 @@ impl Patch {
         }
         Self {
             coord,
+            role: Role::Merged,
             bounds: (min, max),
             instances,
             draws,

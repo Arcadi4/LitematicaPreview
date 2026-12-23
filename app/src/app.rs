@@ -573,11 +573,7 @@ impl App {
             && (tab.loaded || tab.interacted)
         {
             let camera = &tab.camera;
-            let focus = if self.spectator {
-                camera.eye_position()
-            } else {
-                camera.look_target()
-            };
+            let focus = self.stream_focus(camera);
             let forward = camera.forward();
             let column = world::focus_column(focus);
             let due = match self.stream_view {
@@ -1563,6 +1559,18 @@ impl App {
         }
     }
 
+    fn stream_focus(&self, camera: &Camera) -> [f32; 3] {
+        if self.spectator {
+            camera.eye_position()
+        } else {
+            camera.look_target()
+        }
+    }
+
+    pub(crate) fn world_fog(&self) -> bool {
+        self.streamer.is_some() && self.preferences.world.fog
+    }
+
     fn begin_stream(&mut self, layout: world::Layout) {
         self.load_started = Some(Instant::now());
         self.active_key = Some(CacheKey::World(layout.directory.clone()));
@@ -1589,11 +1597,7 @@ impl App {
         let (focus, forward) = self
             .active_tab()
             .map(|tab| {
-                let focus = if self.spectator {
-                    tab.camera.eye_position()
-                } else {
-                    tab.camera.look_target()
-                };
+                let focus = self.stream_focus(&tab.camera);
                 let focus = if initial {
                     layout.opened_focus().unwrap_or(focus)
                 } else {
@@ -2899,6 +2903,28 @@ mod tests {
             !projections_match(orbit, middle),
             "panning must move the camera differently than orbiting"
         );
+    }
+
+    #[test]
+    fn streaming_view_tracks_horizontal_steps_and_turns() {
+        let sent = StreamView {
+            at: 0.0,
+            column: (0, 0),
+            focus: [8.0, 64.0, 8.0],
+            forward: [0.0, 0.0, -1.0],
+        };
+        let moved = |dx: f32, column| sent.changed([8.0 + dx, 64.0, 8.0], sent.forward, column);
+        assert!(!moved(7.9, sent.column));
+        assert!(moved(8.0, sent.column));
+        assert!(moved(1.0, (1, 0)));
+        assert!(!sent.changed([8.0, 900.0, 8.0], [0.0, 0.8, -0.6], sent.column));
+        let yaw = |degrees: f32| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            [sin, 0.0, -cos]
+        };
+        assert!(!sent.changed(sent.focus, yaw(10.0), sent.column));
+        assert!(sent.changed(sent.focus, yaw(15.0), sent.column));
+        assert!(sent.changed(sent.focus, yaw(-15.0), sent.column));
     }
 
     #[test]

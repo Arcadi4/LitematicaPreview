@@ -1,178 +1,552 @@
 use super::*;
-use crate::render::camera::Camera;
-use crate::render::context::{LiveScene, request_headless_device};
-use litematica_preview_core::Texture;
+use litematica_preview_core::{
+    CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture, VERTEX_STRIDE,
+    load_chunks,
+};
 
-// Cells are (horizontal offset along the cut, layer). Water has both windings
-// and a shallow top so neither the normal nor a rounded top identifies a cell.
-fn wall(coord: Coord, side: CutSide, group: CutGroup, cells: &[(u16, u16)]) -> MeshBatch {
-    let axis = match side {
-        CutSide::NegX | CutSide::PosX => 0,
-        CutSide::NegZ | CutSide::PosZ => 2,
-        CutSide::None => unreachable!(),
-    };
-    let positive = matches!(side, CutSide::PosX | CutSide::PosZ);
-    let mut origin = [
-        (coord.0 * WIDTH) as f32 - 0.5,
-        -0.5,
-        (coord.2 * WIDTH) as f32 - 0.5,
-    ];
-    if positive {
-        origin[axis] += WIDTH as f32;
-    }
-    let mut extent = [16.0; 3];
-    extent[axis] = 0.0;
-    let mut geometry = Vec::new();
-    let mut indices = Vec::new();
-    let water = group == CutGroup::Water;
-    for &(u, y) in cells {
-        let low = (u32::from(u) * 65535 / 16) as u16;
-        let high = ((u32::from(u) + 1) * 65535 / 16) as u16;
-        let bottom = y * 4096;
-        let top = bottom + if water { 1024 } else { 4096 };
-        for back in 0..=usize::from(water) {
-            let outward = positive == (back == 0);
-            let mut normal = [0; 4];
-            normal[axis] = if outward { 127 } else { 129 };
-            let base = (geometry.len() / VERTEX_STRIDE) as u16;
-            for (horizontal, vertical) in [(low, bottom), (low, top), (high, top), (high, bottom)] {
-                let mut position = [0, vertical, 0, 0];
-                position[2 - axis] = horizontal;
-                for value in position {
-                    geometry.extend_from_slice(&value.to_le_bytes());
-                }
-                geometry.extend_from_slice(&[0; 8]);
-                geometry.extend_from_slice(&normal);
-                geometry.extend_from_slice(&[255; 4]);
-            }
-            let pattern = if outward == (axis == 0) {
-                [0, 1, 2, 0, 2, 3]
-            } else {
-                [0, 2, 1, 0, 3, 2]
-            };
-            for index in pattern {
-                indices.extend_from_slice(&(base + index).to_le_bytes());
-            }
+fn stone([x, y, z]: [i32; 3]) -> MeshBatch {
+    let mut batch = None;
+    let pack = crate::preview::vanilla_pack().unwrap();
+    load_chunks(
+        br#"{DataVersion:3953,size:[1,1,1],palette:["minecraft:stone"],data:[{pos:[0,0,0],state:"minecraft:stone"}],entities:[]}"#,
+        &pack,
+        PreviewOptions::default(),
+        |mesh| { batch = Some(mesh); Ok(()) },
+        |_, _| Ok(()),
+        || Ok(()),
+    ).unwrap();
+    let mut batch = batch.unwrap();
+    batch.origin = [x, y, z].map(|p| p as f32 - 0.5);
+    batch
+}
+
+#[test]
+fn adjacent_stone_blocks_make_one_prism_then_regain_the_cut_face() {
+    let mut terrain = Terrain::default();
+    let mut left = stone([-1, 0, 0]);
+    let mut right = stone([0, 0, 0]);
+    let mut info = left.info;
+    let first = terrain.insert((-1, 0, 0), &mut left);
+    assert_eq!(first.patches[0].instances.len(), 6 * 24);
+    assert!(left.geometry.is_empty());
+    info.triangle_count += right.info.triangle_count;
+    info.part_count += right.info.part_count;
+    let joined = terrain.insert((0, 0, 0), &mut right);
+    assert_eq!(terrain.info(info).triangle_count, 12);
+    assert_eq!(
+        joined.patches[0].bounds,
+        ([-1.5, -0.5, -0.5], [0.5, 0.5, 0.5])
+    );
+    let wide = joined.patches[0]
+        .instances
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .filter(|q| q[12] == 2)
+        .count();
+    assert_eq!(wide, 4, "the four sides tile across both blocks");
+    let restored = terrain.remove(&[(0, 0, 0)]);
+    assert_eq!(restored.patches[0].instances, first.patches[0].instances);
+    let removed = terrain.remove(&[(-1, 0, 0)]);
+    assert!(removed.patches[0].instances.is_empty());
+    assert_eq!(terrain.info(PreviewInfo::default()).triangle_count, 0);
+}
+
+#[test]
+fn partial_cover_across_tiles_only_removes_the_overlapping_strip() {
+    let mut terrain = Terrain::default();
+    let mut near = stone([0, -3, 31]);
+    near.extent[1] = 3.0;
+    let mut far = stone([0, -2, 32]);
+    let first = terrain.insert((0, 0, 1), &mut near);
+    let patches = terrain.insert((0, 0, 2), &mut far);
+    let mut exposed = Vec::new();
+    for instance in patches
+        .patches
+        .iter()
+        .filter(|p| p.role == Role::Merged)
+        .flat_map(|p| p.instances.as_chunks::<24>().0)
+    {
+        let z = f32::from_le_bytes(instance[8..12].try_into().unwrap());
+        if z == 31.5 && instance[18] != 0 {
+            assert_eq!(instance[18], 127);
+            assert_eq!(instance[14], 1);
+            exposed.push(f32::from_le_bytes(instance[4..8].try_into().unwrap()));
         }
     }
-    let vertex_count = (geometry.len() / VERTEX_STRIDE) as u32;
-    let index_count = (indices.len() / 2) as u32;
+    assert_eq!(exposed, [-3.5, -1.5]);
+    let restored = terrain.remove(&[(0, 0, 2)]);
+    let near = restored
+        .patches
+        .iter()
+        .find(|p| p.coord == first.patches[0].coord)
+        .unwrap();
+    assert_eq!(near.instances, first.patches[0].instances);
+}
+
+#[test]
+fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
+    let mut terrain = Terrain::default();
+    let mut near = stone([15, 0, 0]);
+    let mut far = stone([16, 0, 0]);
+    let mut detached = stone([40, 0, 0]);
+    assert!(
+        terrain
+            .insert((0, 0, 0), &mut near)
+            .patches
+            .iter()
+            .all(|p| p.role != Role::Seam)
+    );
+    let patches = terrain.insert((1, 0, 0), &mut far);
+    let seam = patches
+        .patches
+        .iter()
+        .find(|p| p.role == Role::Seam)
+        .unwrap();
+    assert_eq!(seam.coord, (1, 0, 0));
+    let [face] = seam.instances.as_chunks::<24>().0 else {
+        panic!("one cancelled face");
+    };
+    assert_eq!(f32::from_le_bytes(face[0..4].try_into().unwrap()), 15.5);
+    assert_eq!(face[16], 127, "the near column's +X wall");
+    assert!(
+        terrain
+            .insert((2, 0, 0), &mut detached)
+            .patches
+            .iter()
+            .all(|p| p.role != Role::Seam)
+    );
+}
+
+fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
+    let plane = match side {
+        CutSide::NegX => (coord.0 * WIDTH) as f32 - 0.5,
+        CutSide::PosX => ((coord.0 + 1) * WIDTH) as f32 - 0.5,
+        CutSide::NegZ => (coord.2 * WIDTH) as f32 - 0.5,
+        CutSide::PosZ => ((coord.2 + 1) * WIDTH) as f32 - 0.5,
+        CutSide::None => unreachable!(),
+    };
+    let z = (coord.2 * WIDTH) as f32;
+    let x = (coord.0 * WIDTH) as f32;
+    let (origin, extent, corners, normal) = match side {
+        CutSide::NegX | CutSide::PosX => (
+            [plane, -0.5, z - 0.5],
+            [0.0, 1.0, 1.0],
+            [
+                [plane, -0.5, z - 0.5],
+                [plane, 0.5, z - 0.5],
+                [plane, 0.5, z + 0.5],
+                [plane, -0.5, z + 0.5],
+            ],
+            [
+                if matches!(side, CutSide::PosX) {
+                    127
+                } else {
+                    129
+                },
+                0,
+                0,
+                0,
+            ],
+        ),
+        CutSide::NegZ | CutSide::PosZ => (
+            [x - 0.5, -0.5, plane],
+            [1.0, 1.0, 0.0],
+            [
+                [x - 0.5, -0.5, plane],
+                [x - 0.5, 0.5, plane],
+                [x + 0.5, 0.5, plane],
+                [x + 0.5, -0.5, plane],
+            ],
+            [
+                0,
+                0,
+                if matches!(side, CutSide::PosZ) {
+                    127
+                } else {
+                    129
+                },
+                0,
+            ],
+        ),
+        CutSide::None => unreachable!(),
+    };
+    let mut geometry = Vec::new();
+    for corner in corners {
+        for axis in 0..3 {
+            let normalized: u16 = if extent[axis] > 0.0 {
+                (((corner[axis] - origin[axis]) / extent[axis] * 65535.0).round())
+                    .clamp(0.0, 65535.0) as u16
+            } else {
+                0
+            };
+            geometry.extend_from_slice(&normalized.to_le_bytes());
+        }
+        geometry.extend_from_slice(&0u16.to_le_bytes());
+        geometry.extend_from_slice(&0.0f32.to_le_bytes());
+        geometry.extend_from_slice(&0.0f32.to_le_bytes());
+        geometry.extend_from_slice(&normal);
+        geometry.extend_from_slice(&[255, 255, 255, 255]);
+    }
     let index_offset = geometry.len();
-    geometry.extend(indices);
+    let pattern = if matches!(side, CutSide::PosX | CutSide::NegZ) {
+        [0u16, 1, 2, 0, 2, 3]
+    } else {
+        [0u16, 2, 1, 0, 3, 2]
+    };
+    for index in pattern {
+        geometry.extend_from_slice(&index.to_le_bytes());
+    }
     let info = PreviewInfo {
-        triangle_count: u64::from(index_count / 3),
+        triangle_count: 2,
         part_count: 1,
         min: origin,
-        max: std::array::from_fn(|axis| origin[axis] + extent[axis]),
+        max: [
+            origin[0] + extent[0],
+            origin[1] + extent[1],
+            origin[2] + extent[2],
+        ],
         ..PreviewInfo::default()
     };
-    let solid = group == CutGroup::None;
     MeshBatch {
         geometry,
         vertex_stride: VERTEX_STRIDE as u32,
         parts: vec![MeshPart {
-            vertex_count,
-            index_count,
-            texture_index: u32::from(solid),
-            alpha_mode: if solid { 0 } else { 2 },
             vertex_offset: 0,
             index_offset,
+            vertex_count: 4,
+            index_count: 6,
             index_size: 2,
-            cut_side: if solid { CutSide::None } else { side },
+            alpha_mode: 2,
+            texture_index: 0,
+            cut_side: side,
             cut_group: group,
             min: info.min,
             max: info.max,
         }],
         textures: vec![Texture {
-            index: u32::from(solid),
+            index: 0,
+            pixels: vec![255; 4],
             width: 1,
             height: 1,
-            pixels: vec![255, 255, 255, 160],
-            repeat: solid,
+            repeat: false,
         }],
         origin,
         extent,
-        source_min: info.min,
+        source_min: origin,
         source_max: info.max,
         chunk_coord: Some(coord),
-        vertex_count,
-        index_count,
+        vertex_count: 4,
+        index_count: 6,
         info,
     }
 }
 
-fn indices(update: &TerrainUpdate, coord: Coord) -> &[u8] {
-    &update
+fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -> MeshBatch {
+    let plane = ((coord.0 + 1) * WIDTH) as f32 - 0.5;
+    let base_z = (coord.2 * WIDTH) as f32;
+    let origin = [plane, -0.5, base_z - 0.5];
+    let extent = [0.0, 1.0, 2.0];
+    let normal = [127u8, 0, 0, 0];
+    let mut geometry = Vec::new();
+    for (cell, height) in heights.into_iter().enumerate() {
+        let z = base_z + cell as f32;
+        let corners = [
+            [plane, -0.5, z - 0.5],
+            [plane, -0.5 + height, z - 0.5],
+            [plane, -0.5 + height, z + 0.5],
+            [plane, -0.5, z + 0.5],
+        ];
+        for corner in corners {
+            for axis in 0..3 {
+                let normalized: u16 = if extent[axis] > 0.0 {
+                    (((corner[axis] - origin[axis]) / extent[axis] * 65535.0).round())
+                        .clamp(0.0, 65535.0) as u16
+                } else {
+                    0
+                };
+                geometry.extend_from_slice(&normalized.to_le_bytes());
+            }
+            geometry.extend_from_slice(&0u16.to_le_bytes());
+            geometry.extend_from_slice(&0.0f32.to_le_bytes());
+            geometry.extend_from_slice(&0.0f32.to_le_bytes());
+            geometry.extend_from_slice(&normal);
+            geometry.extend_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let index_offset = geometry.len();
+    for quad in 0..2u16 {
+        for index in [0u16, 1, 2, 0, 2, 3] {
+            geometry.extend_from_slice(&(quad * 4 + index).to_le_bytes());
+        }
+    }
+    let info = PreviewInfo {
+        triangle_count: 4,
+        part_count: 1,
+        min: origin,
+        max: [
+            origin[0] + extent[0],
+            origin[1] + extent[1],
+            origin[2] + extent[2],
+        ],
+        ..PreviewInfo::default()
+    };
+    MeshBatch {
+        geometry,
+        vertex_stride: VERTEX_STRIDE as u32,
+        parts: vec![MeshPart {
+            vertex_offset: 0,
+            index_offset,
+            vertex_count: 8,
+            index_count: 12,
+            index_size: 2,
+            alpha_mode: 2,
+            texture_index: 0,
+            cut_side: CutSide::PosX,
+            cut_group: group,
+            min: info.min,
+            max: info.max,
+        }],
+        textures: vec![Texture {
+            index: 0,
+            pixels: vec![255; 4],
+            width: 1,
+            height: 1,
+            repeat: false,
+        }],
+        origin,
+        extent,
+        source_min: origin,
+        source_max: info.max,
+        chunk_coord: Some(coord),
+        vertex_count: 8,
+        index_count: 12,
+        info,
+    }
+}
+
+fn cut_index_count(update: &TerrainUpdate, coord: Coord) -> u32 {
+    update
         .cuts
         .iter()
-        .find(|cut| cut.coord == coord)
-        .unwrap()
-        .indices
+        .find(|update| update.coord == coord)
+        .and_then(|update| update.parts.first())
+        .map_or(u32::MAX, |part| part.index_count)
+}
+
+fn flip_x_normal(mut batch: MeshBatch) -> MeshBatch {
+    for vertex in 0..batch.vertex_count as usize {
+        let normal = &mut batch.geometry[vertex * VERTEX_STRIDE + 16];
+        *normal = if *normal == 127 { 129 } else { 127 };
+    }
+    batch
 }
 
 #[test]
-fn water_cancels_both_windings_per_cell_and_restores_original_indices() {
+fn inward_facing_cut_quad_still_cancels_with_its_neighbour() {
     let mut terrain = Terrain::default();
-    let a = (-1, 0, -1);
-    let b = (0, 0, -1);
-    let mut left = wall(
-        a,
-        CutSide::PosX,
-        CutGroup::Water,
-        &[(15, 0), (15, 1), (0, 0)],
+    let mut left = flip_x_normal(cut_batch((0, 0, 0), CutSide::PosX, CutGroup::Water));
+    let first = terrain.insert((0, 0, 0), &mut left);
+    assert_eq!(cut_index_count(&first, (0, 0, 0)), 6);
+    let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Water);
+    let joined = terrain.insert((1, 0, 0), &mut right);
+    assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
+    assert_eq!(cut_index_count(&joined, (1, 0, 0)), 0);
+}
+
+#[test]
+fn invalid_cut_quad_stays_visible_without_disabling_its_part() {
+    let mut terrain = Terrain::default();
+    let mut left = cut_batch_two_pos_x_cells((0, 0, 0), CutGroup::Water, [1.0, 0.1]);
+    let first = terrain.insert((0, 0, 0), &mut left);
+    assert_eq!(cut_index_count(&first, (0, 0, 0)), 12);
+    let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Water);
+    let joined = terrain.insert((1, 0, 0), &mut right);
+    assert_eq!(
+        cut_index_count(&joined, (0, 0, 0)),
+        6,
+        "the low-height quad stays visible"
     );
-    let mut right = wall(b, CutSide::NegX, CutGroup::Water, &[(15, 0)]);
-    assert!(terrain.insert(a, &mut left).cuts.is_empty());
-    let original = &left.geometry[left.parts[0].index_offset..];
-    let joined = terrain.insert(b, &mut right);
-    assert_eq!(indices(&joined, a), &original[24..]);
-    assert!(indices(&joined, b).is_empty());
-    let info = terrain.info(PreviewInfo {
-        triangle_count: 16,
-        part_count: 2,
-        ..PreviewInfo::default()
-    });
-    assert_eq!((info.triangle_count, info.part_count), (8, 1));
-
-    let removed = terrain.remove(&[b]);
-    assert_eq!(indices(&removed, a), original);
-    assert_eq!(terrain.info(left.info).triangle_count, 12);
-    let mut next = wall(b, CutSide::NegX, CutGroup::Water, &[(0, 0)]);
-    let rejoined = terrain.insert(b, &mut next);
-    assert_eq!(indices(&rejoined, a), &original[..48]);
-    assert!(indices(&rejoined, b).is_empty());
-    assert!(terrain.remove(&[a, b]).cuts.is_empty());
-    assert_eq!(terrain.resident_bytes(0), 0);
+    assert_eq!(
+        cut_index_count(&joined, (1, 0, 0)),
+        0,
+        "the valid cell still cancels across the cut"
+    );
 }
 
 #[test]
-fn glass_joins_only_matching_groups_and_opaque_terrain_occludes_one_way() {
+fn translucent_cut_faces_cancel_only_while_both_columns_are_resident() {
     let mut terrain = Terrain::default();
-    let a = (0, 0, 1);
-    let b = (0, 0, 2);
-    let mut glass = wall(a, CutSide::PosZ, CutGroup::Glass, &[(1, 2)]);
-    let mut water = wall(b, CutSide::NegZ, CutGroup::Water, &[(1, 2)]);
-    terrain.insert(a, &mut glass);
-    assert!(terrain.insert(b, &mut water).cuts.is_empty());
-    assert!(terrain.remove(&[b]).cuts.is_empty());
-
-    let mut matching = wall(b, CutSide::NegZ, CutGroup::Glass, &[(1, 2)]);
-    let joined = terrain.insert(b, &mut matching);
-    assert!(indices(&joined, a).is_empty());
-    assert!(indices(&joined, b).is_empty());
-    assert_eq!(indices(&terrain.remove(&[a]), b).len(), 12);
-
-    let mut solid = wall(a, CutSide::PosZ, CutGroup::None, &[(1, 2)]);
-    let covered = terrain.insert(a, &mut solid);
-    assert!(indices(&covered, b).is_empty());
-    assert_eq!(covered.patches[0].instances.len(), 24);
-    assert_eq!(indices(&terrain.remove(&[a]), b).len(), 12);
+    let mut left = cut_batch((0, 0, 0), CutSide::PosX, CutGroup::Ice);
+    let first = terrain.insert((0, 0, 0), &mut left);
+    assert_eq!(cut_index_count(&first, (0, 0, 0)), 6);
+    let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Ice);
+    let joined = terrain.insert((1, 0, 0), &mut right);
+    assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
+    assert_eq!(cut_index_count(&joined, (1, 0, 0)), 0);
+    let removed = terrain.remove(&[(1, 0, 0)]);
+    assert_eq!(cut_index_count(&removed, (1, 0, 0)), 6);
+    assert_eq!(cut_index_count(&removed, (0, 0, 0)), 6);
 }
 
 #[test]
-fn streamed_cut_draws_shrink_disappear_and_return_after_eviction() {
+fn opaque_cut_mask_covers_translucent_cut_faces() {
+    let mut terrain = Terrain::default();
+    let mut left = cut_batch((0, 0, 0), CutSide::PosX, CutGroup::Ice);
+    terrain.insert((0, 0, 0), &mut left);
+    let mut solid = stone([16, 0, 0]);
+    let joined = terrain.insert((1, 0, 0), &mut solid);
+    assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
+    let removed = terrain.remove(&[(1, 0, 0)]);
+    assert_eq!(cut_index_count(&removed, (0, 0, 0)), 6);
+}
+
+#[test]
+fn transparent_geometry_does_not_occlude_solid_terrain() {
+    let mut terrain = Terrain::default();
+    let mut solid = stone([15, 0, 0]);
+    let mut blend = stone([16, 0, 0]);
+    for part in &mut blend.parts {
+        part.alpha_mode = 2;
+    }
+    let first = terrain.insert((0, 0, 0), &mut solid);
+    let original = blend.geometry.clone();
+    assert!(terrain.insert((1, 0, 0), &mut blend).patches.is_empty());
+    assert_eq!(blend.geometry, original);
+    assert_eq!(first.patches[0].instances.len(), 6 * 24);
+}
+
+/// Sum of rendered alpha after advancing column motion by `dt`.
+fn animated_coverage(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    scene: &mut crate::render::context::LiveScene,
+    camera: &crate::render::camera::Camera,
+    dt: f32,
+) -> u32 {
+    animated_alpha(device, queue, scene, camera, dt)
+        .into_iter()
+        .map(u32::from)
+        .sum()
+}
+
+/// Per-pixel rendered alpha after advancing column motion by `dt`.
+fn animated_alpha(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    scene: &mut crate::render::context::LiveScene,
+    camera: &crate::render::camera::Camera,
+    dt: f32,
+) -> Vec<u8> {
+    scene.advance_terrain(dt, false);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (view, _) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
+    read_alpha(device, queue, encoder, view.texture())
+}
+
+/// Submits `encoder` and reads back the alpha of its 128 pixel wide target.
+fn read_alpha(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    mut encoder: rune::wgpu::CommandEncoder,
+    texture: &rune::wgpu::Texture,
+) -> Vec<u8> {
+    use crate::render::capture::CaptureJob;
+    use crate::render::context::TARGET_FORMAT;
+    use rune::wgpu;
+
+    let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 128 * 512,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &pixels,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(512),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    let submission = queue.submit(Some(encoder.finish()));
+    let image = CaptureJob::new(
+        device.clone(),
+        pixels,
+        submission,
+        128,
+        128,
+        512,
+        TARGET_FORMAT,
+    )
+    .finish()
+    .unwrap();
+    image.rgba().iter().skip(3).step_by(4).copied().collect()
+}
+
+#[test]
+fn translucent_cut_cancel_waits_for_the_entering_neighbour_to_settle() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
     let Ok((device, queue, _)) = request_headless_device() else {
         eprintln!("No headless adapter for the translucent cut test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-2.0, -2.0, -2.0], [2.0, 2.0, 2.0]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let load = |scene: &mut LiveScene, terrain: &mut Terrain, coord, batch: &mut MeshBatch| {
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        let mut update = terrain.insert(coord, batch);
+        scene
+            .update_terrain(Some(batch), &[], &mut update, permit)
+            .unwrap();
+    };
+    let remove = |scene: &mut LiveScene, terrain: &mut Terrain, coord| {
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        let mut update = terrain.remove(&[coord]);
+        scene
+            .update_terrain(None, &[coord], &mut update, permit)
+            .unwrap();
+    };
+
+    let mut left = cut_batch((-1, 0, 0), CutSide::PosX, CutGroup::Ice);
+    load(&mut scene, &mut terrain, (-1, 0, 0), &mut left);
+    let single = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    assert!(single > 0, "the exposed translucent cut should render");
+
+    let mut right = cut_batch((0, 0, 0), CutSide::NegX, CutGroup::Ice);
+    load(&mut scene, &mut terrain, (0, 0, 0), &mut right);
+    let entering = animated_coverage(&device, &queue, &mut scene, &camera, 0.0);
+    assert_eq!(
+        entering, single,
+        "the wall must stay visible while the neighbour enters"
+    );
+    let settled = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    assert_eq!(settled, 0, "both cancelled cut faces must disappear");
+
+    remove(&mut scene, &mut terrain, (0, 0, 0));
+    let restored = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    assert_eq!(restored, single, "removing the neighbour restores the cut");
+}
+
+#[test]
+fn a_cut_change_leaves_a_frame_recorded_before_it_alone() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the recorded cut test");
         return;
     };
     let mut scene = LiveScene::new(&device, &queue);
@@ -183,38 +557,321 @@ fn streamed_cut_draws_shrink_disappear_and_return_after_eviction() {
     camera.set_model_bounds(min, max);
     camera.resize(128.0, 128.0);
     scene.prepare(min, max);
-    let mut render = |coord, mut batch: Option<MeshBatch>| {
-        let removed = [coord];
-        let (mut update, removed) = match &mut batch {
-            Some(mesh) => (terrain.insert(coord, mesh), &[][..]),
-            None => (terrain.remove(&removed), &removed[..]),
-        };
+    let left = (-1, 0, 0);
+    let right = (0, 0, 0);
+    let show = |scene: &mut LiveScene, terrain: &mut Terrain, coord, mut batch| {
+        let mut update = terrain.insert(coord, &mut batch);
         let permit = window.acquire(4096, &|| Ok(())).unwrap();
         scene
-            .update_terrain(batch.as_ref(), removed, &mut update, permit)
+            .update_terrain(Some(&batch), &[], &mut update, permit)
             .unwrap();
-        let image = scene
-            .capture((128, 128), &camera)
-            .unwrap()
-            .finish()
+        scene.advance_terrain(1.0, true);
+    };
+    let cover = || cut_batch(right, CutSide::NegX, CutGroup::Ice);
+    let cells = cut_batch_two_pos_x_cells(left, CutGroup::Ice, [1.0; 2]);
+    show(&mut scene, &mut terrain, left, cells);
+    show(&mut scene, &mut terrain, right, cover());
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (view, _) = scene.encode(&mut encoder, (128, 128), &camera).unwrap();
+    let texture = view.texture().clone();
+    let mut update = terrain.remove(&[right]);
+    let permit = window.acquire(4096, &|| Ok(())).unwrap();
+    scene
+        .update_terrain(None, &[right], &mut update, permit)
+        .unwrap();
+    let recorded = read_alpha(&device, &queue, encoder, &texture);
+
+    let both = animated_alpha(&device, &queue, &mut scene, &camera, 1.0);
+    show(&mut scene, &mut terrain, right, cover());
+    let one = animated_alpha(&device, &queue, &mut scene, &camera, 0.0);
+    assert!(both != one && one.iter().any(|alpha| *alpha > 0));
+    assert!(recorded == one, "the recorded frame drew the later cut");
+}
+
+#[test]
+fn neighbouring_cut_faces_stay_while_a_column_enters_beside_a_leaving_one() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the seam test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-2.0, -25.0, -2.0], [2.0, 2.0, 2.0]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    // Shown, entering and leaving columns share one patch tile; the leaving
+    // one sits outside the view.
+    let mut change = |scene: &mut LiveScene, x: i32, origin: f32, load: bool| {
+        let coord = (x, 0, -1);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        if load {
+            let mut batch = stone([x, 0, -1]);
+            batch.extent = [4.0; 3];
+            batch.origin = [origin, -0.5, -4.5];
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            scene.update_terrain(Some(&batch), &[], &mut patches, permit)
+        } else {
+            let mut patches = terrain.remove(&[coord]);
+            scene.update_terrain(None, &[coord], &mut patches, permit)
+        }
+        .unwrap();
+    };
+    change(&mut scene, -1, -4.5, true);
+    change(&mut scene, 1, 27.5, true);
+    let shown = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
+    change(&mut scene, 0, -0.5, true);
+    change(&mut scene, 1, 27.5, false);
+    let entering = animated_coverage(&device, &queue, &mut scene, &camera, 0.001);
+    assert!(
+        entering.abs_diff(shown) < shown / 100,
+        "{entering} vs {shown}"
+    );
+}
+
+#[test]
+fn fading_column_keeps_the_neighbour_walls_behind_it_covered() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the fade test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-16.5, -24.5, -16.5], [31.5, 31.5, 31.5]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let mut load = |scene: &mut LiveScene, (x, z): (i32, i32)| {
+        let coord = (x, 0, z);
+        let permit = window.acquire(1 << 16, &|| Ok(())).unwrap();
+        let mut batch = stone([x, 0, z]);
+        batch.extent = [16.0, 32.0, 16.0];
+        batch.origin = [x as f32 * 16.0 - 0.5, -0.5, z as f32 * 16.0 - 0.5];
+        batch.chunk_coord = Some(coord);
+        let mut patches = terrain.insert(coord, &mut batch);
+        scene
+            .update_terrain(Some(&batch), &[], &mut patches, permit)
             .unwrap();
-        image
-            .rgba()
+    };
+    // A ring of settled columns around an empty one, so the camera sees
+    // neighbour walls behind the centre from any orbit.
+    for neighbour in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        load(&mut scene, neighbour);
+    }
+    let ring = animated_alpha(&device, &queue, &mut scene, &camera, 1.0);
+    load(&mut scene, (0, 0));
+    let entering = animated_alpha(&device, &queue, &mut scene, &camera, 0.3);
+    let uncovered = ring
+        .iter()
+        .zip(&entering)
+        .filter(|&(&before, &during)| before == u8::MAX && during < u8::MAX)
+        .count();
+    let covered = ring.iter().filter(|&&a| a == u8::MAX).count();
+    // Allows MSAA samples on the rim where merged faces meet the moving cell.
+    assert!(
+        uncovered < covered / 100,
+        "{uncovered} of {covered} covered pixels lost"
+    );
+}
+
+#[test]
+fn columns_rise_and_sink_independently_of_the_merged_surface() {
+    use crate::render::camera::Camera;
+    use crate::render::capture::CaptureJob;
+    use crate::render::context::{LiveScene, TARGET_FORMAT, request_headless_device};
+    use rune::wgpu;
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the column animation test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let min = [-2.0, -25.0, -2.0];
+    let max = [2.0, 2.0, 2.0];
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let mut change = |scene: &mut LiveScene, x, load| {
+        let coord = (x, 0, -1);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        if load {
+            let mut batch = stone([x, 0, -1]);
+            batch.extent = [4.0; 3];
+            batch.origin = [if x < 0 { -4.5 } else { -0.5 }, -0.5, -4.5];
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            scene
+                .update_terrain(Some(&batch), &[], &mut patches, permit)
+                .unwrap();
+        } else {
+            let mut patches = terrain.remove(&[coord]);
+            scene
+                .update_terrain(None, &[coord], &mut patches, permit)
+                .unwrap();
+        }
+    };
+    let opacity = |rgba: &[u8]| {
+        rgba.as_chunks::<4>()
+            .0
             .iter()
-            .skip(3)
-            .step_by(4)
-            .copied()
-            .map(u32::from)
+            .map(|pixel| u32::from(pixel[3]))
             .sum::<u32>()
     };
-    let a = (-1, 0, 0);
-    let b = (0, 0, 0);
-    let left = |cells: &[_]| wall(a, CutSide::PosX, CutGroup::Water, cells);
-    let right = wall(b, CutSide::NegX, CutGroup::Water, &[(0, 0), (1, 0)]);
-    let full = render(b, Some(right));
-    let partial = render(a, Some(left(&[(0, 0)])));
-    assert!(partial > 0 && partial < full);
-    assert_eq!(render(a, None), full);
-    assert_eq!(render(a, Some(left(&[(0, 0), (1, 0)]))), 0);
-    assert_eq!(render(b, None), full);
+    let render = |scene: &mut LiveScene, camera: &Camera, dt: f32, reduced| {
+        let moving = scene.advance_terrain(dt, reduced);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let (view, changed) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
+        let pixels = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 128 * 512,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let texture = view.texture();
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pixels,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(512),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        let submission = queue.submit(Some(encoder.finish()));
+        let image = CaptureJob::new(
+            device.clone(),
+            pixels,
+            submission,
+            128,
+            128,
+            512,
+            TARGET_FORMAT,
+        )
+        .finish()
+        .unwrap();
+        (image, moving, changed)
+    };
+    let frame = |scene: &mut LiveScene, dt, reduced| {
+        let (image, moving, changed) = render(scene, &camera, dt, reduced);
+        let mut rows = image
+            .rgba()
+            .as_chunks::<{ 128 * 4 }>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(y, row)| row.as_chunks::<4>().0.iter().any(|p| p[3] > 0).then_some(y));
+        let first = rows.next();
+        let last = rows.next_back().or(first);
+        ((first, last, opacity(image.rgba())), moving, changed)
+    };
+    change(&mut scene, -1, true);
+    let (single, moving, _) = frame(&mut scene, 0.0, true);
+    assert!(!moving && single.0.is_some());
+    // The block sits at the +X/+Z corner of its column. Orbiting around
+    // it turns those same foreground cuts into the receding perimeter.
+    let mut opposite = camera.clone();
+    opposite.orbit(390.0, 0.0);
+    for (view, receding) in [(&camera, false), (&opposite, true)] {
+        let clear = render(&mut scene, view, 0.0, false).0;
+        scene.set_world_fog(true);
+        let fog = render(&mut scene, view, 0.0, false).0;
+        assert!(
+            clear
+                .rgba()
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .eq(fog.rgba().iter().skip(3).step_by(4))
+        );
+        assert_eq!(clear.rgba() != fog.rgba(), receding);
+        scene.set_world_fog(false);
+    }
+    change(&mut scene, 0, true);
+    let (first, moving, _) = frame(&mut scene, 0.001, false);
+    assert!(moving && first.2.abs_diff(single.2) < single.2 / 100);
+    let (rising, moving, _) = frame(&mut scene, 0.16, false);
+    assert!(moving && rising.1 > single.1);
+    assert_eq!(
+        rising.0, single.0,
+        "the neighbouring column must stay still"
+    );
+    let export = scene
+        .capture((128, 128), &camera)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (both, moving, _) = frame(&mut scene, 0.5, false);
+    assert!(!moving && both.1 < rising.1);
+    assert!(single.2 < rising.2 && rising.2 < both.2);
+    let exported_bottom = export
+        .rgba()
+        .as_chunks::<{ 128 * 4 }>()
+        .0
+        .iter()
+        .rposition(|row| row.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert_eq!(exported_bottom, both.1);
+    assert_eq!(opacity(export.rgba()), both.2);
+    assert_eq!(frame(&mut scene, 0.01, false), (both, false, false));
+    scene.set_world_fog(true);
+    let (hazy, _, changed) = frame(&mut scene, 0.0, false);
+    assert!(changed);
+    assert_eq!(hazy, both);
+    let clear = scene
+        .capture((128, 128), &camera)
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(opacity(clear.rgba()), both.2);
+    scene.set_world_fog(false);
+    assert_eq!(frame(&mut scene, 0.0, false), (both, false, true));
+    change(&mut scene, 0, false);
+    let (initial, moving, _) = frame(&mut scene, 0.01, false);
+    assert!(moving && initial.2.abs_diff(both.2) < both.2 / 50);
+    let (leaving, moving, _) = frame(&mut scene, 0.16, false);
+    assert!(moving && leaving.1 > both.1);
+    assert!(single.2 < leaving.2 && leaving.2 < both.2);
+    assert_eq!(leaving.0, single.0);
+    change(&mut scene, 0, true);
+    let (reversed, _, _) = frame(&mut scene, 0.0, false);
+    assert_eq!((reversed.0, reversed.1), (leaving.0, leaving.1));
+    // Re-merging changes MSAA coverage along the shared edge.
+    assert!(reversed.2.abs_diff(leaving.2) < leaving.2 / 100);
+    assert_eq!(frame(&mut scene, 0.0, true), (both, false, true));
+    scene.set_world_fog(true);
+    assert_eq!(frame(&mut scene, 0.0, false).0, hazy);
+    scene.set_world_fog(false);
+    change(&mut scene, 0, false);
+    assert_eq!(frame(&mut scene, 0.5, false), (single, false, true));
+    scene.set_world_fog(true);
+    assert_eq!(frame(&mut scene, 0.0, false).0, single);
+    scene.set_world_fog(false);
+    change(&mut scene, -1, false);
+    let (last, moving, _) = frame(&mut scene, 0.16, false);
+    assert!(moving && last.0 > single.0);
+    assert!((single.2 / 4..single.2 * 3 / 4).contains(&last.2));
+    assert_eq!(
+        frame(&mut scene, 0.5, false),
+        ((None, None, 0), false, true)
+    );
+    change(&mut scene, 0, true);
+    change(&mut scene, 0, false);
+    assert_eq!(frame(&mut scene, 0.02, false).0.2, 0);
 }

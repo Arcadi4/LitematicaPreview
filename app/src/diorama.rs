@@ -264,7 +264,8 @@ impl Diorama {
         !reduced_motion || self.returning || (self.glow - glow).abs() > 0.01
     }
 
-    pub(crate) fn daylight(&self, size: (u32, u32), scale: f32) -> DaylightFrame {
+    /// `corner` is the radius of the picture's corners in points.
+    pub(crate) fn daylight(&self, size: (u32, u32), scale: f32, corner: f32) -> DaylightFrame {
         DaylightFrame::new(
             &self.camera,
             &DaylightView {
@@ -277,6 +278,7 @@ impl Diorama {
                 glow: self.glow,
                 size: [size.0 as f32, size.1 as f32],
                 scale,
+                corner,
             },
         )
     }
@@ -341,7 +343,7 @@ mod tests {
             diorama.resize([128.0, 128.0]);
             diorama.view = [yaw, 0.4];
             diorama.turn([0.0; 2]);
-            scene.set_daylight(diorama.daylight((128, 128), 1.0));
+            scene.set_daylight(diorama.daylight((128, 128), 1.0, 8.0));
             let image = animated_frame(&device, &queue, &mut scene, diorama.camera(), 0.0);
             // Only the sun is yellow: bright in red and green, short of blue.
             let yellow = |[x, y]: [f32; 2]| {

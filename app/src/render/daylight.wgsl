@@ -12,6 +12,7 @@ struct Daylight {
     eye: vec4<f32>,
     // Orbit centre relative to the render origin, sun angle.
     centre: vec4<f32>,
+    // Direction at noon, corner radius in points.
     noon: vec4<f32>,
     // Size in pixels, first and last selectable angle.
     screen: vec4<f32>,
@@ -21,7 +22,6 @@ struct Daylight {
 
 const TAU: f32 = 6.2831853;
 const PIECES: f32 = 192.0;
-const CORNER: f32 = 10.0;
 const HOUR: f32 = 0.2617994;
 
 fn toward(angle: f32) -> vec3<f32> {
@@ -314,7 +314,7 @@ fn fragment_halo(input: Halo) -> @location(0) vec4<f32> {
 // Keeps the target inside a rounded rectangle.
 @fragment
 fn fragment_corners(input: Screen) -> @location(0) vec4<f32> {
-    let radius = CORNER * day.up.w;
+    let radius = day.noon.w * day.up.w;
     let half_size = day.screen.xy * 0.5;
     let q = abs(input.position.xy - half_size) - half_size + radius;
     let distance = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;

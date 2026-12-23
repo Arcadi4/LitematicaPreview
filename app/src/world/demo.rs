@@ -267,10 +267,12 @@ impl Preview {
         diorama: &Diorama,
         size: (u32, u32),
         scale: f32,
+        corner: f32,
     ) -> Result<wgpu::TextureView, String> {
         self.scene.set_world_fog(false);
         self.scene.set_world_sun(Some(diorama.minute()));
-        self.scene.set_daylight(diorama.daylight(size, scale));
+        self.scene
+            .set_daylight(diorama.daylight(size, scale, corner));
         let (view, _) = self
             .scene
             .encode(encoder, size, diorama.camera())

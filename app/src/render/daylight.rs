@@ -25,6 +25,8 @@ pub(crate) struct DaylightView {
     /// In pixels.
     pub size: [f32; 2],
     pub scale: f32,
+    /// Corner radius in points.
+    pub corner: f32,
 }
 
 /// The shader `Daylight` struct.
@@ -46,7 +48,7 @@ impl DaylightFrame {
             (camera.forward(), view.glow),
             (eye, view.orbit),
             (centre, sun::angle(view.minute)),
-            (sun::direction(sun::NOON), 0.0),
+            (sun::direction(sun::NOON), view.corner),
             (
                 [view.size[0], view.size[1], sun::angle(view.first)],
                 sun::angle(view.last),

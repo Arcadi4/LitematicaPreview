@@ -183,7 +183,8 @@ impl PreviewStage {
             reduced_motion,
         );
         let size = pixels(width, height, scale);
-        match preview.encode_diorama(frame.encoder, diorama, size, scale) {
+        let corner = rune_kit::Kit::neutral(true).radius.lg;
+        match preview.encode_diorama(frame.encoder, diorama, size, scale, corner) {
             Ok(view) => self.blit.bind(frame.device, index, &view),
             Err(error) => eprintln!("Failed to render {key}: {error}"),
         }

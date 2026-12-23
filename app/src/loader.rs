@@ -1,7 +1,7 @@
-//! One in-process decode worker. The thread owns the parsed pack cache, accepts
-//! only the newest job, and cooperatively cancels any job a newer submission or
-//! an explicit cancel has superseded. A panicking job is contained and the
-//! cache is discarded, so the worker and the next request survive.
+//! One in-process decode worker. It accepts only the newest job and
+//! cooperatively cancels any job a newer submission or an explicit cancel has
+//! superseded. A panicking job is contained, so the worker and the next
+//! request survive.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ use crate::preview::PackCache;
 
 /// Work accepted by [`Loader`]. The check must be polled by long-running work;
 /// it returns `Err("Cancelled")` once a newer job or a cancel supersedes this one.
-pub type Job = Box<dyn FnOnce(&mut PackCache, &dyn Fn() -> Result<(), String>) + Send + 'static>;
+pub type Job = Box<dyn FnOnce(&PackCache, &dyn Fn() -> Result<(), String>) + Send + 'static>;
 
 struct Queue {
     pending: Option<(u64, Job)>,
@@ -32,7 +32,8 @@ pub struct Loader {
 }
 
 impl Loader {
-    pub fn new() -> Self {
+    /// Starts the worker; its jobs resolve packs through `packs`.
+    pub fn new(packs: PackCache) -> Self {
         let inner = Arc::new(Inner {
             generation: AtomicU64::new(0),
             queue: Mutex::new(Queue {
@@ -44,7 +45,7 @@ impl Loader {
         let worker = Arc::downgrade(&inner);
         thread::Builder::new()
             .name("preview-loader".into())
-            .spawn(move || run(worker))
+            .spawn(move || run(worker, &packs))
             .expect("Unable to start the preview loader");
         Self { inner }
     }
@@ -54,7 +55,7 @@ impl Loader {
     /// next check.
     pub fn submit(
         &self,
-        job: impl FnOnce(&mut PackCache, &dyn Fn() -> Result<(), String>) + Send + 'static,
+        job: impl FnOnce(&PackCache, &dyn Fn() -> Result<(), String>) + Send + 'static,
     ) {
         let mut queue = self.inner.queue.lock();
         // Assign the generation under the queue lock so two submitters cannot
@@ -65,20 +66,13 @@ impl Loader {
         self.inner.wake.notify_one();
     }
 
-    /// Drops queued work and invalidates the running job. Finished cache
-    /// entries survive, so the next job keeps the parsed packs warm.
+    /// Drops queued work and invalidates the running job.
     pub fn cancel(&self) {
         self.inner.generation.fetch_add(1, Ordering::AcqRel);
         let mut queue = self.inner.queue.lock();
         queue.pending = None;
         drop(queue);
         self.inner.wake.notify_one();
-    }
-}
-
-impl Default for Loader {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -93,8 +87,7 @@ impl Drop for Loader {
     }
 }
 
-fn run(worker: Weak<Inner>) {
-    let mut packs = PackCache::default();
+fn run(worker: Weak<Inner>, packs: &PackCache) {
     loop {
         let Some(inner) = worker.upgrade() else {
             return;
@@ -122,8 +115,6 @@ fn run(worker: Weak<Inner>) {
                 Err("Cancelled".to_string())
             }
         };
-        if catch_unwind(AssertUnwindSafe(|| job(&mut packs, &current))).is_err() {
-            packs = PackCache::default();
-        }
+        let _ = catch_unwind(AssertUnwindSafe(|| job(packs, &current)));
     }
 }

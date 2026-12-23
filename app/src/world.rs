@@ -18,6 +18,7 @@ use litematica_preview_core::{
 };
 use parking_lot::Mutex;
 
+use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer};
 use crate::render::context::LiveScene;
@@ -44,9 +45,13 @@ impl Layout {
     /// Centre of the opened region, used as the first streaming focus while
     /// the camera has no model to frame yet.
     pub(crate) fn opened_focus(&self) -> Option<[f32; 3]> {
-        let (x, z) = region_coord(self.paths.get(self.opened)?)?;
-        Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
+        region_focus(self.paths.get(self.opened)?)
     }
+}
+
+pub(crate) fn region_focus(path: &Path) -> Option<[f32; 3]> {
+    let (x, z) = region_coord(path)?;
+    Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
 }
 
 pub(crate) fn region_path(path: &Path) -> bool {
@@ -87,6 +92,22 @@ pub(crate) fn detect(path: &Path) -> Option<Layout> {
     })
 }
 
+/// Identity of every region file in `directory`. Minecraft rewrites them in place, which
+/// leaves the directory's own metadata unchanged.
+pub(crate) fn source_version(directory: &Path) -> Result<FileVersion, String> {
+    let inspect = |error| format!("Unable to inspect {}: {error}", directory.display());
+    let mut version = FileVersion::default();
+    for entry in fs::read_dir(directory).map_err(inspect)? {
+        let path = entry.map_err(inspect)?.path();
+        if region_coord(&path).is_some()
+            && let Some(file) = file_version(&path).map_err(inspect)?
+        {
+            version = version.merge(file);
+        }
+    }
+    Ok(version)
+}
+
 fn region_coord(path: &Path) -> Option<(i32, i32)> {
     let mut parts = path.file_name()?.to_str()?.split('.');
     if !parts.next()?.eq_ignore_ascii_case("r") {
@@ -101,11 +122,17 @@ fn region_coord(path: &Path) -> Option<(i32, i32)> {
 }
 
 pub(crate) enum Event {
+    Source(FileVersion),
+    Paused {
+        resident_bytes: usize,
+    },
     Info {
         info: PreviewInfo,
         min_layer: i32,
         max_layer: i32,
         resident_bytes: usize,
+        /// The first view has finished loading.
+        settled: bool,
     },
     Warning {
         message: String,
@@ -116,6 +143,7 @@ pub(crate) enum Event {
 }
 
 pub(crate) struct Streamer {
+    pub(crate) load_id: u64,
     commands: Sender<Command>,
     cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -133,6 +161,7 @@ pub(crate) struct Start<'a> {
     pub forward: [f32; 3],
     pub atlas_side: u32,
     pub thread_count: Option<u8>,
+    pub packs: preview::PackCache,
 }
 
 impl Streamer {
@@ -149,6 +178,7 @@ impl Streamer {
             forward: start.forward,
             atlas_side: start.atlas_side,
             thread_count: start.thread_count,
+            packs: start.packs,
         };
         let (commands, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -158,6 +188,7 @@ impl Streamer {
             .spawn(move || worker(&state, &receiver, &flag))
             .map_err(|error| format!("Could not start region streaming: {error}"))?;
         Ok(Self {
+            load_id: start.load_id,
             commands,
             cancel,
             join: Some(join),
@@ -170,6 +201,10 @@ impl Streamer {
 
     pub(crate) fn set_settings(&self, settings: WorldSettings) {
         let _ = self.commands.send(Command::Settings(settings));
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let _ = self.commands.send(Command::Paused(paused));
     }
 }
 
@@ -192,6 +227,7 @@ impl Drop for Streamer {
 enum Command {
     View { focus: [f32; 3], forward: [f32; 3] },
     Settings(WorldSettings),
+    Paused(bool),
     Stop,
 }
 
@@ -208,6 +244,7 @@ struct State {
     forward: [f32; 3],
     atlas_side: u32,
     thread_count: Option<u8>,
+    packs: preview::PackCache,
 }
 
 impl State {
@@ -241,11 +278,14 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             Ok(())
         }
     };
-    // The pack cache and the pack resolved from it must outlive the session.
-    let mut packs = preview::PackCache::new();
-    let pack = packs.resolve(&state.layers, &check)?;
+    emit(
+        state,
+        Event::Source(source_version(&state.layout.directory)?),
+    );
+    // The resolved pack must outlive the session that borrows it.
+    let pack = state.packs.resolve(&state.layers, &check)?;
     // Atlas packing has no cancellation hook; it is the only phase that cannot stop early.
-    let atlas = PackAtlas::build(pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
+    let atlas = PackAtlas::build(&pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
     if state
         .layout
         .directory
@@ -271,7 +311,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         },
         limits: preview::stream_decode_limits(),
     };
-    let core = RegionSession::open_columns(&state.layout.paths, pack, atlas, options, &check)
+    let core = RegionSession::open_columns(&state.layout.paths, &pack, atlas, options, &check)
         .map_err(|error| {
             format!(
                 "Could not open the region files in {}: {error}",
@@ -312,19 +352,22 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         .unwrap_or_else(Instant::now);
     let mut warnings = Warnings::default();
     let mut seen_geometry = false;
+    let mut settled = false;
     let mut settings_dirty = false;
     let mut reconcile_due = true;
     let mut info_dirty = false;
+    let mut paused = false;
+    let mut view_dirty = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut stop = false;
-        let mut view_dirty = false;
+        let was_paused = paused;
         let idle = session.core.pending() == 0 && !reconcile_due && admission.complete();
-        if idle {
-            let received = if info_dirty {
+        if paused || idle {
+            let received = if !paused && info_dirty {
                 let wait = INFO_INTERVAL.saturating_sub(last_info.elapsed());
                 commands.recv_timeout(wait).map_err(Some)
             } else {
@@ -339,10 +382,11 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                         &mut settings,
                         &mut view_dirty,
                         &mut settings_dirty,
+                        &mut paused,
                     );
                 }
                 Err(Some(std::sync::mpsc::RecvTimeoutError::Timeout)) => {
-                    if maybe_info(state, &session, &mut last_info, seen_geometry) {
+                    if maybe_info(state, &session, &mut last_info, seen_geometry, settled) {
                         info_dirty = false;
                     }
                     continue;
@@ -351,6 +395,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             }
         }
         while let Ok(command) = commands.try_recv() {
+            info_dirty |= matches!(command, Command::Paused(false));
             stop |= apply_command(
                 command,
                 &mut focus,
@@ -358,11 +403,24 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 &mut settings,
                 &mut view_dirty,
                 &mut settings_dirty,
+                &mut paused,
             );
         }
         if stop {
             return Ok(());
         }
+        if paused {
+            if !was_paused {
+                emit(
+                    state,
+                    Event::Paused {
+                        resident_bytes: resident_bytes(&session),
+                    },
+                );
+            }
+            continue;
+        }
+        info_dirty |= was_paused;
         if settings_dirty {
             budget = budget_bytes(&settings).saturating_add(atlas_bytes);
         }
@@ -371,6 +429,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             admission.limit = wanted.nearest.len();
             reconcile_due = true;
             settings_dirty = false;
+            view_dirty = false;
         }
         if reconcile_due {
             admission.cursor = 0;
@@ -432,7 +491,11 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         for message in warnings.merge(session.core.take_warnings()) {
             emit(state, Event::Warning { message });
         }
-        if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry) {
+        if !settled && !reconcile_due && session.core.pending() == 0 && admission.complete() {
+            settled = true;
+            info_dirty = true;
+        }
+        if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry, settled) {
             info_dirty = false;
         }
         if !seen_geometry && session.core.pending() == 0 && admission.complete() {
@@ -448,6 +511,7 @@ fn apply_command(
     settings: &mut WorldSettings,
     view_dirty: &mut bool,
     settings_dirty: &mut bool,
+    paused: &mut bool,
 ) -> bool {
     match command {
         Command::View {
@@ -472,6 +536,10 @@ fn apply_command(
                 *settings = next;
                 *settings_dirty = true;
             }
+            false
+        }
+        Command::Paused(next) => {
+            *paused = next;
             false
         }
         Command::Stop => true,
@@ -569,6 +637,7 @@ fn maybe_info(
     session: &Resident<'_>,
     last: &mut Instant,
     seen_geometry: bool,
+    settled: bool,
 ) -> bool {
     if last.elapsed() < INFO_INTERVAL {
         return false;
@@ -586,6 +655,7 @@ fn maybe_info(
             min_layer,
             max_layer,
             resident_bytes: resident_bytes(session),
+            settled,
         },
     );
     true
@@ -798,6 +868,20 @@ mod tests {
         let region = root.join("region");
         let only = region_file(&region, "r.0.0.mca");
         assert!(detect(&only).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rewriting_a_region_in_place_changes_the_world_version() {
+        let root = temp_dir("version");
+        let region = root.join("region");
+        let first = region_file(&region, "r.0.0.mca");
+        region_file(&region, "r.1.0.mca");
+        let before = source_version(&region).unwrap();
+        fs::write(region.join("notes.txt"), b"unrelated").unwrap();
+        assert!(source_version(&region).unwrap() == before);
+        fs::write(&first, b"saved").unwrap();
+        assert!(source_version(&region).unwrap() != before);
         let _ = fs::remove_dir_all(root);
     }
 

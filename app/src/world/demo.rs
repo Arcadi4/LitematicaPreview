@@ -1,34 +1,28 @@
 //! Live previews of each [`ColumnTransition`] for the preferences page.
 //!
-//! A small procedural landscape streams through the same [`Terrain`] packer
-//! and [`LiveScene`] as a real world: its centre loads once, then its outer
-//! ring of columns enters and leaves on a loop. Every preview follows one
-//! shared clock, so side-by-side previews stay in step.
+//! The centre of the bundled world sample stays loaded while the outer ring
+//! enters and leaves on a shared clock.
 
 use std::collections::HashSet;
-use std::fmt::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use litematica_preview_core::{MeshBatch, PreviewOptions, Texture, load_chunks};
+use litematica_preview_core::{
+    MeshBatch, PackAtlas, PreviewOptions, RegionSession, RegionSessionOptions, RegionStep, Texture,
+};
 use rune::wgpu;
 
 use super::terrain::Terrain;
-use super::{Coord, WIDTH};
+use super::{Coord, WIDTH, focus_column, region_focus};
+use crate::preview;
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
 use crate::render::lighting::FrameLighting;
 use crate::render::scene::ColumnTransition;
 use crate::render::upload::UploadWindow;
 
-/// Columns along each side of the landscape.
-const SIDE: i32 = 5;
-/// Tallest terrain plus a tree stays under it; the meshed volume must stay under the core's
-/// structure size limit.
-const HEIGHT: i32 = 12;
-/// Column pitch in the meshed schematic. The air between columns meshes each
-/// one closed, like a streamed region column.
-const SPACING: i32 = 2 * WIDTH;
+const RADIUS: i32 = 2;
 /// Seconds before the outer ring first enters; the centre loads meanwhile.
 const RING_START: f32 = 1.0;
 /// Seconds in one enter, hold, leave, hold loop of the outer ring.
@@ -41,20 +35,13 @@ const CORE_STEP: f32 = 0.07;
 const FRAMING: f32 = 0.7;
 /// Radians per second the camera circles the landscape.
 const ORBIT: f32 = 0.12;
-/// Every block state [`schematic`] places.
-const STATES: [&str; 6] = [
-    "stone",
-    "dirt",
-    "grass_block",
-    "coal_ore",
-    "oak_log",
-    "oak_leaves",
-];
 
 /// The meshed landscape, shared by every preview.
 struct Landscape {
-    columns: Vec<(Coord, MeshBatch)>,
+    columns: Vec<MeshBatch>,
     textures: Vec<Texture>,
+    min: [f32; 3],
+    max: [f32; 3],
     /// Column order of the loop: centre outward, then around the ring.
     order: Vec<Coord>,
 }
@@ -63,10 +50,12 @@ static LANDSCAPE: OnceLock<Option<Landscape>> = OnceLock::new();
 static MESHING: AtomicBool = AtomicBool::new(false);
 
 /// The landscape once its worker has meshed it; the first call starts the worker.
-fn landscape() -> Option<&'static Landscape> {
+fn landscape(path: &Path) -> Option<&'static Landscape> {
     if !MESHING.swap(true, Ordering::Relaxed) {
-        std::thread::spawn(|| {
-            let landscape = Landscape::mesh();
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            let landscape = crate::resources::world_demo(&path, true)
+                .and_then(|region| Landscape::mesh(&region));
             if let Err(error) = &landscape {
                 eprintln!("The transition preview landscape failed to mesh: {error}");
             }
@@ -77,58 +66,52 @@ fn landscape() -> Option<&'static Landscape> {
 }
 
 impl Landscape {
-    fn mesh() -> Result<Self, String> {
-        let pack = crate::preview::vanilla_pack()?;
-        let options = PreviewOptions {
-            chunk_size: Some(WIDTH as u16),
-            ..PreviewOptions::default()
-        };
-        let mut columns = Vec::new();
-        let mut textures = Vec::new();
-        load_chunks(
-            schematic().as_bytes(),
-            &pack,
-            options,
-            |mut batch| {
-                textures.append(&mut batch.textures);
-                let [x, z] =
-                    [0, 2].map(|axis| (batch.source_min[axis] / SPACING as f32).round() as i32);
-                let shift = [x, 0, z].map(|c| (c * (WIDTH - SPACING)) as f32);
-                for axis in [0, 2] {
-                    batch.origin[axis] += shift[axis];
-                    batch.source_min[axis] += shift[axis];
-                    batch.source_max[axis] += shift[axis];
-                    batch.info.min[axis] += shift[axis];
-                    batch.info.max[axis] += shift[axis];
-                }
-                let coord = (x, 0, z);
-                batch.chunk_coord = Some(coord);
-                columns.push((coord, batch));
-                Ok(())
+    fn mesh(path: &Path) -> Result<Self, String> {
+        let pack = preview::vanilla_pack()?;
+        let atlas = PackAtlas::build(&pack, preview::MAX_ATLAS_SIDE)?;
+        let options = RegionSessionOptions {
+            preview: PreviewOptions {
+                chunk_size: Some(WIDTH as u16),
+                ..PreviewOptions::default()
             },
-            |_, _| Ok(()),
-            || Ok(()),
-        )?;
-        let centre = (SIDE - 1) as f32 * 0.5;
-        let mut order: Vec<_> = columns.iter().map(|(coord, _)| *coord).collect();
+            limits: preview::stream_decode_limits(),
+        };
+        let mut session =
+            RegionSession::open_columns(&[path.to_owned()], &pack, atlas, options, &|| Ok(()))
+                .map_err(|error| error.to_string())?;
+        let mut textures: Vec<_> = session.take_atlas().into_iter().collect();
+        let (cx, cz) = focus_column(region_focus(path).ok_or("Invalid demo region name")?);
+        let mut order: Vec<_> = (cx - RADIUS..=cx + RADIUS)
+            .flat_map(|x| (cz - RADIUS..=cz + RADIUS).map(move |z| (x, 0, z)))
+            .collect();
         order.sort_by(|&(ax, _, az), &(bx, _, bz)| {
             let key = |x: i32, z: i32| {
-                let (dx, dz) = (x as f32 - centre, z as f32 - centre);
+                let (dx, dz) = ((x - cx) as f32, (z - cz) as f32);
                 (dx.abs().max(dz.abs()), dz.atan2(dx))
             };
             let (a, b) = (key(ax, az), key(bx, bz));
             a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
         });
+        session.set_requests(&order);
+        let mut columns = Vec::with_capacity(order.len());
+        loop {
+            match session.step(&|| Ok(()))? {
+                RegionStep::Batch(mut batch) => {
+                    textures.append(&mut batch.textures);
+                    columns.push(batch);
+                }
+                RegionStep::Empty(coord) => return Err(format!("Missing demo column {coord:?}")),
+                RegionStep::Idle => break,
+            }
+        }
+        let info = session.info();
         Ok(Self {
             columns,
             textures,
+            min: info.min,
+            max: info.max,
             order,
         })
-    }
-
-    fn bounds() -> ([f32; 3], [f32; 3]) {
-        let side = (SIDE * WIDTH) as f32 - 0.5;
-        ([-0.5; 3], [side, HEIGHT as f32 - 0.5, side])
     }
 
     /// Whether the column at `index` in [`Self::order`] is resident at
@@ -144,77 +127,6 @@ impl Landscape {
         let ring = (index - core) as f32;
         let t = (clock - RING_START).rem_euclid(PERIOD);
         ring * ENTER_STEP <= t && t < LEAVE_START + ring * LEAVE_STEP
-    }
-}
-
-/// Rolling hills of grass over dirt and stone, with a few oaks, as SNBT
-/// structure data laid out [`SPACING`] apart.
-fn schematic() -> String {
-    let size = SPACING * (SIDE - 1) + WIDTH;
-    let mut data = String::new();
-    let mut put = |x: i32, y: i32, z: i32, state: &str| {
-        let cx = x.div_euclid(WIDTH);
-        let cz = z.div_euclid(WIDTH);
-        let at = [
-            cx * SPACING + x.rem_euclid(WIDTH),
-            y,
-            cz * SPACING + z.rem_euclid(WIDTH),
-        ];
-        let _ = write!(
-            data,
-            "{{pos:[{},{},{}],state:\"minecraft:{state}\"}},",
-            at[0], at[1], at[2]
-        );
-    };
-    let span = SIDE * WIDTH;
-    for x in 0..span {
-        for z in 0..span {
-            let (fx, fz) = (x as f32, z as f32);
-            let ground = 5.0
-                + 1.4 * (fx * 0.11).sin()
-                + 1.1 * (fz * 0.09 + 1.3).sin()
-                + 0.8 * ((fx + fz) * 0.07).cos();
-            let top = (ground.round() as i32).clamp(2, 7);
-            for y in 0..top {
-                let state = if y == top - 1 {
-                    "grass_block"
-                } else if y >= top - 3 {
-                    "dirt"
-                } else if (x * 7 + y * 13 + z * 5) % 23 == 0 {
-                    "coal_ore"
-                } else {
-                    "stone"
-                };
-                put(x, y, z, state);
-            }
-            let (lx, lz) = (x.rem_euclid(WIDTH), z.rem_euclid(WIDTH));
-            if (5..=10).contains(&lx) && (5..=10).contains(&lz) && (x * 31 + z * 17) % 97 == 0 {
-                tree(&mut put, x, top, z);
-            }
-        }
-    }
-    data.pop();
-    let palette = STATES
-        .map(|state| format!("\"minecraft:{state}\""))
-        .join(",");
-    format!(
-        "{{DataVersion:3953,size:[{size},{HEIGHT},{size}],palette:[{palette}],data:[{data}],entities:[]}}"
-    )
-}
-
-fn tree(put: &mut impl FnMut(i32, i32, i32, &str), x: i32, ground: i32, z: i32) {
-    for y in ground..ground + 4 {
-        put(x, y, z, "oak_log");
-    }
-    for dy in 2..5 {
-        let reach = if dy == 4 { 1 } else { 2 };
-        for dx in -reach..=reach {
-            for dz in -reach..=reach {
-                if (dx, dz) != (0, 0) || dy == 4 {
-                    put(x + dx, ground + dy, z + dz, "oak_leaves");
-                }
-            }
-        }
     }
 }
 
@@ -271,7 +183,7 @@ impl Preview {
         if self.stage.is_some() {
             return;
         }
-        let (min, max) = Landscape::bounds();
+        let (min, max) = (landscape.min, landscape.max);
         self.scene.prepare(min, max);
         for texture in &landscape.textures {
             let _ = self.scene.upload_texture(texture);
@@ -310,7 +222,11 @@ impl Preview {
                 .map_err(|error| error.to_string())?;
         }
         for coord in entering {
-            let Some((_, source)) = landscape.columns.iter().find(|(c, _)| *c == coord) else {
+            let Some(source) = landscape
+                .columns
+                .iter()
+                .find(|batch| batch.chunk_coord == Some(coord))
+            else {
                 continue;
             };
             let mut batch = copy(source);
@@ -344,8 +260,13 @@ impl TransitionPreviews {
     /// Steps the shared loop and every preview's column motion by `dt`
     /// seconds. The clock holds until the landscape has meshed, so the first
     /// frames show the centre loading.
-    pub(crate) fn advance(&mut self, dt: f32, reduced_motion: bool) -> Result<(), String> {
-        let Some(landscape) = landscape() else {
+    pub(crate) fn advance(
+        &mut self,
+        dt: f32,
+        reduced_motion: bool,
+        path: &Path,
+    ) -> Result<(), String> {
+        let Some(landscape) = landscape(path) else {
             return Ok(());
         };
         self.clock += dt;

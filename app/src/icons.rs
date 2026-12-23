@@ -23,6 +23,7 @@ macro_rules! fluent_icons {
 fluent_icons! {
     OpenFiles => "document_add",
     OpenFolder => "folder_open",
+    Open => "open",
     Dismiss => "dismiss",
     ChevronDown => "chevron_down",
     ArrowUp => "arrow_up",
@@ -35,6 +36,7 @@ fluent_icons! {
     Checkmark => "checkmark",
     ArrowDownload => "arrow_download",
     BoxMultiple => "box_multiple",
+    Globe => "globe",
     ZoomIn => "zoom_in",
     ZoomOut => "zoom_out",
     Grid => "grid",

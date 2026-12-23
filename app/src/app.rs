@@ -354,6 +354,7 @@ pub(crate) struct App {
     pub(crate) drag_previous: [f32; 2],
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) demos: Vec<PathBuf>,
+    pub(crate) world_demo_dir: PathBuf,
     pub(crate) thumbnails: HashMap<PathBuf, rune::Image>,
     pub(crate) gpu: Arc<Mutex<GpuResources>>,
     /// Parsed texture packs shared by both loaders and every region stream.
@@ -463,6 +464,7 @@ impl App {
             drag_previous: [0.0; 2],
             look_previous: None,
             demos: Vec::new(),
+            world_demo_dir: cache_dir.join("demos/Woodlands/region"),
             thumbnails: HashMap::new(),
             gpu: Arc::new(Mutex::new(GpuResources::default())),
             loader: Loader::new(parsed_packs.clone()),
@@ -522,7 +524,7 @@ impl App {
         if !self.started && self.dispatch.is_some() {
             self.started = true;
             self.pending_paths.extend(crate::initial_paths());
-            let demos_dir = self.cache_dir.join("demos");
+            let demos_dir = self.cache_dir.join("demos/schematics");
             self.background(
                 move || resources::demos(&demos_dir),
                 |s, result, _| match result {
@@ -814,6 +816,17 @@ impl App {
                     s.notice = Some(error.to_string());
                 }
             },
+        );
+    }
+
+    pub(crate) fn open_world_demo(&mut self) {
+        let region = self.world_demo_dir.clone();
+        self.background(
+            move || {
+                let path = resources::world_demo(&region, false)?;
+                browse::selection_for_picked(vec![path]).map(|value| Some((value, false)))
+            },
+            |s, result, tx| s.apply_selection(result, tx),
         );
     }
 
@@ -1542,9 +1555,20 @@ impl App {
         false
     }
 
+    fn framing_radius(&self) -> f32 {
+        let radius = self.preferences.world.block_radius();
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.path.parent() == Some(&self.world_demo_dir))
+        {
+            return radius.min(112.0);
+        }
+        radius
+    }
+
     fn focus_world(&mut self) {
         self.stream_view = None;
-        let radius = self.preferences.world.block_radius();
+        let radius = self.framing_radius();
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1607,7 +1631,7 @@ impl App {
             })
             .unwrap_or(([0.0; 3], [0.0, 0.0, -1.0]));
         if initial {
-            let radius = self.preferences.world.block_radius();
+            let radius = self.framing_radius();
             if let Some(tab) = self.active_tab_mut() {
                 tab.frame_region(focus, radius);
             }

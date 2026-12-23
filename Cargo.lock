@@ -2143,6 +2143,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.101.0",
  "winresource",
+ "zip 9.10.0",
 ]
 
 [[package]]

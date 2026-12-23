@@ -45,10 +45,10 @@ const APPIMAGETOOL_SHA256: &str =
     "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0";
 const APPIMAGETOOL_SIZE: u64 = 15_092_216;
 
-// Loaded by the native backend at runtime. winit/wgpu/fontique open the X11,
-// Wayland, xkbcommon and Vulkan libraries dynamically, so they are not ELF
+// Loaded by the native backend at runtime. Rune opens the X11, Wayland,
+// xkbcommon, Fontconfig and Vulkan libraries dynamically, so they are not ELF
 // dependencies and must be declared explicitly.
-const RUNTIME_DEPENDS: &str = "libc6, libgcc-s1, libfontconfig1, libvulkan1, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxkbcommon0, libxkbcommon-x11-0";
+const RUNTIME_DEPENDS: &str = "libc6, libgcc-s1, libfontconfig1, libvulkan1, libwayland-client0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0";
 
 struct AptMaterials {
     source: String,

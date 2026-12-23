@@ -258,10 +258,7 @@ impl SlotPipeline {
     ) -> Self {
         Self {
             label,
-            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            }),
+            shader: crate::render::shader(device, label, wgsl),
             layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(bindings)],

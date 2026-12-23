@@ -248,16 +248,8 @@ impl Pipelines {
         surface_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
-        let model = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene shaders"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "model.wgsl"
-            ))),
-        });
-        let grid = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("grid shaders"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("grid.wgsl"))),
-        });
+        let model = super::shader(device, "scene shaders", include_str!("model.wgsl"));
+        let grid = super::shader(device, "grid shaders", include_str!("grid.wgsl"));
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera layout"),
             entries: &[

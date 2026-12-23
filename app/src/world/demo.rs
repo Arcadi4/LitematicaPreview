@@ -230,12 +230,10 @@ struct Stage {
 
 impl Preview {
     pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        mut scene: LiveScene,
         sample: &'static Sample,
         transition: Option<ColumnTransition>,
     ) -> Result<Self, String> {
-        let mut scene = LiveScene::new(device, queue);
         scene.prepare(sample.min, sample.max);
         for texture in &sample.textures {
             scene

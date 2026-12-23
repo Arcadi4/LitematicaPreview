@@ -67,7 +67,9 @@ impl DaylightFrame {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Daylight {
+    layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     binding: wgpu::BindGroup,
     sky: wgpu::RenderPipeline,
@@ -86,12 +88,6 @@ impl Daylight {
         depth: wgpu::TextureFormat,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("daylight.wgsl"));
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("daylight uniform"),
-            size: (VALUES * 4) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("daylight"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -105,14 +101,7 @@ impl Daylight {
                 count: None,
             }],
         });
-        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("daylight"),
-            layout: &bindings,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
+        let (uniform, binding) = bind(device, &bindings);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("daylight"),
             bind_group_layouts: &[Some(&bindings)],
@@ -188,8 +177,19 @@ impl Daylight {
             sun: pipeline("vertex_sun", "fragment_sun", over, true, true),
             halo: pipeline("vertex_halo", "fragment_halo", add, true, false),
             corners: pipeline("vertex_screen", "fragment_corners", mask, false, false),
+            layout: bindings,
             uniform,
             binding,
+        }
+    }
+
+    /// The same pipelines with a uniform of their own.
+    pub(super) fn sibling(&self, device: &wgpu::Device) -> Self {
+        let (uniform, binding) = bind(device, &self.layout);
+        Self {
+            uniform,
+            binding,
+            ..self.clone()
         }
     }
 
@@ -222,4 +222,22 @@ impl Daylight {
             pass.draw(0..vertices, 0..instances);
         }
     }
+}
+
+fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("daylight uniform"),
+        size: (VALUES * 4) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("daylight"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        }],
+    });
+    (uniform, binding)
 }

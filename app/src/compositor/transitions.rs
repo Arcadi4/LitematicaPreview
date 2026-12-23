@@ -1,9 +1,10 @@
 use rune::compose::Frame;
-use rune::wgpu;
+use rune::{Runtime, wgpu};
 
 use super::Blit;
 use crate::app::App;
 use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewChoice, PreviewPane};
+use crate::render::context::LiveScene;
 use crate::world::demo::{Preview, Sample};
 
 fn overlaps([left, top, width, height]: [f32; 4], [x, y, w, h]: [f32; 4]) -> bool {
@@ -13,6 +14,11 @@ fn overlaps([left, top, width, height]: [f32; 4], [x, y, w, h]: [f32; 4]) -> boo
         && top < y + h
         && left + width > x
         && left < x + w
+}
+
+/// An empty scene for one picture, which shares the viewer's compiled pipelines.
+fn scene(rt: &Runtime<App>) -> Option<LiveScene> {
+    rt.state.gpu.lock().factory().map(LiveScene::sibling)
 }
 
 fn pixels(width: f32, height: f32, scale: f32) -> (u32, u32) {
@@ -103,7 +109,10 @@ impl PreviewStage {
                 let Ok(sample) = sample else {
                     continue;
                 };
-                match Preview::new(frame.device, frame.queue, sample, transition) {
+                let Some(scene) = scene(rt) else {
+                    continue;
+                };
+                match Preview::new(scene, sample, transition) {
                     Ok(preview) => self.previews[index] = Some(preview),
                     Err(error) => {
                         eprintln!("Failed to prepare {}: {error}", pane.key());
@@ -163,13 +172,18 @@ impl PreviewStage {
         };
         let preview = match &mut self.previews[index] {
             Some(preview) => preview,
-            empty => match Preview::new(frame.device, frame.queue, sample, None) {
-                Ok(preview) => empty.insert(preview),
-                Err(error) => {
-                    eprintln!("Failed to prepare {key}: {error}");
+            empty => {
+                let Some(scene) = scene(frame.rt) else {
                     return;
+                };
+                match Preview::new(scene, sample, None) {
+                    Ok(preview) => empty.insert(preview),
+                    Err(error) => {
+                        eprintln!("Failed to prepare {key}: {error}");
+                        return;
+                    }
                 }
-            },
+            }
         };
         let reduced_motion = frame.rt.reduced_motion();
         let scale = frame.rt.env().scale;

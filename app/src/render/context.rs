@@ -218,6 +218,16 @@ impl LiveScene {
         }
     }
 
+    /// Starts an empty scene that can be encoded into the same command buffer as this one: it
+    /// shares the compiled pipelines but has its own cameras and targets.
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            pipelines: Arc::new(self.pipelines.sibling(&self.device)),
+            targets: Arc::default(),
+            ..self.fork()
+        }
+    }
+
     /// Monotonic content revision, bumped by every call that can change the
     /// encoded image. The compositor may skip [`Self::encode`] while this and
     /// its own camera state are unchanged.
@@ -365,7 +375,9 @@ impl LiveScene {
         match &mut self.daylight {
             Some((_, current)) => *current = frame,
             None => {
-                let daylight = Daylight::new(&self.device, self.samples, self.format, DEPTH_FORMAT);
+                let daylight = self
+                    .pipelines
+                    .daylight(&self.device, self.samples, self.format);
                 self.daylight = Some((daylight, frame));
             }
         }
@@ -1178,6 +1190,78 @@ mod tests {
             .expect("encoding a scene succeeds");
         let _ = encoder.finish();
         result
+    }
+
+    #[test]
+    fn siblings_keep_their_own_view_in_one_command_buffer() {
+        use crate::render::daylight::{DaylightFrame, DaylightView};
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let frame = |minute: f32| {
+            let mut camera = Camera::new();
+            camera.resize(64.0, 64.0);
+            camera.set_island([0.0; 3], 72.0, 122.0, 0.1);
+            let view = DaylightView {
+                centre: [0.0; 3],
+                orbit: 54.0,
+                minute,
+                first: 420.0,
+                last: 1020.0,
+                clock: 0.0,
+                glow: 0.0,
+                size: [64.0; 2],
+                scale: 1.0,
+                corner: 0.0,
+            };
+            (DaylightFrame::new(&camera, &view), camera)
+        };
+        let render = |minutes: &[f32]| -> Vec<Vec<u8>> {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut scenes: Vec<_> = minutes.iter().map(|_| factory.sibling()).collect();
+            let mut buffers = Vec::new();
+            for (scene, &minute) in scenes.iter_mut().zip(minutes) {
+                let (daylight, camera) = frame(minute);
+                scene.prepare([-1.0; 3], [1.0; 3]);
+                scene.set_daylight(daylight);
+                let (view, _) = scene.encode(&mut encoder, (64, 64), &camera).unwrap();
+                let pixels = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: 256 * 64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    view.texture().as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &pixels,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256),
+                            rows_per_image: None,
+                        },
+                    },
+                    view.texture().size(),
+                );
+                buffers.push(pixels);
+            }
+            gpu.queue.submit(Some(encoder.finish()));
+            for buffer in &buffers {
+                buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            }
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            buffers
+                .iter()
+                .map(|buffer| buffer.slice(..).get_mapped_range().unwrap().to_vec())
+                .collect()
+        };
+        let together = render(&[450.0, 720.0]);
+        assert!(together[0] != together[1]);
+        assert!(together[0] == render(&[450.0])[0] && together[1] == render(&[720.0])[0]);
     }
 
     #[test]

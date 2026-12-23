@@ -33,6 +33,9 @@ struct Part {
     index_format: wgpu::IndexFormat,
     /// Current packed index bytes of a tagged cut part.
     cut_indices: Option<Vec<u8>>,
+    /// Replaces the batch's own indices once the cut changed. Each change gets a new buffer,
+    /// because a frame recorded earlier may still be waiting to draw the old one.
+    cut_buffer: Option<wgpu::Buffer>,
 }
 
 /// One Core batch's retained GPU geometry.
@@ -186,6 +189,7 @@ impl Scene {
                         wgpu::IndexFormat::Uint32
                     },
                     cut_indices,
+                    cut_buffer: None,
                 });
             }
             let batch_index = self.batches.len();
@@ -454,10 +458,16 @@ impl Scene {
         };
         part.index_count = update.index_count;
         part.cut_indices = Some(update.indices.clone());
-        if !update.indices.is_empty() {
-            self.queue
-                .write_buffer(&batch.geometry, part.index_offset, &update.indices);
-        }
+        part.cut_buffer = (!update.indices.is_empty()).then(|| {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cut indices"),
+                size: update.indices.len() as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buffer, 0, &update.indices);
+            buffer
+        });
     }
 
     fn rebuild_batch_index(&mut self) {
@@ -709,13 +719,12 @@ impl Scene {
                     .geometry
                     .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
             );
-            pass.set_index_buffer(
-                batch.geometry.slice(
-                    part.index_offset
-                        ..part.index_offset + part.index_count as u64 * part.index_size as u64,
-                ),
-                part.index_format,
-            );
+            let (indices, start) = part
+                .cut_buffer
+                .as_ref()
+                .map_or((&batch.geometry, part.index_offset), |buffer| (buffer, 0));
+            let end = start + part.index_count as u64 * part.index_size as u64;
+            pass.set_index_buffer(indices.slice(start..end), part.index_format);
             pass.draw_indexed(0..part.index_count, 0, 0..1);
         }
     }
@@ -782,6 +791,7 @@ mod tests {
             index_size: 2,
             index_format: wgpu::IndexFormat::Uint16,
             cut_indices: Some(indices),
+            cut_buffer: None,
         }
     }
 

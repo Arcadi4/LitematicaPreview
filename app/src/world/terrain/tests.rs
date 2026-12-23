@@ -438,20 +438,29 @@ fn animated_alpha(
     camera: &crate::render::camera::Camera,
     dt: f32,
 ) -> Vec<u8> {
+    scene.advance_terrain(dt, false);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (view, _) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
+    read_alpha(device, queue, encoder, view.texture())
+}
+
+/// Submits `encoder` and reads back the alpha of its 128 pixel wide target.
+fn read_alpha(
+    device: &rune::wgpu::Device,
+    queue: &rune::wgpu::Queue,
+    mut encoder: rune::wgpu::CommandEncoder,
+    texture: &rune::wgpu::Texture,
+) -> Vec<u8> {
     use crate::render::capture::CaptureJob;
     use crate::render::context::TARGET_FORMAT;
     use rune::wgpu;
 
-    scene.advance_terrain(dt, false);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let (view, _) = scene.encode(&mut encoder, (128, 128), camera).unwrap();
     let pixels = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 128 * 512,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let texture = view.texture();
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
@@ -529,6 +538,55 @@ fn translucent_cut_cancel_waits_for_the_entering_neighbour_to_settle() {
     remove(&mut scene, &mut terrain, (0, 0, 0));
     let restored = animated_coverage(&device, &queue, &mut scene, &camera, 1.0);
     assert_eq!(restored, single, "removing the neighbour restores the cut");
+}
+
+#[test]
+fn a_cut_change_leaves_a_frame_recorded_before_it_alone() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the recorded cut test");
+        return;
+    };
+    let mut scene = LiveScene::new(&device, &queue);
+    let window = scene.upload_window(1);
+    let mut terrain = Terrain::default();
+    let mut camera = Camera::new();
+    let (min, max) = ([-2.0; 3], [2.0; 3]);
+    camera.set_model_bounds(min, max);
+    camera.resize(128.0, 128.0);
+    scene.prepare(min, max);
+    let left = (-1, 0, 0);
+    let right = (0, 0, 0);
+    let show = |scene: &mut LiveScene, terrain: &mut Terrain, coord, mut batch| {
+        let mut update = terrain.insert(coord, &mut batch);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(Some(&batch), &[], &mut update, permit)
+            .unwrap();
+        scene.advance_terrain(1.0, true);
+    };
+    let cover = || cut_batch(right, CutSide::NegX, CutGroup::Ice);
+    let cells = cut_batch_two_pos_x_cells(left, CutGroup::Ice, [1.0; 2]);
+    show(&mut scene, &mut terrain, left, cells);
+    show(&mut scene, &mut terrain, right, cover());
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (view, _) = scene.encode(&mut encoder, (128, 128), &camera).unwrap();
+    let texture = view.texture().clone();
+    let mut update = terrain.remove(&[right]);
+    let permit = window.acquire(4096, &|| Ok(())).unwrap();
+    scene
+        .update_terrain(None, &[right], &mut update, permit)
+        .unwrap();
+    let recorded = read_alpha(&device, &queue, encoder, &texture);
+
+    let both = animated_alpha(&device, &queue, &mut scene, &camera, 1.0);
+    show(&mut scene, &mut terrain, right, cover());
+    let one = animated_alpha(&device, &queue, &mut scene, &camera, 0.0);
+    assert!(both != one && one.iter().any(|alpha| *alpha > 0));
+    assert!(recorded == one, "the recorded frame drew the later cut");
 }
 
 #[test]

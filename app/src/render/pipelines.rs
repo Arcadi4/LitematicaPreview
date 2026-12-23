@@ -9,15 +9,15 @@
 //!   emitted as reversed duplicates — so culling draws each surface once and
 //!   translucent layers still stack in blend order.
 
-use crate::render::camera::FrameCamera;
+use crate::render::camera::{Camera, FrameCamera};
 use crate::render::lighting::{FrameLighting, LIGHT_UNIFORM_BYTES};
 use crate::render::scene::ColumnTransition;
 use rune::wgpu;
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
-/// 16-aligned `vec3<f32>` offset.
+/// 16-aligned offset and section vector.
 pub const CAMERA_UNIFORM_BYTES: u64 = 96;
-/// Batch origin and extent, each a 16-aligned `vec3<f32>`.
+/// Batch origin and extent, each followed by one horizontal chunk coordinate.
 pub const PART_UNIFORM_BYTES: u64 = 32;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -89,31 +89,41 @@ const GRID_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffer
     }],
 };
 
-/// 24-byte merged-quad instance: float3 min corner, u16x2 width/height,
-/// SNORM8x4 normal and UNORM8x4 tint.
+/// 24-byte terrain instance: chunk XZ, local XZ and layer, width/height,
+/// normal and tint. See `Patch::pack`.
 const TERRAIN_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 24,
     step_mode: wgpu::VertexStepMode::Instance,
     attributes: &[
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x3,
+            format: wgpu::VertexFormat::Sint32x2,
             offset: 0,
             shader_location: 0,
         },
         wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Uint8x2,
+            offset: 8,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Sint16,
+            offset: 10,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Uint16x2,
             offset: 12,
-            shader_location: 1,
+            shader_location: 3,
         },
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Snorm8x4,
             offset: 16,
-            shader_location: 2,
+            shader_location: 4,
         },
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Unorm8x4,
             offset: 20,
-            shader_location: 3,
+            shader_location: 5,
         },
     ],
 };
@@ -121,13 +131,13 @@ const TERRAIN_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexB
 pub struct Pipelines {
     part_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
-    /// Grid uses a zero camera offset; the scene uses `-centre`.
+    /// Grid uses a zero offset; scene geometry is relative to the render origin.
     grid_camera_buffer: wgpu::Buffer,
     scene_camera_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     grid_camera: wgpu::BindGroup,
     scene_camera: wgpu::BindGroup,
-    /// Identity part uniform: terrain positions are already absolute.
+    /// Terrain carries its own transform per instance, but shares the part layout.
     terrain_part: wgpu::BindGroup,
     motion_layout: wgpu::BindGroupLayout,
     pub(super) settled: wgpu::BindGroup,
@@ -344,7 +354,7 @@ impl Pipelines {
         let depth_stencil = wgpu::DepthStencilState {
             format: depth_format,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         };
@@ -577,12 +587,18 @@ impl Pipelines {
         &self,
         queue: &wgpu::Queue,
         lighting: FrameLighting,
-        fog_eye: Option<[f32; 3]>,
+        fog: Option<&Camera>,
         transition: ColumnTransition,
     ) {
         let mut bytes = lighting.encode();
-        if let Some([x, _, z]) = fog_eye {
-            bytes[20..24].copy_from_slice(&1.0_f32.to_le_bytes());
+        if let Some(camera) = fog {
+            // Perspective rays diverge from the eye; parallel rays share one direction.
+            let (mode, [x, _, z]) = if camera.is_orthographic() {
+                (2.0_f32, camera.forward())
+            } else {
+                (1.0_f32, camera.render_eye())
+            };
+            bytes[20..24].copy_from_slice(&mode.to_le_bytes());
             bytes[24..28].copy_from_slice(&x.to_le_bytes());
             bytes[28..32].copy_from_slice(&z.to_le_bytes());
         }

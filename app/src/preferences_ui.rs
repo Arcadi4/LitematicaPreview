@@ -45,7 +45,7 @@ pub(crate) enum PreferencesSection {
     #[default]
     Appearance,
     Lighting,
-    Transitions,
+    WorldPreviews,
     Controls,
     Performance,
     Updates,
@@ -55,7 +55,7 @@ impl PreferencesSection {
     const ALL: [PreferencesSection; 6] = [
         PreferencesSection::Appearance,
         PreferencesSection::Lighting,
-        PreferencesSection::Transitions,
+        PreferencesSection::WorldPreviews,
         PreferencesSection::Controls,
         PreferencesSection::Performance,
         PreferencesSection::Updates,
@@ -66,7 +66,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => "Appearance",
             PreferencesSection::Controls => "Controls",
             PreferencesSection::Lighting => "Lighting",
-            PreferencesSection::Transitions => "Transitions",
+            PreferencesSection::WorldPreviews => "World Previews",
             PreferencesSection::Performance => "Performance",
             PreferencesSection::Updates => "Updates",
         }
@@ -77,7 +77,7 @@ impl PreferencesSection {
             PreferencesSection::Appearance => Icon::Color.glyph(),
             PreferencesSection::Controls => Icon::Keyboard.glyph(),
             PreferencesSection::Lighting => Icon::Sun.glyph(),
-            PreferencesSection::Transitions => Icon::Sparkle.glyph(),
+            PreferencesSection::WorldPreviews => Icon::Globe.glyph(),
             PreferencesSection::Performance => Icon::Gauge.glyph(),
             PreferencesSection::Updates => Icon::ArrowDownload.glyph(),
         }
@@ -168,7 +168,7 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let groups = match s.preferences_section {
         PreferencesSection::Appearance => return appearance(s, k),
-        PreferencesSection::Transitions => return transitions(s, k),
+        PreferencesSection::WorldPreviews => world_previews(s, k),
         PreferencesSection::Lighting => lighting(s, k),
         PreferencesSection::Controls => controls(s, k),
         PreferencesSection::Performance => performance(s, k),
@@ -362,56 +362,132 @@ fn appearance(s: &App, k: &Kit) -> El {
         )
 }
 
-/// Effect mark of the first transition preview; each [`ColumnTransition::ALL`] entry
-/// follows in order.
-pub(crate) const TRANSITION_EFFECT: u32 = 4;
-pub(crate) const TRANSITION_STAGE: &str = "transition-stage";
+pub(crate) const PREVIEW_EFFECT: u32 = 4;
 
-pub(crate) fn transition_pane_key(transition: ColumnTransition) -> &'static str {
-    match transition {
-        ColumnTransition::Rise => "transition-rise",
-        ColumnTransition::Grow => "transition-grow",
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewPane {
+    World(bool),
+    Schematic(bool),
+    Transition(ColumnTransition),
+}
+
+impl PreferencesSection {
+    pub(crate) fn panes(self) -> &'static [PreviewPane] {
+        use PreviewPane::*;
+        match self {
+            Self::WorldPreviews => &[
+                World(true),
+                World(false),
+                Transition(ColumnTransition::Rise),
+                Transition(ColumnTransition::Grow),
+            ],
+            Self::Controls => &[Schematic(true), Schematic(false)],
+            _ => &[],
+        }
     }
 }
 
-fn transition_title(transition: ColumnTransition) -> &'static str {
-    match transition {
-        ColumnTransition::Rise => "Rise",
-        ColumnTransition::Grow => "Grow",
+impl PreviewPane {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::World(true) => "world-orthographic",
+            Self::World(false) => "world-perspective",
+            Self::Schematic(true) => "schematic-orthographic",
+            Self::Schematic(false) => "schematic-perspective",
+            Self::Transition(ColumnTransition::Rise) => "transition-rise",
+            Self::Transition(ColumnTransition::Grow) => "transition-grow",
+        }
     }
-}
 
-fn choose_transition(s: &mut App, transition: ColumnTransition) {
-    if s.preferences.world.transition != transition {
-        s.preferences.world.transition = transition;
+    fn effect(self, section: PreferencesSection) -> El {
+        let index = section
+            .panes()
+            .iter()
+            .position(|p| *p == self)
+            .expect("pane on current page");
+        rune::effect(PREVIEW_EFFECT + index as u32)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .inert()
+            .a11y_hidden()
+    }
+
+    fn selected(self, s: &App) -> bool {
+        match self {
+            Self::World(ortho) => s.preferences.world_orthographic == ortho,
+            Self::Schematic(ortho) => s.preferences.schematic_orthographic == ortho,
+            Self::Transition(t) => s.preferences.world.transition == t,
+        }
+    }
+
+    fn choose(self, s: &mut App) {
+        if self.selected(s) {
+            return;
+        }
+        match self {
+            Self::World(ortho) => s.preferences.world_orthographic = ortho,
+            Self::Schematic(ortho) => s.preferences.schematic_orthographic = ortho,
+            Self::Transition(t) => s.preferences.world.transition = t,
+        }
         s.save_preferences();
         s.request_frame();
     }
 }
 
-/// Every transition playing live side by side; pressing one picks it.
-fn transitions(s: &App, k: &Kit) -> El {
-    let chosen = s.preferences.world.transition;
-    let mut stage = row()
-        .key(TRANSITION_STAGE)
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(12.0);
-    for (index, transition) in ColumnTransition::ALL.into_iter().enumerate() {
-        stage = stage.child(transition_pane(k, index, transition, transition == chosen));
-    }
-    col()
-        .w_full()
-        .h_full()
-        .px(24.0)
-        .pt(24.0)
-        .pb(20.0)
-        .child(stage)
+fn world_previews(s: &App, k: &Kit) -> Vec<El> {
+    let transitions = group(
+        k,
+        "transitions",
+        Some("Chunk transitions"),
+        vec![preview_row(
+            s,
+            k,
+            ColumnTransition::ALL.map(PreviewPane::Transition),
+        )],
+        Some(note(k, "Choose how chunks appear and disappear.")),
+    );
+    vec![
+        projection(s, k, PreviewPane::World, "World projection"),
+        transitions,
+    ]
 }
 
-fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: bool) -> El {
-    let title = transition_title(transition);
+fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewPane, title: &str) -> El {
+    group(
+        k,
+        "projection",
+        Some(title),
+        vec![preview_row(s, k, [pane(true), pane(false)])],
+        Some(note(
+            k,
+            "Orthographic keeps distant blocks the same size. Spectator mode always uses perspective.",
+        )),
+    )
+}
+
+fn preview_row(s: &App, k: &Kit, panes: impl IntoIterator<Item = PreviewPane>) -> El {
+    row()
+        .w_full()
+        .h(256.0)
+        .padding(12.0)
+        .gap(12.0)
+        .children(panes.into_iter().map(|pane| preview_choice(s, k, pane)))
+}
+
+fn preview_choice(s: &App, k: &Kit, choice: PreviewPane) -> El {
+    let chosen = choice.selected(s);
+    let title = match choice {
+        PreviewPane::World(true) | PreviewPane::Schematic(true) => "Orthographic",
+        PreviewPane::World(false) | PreviewPane::Schematic(false) => "Perspective",
+        PreviewPane::Transition(ColumnTransition::Rise) => "Rise",
+        PreviewPane::Transition(ColumnTransition::Grow) => "Grow",
+    };
+    let label = match choice {
+        PreviewPane::World(_) => format!("{title} view for streamed worlds"),
+        PreviewPane::Schematic(_) => format!("{title} view for schematics"),
+        PreviewPane::Transition(_) => format!("Use the {title} transition"),
+    };
     let heading = row().gap(6.0).center_y().child(
         text(title)
             .font(k.ty.ui_medium)
@@ -427,43 +503,45 @@ fn transition_pane(k: &Kit, index: usize, transition: ColumnTransition, chosen: 
     } else {
         heading
     };
-    let mut pane = col()
-        .key(transition_pane_key(transition))
+    let pane = col()
+        .key(choice.key())
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .radius(k.radius.lg)
-        .border(
-            if chosen { 2.0 } else { 1.0 },
-            if chosen {
-                k.c.bg_accent
-            } else {
-                k.c.border_base
-            },
-        )
+        .child(choice.effect(s.preferences_section))
         .child(
-            rune::effect(TRANSITION_EFFECT + index as u32)
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .inert()
-                .a11y_hidden(),
-        );
-    if !chosen {
-        pane = pane.child(
             el().absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
+                .inert()
                 .radius(k.radius.lg)
-                .fill(k.alpha(k.c.bg_base, 0.4))
-                .inert(),
+                .border(
+                    if chosen { 2.0 } else { 1.0 },
+                    if chosen {
+                        k.c.bg_accent
+                    } else {
+                        k.c.border_base
+                    },
+                ),
         );
-    }
-    pane.child(col().px(16.0).py(14.0).gap(2.0).inert().child(heading))
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(format!("Use the {title} transition"))
-        .on_press(move |s: &mut App| choose_transition(s, transition))
+    pane.child(
+        col().px(12.0).py(10.0).inert().child(
+            col()
+                .radius(k.radius.md)
+                .px(7.0)
+                .py(4.0)
+                .fill(k.alpha(k.c.bg_base, 0.9))
+                .child(heading),
+        ),
+    )
+    .cursor(Cursor::Pointer)
+    .role("button")
+    .focusable(true)
+    .focus_ring(2.0, 2.0, k.c.border_focus)
+    .a11y_selected(chosen)
+    .label(label)
+    .on_press(move |s: &mut App| choice.choose(s))
 }
 
 fn lighting(s: &App, k: &Kit) -> Vec<El> {
@@ -621,8 +699,14 @@ fn lighting(s: &App, k: &Kit) -> Vec<El> {
 fn controls(s: &App, k: &Kit) -> Vec<El> {
     vec![
         camera(s, k),
+        projection(s, k, PreviewPane::Schematic, "Schematic projection"),
         bindings(s, k, Mode::Preview, None),
-        bindings(s, k, Mode::Spectator, None),
+        bindings(
+            s,
+            k,
+            Mode::Spectator,
+            Some(note(k, "Use the mouse wheel to adjust flight speed.")),
+        ),
     ]
 }
 
@@ -646,7 +730,7 @@ fn camera(s: &App, k: &Kit) -> El {
         k,
         "invert-scroll",
         "Invert mouse scroll",
-        "Reverse the mouse wheel's zoom and layer-step directions.",
+        "Reverse scrolling for zoom, layer selection, and flight speed.",
         s.preferences.invert_scroll,
         false,
         |s: &mut App| {
@@ -1735,6 +1819,58 @@ mod tests {
         );
     }
 
+    fn press(runtime: &mut rune::Runtime<App>, label: &str) {
+        let control = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("the {label} control is drawn"));
+        let x = control.rect[0] + control.rect[2] * 0.5;
+        let y = control.rect[1] + control.rect[3] * 0.5;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+    }
+
+    #[test]
+    fn projection_previews_save_independently_alongside_the_transition_choice() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Controls;
+        app.preferences.world.transition = ColumnTransition::Rise;
+        app.preferences_path = std::env::temp_dir().join(format!(
+            "litematica-preview-projection-{}.json",
+            std::process::id()
+        ));
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 520.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+
+        press(&mut runtime, "Orthographic view for schematics");
+        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
+        assert!(saved.schematic_orthographic);
+        assert!(saved.world_orthographic);
+
+        press(&mut runtime, "World Previews");
+        runtime.frame(1.0);
+        press(&mut runtime, "Perspective view for streamed worlds");
+        press(&mut runtime, "Perspective view for streamed worlds");
+        runtime.wheel(700.0, 300.0, -240.0);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        press(&mut runtime, "Use the Grow transition");
+        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
+        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        assert!(saved.schematic_orthographic);
+        assert!(!saved.world_orthographic);
+        assert_eq!(saved.world.transition, ColumnTransition::Grow);
+    }
+
     #[test]
     fn the_controls_section_toggles_mouse_input_preferences() {
         use rune::{Env, Runtime};
@@ -1751,24 +1887,12 @@ mod tests {
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let toggle = |runtime: &mut Runtime<App>, label: &str| {
-            let control = runtime
-                .elements()
-                .into_iter()
-                .find(|e| e.label.as_deref() == Some(label))
-                .unwrap_or_else(|| panic!("the {label} control is drawn"));
-            let x = control.rect[0] + control.rect[2] * 0.5;
-            let y = control.rect[1] + control.rect[3] * 0.5;
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(0.0);
-        };
 
         assert!(!runtime.state.preferences.invert_mouse);
         assert!(!runtime.state.preferences.invert_scroll);
 
-        toggle(&mut runtime, "Invert mouse input");
-        toggle(&mut runtime, "Invert mouse scroll");
+        press(&mut runtime, "Invert mouse input");
+        press(&mut runtime, "Invert mouse scroll");
         assert!(runtime.state.preferences.invert_mouse);
         assert!(runtime.state.preferences.invert_scroll);
     }

@@ -3,85 +3,138 @@ use rune::wgpu;
 
 use super::Blit;
 use crate::app::App;
-use crate::preferences_ui::{TRANSITION_EFFECT, transition_pane_key};
-use crate::render::scene::ColumnTransition;
-use crate::world::demo::TransitionPreviews;
+use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewPane};
+use crate::world::demo::{Preview, Sample};
 
-/// The transitions preferences page: every [`ColumnTransition`] playing live in its pane,
-/// the camera leaning toward the pointer.
-pub(super) struct TransitionStage {
-    previews: TransitionPreviews,
+pub(super) struct PreviewStage {
+    section: PreferencesSection,
+    previews: Vec<Option<Preview>>,
     blit: Blit,
+    clock: f32,
     aim: [f32; 2],
+    pub(super) moving: bool,
 }
 
-impl TransitionStage {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+impl PreviewStage {
+    pub(super) fn new(device: &wgpu::Device, section: PreferencesSection) -> Self {
         Self {
-            previews: TransitionPreviews::new(device, queue),
+            section,
+            previews: section.panes().iter().map(|_| None).collect(),
             blit: Blit::new(device),
+            clock: 0.0,
             aim: [0.0; 2],
+            moving: false,
         }
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame<'_, App>, stage: [f32; 4]) {
+    pub(super) fn draw(&mut self, frame: &mut Frame<'_, App>, clip: [f32; 4]) {
         let rt = &frame.rt;
+        let section = rt.state.preferences_section;
+        if section != self.section {
+            *self = Self::new(frame.device, section);
+        }
         let reduced_motion = rt.reduced_motion();
         let scale = rt.env().scale;
         let lighting = rt.state.preferences.lighting.frame();
-        let panes = ColumnTransition::ALL.map(|t| rt.presented(transition_pane_key(t)));
-        let [x, y, w, h] = stage;
+        let [x, y, w, h] = clip;
         let target = rt
             .pointer()
             .filter(|&(px, py)| px >= x && px < x + w && py >= y && py < y + h)
             .map_or([0.0; 2], |(px, py)| {
-                [
-                    ((px - x) / w.max(1.0) * 2.0 - 1.0).clamp(-1.0, 1.0),
-                    ((py - y) / h.max(1.0) * 2.0 - 1.0).clamp(-1.0, 1.0),
-                ]
+                [(px - x) / w * 2.0 - 1.0, (py - y) / h * 2.0 - 1.0]
             });
         let dt = (frame.dt as f32).min(0.05);
+        let mut following = false;
         if reduced_motion {
             self.aim = [0.0; 2];
         } else {
             let follow = -(-6.0 * dt).exp_m1();
             for (aim, target) in self.aim.iter_mut().zip(target) {
                 *aim += (target - *aim) * follow;
+                following |= (target - *aim).abs() > 0.001;
             }
         }
-        if let Err(error) = self
-            .previews
-            .advance(dt, reduced_motion, &rt.state.world_demo_dir)
-        {
-            eprintln!("The transition previews failed to stream: {error}");
-        }
-        for (index, (transition, pane)) in ColumnTransition::ALL.into_iter().zip(panes).enumerate()
-        {
-            let Some(([_, _, width, height], _)) = pane else {
+        self.moving = false;
+        let mut cycling = false;
+        for (index, &pane) in section.panes().iter().enumerate() {
+            let Some(([left, top, width, height], _)) = rt.presented(pane.key()) else {
                 continue;
             };
+            if top + height <= y
+                || top >= y + h
+                || left + width <= x
+                || left >= x + w
+                || width < 1.0
+                || height < 1.0
+            {
+                continue;
+            }
+            let (orthographic, transition) = match pane {
+                PreviewPane::Schematic(ortho) | PreviewPane::World(ortho) => (ortho, None),
+                PreviewPane::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
+            };
+            if self.previews[index].is_none() {
+                let sample = match pane {
+                    PreviewPane::Schematic(_) => {
+                        let Some(path) = rt.state.demos.first() else {
+                            continue;
+                        };
+                        Sample::cottage(path)
+                    }
+                    _ => Sample::woodlands(&rt.state.world_demo_dir),
+                };
+                let Some(sample) = sample else {
+                    self.moving = true;
+                    continue;
+                };
+                let Ok(sample) = sample else {
+                    continue;
+                };
+                match Preview::new(frame.device, frame.queue, sample, transition) {
+                    Ok(preview) => self.previews[index] = Some(preview),
+                    Err(error) => {
+                        eprintln!("Failed to prepare {}: {error}", pane.key());
+                        continue;
+                    }
+                }
+            }
+            let preview = self.previews[index]
+                .as_mut()
+                .expect("visible pane is ready");
+            self.moving |= following;
+            cycling |= transition.is_some() && !reduced_motion;
+            let orbit = if transition.is_some() && !reduced_motion {
+                self.clock * 0.12
+            } else {
+                0.0
+            };
+            let orientation = [
+                std::f32::consts::FRAC_PI_4 + orbit + self.aim[0] * 0.35,
+                0.52 - self.aim[1] * 0.16,
+            ];
             let size = (
                 (width * scale).round().max(1.0) as u32,
                 (height * scale).round().max(1.0) as u32,
             );
-            match self.previews.encode(
-                frame.encoder,
-                transition,
-                size,
-                lighting,
-                self.aim,
-                reduced_motion,
-            ) {
-                Ok(Some(view)) => self.blit.bind(frame.device, index, &view),
-                Ok(None) => {}
-                Err(error) => eprintln!("The {transition:?} preview failed to render: {error}"),
+            let result = preview
+                .advance(self.clock, dt, reduced_motion)
+                .and_then(|()| {
+                    preview.encode(frame.encoder, orthographic, size, lighting, orientation)
+                });
+            match result {
+                Ok(view) => self.blit.bind(frame.device, index, &view),
+                Err(error) => eprintln!("Failed to render {}: {error}", pane.key()),
             }
         }
+        if cycling {
+            self.clock += dt;
+            self.moving = true;
+        }
         let Blit { slot, bindings, .. } = &mut self.blit;
-        slot.draw(frame, |mark| {
-            let index = mark.checked_sub(TRANSITION_EFFECT)? as usize;
+        slot.draw(frame, |mark, crop| {
+            let index = mark.checked_sub(PREVIEW_EFFECT)? as usize;
             let (_, binding) = bindings.get(index)?.as_ref()?;
-            Some((binding, 0))
+            Some((binding, crop))
         });
     }
 }

@@ -234,7 +234,7 @@ impl Sky {
             .as_ref()
             .expect("the horizon target exists")
             .read;
-        self.slot.draw(frame, |mark| match mark {
+        self.slot.draw(frame, |mark, _| match mark {
             SKY_EFFECT => Some((horizon, 0)),
             SKY_LIGHT_EFFECT => Some((horizon, 1)),
             _ => None,

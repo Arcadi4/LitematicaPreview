@@ -1,10 +1,13 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
 pub(crate) mod demo;
+mod planner;
+mod surface;
 pub(crate) mod terrain;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,13 +20,15 @@ use litematica_preview_core::{
     MeshBatch, PackAtlas, PreviewInfo, PreviewOptions, RegionSession, RegionSessionOptions,
     RegionStep,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer};
+use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
+use surface::Heightfield;
 use terrain::Terrain;
 
 /// One mesh chunk coordinate in the session's chunk grid.
@@ -38,21 +43,37 @@ const CANCELLED: &str = "The region stream was cancelled.";
 
 pub(crate) struct Layout {
     pub paths: Vec<PathBuf>,
-    pub opened: usize,
     pub directory: PathBuf,
-}
-
-impl Layout {
-    /// Centre of the opened region, used as the first streaming focus while
-    /// the camera has no model to frame yet.
-    pub(crate) fn opened_focus(&self) -> Option<[f32; 3]> {
-        region_focus(self.paths.get(self.opened)?)
-    }
+    /// Where the first view looks; see [`start_focus`].
+    pub focus: [f32; 3],
 }
 
 pub(crate) fn region_focus(path: &Path) -> Option<[f32; 3]> {
     let (x, z) = region_coord(path)?;
     Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
+}
+
+/// The region's centre, or the saved chunk nearest to it when the centre was never generated.
+pub(crate) fn start_focus(path: &Path) -> Option<[f32; 3]> {
+    let [x, y, z] = region_focus(path)?;
+    // The file starts with one location per chunk, zeroed for chunks that were never saved.
+    let mut locations = [0; 4096];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut locations));
+    if read.is_err() {
+        return Some([x, y, z]);
+    }
+    let nearest = locations
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, location)| **location != [0; 4])
+        .map(|(index, _)| [index % 32, index / 32].map(|chunk| chunk as f32 * WIDTH as f32 - 248.0))
+        .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])));
+    match nearest {
+        Some([dx, dz]) if dx.abs().max(dz.abs()) > WIDTH as f32 * 0.5 => Some([x + dx, y, z + dz]),
+        _ => Some([x, y, z]),
+    }
 }
 
 pub(crate) fn region_path(path: &Path) -> bool {
@@ -82,14 +103,13 @@ pub(crate) fn detect(path: &Path) -> Option<Layout> {
         })
         .collect();
     paths.sort_by_cached_key(|path| region_coord(path));
-    if paths.len() < 2 {
+    if paths.len() < 2 || !paths.iter().any(|entry| entry == path) {
         return None;
     }
-    let opened = paths.iter().position(|entry| entry == path)?;
     Some(Layout {
         paths,
-        opened,
         directory: directory.to_path_buf(),
+        focus: start_focus(path)?,
     })
 }
 
@@ -143,9 +163,19 @@ pub(crate) enum Event {
     },
 }
 
+/// A single camera snapshot, in source coordinates, including its projection.
+#[derive(Clone, Copy)]
+pub(crate) struct View {
+    pub focus: [f64; 3],
+    pub eye: [f64; 3],
+    pub forward: [f32; 3],
+    pub frustum: Frustum,
+}
+
 pub(crate) struct Streamer {
     pub(crate) load_id: u64,
     commands: Sender<Command>,
+    heights: Arc<RwLock<Heightfield>>,
     cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -158,8 +188,7 @@ pub(crate) struct Start<'a> {
     pub scene: &'a Arc<Mutex<LiveScene>>,
     pub upload: Arc<UploadWindow>,
     pub dispatch: crate::app::Dispatch,
-    pub focus: [f32; 3],
-    pub forward: [f32; 3],
+    pub view: View,
     pub atlas_side: u32,
     pub thread_count: Option<u8>,
     pub packs: preview::PackCache,
@@ -167,6 +196,7 @@ pub(crate) struct Start<'a> {
 
 impl Streamer {
     pub(crate) fn start(start: Start<'_>) -> Result<Self, String> {
+        let heights = Arc::new(RwLock::new(Heightfield::default()));
         let state = State {
             load_id: start.load_id,
             layout: start.layout,
@@ -175,8 +205,8 @@ impl Streamer {
             scene: Arc::downgrade(start.scene),
             upload: start.upload,
             dispatch: start.dispatch,
-            focus: start.focus,
-            forward: start.forward,
+            view: start.view,
+            heights: Arc::clone(&heights),
             atlas_side: start.atlas_side,
             thread_count: start.thread_count,
             packs: start.packs,
@@ -191,13 +221,22 @@ impl Streamer {
         Ok(Self {
             load_id: start.load_id,
             commands,
+            heights,
             cancel,
             join: Some(join),
         })
     }
 
-    pub(crate) fn set_view(&self, focus: [f32; 3], forward: [f32; 3]) {
-        let _ = self.commands.send(Command::View { focus, forward });
+    pub(crate) fn set_view(&self, view: View) {
+        let _ = self.commands.send(Command::View(view));
+    }
+
+    pub(crate) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
+        self.heights.read().pick(origin, dir)
+    }
+
+    pub(crate) fn surface_y(&self, x: f64, z: f64) -> Option<f64> {
+        self.heights.read().surface_y(x, z)
     }
 
     pub(crate) fn set_settings(&self, settings: WorldSettings) {
@@ -226,7 +265,7 @@ impl Drop for Streamer {
 }
 
 enum Command {
-    View { focus: [f32; 3], forward: [f32; 3] },
+    View(View),
     Settings(WorldSettings),
     Paused(bool),
     Stop,
@@ -241,8 +280,8 @@ struct State {
     scene: Weak<Mutex<LiveScene>>,
     upload: Arc<UploadWindow>,
     dispatch: crate::app::Dispatch,
-    focus: [f32; 3],
-    forward: [f32; 3],
+    view: View,
+    heights: Arc<RwLock<Heightfield>>,
     atlas_side: u32,
     thread_count: Option<u8>,
     packs: preview::PackCache,
@@ -323,17 +362,14 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut session = Resident {
         core,
         terrain: Terrain::default(),
+        heights: &state.heights,
     };
 
-    let mut focus = if state.focus.iter().all(|value| value.is_finite()) {
-        state.focus
-    } else {
-        [0.0; 3]
-    };
-    let mut forward = state.forward;
-    let mut wanted = desired(focus, forward, settings.block_radius());
-    let mut admission = Admission::new(wanted.nearest.len());
-    let (min, max) = initial_bounds(focus, settings.block_radius());
+    let mut view = state.view;
+    let mut planned_focus = view.focus;
+    let mut nearest = Vec::new();
+    let mut admission = Admission::default();
+    let (min, max) = initial_bounds(view.focus.map(|p| p as f32), settings.block_radius());
     state.scene()?.lock().prepare(min, max);
     // The session never releases the atlas, so terrain gets the whole budget on top of it.
     let atlas_bytes = if let Some(texture) = session.core.take_atlas() {
@@ -354,11 +390,12 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut warnings = Warnings::default();
     let mut seen_geometry = false;
     let mut settled = false;
+    let mut searching = false;
     let mut settings_dirty = false;
     let mut reconcile_due = true;
     let mut info_dirty = false;
     let mut paused = false;
-    let mut view_dirty = false;
+    let mut view_dirty = true;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -378,8 +415,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 Ok(command) => {
                     stop |= apply_command(
                         command,
-                        &mut focus,
-                        &mut forward,
+                        &mut view,
                         &mut settings,
                         &mut view_dirty,
                         &mut settings_dirty,
@@ -399,8 +435,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             info_dirty |= matches!(command, Command::Paused(false));
             stop |= apply_command(
                 command,
-                &mut focus,
-                &mut forward,
+                &mut view,
                 &mut settings,
                 &mut view_dirty,
                 &mut settings_dirty,
@@ -426,18 +461,23 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             budget = budget_bytes(&settings).saturating_add(atlas_bytes);
         }
         if settings_dirty || view_dirty {
-            wanted = desired(focus, forward, settings.block_radius());
-            admission.limit = wanted.nearest.len();
+            let radius = settings.block_radius();
+            let resident = |(x, z)| session.core.is_resident((x, 0, z));
+            let whole = searching && !seen_geometry;
+            nearest = planner::plan(&view, planned_focus, radius, whole, resident);
+            admission.retarget(&nearest, settings_dirty, resident);
+            planned_focus = view.focus;
+            session.heights.write().set_bounds(view.focus, radius);
             reconcile_due = true;
             settings_dirty = false;
             view_dirty = false;
         }
         if reconcile_due {
             admission.cursor = 0;
-            session.core.set_requests(&[]);
-            let victims = admission.trim(&session, &wanted.nearest, budget);
+            let victims = admission.trim(&session, &nearest, budget);
             if !victims.is_empty() {
                 session.core.release(&victims);
+                session.heights.write().remove(&victims);
                 let mut update = session.terrain.remove(&victims);
                 upload(state, None, &victims, &mut update, &check)?;
                 info_dirty = true;
@@ -447,8 +487,8 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 continue;
             }
         }
-        if session.core.pending() == 0 && !admission.complete() {
-            admission.request_next(&mut session.core, &wanted.nearest);
+        if admission.cursor == 0 || (session.core.pending() == 0 && !admission.complete()) {
+            admission.request_next(&mut session.core, &nearest);
         }
 
         let deadline = Instant::now() + STEP_BUDGET;
@@ -462,8 +502,14 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                         .chunk_coord
                         .expect("region batches have a grid coordinate");
                     admission.loaded(coord);
+                    // Terrain batching consumes the packed vertices. Decode outside
+                    // the shared lock and publish only after the upload succeeds.
+                    let surface = surface::Tile::extract(coord, &batch);
                     let mut update = session.terrain.insert(coord, &mut batch);
                     upload(state, Some(&batch), &[], &mut update, &check)?;
+                    if let Some(surface) = surface {
+                        session.heights.write().insert(coord, surface);
+                    }
                     seen_geometry = true;
                     info_dirty = true;
                 }
@@ -492,41 +538,40 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         for message in warnings.merge(session.core.take_warnings()) {
             emit(state, Event::Warning { message });
         }
-        if !settled && !reconcile_due && session.core.pending() == 0 && admission.complete() {
+        let complete = !reconcile_due && session.core.pending() == 0 && admission.complete();
+        if complete && seen_geometry && !settled {
             settled = true;
             info_dirty = true;
         }
         if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry, settled) {
             info_dirty = false;
         }
-        if !seen_geometry && session.core.pending() == 0 && admission.complete() {
-            return Err("The region files contain no visible chunks around the camera.".into());
+        if complete && !seen_geometry {
+            if searching {
+                return Err("The region files contain no visible chunks around the camera.".into());
+            }
+            // Terrain may lie just outside an empty view.
+            searching = true;
+            view_dirty = true;
+            reconcile_due = true;
         }
     }
 }
 
 fn apply_command(
     command: Command,
-    focus: &mut [f32; 3],
-    forward: &mut [f32; 3],
+    view: &mut View,
     settings: &mut WorldSettings,
     view_dirty: &mut bool,
     settings_dirty: &mut bool,
     paused: &mut bool,
 ) -> bool {
     match command {
-        Command::View {
-            focus: next,
-            forward: next_forward,
-        } => {
-            if next.iter().all(|value| value.is_finite()) {
-                *view_dirty |= *focus != next;
-                *focus = next;
-            }
-            if next_forward.iter().all(|value| value.is_finite()) {
-                *view_dirty |= *forward != next_forward;
-                *forward = next_forward;
-            }
+        Command::View(next) => {
+            // Zoom, aspect and projection can change the frustum without
+            // moving the focus or turning the camera.
+            *view = next;
+            *view_dirty = true;
             false
         }
         Command::Settings(next) => {
@@ -553,6 +598,7 @@ const ENTRY_BYTES: usize = 256;
 struct Resident<'a> {
     core: RegionSession<'a>,
     terrain: Terrain,
+    heights: &'a RwLock<Heightfield>,
 }
 
 fn resident_bytes(session: &Resident<'_>) -> usize {
@@ -560,6 +606,7 @@ fn resident_bytes(session: &Resident<'_>) -> usize {
         .terrain
         .resident_bytes(session.core.resident_bytes())
         .saturating_add(session.core.resident().len() * ENTRY_BYTES)
+        .saturating_add(session.heights.read().bytes())
 }
 
 fn upload(
@@ -663,21 +710,32 @@ fn maybe_info(
     true
 }
 
+#[derive(Default)]
 struct Admission {
     limit: usize,
+    capacity: Option<usize>,
     cursor: usize,
     requests: Vec<Coord>,
     order: Vec<Column>,
 }
 
 impl Admission {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            cursor: 0,
-            requests: Vec::new(),
-            order: Vec::new(),
+    fn retarget(
+        &mut self,
+        nearest: &[Column],
+        settings_changed: bool,
+        resident: impl Fn(Column) -> bool,
+    ) {
+        // A slight turn must not retry the first column that didn't fit.
+        // Reconsider the budget when new terrain displaces the admitted set.
+        if settings_changed
+            || self
+                .capacity
+                .is_some_and(|cap| nearest.iter().take(cap).any(|&column| !resident(column)))
+        {
+            self.capacity = None;
         }
+        self.limit = self.capacity.unwrap_or(nearest.len()).min(nearest.len());
     }
 
     fn loaded(&mut self, (x, _, z): Coord) {
@@ -689,11 +747,13 @@ impl Admission {
         if excess == 0 {
             return Vec::new();
         }
+        let heights = session.heights.read();
         self.evict(nearest, excess, |coord| {
             session.core.is_resident(coord).then(|| {
                 session
                     .terrain
                     .geometry_bytes(coord, session.core.geometry_bytes(coord))
+                    + heights.tile_bytes(coord)
                     + ENTRY_BYTES
             })
         })
@@ -730,6 +790,7 @@ impl Admission {
         // Only reduce the visible radius after exhausting the off-view cache.
         while !enough && self.limit > 1 {
             self.limit -= 1;
+            self.capacity = Some(self.limit);
             let column = nearest[self.limit];
             removed.insert(column);
             enough = drop_column(column);
@@ -743,65 +804,56 @@ impl Admission {
     }
 
     fn request_next(&mut self, session: &mut RegionSession<'_>, nearest: &[Column]) {
+        if let Some(window) =
+            self.next_window(nearest, session.pending(), |c| session.is_resident(c))
+        {
+            session.set_requests(window);
+        }
+    }
+
+    fn next_window(
+        &mut self,
+        nearest: &[Column],
+        pending: usize,
+        resident: impl Fn(Coord) -> bool,
+    ) -> Option<&[Coord]> {
         const WINDOW: usize = 16;
-        self.requests.clear();
+        // Core pops requests from the front. Leave the remaining window
+        // intact while it still covers the next missing columns in the plan.
+        let queued = &self.requests[self.requests.len() - pending..];
+        let mut next = [(0, 0, 0); WINDOW];
+        let mut count = 0;
         for &(x, z) in &nearest[self.cursor..self.limit] {
             self.cursor += 1;
             let coord = (x, 0, z);
-            if !session.is_resident(coord) {
-                self.requests.push(coord);
-                if self.requests.len() == WINDOW {
+            if !resident(coord) {
+                next[count] = coord;
+                count += 1;
+                if count == pending
+                    && queued[0] == next[0]
+                    && queued[1..].iter().all(|c| next[1..count].contains(c))
+                {
+                    return None;
+                }
+                if count == WINDOW {
                     break;
                 }
             }
         }
-        session.set_requests(&self.requests);
-    }
-}
-
-struct Desired {
-    nearest: Vec<Column>,
-}
-
-fn desired(focus: [f32; 3], forward: [f32; 3], radius: f32) -> Desired {
-    let size = WIDTH as f32;
-    let (bx, bz) = focus_column(focus);
-    let limit = radius.max(size).powi(2);
-    let radius = (radius / size).ceil().max(1.0) as i32;
-    let heading = forward[0].hypot(forward[2]).max(0.001);
-    let (fx, fz) = (forward[0] / heading, forward[2] / heading);
-    let mut near = Vec::with_capacity((2 * radius + 1).pow(2) as usize);
-    for dz in -radius..=radius {
-        for dx in -radius..=radius {
-            let coord = (bx + dx, bz + dz);
-            let x = (coord.0 as f32 + 0.5) * size - focus[0];
-            let z = (coord.1 as f32 + 0.5) * size - focus[2];
-            // A column's edge can fall inside the fog even when its centre is outside.
-            let edge_x = (x.abs() - 0.5 * size).max(0.0);
-            let edge_z = (z.abs() - 0.5 * size).max(0.0);
-            if edge_x * edge_x + edge_z * edge_z < limit {
-                let squared = x * x + z * z;
-                let ahead = x * fx + z * fz;
-                let score = if dx == 0 && dz == 0 {
-                    f32::NEG_INFINITY
-                } else {
-                    squared - 0.6 * ahead.max(0.0).powi(2)
-                };
-                near.push((coord, score));
-            }
+        if count == 0 && pending == 0 {
+            return None;
         }
-    }
-    near.sort_unstable_by(|(a, left), (b, right)| left.total_cmp(right).then_with(|| a.cmp(b)));
-    Desired {
-        nearest: near.into_iter().map(|(coord, _)| coord).collect(),
+        self.requests.clear();
+        self.requests.extend_from_slice(&next[..count]);
+        Some(&self.requests)
     }
 }
 
-pub(crate) fn focus_column(focus: [f32; 3]) -> Column {
-    let size = WIDTH as f32;
+pub(crate) fn focus_column([x, _, z]: [impl Into<f64>; 3]) -> Column {
+    let size = f64::from(WIDTH);
     (
-        (focus[0] / size).floor() as i32,
-        (focus[2] / size).floor() as i32,
+        (x.into() / size).floor() as i32,
+        (z.into() / size).floor() as i32,
     )
 }
 
@@ -861,9 +913,10 @@ mod tests {
         let second = region_file(&region, "r.1.0.mca");
         let layout = detect(&second).expect("two region files make a layout");
         assert_eq!(layout.paths, vec![first.clone(), second.clone()]);
-        assert_eq!(layout.opened, 1);
+        assert_eq!(layout.focus, [768.0, 64.0, 256.0]);
         assert_eq!(layout.directory, region);
-        assert_eq!(detect(&first).expect("the sibling opens too").opened, 0);
+        let sibling = detect(&first).expect("the sibling opens too");
+        assert_eq!(sibling.focus, [256.0, 64.0, 256.0]);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -902,7 +955,10 @@ mod tests {
 
     #[test]
     fn eviction_is_fifo_outside_the_view_then_farthest_first_inside() {
-        let mut admission = Admission::new(2);
+        let mut admission = Admission {
+            limit: 2,
+            ..Admission::default()
+        };
         let nearest = [(0, 0), (1, 0)];
         for x in [0, 4, 3, 1] {
             admission.loaded((x, 0, 0));
@@ -917,45 +973,49 @@ mod tests {
     }
 
     #[test]
-    fn turning_in_place_reorders_pending_columns_without_changing_the_radius() {
-        let focus = [-8.0, 64.0, 8.0];
-        let radius = WorldSettings::default().block_radius();
-        let east = desired(focus, [1.0, 0.0, 0.0], radius);
-        let west = desired(focus, [-1.0, 0.0, 0.0], radius);
-        assert_eq!(east.nearest[..2], [(-1, 0), (0, 0)]);
-        assert_eq!(west.nearest[..2], [(-1, 0), (-2, 0)]);
-        let columns = |d: Desired| d.nearest.into_iter().collect::<HashSet<_>>();
-        let visible = columns(west);
-        let edge = -1 - (radius / WIDTH as f32) as i32;
-        assert!(visible.contains(&(edge, 0)));
-        assert!(!visible.contains(&(edge - 1, 0)));
-        assert_eq!(visible, columns(east));
-    }
-
-    #[test]
-    fn render_circle_includes_partial_columns_at_diagonal_edges() {
-        let wanted = desired([0.0; 3], [0.0, 0.0, 1.0], 32.0);
-        assert!(wanted.nearest.contains(&(1, 1)));
-        assert!(wanted.nearest.contains(&(-2, -2)));
-        assert!(!wanted.nearest.contains(&(2, 0)));
-    }
-
-    #[test]
-    fn render_distance_is_independent_of_altitude() {
-        let focus = [8.0, 16.0, 8.0];
-        let radius = 64.0;
-        let desired = desired(focus, [0.0, 0.0, -1.0], radius);
-        for y in [-1024.0, 64.0, 4096.0] {
-            let other = super::desired([8.0, y, 8.0], [0.0, 0.0, -1.0], radius);
-            assert_eq!(other.nearest, desired.nearest);
+    fn a_small_turn_does_not_reload_the_column_that_exceeded_the_budget() {
+        let mut admission = Admission::default();
+        let nearest = [(0, 0), (1, 0), (2, 0)];
+        admission.retarget(&nearest, false, |_| false);
+        for x in 0..3 {
+            admission.loaded((x, 0, 0));
         }
-        assert!(!desired.nearest.contains(&(0, -5)));
-        assert!(!desired.nearest.contains(&(0, 5)));
-        let ahead = desired.nearest.iter().position(|c| *c == (0, -4)).unwrap();
-        let behind = desired.nearest.iter().position(|c| *c == (0, 4)).unwrap();
+        assert_eq!(admission.evict(&nearest, 1, |_| Some(20)), [(2, 0, 0)]);
+        admission.retarget(&nearest, false, |(x, _)| x < 2);
         assert!(
-            ahead < behind,
-            "forward chunks prefetch before their mirror"
+            admission
+                .next_window(&nearest, 0, |(x, _, _)| x < 2)
+                .is_none()
+        );
+        let moved = [(2, 0), (1, 0), (0, 0)];
+        admission.retarget(&moved, false, |(x, _)| x < 2);
+        admission.cursor = 0;
+        assert_eq!(
+            admission.next_window(&moved, 0, |(x, _, _)| x < 2).unwrap(),
+            [(2, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn view_changes_keep_the_pending_window_unless_priorities_change() {
+        let mut admission = Admission::default();
+        let nearest = [(0, 0), (1, 0), (2, 0)];
+        admission.retarget(&nearest, false, |_| false);
+        admission.next_window(&nearest, 0, |_| false).unwrap();
+        admission.cursor = 0;
+        let extended = [(0, 0), (1, 0), (2, 0), (3, 0)];
+        admission.retarget(&extended, false, |_| false);
+        assert!(admission.next_window(&extended, 2, |c| c.0 == 0).is_none());
+        assert_eq!(
+            admission.next_window(&extended, 0, |_| false).unwrap(),
+            [(3, 0, 0)]
+        );
+        admission.cursor = 0;
+        let turned = [(0, 0), (-1, 0)];
+        admission.retarget(&turned, false, |_| false);
+        assert_eq!(
+            admission.next_window(&turned, 1, |c| c.0 == 0).unwrap(),
+            [(-1, 0, 0)]
         );
     }
 
@@ -967,7 +1027,6 @@ mod tests {
         region_file(&region, "r.1.0.mca");
         let layout = detect(&first).expect("case-insensitive region files detect");
         assert_eq!(layout.paths.len(), 2);
-        assert_eq!(layout.opened, 0);
         let _ = fs::remove_dir_all(root);
     }
 }

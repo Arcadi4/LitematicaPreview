@@ -38,29 +38,58 @@ fn thumbnail_range(len: usize, index: usize) -> Range<usize> {
 const NOTICE_SECONDS: f64 = 5.0;
 /// Minimum interval between camera updates sent to the region worker.
 const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
-const STREAM_VIEW_BLOCKS: f32 = 8.0;
+const STREAM_VIEW_BLOCKS: f64 = 8.0;
+pub(crate) const ZOOM_STEP: f32 = 0.88;
 
 type Handler = Box<dyn FnOnce(&mut App, &mut Tx) -> bool + Send>;
 
 #[derive(Clone, Copy)]
 struct StreamView {
     at: f64,
-    column: (i32, i32),
-    focus: [f32; 3],
+    focus: [f64; 3],
+    eye: [f64; 3],
     forward: [f32; 3],
+    aspect: f32,
+    span: f32,
+    orthographic: bool,
 }
 
 impl StreamView {
-    fn changed(self, focus: [f32; 3], forward: [f32; 3], column: (i32, i32)) -> bool {
-        let dx = focus[0] - self.focus[0];
-        let dz = focus[2] - self.focus[2];
-        if column != self.column || dx * dx + dz * dz >= STREAM_VIEW_BLOCKS * STREAM_VIEW_BLOCKS {
-            return true;
+    fn new(camera: &Camera, at: f64) -> Self {
+        Self {
+            at,
+            focus: camera.focus(),
+            eye: camera.eye64(),
+            forward: camera.forward(),
+            aspect: camera.aspect(),
+            span: camera.span(),
+            orthographic: camera.is_orthographic(),
         }
-        let [x, _, z] = self.forward;
-        let [nx, _, nz] = forward;
-        let length = ((x * x + z * z) * (nx * nx + nz * nz)).sqrt();
-        x * nx + z * nz < 12.0_f32.to_radians().cos() * length
+    }
+
+    fn request(self, camera: &Camera) -> world::View {
+        world::View {
+            focus: self.focus,
+            eye: self.eye,
+            forward: self.forward,
+            frustum: camera.frustum(),
+        }
+    }
+
+    fn changed(self, next: Self) -> bool {
+        let dx = next.focus[0] - self.focus[0];
+        let dz = next.focus[2] - self.focus[2];
+        world::focus_column(next.focus) != world::focus_column(self.focus)
+            || dx * dx + dz * dz >= STREAM_VIEW_BLOCKS * STREAM_VIEW_BLOCKS
+            || self
+                .eye
+                .iter()
+                .zip(next.eye)
+                .any(|(a, b)| (a - b).abs() >= STREAM_VIEW_BLOCKS)
+            || crate::render::math::dot3(self.forward, next.forward) < 5.0_f32.to_radians().cos()
+            || self.aspect != next.aspect
+            || self.span != next.span
+            || self.orthographic != next.orthographic
     }
 }
 
@@ -258,12 +287,6 @@ impl Tab {
         self.camera.set_section(bounds.section(section));
         self.apply_bounds(metadata.min, metadata.max);
     }
-
-    fn frame_region(&mut self, focus: [f32; 3], radius: f32) {
-        let (min, max) = world::initial_bounds(focus, radius);
-        self.camera.set_model_bounds(min, max);
-        self.camera.set_section(None);
-    }
 }
 
 struct Nearby {
@@ -334,6 +357,7 @@ pub(crate) struct App {
     scene_visible: bool,
     cacheable: bool,
     mesh_settings: (bool, u32),
+    projections: [bool; 2],
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
     /// Last view sent to the worker.
@@ -352,6 +376,7 @@ pub(crate) struct App {
     pub(crate) section_rail: Live<[f32; 4]>,
     section_wheel_accum: f32,
     pub(crate) drag_previous: [f32; 2],
+    drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) demos: Vec<PathBuf>,
     pub(crate) world_demo_dir: PathBuf,
@@ -421,6 +446,10 @@ impl App {
             preferences.preview.chunk_size,
         );
         Self {
+            projections: [
+                preferences.schematic_orthographic,
+                preferences.world_orthographic,
+            ],
             preferences,
             preferences_path,
             update_mode: update::Mode::current(),
@@ -462,6 +491,7 @@ impl App {
             section_rail: Live::new([0.0; 4]),
             section_wheel_accum: 0.0,
             drag_previous: [0.0; 2],
+            drag_height: 0.0,
             look_previous: None,
             demos: Vec::new(),
             world_demo_dir: cache_dir.join("demos/Woodlands/region"),
@@ -548,7 +578,23 @@ impl App {
             .last_poll
             .replace(now)
             .map_or(0.0, |last| (now - last).clamp(0.0, 0.1));
-        if self.spectator && self.page == Page::Viewer && !self.movement.is_empty() {
+        tx.set_pointer_mode(if self.spectator {
+            rune::PointerMode::locked()
+        } else {
+            rune::PointerMode::FREE
+        });
+        if self.spectator {
+            let [dx, dy] = tx.take_raw_pointer_motion();
+            if dx != 0.0 || dy != 0.0 {
+                self.look_camera(dx, dy);
+                changed = true;
+            }
+            let _ = tx.take_raw_pointer_buttons();
+        }
+        if self.spectator
+            && (!self.movement.is_empty()
+                || self.active_tab().is_some_and(|tab| tab.camera.coasting()))
+        {
             use Action::*;
             let axis = |plus, minus| {
                 f32::from(self.movement.contains(&plus)) - f32::from(self.movement.contains(&minus))
@@ -575,13 +621,11 @@ impl App {
             && (tab.loaded || tab.interacted)
         {
             let camera = &tab.camera;
-            let focus = self.stream_focus(camera);
-            let forward = camera.forward();
-            let column = world::focus_column(focus);
+            let next = StreamView::new(camera, now);
             let due = match self.stream_view {
                 None => true,
                 Some(sent) => {
-                    let changed = sent.changed(focus, forward, column);
+                    let changed = sent.changed(next);
                     let elapsed = now - sent.at;
                     if changed && elapsed < STREAM_VIEW_INTERVAL {
                         tx.wake_after(std::time::Duration::from_secs_f64(
@@ -593,14 +637,9 @@ impl App {
             };
             if due {
                 if let Some(streamer) = &self.streamer {
-                    streamer.set_view(focus, forward);
+                    streamer.set_view(next.request(camera));
                 }
-                self.stream_view = Some(StreamView {
-                    at: now,
-                    column,
-                    focus,
-                    forward,
-                });
+                self.stream_view = Some(next);
             }
         }
         changed
@@ -683,13 +722,43 @@ impl App {
         Some(&mut tab.camera)
     }
 
+    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
+        let stream = self.streamer.as_ref()?;
+        let (origin, ray) = self.active_tab()?.camera.ray(point);
+        stream.pick(origin, ray)
+    }
+
+    pub(crate) fn start_drag(&mut self, point: [f32; 2], panning: bool) {
+        self.drag_previous = point;
+        if self.spectator || self.streamer.is_none() {
+            return;
+        }
+        let Some(tab) = self.active_tab() else { return };
+        let center = tab.camera.viewport_center();
+        self.drag_height = tab.camera.focus()[1];
+        if panning {
+            if let Some(hit) = self.pick(point) {
+                self.drag_height = hit[1];
+            }
+        } else if let Some(hit) = self.pick(center)
+            && let Some(camera) = self.camera_mut()
+        {
+            camera.anchor_orbit(hit);
+        }
+    }
+
     /// Drag the active camera by a mouse delta; `panning` moves the model instead of orbiting.
     pub(crate) fn drag_camera(&mut self, dx: f32, dy: f32, panning: bool) {
         let sign = self.mouse_sign();
+        let from = self.drag_previous;
+        let height = self.drag_height;
         let Some(camera) = self.camera_mut() else {
             return;
         };
-        if panning {
+        if panning && camera.is_world() {
+            camera.pan_ground(from, [from[0] + dx * sign, from[1] + dy * sign], height);
+            self.ground_pivot(height);
+        } else if panning {
             camera.pan(dx * sign, dy * sign);
         } else {
             camera.orbit(dx * sign, dy * sign);
@@ -704,11 +773,40 @@ impl App {
         }
     }
 
-    /// Zoom the active camera by a mouse wheel delta.
-    pub(crate) fn wheel_zoom(&mut self, dy: f32) {
-        let sign = self.scroll_sign() as f32;
+    pub(crate) fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
+        let hit = self.pick(point);
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        let height = hit.map_or(camera.focus()[1], |hit| hit[1]);
+        camera.zoom_at(factor, point, hit);
+        if camera.is_world() {
+            self.ground_pivot(height);
+        }
+    }
+
+    /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
+    fn ground_pivot(&mut self, height: f64) {
+        let Some(tab) = self.active_tab() else { return };
+        let hit = self.pick(tab.camera.viewport_center());
         if let Some(camera) = self.camera_mut() {
-            camera.zoom_wheel(-(dy * sign), 0);
+            camera.ground_pivot(hit, height);
+        }
+    }
+
+    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
+        let sign = self.scroll_sign() as f32;
+        if self.spectator {
+            if !wheel.momentum
+                && let Some(camera) = self.camera_mut()
+            {
+                let steps = wheel
+                    .ticks
+                    .unwrap_or_else(|| wheel.unrouted_dy.unwrap_or(wheel.dy) / 48.0);
+                camera.adjust_speed(steps * sign);
+            }
+        } else {
+            self.zoom_at([wheel.x, wheel.y], Camera::wheel_factor(-wheel.dy * sign));
         }
     }
 
@@ -731,10 +829,14 @@ impl App {
     }
 
     pub(crate) fn fit_camera(&mut self, tx: &mut Tx) {
+        self.stop_flying();
+        self.resolve_home(false);
+        let projection = self.projection();
         let reduced = self.reduced_motion.get();
         let Some(camera) = self.camera_mut() else {
             return;
         };
+        camera.set_orthographic(projection);
         if reduced {
             camera.fit();
         } else {
@@ -744,6 +846,7 @@ impl App {
     }
 
     pub(crate) fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
+        self.stop_flying();
         let reduced = self.reduced_motion.get();
         let Some(camera) = self.camera_mut() else {
             return;
@@ -880,6 +983,7 @@ impl App {
 
     fn new_camera(&self) -> Camera {
         let mut camera = Camera::new();
+        camera.set_orthographic(self.preferences.schematic_orthographic);
         camera.set_grid(self.grid);
         camera
     }
@@ -1078,6 +1182,7 @@ impl App {
     }
 
     pub(crate) fn fail_preview(&mut self, message: String) {
+        self.stop_flying();
         self.load_id = self.fresh_load();
         self.reap_loader();
         self.active_key = None;
@@ -1132,6 +1237,7 @@ impl App {
     }
 
     fn switch_preview(&mut self, id: u64) {
+        self.stop_flying();
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
             return;
         };
@@ -1222,6 +1328,13 @@ impl App {
     }
 
     fn load_file(&mut self, path: PathBuf) {
+        let orthographic = self.preferences.schematic_orthographic;
+        if let Some(tab) = self.active_tab_mut()
+            && tab.camera.is_world()
+        {
+            tab.interacted = false;
+            tab.camera.set_orthographic(orthographic);
+        }
         self.preview = Preview::Loading("Opening schematic", 0, 0);
         self.active_key = Some(CacheKey::File(path.clone()));
         self.submit_file(path, false);
@@ -1256,10 +1369,9 @@ impl App {
             }
             if let Some(tab) = self.active_tab_mut()
                 && !tab.loaded
+                && entry.streamer.is_none()
             {
-                if entry.streamer.is_none()
-                    && let Preview::Ready(metadata) = &entry.preview
-                {
+                if let Preview::Ready(metadata) = &entry.preview {
                     tab.finish_file(metadata);
                 } else if let Some((min, max)) = scene.model_bounds() {
                     tab.apply_bounds(min, max);
@@ -1555,39 +1667,78 @@ impl App {
         false
     }
 
-    fn framing_radius(&self) -> f32 {
-        let radius = self.preferences.world.block_radius();
-        if self
-            .active_tab()
-            .is_some_and(|tab| tab.path.parent() == Some(&self.world_demo_dir))
-        {
-            return radius.min(112.0);
+    fn projection(&self) -> bool {
+        if self.streamer.is_some() {
+            self.preferences.world_orthographic
+        } else {
+            self.preferences.schematic_orthographic
         }
-        radius
+    }
+
+    fn resolve_home(&mut self, initial: bool) {
+        if let Some([x, _, z]) = self.active_tab().and_then(|tab| tab.camera.home())
+            && let Some(y) = self.streamer.as_ref().and_then(|s| s.surface_y(x, z))
+            && let Some(tab) = self.active_tab_mut()
+        {
+            tab.camera.set_home_height(y, initial);
+        }
     }
 
     fn focus_world(&mut self) {
         self.stream_view = None;
-        let radius = self.framing_radius();
+        let radius = self.preferences.world.block_radius();
+        let ortho = self.preferences.world_orthographic;
+        let ready = matches!(self.preview, Preview::Ready(_));
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if tab.loaded || tab.interacted {
-            return;
+        let mut unframed = None;
+        if !tab.camera.is_world()
+            && let Some(focus) = world::region_focus(&tab.path)
+        {
+            tab.interacted = false;
+            tab.camera.set_world(focus, radius, ortho);
+            unframed = Some((tab.id, tab.path.clone(), focus));
         }
-        let focus = world::region_focus(&tab.path).unwrap_or_else(|| tab.camera.look_target());
-        tab.frame_region(focus, radius);
-        let forward = tab.camera.forward();
+        // Terrain that is already resident sends no event to finish this tab's setup.
+        tab.loaded |= ready;
+        if !tab.interacted {
+            self.resolve_home(true);
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         if let Some(streamer) = &self.streamer {
-            streamer.set_view(focus, forward);
+            streamer.set_view(view);
+        }
+        if let Some((id, path, centre)) = unframed {
+            self.background(
+                move || Ok(world::start_focus(&path)),
+                move |s, focus, _| {
+                    if let Ok(Some(focus)) = focus
+                        && focus != centre
+                    {
+                        s.reframe_region(id, focus);
+                    }
+                },
+            );
         }
     }
 
-    fn stream_focus(&self, camera: &Camera) -> [f32; 3] {
-        if self.spectator {
-            camera.eye_position()
-        } else {
-            camera.look_target()
+    /// Moves a region tab nobody has touched yet to terrain that exists.
+    fn reframe_region(&mut self, id: u64, focus: [f32; 3]) {
+        let radius = self.preferences.world.block_radius();
+        let ortho = self.preferences.world_orthographic;
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.interacted || !tab.camera.is_world() {
+            return;
+        }
+        tab.camera.set_world(focus, radius, ortho);
+        if self.streamer.is_some() && self.active == Some(id) {
+            self.focus_world();
         }
     }
 
@@ -1615,27 +1766,16 @@ impl App {
         let atlas_side = scene.lock().max_texture_side().min(preview::MAX_ATLAS_SIDE);
         let upload = scene.lock().upload_window(3);
         self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
-        let initial = self
-            .active_tab()
-            .is_some_and(|tab| !tab.loaded && !tab.interacted);
-        let (focus, forward) = self
-            .active_tab()
-            .map(|tab| {
-                let focus = self.stream_focus(&tab.camera);
-                let focus = if initial {
-                    layout.opened_focus().unwrap_or(focus)
-                } else {
-                    focus
-                };
-                (focus, tab.camera.forward())
-            })
-            .unwrap_or(([0.0; 3], [0.0, 0.0, -1.0]));
-        if initial {
-            let radius = self.framing_radius();
-            if let Some(tab) = self.active_tab_mut() {
-                tab.frame_region(focus, radius);
-            }
+        let radius = self.preferences.world.block_radius();
+        let ortho = self.preferences.world_orthographic;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if !tab.camera.is_world() {
+            tab.interacted = false;
+            tab.camera.set_world(layout.focus, radius, ortho);
         }
+        let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         let options = self.preferences.preview_options();
         let start = world::Start {
             load_id,
@@ -1645,8 +1785,7 @@ impl App {
             scene: &scene,
             upload,
             dispatch,
-            focus,
-            forward,
+            view,
             atlas_side,
             thread_count: options.thread_count,
             packs: self.parsed_packs.clone(),
@@ -1724,11 +1863,11 @@ impl App {
                         .iter()
                         .chain(info.max.iter())
                         .all(|value| value.is_finite());
+                if self.active_tab().is_some_and(|tab| !tab.interacted) {
+                    self.resolve_home(true);
+                }
                 if let Some(tab) = self.active_tab_mut() {
                     tab.loaded = true;
-                    if bounded {
-                        tab.camera.update_model_bounds(info.min, info.max);
-                    }
                 }
                 if bounded {
                     let scene = self.gpu.lock().scene();
@@ -2091,6 +2230,14 @@ impl App {
         if self.spectator {
             self.stop_flying();
         } else if matches!(self.preview, Preview::Ready(_)) {
+            let fov = self.preferences.fov;
+            let sensitivity = self.preferences.sensitivity;
+            let Some(camera) = self.camera_mut() else {
+                return;
+            };
+            camera.set_sensitivity(sensitivity);
+            camera.enter_flight(fov);
+            tx.set_pointer_mode(rune::PointerMode::locked());
             self.spectator = true;
             self.look_previous = None;
             tx.focus(VIEWPORT, false);
@@ -2098,6 +2245,14 @@ impl App {
     }
 
     pub(crate) fn stop_flying(&mut self) {
+        if !self.spectator {
+            return;
+        }
+        let streamer = self.streamer.as_ref();
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
+            tab.camera
+                .leave_flight(|eye, forward| streamer?.pick(eye, forward));
+        }
         self.spectator = false;
         self.movement.clear();
         self.look_previous = None;
@@ -2149,6 +2304,22 @@ impl App {
     }
 
     fn apply_preview_preferences(&mut self) {
+        let projections = [
+            self.preferences.schematic_orthographic,
+            self.preferences.world_orthographic,
+        ];
+        for tab in &mut self.tabs {
+            let world = tab.camera.is_world();
+            if world {
+                tab.camera
+                    .set_world_radius(self.preferences.world.block_radius());
+            }
+            let index = usize::from(world);
+            if projections[index] != self.projections[index] {
+                tab.camera.set_orthographic(projections[index]);
+            }
+        }
+        self.projections = projections;
         if let Some(streamer) = &self.streamer {
             streamer.set_settings(self.preferences.world.clone());
         }
@@ -2347,10 +2518,14 @@ impl App {
         if self.spectator {
             if bound(FlyExit) {
                 self.stop_flying();
+                tx.set_pointer_mode(rune::PointerMode::FREE);
                 return true;
             }
             for action in [FlyForward, FlyBackward, FlyLeft, FlyRight, FlyUp, FlyDown] {
                 if bound(action) {
+                    if self.movement.is_empty() {
+                        self.last_poll = Some(tx.clock());
+                    }
                     self.movement.insert(action);
                     return true;
                 }
@@ -2372,7 +2547,11 @@ impl App {
             return true;
         }
         if bound(ZoomIn) || bound(ZoomOut) {
-            let factor = if bound(ZoomIn) { 0.88 } else { 1.12 };
+            let factor = if bound(ZoomIn) {
+                ZOOM_STEP
+            } else {
+                ZOOM_STEP.recip()
+            };
             self.zoom_camera(factor, tx);
             return true;
         }
@@ -2844,7 +3023,7 @@ mod tests {
         // Rune reports wheel-up as a positive delta.
         let mut wheel_up = ready_app(None);
         wheel_up.preferences.set_invert_scroll(false);
-        wheel_up.wheel_zoom(120.0);
+        scroll(&mut wheel_up, 120.0);
         let mut zoomed_in = ready_app(None);
         zoomed_in.tabs[0].camera.zoom((-0.12_f32).exp());
         assert!(projections_match(
@@ -2858,7 +3037,7 @@ mod tests {
 
         let mut wheel_down = ready_app(None);
         wheel_down.preferences.set_invert_scroll(false);
-        wheel_down.wheel_zoom(-120.0);
+        scroll(&mut wheel_down, -120.0);
         let mut zoomed_out = ready_app(None);
         zoomed_out.tabs[0].camera.zoom((0.12_f32).exp());
         assert!(projections_match(
@@ -2871,13 +3050,13 @@ mod tests {
     fn inverted_mouse_scroll_zooms_the_opposite_way() {
         let mut wheel_up = ready_app(None);
         wheel_up.preferences.set_invert_scroll(false);
-        wheel_up.wheel_zoom(120.0);
+        scroll(&mut wheel_up, 120.0);
         let mut inverted_down = ready_app(None);
         inverted_down.preferences.set_invert_scroll(true);
-        inverted_down.wheel_zoom(-120.0);
+        scroll(&mut inverted_down, -120.0);
         let mut inverted_up = ready_app(None);
         inverted_up.preferences.set_invert_scroll(true);
-        inverted_up.wheel_zoom(120.0);
+        scroll(&mut inverted_up, 120.0);
 
         assert!(projections_match(
             camera_projection(&wheel_up),
@@ -2929,26 +3108,110 @@ mod tests {
         );
     }
 
+    fn scroll(app: &mut App, dy: f32) {
+        let [x, y] = app.active_tab().unwrap().camera.viewport_center();
+        app.wheel_camera(&WheelEvent::new(0.0, dy).at(x, y));
+    }
+
     #[test]
-    fn streaming_view_tracks_horizontal_steps_and_turns() {
-        let sent = StreamView {
-            at: 0.0,
-            column: (0, 0),
-            focus: [8.0, 64.0, 8.0],
-            forward: [0.0, 0.0, -1.0],
+    fn spectator_scroll_changes_speed_without_zooming_or_moving_the_eye() {
+        let mut app = ready_app(None);
+        let mut tx = Tx::default();
+        app.toggle_flying(&mut tx);
+        let before = camera_projection(&app);
+        let initial = app.tabs[0].camera.flight_speed();
+        let mut wheel = WheelEvent::new(0.0, 120.0);
+        wheel.ticks = Some(3.0);
+        app.preferences.set_invert_scroll(false);
+        app.wheel_camera(&wheel);
+        assert_eq!(app.tabs[0].camera.flight_speed(), 2.0 * initial);
+        assert!(projections_match(before, camera_projection(&app)));
+        app.preferences.set_invert_scroll(true);
+        app.wheel_camera(&wheel);
+        assert_eq!(app.tabs[0].camera.flight_speed(), initial);
+    }
+
+    #[test]
+    fn a_region_generated_only_in_a_corner_opens_even_from_an_empty_view() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
         };
-        let moved = |dx: f32, column| sent.changed([8.0 + dx, 64.0, 8.0], sent.forward, column);
-        assert!(!moved(7.9, sent.column));
-        assert!(moved(8.0, sent.column));
-        assert!(moved(1.0, (1, 0)));
-        assert!(!sent.changed([8.0, 900.0, 8.0], [0.0, 0.8, -0.6], sent.column));
-        let yaw = |degrees: f32| {
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            [sin, 0.0, -cos]
-        };
-        assert!(!sent.changed(sent.focus, yaw(10.0), sent.column));
-        assert!(sent.changed(sent.focus, yaw(15.0), sent.column));
-        assert!(sent.changed(sent.focus, yaw(-15.0), sent.column));
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let region = root.join("region");
+        let opened = resources::world_demo(&region, true).unwrap();
+        let mut bytes = std::fs::read(&opened).unwrap();
+        for (chunk, location) in bytes[..4096].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if chunk % 32 >= 4 || chunk / 32 < 28 {
+                *location = [0; 4];
+            }
+        }
+        std::fs::write(&opened, bytes).unwrap();
+        let sibling = region.join("r.0.0.mca");
+        std::fs::write(&sibling, [0; 8192]).unwrap();
+        assert_eq!(world::start_focus(&opened), Some([568.0, 64.0, 456.0]));
+        assert_eq!(world::start_focus(&sibling), world::region_focus(&sibling));
+
+        let nearby = Arc::new(Nearby::new(vec![opened, sibling]));
+        for empty_view in [false, true] {
+            let mut app = App::new();
+            app.preferences.world = Default::default();
+            app.preferences.world.enabled = true;
+            app.world_enabled = true;
+            app.started = true;
+            app.setup(Arc::new(|| ()));
+            app.set_gpu(&gpu.device, &gpu.queue);
+            let sparse = app.add_tab(0, Arc::clone(&nearby));
+            if empty_view {
+                app.tabs[0]
+                    .camera
+                    .set_world([768.0, 64.0, 256.0], 384.0, true);
+            }
+            app.switch_preview(sparse);
+            let start = Instant::now();
+            while !matches!(app.preview, Preview::Ready(_)) || app.load_started.is_some() {
+                if let Preview::Failed(error) = &app.preview {
+                    panic!("empty view {empty_view}: {error}");
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "timed out");
+                app.poll(start.elapsed().as_secs_f64(), &mut Tx::default());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.source.is_some());
+            let id = app.add_tab(1, Arc::clone(&nearby));
+            app.switch_preview(id);
+            assert!(app.active_tab().unwrap().loaded);
+
+            // A region shown for the first time beside its loaded neighbour.
+            app.tabs[0].camera = app.new_camera();
+            app.tabs[0].interacted = false;
+            app.switch_preview(sparse);
+            while app.tabs[0].camera.focus()[0] != 568.0 {
+                assert!(start.elapsed() < Duration::from_secs(60), "not reframed");
+                app.poll(start.elapsed().as_secs_f64(), &mut Tx::default());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_view_tracks_the_footprint_and_not_only_the_column() {
+        let mut camera = Camera::new();
+        camera.set_world([8.0, 64.0, 8.0], 384.0, true);
+        let sent = StreamView::new(&camera, 0.0);
+        assert!(!sent.changed(StreamView::new(&camera, 1.0)));
+        camera.zoom(0.88);
+        assert!(sent.changed(StreamView::new(&camera, 1.0)));
+        camera.fit();
+        camera.orbit(0.0, 40.0);
+        assert!(sent.changed(StreamView::new(&camera, 1.0)));
+        camera.fit();
+        camera.enter_flight(70.0);
+        let flying = StreamView::new(&camera, 1.0);
+        assert!(sent.changed(flying));
+        for i in [0, 2] {
+            assert!((sent.focus[i] - flying.focus[i]).abs() < 1e-4);
+        }
     }
 
     #[test]

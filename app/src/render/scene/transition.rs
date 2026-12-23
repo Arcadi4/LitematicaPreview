@@ -44,11 +44,6 @@ impl ColumnTransition {
 const STRIDE: usize = (SPAN + 2) as usize;
 pub(in crate::render) const UNIFORM_BYTES: usize = STRIDE * STRIDE * size_of::<f32>();
 
-pub(super) fn cell((x, _, z): Coord) -> usize {
-    let (left, _, top) = tile((x, 0, z));
-    (z - top + 1) as usize * STRIDE + (x - left + 1) as usize
-}
-
 pub(super) fn in_view(
     frustum: &Frustum,
     (mut min, max): ([f32; 3], [f32; 3]),

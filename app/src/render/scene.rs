@@ -16,8 +16,7 @@ use transition::Transitions;
 
 type Coord = (i32, i32, i32);
 
-/// Bytes per merged-quad instance: float3 min corner, u16x2 sizes, snorm8x4
-/// normal and unorm8x4 tint.
+/// Chunk XZ, local XZ and layer, sizes, normal and tint. See `Patch::pack`.
 const TERRAIN_INSTANCE_STRIDE: usize = 24;
 
 /// One mesh part.
@@ -143,21 +142,23 @@ impl Scene {
             });
             self.queue.write_buffer(&geometry, 0, &batch.geometry);
             let compact = batch.vertex_stride == 24;
-            let (origin, extent) = if compact {
+            let (mut origin, extent) = if compact {
                 (batch.origin, batch.extent)
             } else {
                 ([0.0; 3], [1.0; 3])
             };
             let mut uniform_bytes = [0u8; PART_UNIFORM_BYTES as usize];
+            if let Some((x, _, z)) = batch.chunk_coord {
+                origin[0] -= x as f32 * 16.0;
+                origin[2] -= z as f32 * 16.0;
+                uniform_bytes[12..16].copy_from_slice(&x.to_le_bytes());
+                uniform_bytes[28..32].copy_from_slice(&z.to_le_bytes());
+            }
             for (base, values) in [(0, origin), (16, extent)] {
                 for (axis, value) in values.iter().enumerate() {
                     let at = base + axis * 4;
                     uniform_bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
-            }
-            if let Some(coord) = batch.chunk_coord {
-                let column = transition::cell(coord) as f32;
-                uniform_bytes[28..32].copy_from_slice(&column.to_le_bytes());
             }
             let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh batch transform"),
@@ -596,7 +597,7 @@ impl Scene {
             self.draw_batch(&mut draw, pass, batch, tile_motion(batch.coord), false);
         }
         if let Some(transitions) = transitions {
-            for flight in self.flights(transitions, camera.eye_position()) {
+            for flight in self.flights(transitions, camera) {
                 if let Some(patch) = flight.terrain {
                     self.draw_patch(&mut draw, pass, patch, Role::Column, Some(flight.motion));
                 }
@@ -616,20 +617,27 @@ impl Scene {
         Ok(())
     }
 
-    /// Columns in flight, farthest from `eye` first.
+    /// Columns in flight, back to front along the viewing rays.
     ///
     /// They fade while still writing depth, so they draw after all settled
     /// opaque geometry and back to front: anything drawn behind one later
     /// fails the depth test and leaves a hole in the fade.
-    fn flights<'a>(&'a self, transitions: &'a Transitions, eye: [f32; 3]) -> Vec<Flight<'a>> {
+    fn flights<'a>(&'a self, transitions: &'a Transitions, camera: &Camera) -> Vec<Flight<'a>> {
+        let eye = camera.eye64();
+        let parallel = camera
+            .is_orthographic()
+            .then(|| camera.forward().map(f64::from));
         let mut flights: Vec<_> = transitions
             .columns()
             .map(|(coord @ (x, _, z), terrain, batch, motion)| {
-                let dx = (x * 16 + 8) as f32 - eye[0];
-                let dz = (z * 16 + 8) as f32 - eye[2];
+                let dx = f64::from(x) * 16.0 + 8.0 - eye[0];
+                let dz = f64::from(z) * 16.0 + 8.0 - eye[2];
                 Flight {
                     coord,
-                    distance: dx * dx + dz * dz,
+                    distance: match parallel {
+                        Some([x, _, z]) => dx * x + dz * z,
+                        None => dx * dx + dz * dz,
+                    },
                     terrain,
                     batch,
                     motion,
@@ -733,7 +741,7 @@ impl Scene {
 /// A column in flight and the geometry it draws with; see [`Scene::flights`].
 struct Flight<'a> {
     coord: Coord,
-    distance: f32,
+    distance: f64,
     terrain: Option<&'a TerrainPatch>,
     batch: Option<&'a GeometryBatch>,
     motion: &'a wgpu::BindGroup,

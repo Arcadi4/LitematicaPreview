@@ -11,11 +11,12 @@ use rune_kit::{
     ToastRegion,
 };
 
-use crate::app::{App, Capture, Page, Preview, VIEWPORT, title};
+use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP, title};
 use crate::browse::{self, BrowseRow};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
+use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay};
 use crate::{preferences_ui, preview, resources, update};
 
@@ -189,7 +190,7 @@ fn viewer(s: &App, kit: &Kit) -> El {
         viewer = viewer.child(
             stage_caption(s, kit)
                 .unwrap_or_else(|| preview_metadata(s, kit))
-                .absolute(12.0, 12.0),
+                .absolute(8.0, 8.0),
         );
     }
     if s.dropping {
@@ -571,52 +572,43 @@ fn stage(s: &App, kit: &Kit) -> El {
         .min_h(0.0)
         .pointer_buttons([PointerButton::Middle, PointerButton::Secondary])
         .on_drag(|s: &mut App, drag, tx| {
-            let now = [drag.dx, drag.dy];
+            let now = [drag.x, drag.y];
+            let pan = tx.button() == PointerButton::Middle
+                || tx.button() == PointerButton::Secondary
+                || tx.mods().shift;
             match drag.phase {
                 Phase::Down => {
-                    s.drag_previous = now;
+                    s.start_drag(now, pan);
                     tx.focus(VIEWPORT, false);
                 }
                 Phase::Move => {
                     let [dx, dy] = [now[0] - s.drag_previous[0], now[1] - s.drag_previous[1]];
-                    s.drag_previous = now;
-                    let pan = tx.button() == PointerButton::Middle
-                        || tx.button() == PointerButton::Secondary
-                        || tx.mods().shift;
                     if !s.spectator {
                         s.drag_camera(dx, dy, pan);
                     }
+                    s.drag_previous = now;
                 }
                 Phase::Up => s.drag_previous = [0.0; 2],
             }
         })
-        .on_pointer_move_local(|s: &mut App, point, _| {
-            if !s.spectator {
+        .on_pointer_move_local(|s: &mut App, point, tx| {
+            if !s.spectator || tx.pointer_mode() != rune::PointerMode::FREE {
                 return;
             }
             let now = [point.x, point.y];
             if let Some(last) = s.look_previous.replace(now) {
-                let sensitivity = s.preferences.sensitivity;
-                s.look_camera(
-                    (now[0] - last[0]) * sensitivity,
-                    (now[1] - last[1]) * sensitivity,
-                );
+                s.look_camera(now[0] - last[0], now[1] - last[1]);
             }
         })
         .on_wheel(|s: &mut App, wheel, _| {
-            if s.spectator {
-                return false;
-            }
-            s.wheel_zoom(wheel.dy);
+            s.wheel_camera(&wheel);
             true
         })
         .on_magnify(|s: &mut App, event, _| {
             if s.spectator {
                 return false;
             }
-            if let Some(camera) = s.camera_mut() {
-                camera.zoom((1.0 + event.delta).recip());
-            }
+            s.zoom_at([event.x, event.y], (1.0 + event.delta).recip());
             true
         });
     let mut preview = col()
@@ -634,7 +626,7 @@ fn stage(s: &App, kit: &Kit) -> El {
             .pin(Some(8.0), None, Some(12.0), Some(8.0))
             .gap(12.0)
             .center_y()
-            .child(view_controls(s, kit)),
+            .child(viewport_overlay(kit).child(view_controls(s, kit))),
     );
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
@@ -978,9 +970,70 @@ fn stage_caption(s: &App, kit: &Kit) -> Option<El> {
     Some(caption)
 }
 
+fn viewport_overlay(kit: &Kit) -> El {
+    row()
+        .center_y()
+        .padding(4.0)
+        .radius(6.0)
+        .fill(kit.alpha(kit.c.bg_base, 0.9))
+}
+
 fn view_controls(s: &App, kit: &Kit) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
+    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
+    if s.spectator
+        && let Some(tab) = s.active_tab()
+    {
+        return row()
+            .key("flight-controls")
+            .gap(8.0)
+            .center_y()
+            .child(
+                IconButton::new(Icon::Person.glyph())
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .label("Leave spectator")
+                    .shortcut(shortcut(Action::FlyExit))
+                    .on_press(App::toggle_flying)
+                    .build(kit)
+                    .key("spectator"),
+            )
+            .child(
+                text(format!(
+                    "{:.1} blocks/s · Scroll to change speed · {} to exit",
+                    tab.camera.flight_speed(),
+                    shortcut(Action::FlyExit)
+                ))
+                .font(kit.ty.small)
+                .color(kit.c.text_base),
+            );
+    }
+    let mut presets = row().gap(2.0);
+    if loaded {
+        for (name, preset) in [
+            ("Isometric", Preset::Isometric),
+            ("Top", Preset::Top),
+            ("Front", Preset::Front),
+        ] {
+            if world && matches!(preset, Preset::Front) {
+                continue;
+            }
+            presets = presets.child(
+                Button::new(name)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut App| {
+                        if let Some(camera) = s.camera_mut() {
+                            camera.preset(preset);
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("view-{name}"))
+                    .help("Use an orthographic view until Fit or Home"),
+            );
+        }
+    }
     row()
         .key("view-controls")
         .gap(2.0)
@@ -989,8 +1042,12 @@ fn view_controls(s: &App, kit: &Kit) -> El {
             IconButton::new(Icon::FullScreen.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label("Fit")
-                .help("Fit the schematic in view")
+                .label(if world { "Home" } else { "Fit" })
+                .help(if world {
+                    "Return to the opened region"
+                } else {
+                    "Fit the schematic in view"
+                })
                 .shortcut(shortcut(Action::Fit))
                 .on_press(|s: &mut App, tx: &mut Tx| s.fit_camera(tx))
                 .build(kit)
@@ -1003,7 +1060,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .label("Zoom out")
                 .help("Zoom out")
                 .shortcut(shortcut(Action::ZoomOut))
-                .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(1.12, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(ZOOM_STEP.recip(), tx))
                 .build(kit)
                 .key("zoom-out"),
         )
@@ -1014,7 +1071,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .label("Zoom in")
                 .help("Zoom in")
                 .shortcut(shortcut(Action::ZoomIn))
-                .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(0.88, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(ZOOM_STEP, tx))
                 .build(kit)
                 .key("zoom-in"),
         )
@@ -1041,36 +1098,23 @@ fn view_controls(s: &App, kit: &Kit) -> El {
             IconButton::new(Icon::Person.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label(if s.spectator {
-                    "Exit spectator mode"
-                } else {
-                    "Spectator mode"
-                })
-                .help(if s.spectator {
-                    "Return to orbiting"
-                } else {
-                    "Move the pointer to look around"
-                })
+                .label("Spectator mode")
+                .help("Fly with the keyboard and mouse. Scroll to change speed.")
                 .shortcut(shortcut(Action::ToggleSpectator))
-                .state(if s.spectator {
-                    rune_kit::State::Pressed
-                } else {
-                    rune_kit::State::Rest
-                })
                 .disabled(!loaded)
                 .on_press(App::toggle_flying)
                 .build(kit)
                 .key("spectator"),
         )
+        .child(presets)
 }
 
 fn export_controls(s: &App, kit: &Kit) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
-    row()
+    viewport_overlay(kit)
         .key("export-controls")
         .pin(None, Some(8.0), Some(8.0), None)
         .gap(2.0)
-        .center_y()
         .child(
             IconButton::new(Icon::Copy.glyph())
                 .variant(IconButtonVariant::GhostMuted)
@@ -1105,10 +1149,12 @@ fn preview_metadata(s: &App, kit: &Kit) -> El {
         Preview::Failed(_) => "Preview unavailable".into(),
         Preview::None => "Preparing preview…".into(),
     };
-    text(counts)
-        .key("preview-metadata")
-        .font(kit.ty.small)
-        .color(kit.c.text_weak)
+    viewport_overlay(kit).inert().child(
+        text(counts)
+            .key("preview-metadata")
+            .font(kit.ty.small)
+            .color(kit.c.text_muted),
+    )
 }
 
 fn toast_entry(toast: El) -> El {

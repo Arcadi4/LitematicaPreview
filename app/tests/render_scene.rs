@@ -228,7 +228,7 @@ fn render_pixels(
     let target = device.create_texture(&descriptor);
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene regression depth"),
-        format: wgpu::TextureFormat::Depth24Plus,
+        format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         ..descriptor
     });
@@ -256,7 +256,7 @@ fn render_pixels(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(0.0),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -337,7 +337,7 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
         &queue,
         1,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth32Float,
     );
     let status = DeviceStatus::new(device.clone());
     let uploads = Arc::new(UploadWindow::with_device(&status, 1));
@@ -456,6 +456,50 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
             println!("Rendered {label} blend: compact={compact}");
         }
     }
+    // At 4096 blocks these surfaces are less than one fixed-point depth
+    // step apart. The nearer quad must replace the farther one and survive
+    // another draw behind it.
+    let mut scene = Scene::new(device.clone(), queue.clone());
+    for (slot, z) in [(0, -4097.0), (1, -4096.0), (2, -4097.0)] {
+        let (mut batch, _) = quad(true, 0, 255);
+        batch.origin = [-3072.0, -3072.0, z];
+        batch.extent = [6144.0, 6144.0, 0.0];
+        batch.info.min = batch.origin;
+        batch.info.max = [3072.0, 3072.0, z];
+        batch.parts[0].texture_index = slot;
+        batch.textures[0].index = slot;
+        if slot == 1 {
+            batch.textures[0].pixels = vec![0, 255, 0, 255];
+        }
+        let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+        scene.attach_batch(&pipelines, &batch, permit).unwrap();
+    }
+    uploads.drain(&|| Ok(())).unwrap();
+    let camera = FrameCamera {
+        view_projection: render::math::perspective(std::f32::consts::FRAC_PI_2, 1.0, 0.05),
+        offset: [0.0; 3],
+        section: [0.0; 4],
+    };
+    let bounds = ([-3072.0, -3072.0, -4097.0], [3072.0, 3072.0, -4096.0]);
+    let image = render_pixels(&device, &queue, &pipelines, &scene, camera, bounds);
+    assert!(image[center + 1] > 200 && image[center] == 0);
+
+    // A one-block delta is lost if added to this absolute origin first.
+    let (mut batch, mut camera) = quad(true, 0, 255);
+    batch.origin[0] = 16_777_216.0;
+    batch.extent[0] = 1.0;
+    batch.chunk_coord = Some((1_048_576, 0, 3));
+    batch.info.min[0] = batch.origin[0];
+    batch.info.max[0] = batch.origin[0] + 2.0;
+    camera.offset[0] = -batch.origin[0];
+    camera.view_projection[0] = 1.5;
+    let mut scene = Scene::new(device.clone(), queue.clone());
+    let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
+    scene.attach_batch(&pipelines, &batch, permit).unwrap();
+    uploads.drain(&|| Ok(())).unwrap();
+    let bounds = (batch.info.min, batch.info.max);
+    let image = render_pixels(&device, &queue, &pipelines, &scene, camera, bounds);
+    assert!(image[center] > 200, "compact local vertex collapsed");
     let error = pollster::block_on(errors.pop());
     assert!(error.is_none(), "Scene rendering validation: {error:?}");
 }
@@ -529,7 +573,7 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
     };
     let camera = FrameCamera {
         view_projection: [
-            0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 1.0,
         ],
         offset: [0.0; 3],
         section: [1.0, 1.0, 1.0, 0.0],
@@ -547,7 +591,7 @@ fn section_clip_uses_block_cells_not_shifted_integers() {
         &gpu.queue,
         1,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth32Float,
     );
     let status = DeviceStatus::new(gpu.device.clone());
     let uploads = Arc::new(UploadWindow::with_device(&status, 1));
@@ -681,7 +725,7 @@ fn quantized_upper_bottom_face_is_not_kept_at_the_cut() {
         &gpu.queue,
         1,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Depth24Plus,
+        wgpu::TextureFormat::Depth32Float,
     );
     let status = DeviceStatus::new(gpu.device.clone());
     let uploads = Arc::new(UploadWindow::with_device(&status, 1));

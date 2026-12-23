@@ -1,9 +1,5 @@
-// wgpu port of the renderer.ts scene pass: `VERTEX_SOURCE` + `FRAGMENT_SOURCE`.
-//
-// Pipeline mirror of the WebGL 2 shader:
-//   * the vertex shader decodes block-space positions the same way
-//     (`meshOrigin + position * meshExtent + offset`, then the MVP matrix);
-//   * the fragment shader keeps the exact cutout, lighting and alpha rules.
+// Project relative to the camera's render origin. Keep column ownership,
+// section cuts and transition noise in the original block coordinate system.
 // sRGB decoding happens in the sampler (Rgba8UnormSrgb textures), so tint and
 // lighting run in linear space like the WebGL renderer, which relied on its
 // sRGB attachment. The sRGB surface encodes the linear result on write.
@@ -11,19 +7,18 @@
 struct Camera {
     // Per frame: `projection * view`.
     view_projection: mat4x4<f32>,
-    // The `-centre` translation that parks the model bounds at the origin.
-    // renderer.ts applied this to the scene pass only; the grid pass used a
-    // zero offset, which lives in its own uniform buffer.
+    // Negative render origin: chunk-aligned in streamed worlds.
     offset: vec3<f32>,
     // Inclusive source block layers, as `[low, high, enabled, 0]`.
     section: vec4<f32>,
 };
 
 struct Part {
-    // Batch origin/extent, or 0/1 for absolute float positions.
+    // Chunk-local origin for streamed geometry.
     origin: vec3<f32>,
+    chunk_x: i32,
     extent: vec3<f32>,
-    column: f32,
+    chunk_z: i32,
 };
 
 override alpha_mode: u32;
@@ -31,7 +26,7 @@ override alpha_mode: u32;
 struct Light {
     // xyz: direction toward the light; w: ambient level.
     direction: vec4<f32>,
-    // Sunlight, boundary fog enabled, source-space eye X/Z.
+    // Sunlight, fog mode (off / perspective / parallel), render eye or ray XZ.
     levels: vec4<f32>,
     // `ColumnTransition::uniform`: style, then blocks a moving column travels.
     motion: vec4<f32>,
@@ -51,8 +46,8 @@ const ROLE_MERGED: u32 = 0u;
 const ROLE_COLUMN: u32 = 1u;
 const ROLE_SEAM: u32 = 2u;
 
-fn cell_index(column: vec2<f32>) -> u32 {
-    let cell = vec2<u32>(vec2<i32>(floor(column)) + 2) & vec2<u32>(3u);
+fn cell_index(column: vec2<i32>) -> u32 {
+    let cell = vec2<u32>(column + 2) & vec2<u32>(3u);
     return 7u + cell.y * 6u + cell.x;
 }
 
@@ -67,7 +62,7 @@ fn presence(index: u32) -> f32 {
 
 // Fog follows a residency field interpolated between column centres, so the
 // loaded perimeter fades along a smooth curve instead of column steps.
-fn boundary_fog(index: u32, point: vec2<f32>, from_eye: vec2<f32>, normal: vec2<f32>) -> f32 {
+fn boundary_fog(index: u32, point: vec2<f32>, ray: vec2<f32>, normal: vec2<f32>) -> f32 {
     let offset = point - 0.5;
     let toward = offset >= vec2<f32>(0.0);
     let sign = select(vec2<f32>(-1.0), vec2<f32>(1.0), toward);
@@ -88,7 +83,7 @@ fn boundary_fog(index: u32, point: vec2<f32>, from_eye: vec2<f32>, normal: vec2<
         return 0.0;
     }
     // Only soften edges where the view continues out of loaded terrain.
-    let facing = smoothstep(0.0, 0.65, dot(outward / steepness, from_eye) / max(length(from_eye), 16.0));
+    let facing = smoothstep(0.0, 0.65, dot(outward / steepness, ray));
     // Exposed cut walls stay clear so their cross-section reads.
     let on_cut = (abs(offset) > vec2<f32>(0.499)) & (sign * normal > vec2<f32>(0.99));
     let wall = max(select(0.0, 1.0 - side, on_cut.x), select(0.0, 1.0 - end, on_cut.y));
@@ -145,8 +140,9 @@ fn growth_front(index: u32, point: vec2<f32>) -> f32 {
 
 // How far a block of a Grow column has condensed at `progress`: 0 hidden,
 // 1 fully its own colour. Every fragment of a block shares the result.
-fn grown(block: vec3<i32>, index: u32, cell: vec2<f32>, progress: f32) -> f32 {
-    let point = (vec2<f32>(block.xz) + 0.5) / 16.0 - cell;
+fn grown(local: vec3<i32>, chunk: vec2<i32>, index: u32, cell: vec2<f32>, progress: f32) -> f32 {
+    let point = (vec2<f32>(local.xz) + 0.5) / 16.0 - cell;
+    let block = local + vec3<i32>(chunk.x, 0, chunk.y) * 16;
     let threshold = clamp(
         mix(growth_front(index, point), value_noise(vec3<f32>(block) / 7.0), GROWTH_NOISE)
             + (block_hash(block) - 0.5) * 0.08,
@@ -156,8 +152,15 @@ fn grown(block: vec3<i32>, index: u32, cell: vec2<f32>, progress: f32) -> f32 {
     return clamp((progress - (1.0 - GROWTH_BAND) * threshold) / GROWTH_BAND, 0.0, 1.0);
 }
 
-fn project(local: vec3<f32>, drop: f32) -> vec4<f32> {
-    return camera.view_projection * vec4<f32>(local + camera.offset - vec3<f32>(0, drop * lighting.motion.y, 0), 1.0);
+// Integer cancellation keeps GPU fast math from adding sub-block offsets
+// to a distant absolute coordinate before subtracting the camera origin.
+fn render_origin(chunk: vec2<i32>) -> vec2<f32> {
+    let whole = floor(camera.offset.xz);
+    return vec2<f32>(chunk * 16 + vec2<i32>(whole)) + fract(camera.offset.xz);
+}
+
+fn project(position: vec3<f32>, drop: f32) -> vec4<f32> {
+    return camera.view_projection * vec4<f32>(position - vec3<f32>(0, drop * lighting.motion.y, 0), 1.0);
 }
 
 struct VertexOutput {
@@ -169,13 +172,36 @@ struct VertexOutput {
     @location(3) block_y: f32,
     // Centroid: an MSAA edge pixel centre can fall past the quad into a
     // neighbouring column, whose motion would then discard the fragment.
-    @location(4) @interpolate(perspective, centroid) source_xz: vec2<f32>,
+    @location(4) @interpolate(perspective, centroid) local_xz: vec2<f32>,
     @location(5) @interpolate(flat) role: u32,
     @location(6) @interpolate(flat) opacity: f32,
+    @location(7) @interpolate(flat) chunk: vec2<i32>,
 };
 
-// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
-// UNORM8x4 color. The normalized position is expanded by the part uniforms.
+fn mesh_vertex(
+    delta: vec3<f32>,
+    tex_uv: vec2<f32>,
+    normal: vec4<f32>,
+    tint: vec4<f32>,
+) -> VertexOutput {
+    var output: VertexOutput;
+    let chunk = vec2<i32>(part.chunk_x, part.chunk_z);
+    let drop = displacement(cell_index(chunk));
+    let origin = render_origin(chunk);
+    let local = part.origin + delta;
+    output.position = project(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
+    output.opacity = 1.0 - drop;
+    output.tex_uv = tex_uv;
+    output.normal = normal;
+    output.tint = tint;
+    output.block_y = local.y;
+    output.local_xz = local.xz;
+    output.chunk = chunk;
+    output.role = ROLE_COLUMN;
+    return output;
+}
+
+// Compact positions are normalized within the batch's bounding box.
 @vertex
 fn vertex_compact(
     @location(0) packed_position: vec4<f32>,
@@ -183,23 +209,11 @@ fn vertex_compact(
     @location(2) normal: vec4<f32>,
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
-    var output: VertexOutput;
-    let local = part.origin + packed_position.xyz * part.extent;
-    let cell = u32(part.column);
-    let drop = displacement(cell);
-    output.position = project(local, drop);
-    output.opacity = 1.0 - drop;
-    output.tex_uv = tex_uv;
-    output.normal = normal;
-    output.tint = tint;
-    output.block_y = local.y;
-    output.source_xz = local.xz;
-    output.role = ROLE_COLUMN;
-    return output;
+    return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, tint);
 }
 
-// 28-byte wide vertex: float3 absolute position, float2 uv, SNORM8x4 normal,
-// UNORM8x4 color. The part uniforms are 0/1, so the position passes through.
+// 28-byte wide vertex: float3 position relative to the part origin, float2 uv,
+// SNORM8x4 normal, UNORM8x4 color.
 @vertex
 fn vertex_float(
     @location(0) position: vec3<f32>,
@@ -207,19 +221,7 @@ fn vertex_float(
     @location(2) normal: vec4<f32>,
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
-    var output: VertexOutput;
-    let local = part.origin + position * part.extent;
-    let cell = u32(part.column);
-    let drop = displacement(cell);
-    output.position = project(local, drop);
-    output.opacity = 1.0 - drop;
-    output.tex_uv = tex_uv;
-    output.normal = normal;
-    output.tint = tint;
-    output.block_y = local.y;
-    output.source_xz = local.xz;
-    output.role = ROLE_COLUMN;
-    return output;
+    return mesh_vertex(position, tex_uv, normal, tint);
 }
 
 // Core's tiled UV orientation, with both triangles wound outwards.
@@ -231,10 +233,12 @@ const TERRAIN_UV = array<vec2<f32>, 6>(
 @vertex
 fn vertex_terrain(
     @builtin(vertex_index) vertex_index: u32,
-    @location(0) min_corner: vec3<f32>,
-    @location(1) size: vec2<u32>,
-    @location(2) normal: vec4<f32>,
-    @location(3) tint: vec4<f32>,
+    @location(0) chunk: vec2<i32>,
+    @location(1) corner_xz: vec2<u32>,
+    @location(2) layer: i32,
+    @location(3) size: vec2<u32>,
+    @location(4) normal: vec4<f32>,
+    @location(5) tint: vec4<f32>,
 ) -> VertexOutput {
     let span = vec2<f32>(size);
     let uv = TERRAIN_UV[vertex_index % 6u] * span;
@@ -247,28 +251,29 @@ fn vertex_terrain(
     } else {
         offset = vec3<f32>(select(uv.x, flipped.x, normal.z < 0.0), flipped.y, 0.0);
     }
+    let origin = render_origin(chunk);
+    let min_corner = vec3<f32>(f32(corner_xz.x), f32(layer), f32(corner_xz.y)) - 0.5;
     let local = min_corner + offset;
     var output: VertexOutput;
     let role = vertex_index / 6u;
-    // Resolve the owner once per quad, never from a corner shared with an adjacent column.
-    let owner = (min_corner.xz + 0.5 - normal.xz * 0.25) / 16.0;
-    let drop = select(0.0, displacement(cell_index(owner)), role == ROLE_COLUMN);
-    output.position = project(local, drop);
+    let cell = cell_index(chunk);
+    let drop = select(0.0, displacement(cell), role == ROLE_COLUMN);
+    output.position = project(vec3<f32>(origin.x, camera.offset.y, origin.y) + local, drop);
     output.opacity = 1.0 - drop;
     if role == ROLE_SEAM {
         // Seams bind the entering column's patch, so the face's own column
         // may only be addressable as a border cell.
-        let across = cell_index((min_corner.xz + 0.5 + normal.xz * 0.25) / 16.0);
         let step = vec2<i32>(round(normal.xz));
-        let own = u32(i32(across) - step.x - 6 * step.y);
-        output.opacity = select(0.0, 1.0, displacement(across) > 0.0 && displacement(own) == 0.0);
+        let own = u32(i32(cell) - step.x - 6 * step.y);
+        output.opacity = select(0.0, 1.0, displacement(cell) > 0.0 && displacement(own) == 0.0);
     }
     output.role = role;
     output.tex_uv = uv;
     output.normal = normal;
     output.tint = tint;
     output.block_y = local.y;
-    output.source_xz = local.xz;
+    output.local_xz = local.xz;
+    output.chunk = chunk;
     return output;
 }
 
@@ -302,8 +307,8 @@ fn fragment_scene(
         }
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
-    let owner = (input.source_xz + 0.5 - input.normal.xz * 0.25) / 16.0;
-    let index = cell_index(owner);
+    let owner = floor((input.local_xz + 0.5 - input.normal.xz * 0.25) / 16.0);
+    let index = cell_index(input.chunk + vec2<i32>(owner));
     if input.opacity == 0.0 || (input.role == ROLE_MERGED && displacement(index) > 0.0) {
         discard;
     }
@@ -317,10 +322,10 @@ fn fragment_scene(
     if input.role != ROLE_SEAM && input.opacity < 1.0 {
         if lighting.motion.x == STYLE_GROW {
             let block = vec3<i32>(floor(
-                vec3<f32>(input.source_xz.x, input.block_y, input.source_xz.y) + 0.5
+                vec3<f32>(input.local_xz.x, input.block_y, input.local_xz.y) + 0.5
                     - input.normal.xyz * 0.25,
             ));
-            let shown = grown(block, index, floor(owner), input.opacity);
+            let shown = grown(block, input.chunk, index, owner, input.opacity);
             if shown == 0.0 {
                 discard;
             }
@@ -335,8 +340,13 @@ fn fragment_scene(
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
     var color = base.rgb * light;
     if lighting.levels.y > 0.0 && input.role != ROLE_SEAM {
-        let point = clamp((input.source_xz + 0.5) / 16.0 - floor(owner), vec2<f32>(0.0), vec2<f32>(1.0));
-        let haze = boundary_fog(index, point, input.source_xz - lighting.levels.zw, normal.xz);
+        let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
+        var ray = lighting.levels.zw;
+        if lighting.levels.y == 1.0 {
+            let from_eye = (render_origin(input.chunk) + input.local_xz) - lighting.levels.zw;
+            ray = from_eye / max(length(from_eye), 16.0);
+        }
+        let haze = boundary_fog(index, point, ray, normal.xz);
         color = mix(color, FOG_COLOR, 0.36 * haze);
     }
     color = mix(color, FOG_COLOR, 0.85 * mist * mist);

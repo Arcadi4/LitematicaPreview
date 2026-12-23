@@ -9,7 +9,7 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::wgpu;
 
 use crate::app::{App, GpuResources, VIEWPORT};
-use crate::preferences_ui::{SKY, TRANSITION_STAGE};
+use crate::preferences_ui::SKY;
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
 
 #[derive(Default)]
@@ -17,7 +17,7 @@ pub(crate) struct ViewerCompositor {
     device: Option<DeviceKey>,
     blit: Option<Blit>,
     sky: Option<sky::Sky>,
-    transitions: Option<transitions::TransitionStage>,
+    previews: Option<transitions::PreviewStage>,
     gpu: Option<Arc<Mutex<GpuResources>>>,
     terrain_moving: bool,
 }
@@ -37,26 +37,29 @@ impl Compositor<App> for ViewerCompositor {
             self.device = Some(device_key);
             self.blit = None;
             self.sky = None;
-            self.transitions = None;
+            self.previews = None;
             frame.rt.state.set_gpu(frame.device, frame.queue);
         }
         if let Some((rect, _)) = frame.rt.presented(SKY) {
             self.blit = None;
-            self.transitions = None;
+            self.previews = None;
             self.sky
                 .get_or_insert_with(|| sky::Sky::new(frame.device, frame.queue))
                 .draw(frame, rect);
             return;
         }
         self.sky = None;
-        if let Some((rect, _)) = frame.rt.presented(TRANSITION_STAGE) {
+        let section = frame.rt.state.preferences_section;
+        if !section.panes().is_empty()
+            && let Some((rect, _)) = frame.rt.presented("preferences-scroll")
+        {
             self.blit = None;
-            self.transitions
-                .get_or_insert_with(|| transitions::TransitionStage::new(frame.device, frame.queue))
+            self.previews
+                .get_or_insert_with(|| transitions::PreviewStage::new(frame.device, section))
                 .draw(frame, rect);
             return;
         }
-        self.transitions = None;
+        self.previews = None;
         let viewport = frame
             .rt
             .presented(VIEWPORT)
@@ -85,14 +88,12 @@ impl Compositor<App> for ViewerCompositor {
         };
         let resized = s.scene_size.replace(size) != Some(size);
         let capture = s.capture.take();
-        let fov = if s.spectator { s.preferences.fov } else { 28.0 };
         let fog = s.world_fog();
         let transition = s.preferences.world.transition;
         let Some(tab) = s.active_tab_mut() else {
             frame.draw_ui();
             return;
         };
-        tab.camera.set_fov(fov);
         if resized {
             tab.camera.resize(width, height);
         }
@@ -131,7 +132,9 @@ impl Compositor<App> for ViewerCompositor {
         }
         let Blit { slot, bindings, .. } = blit;
         let (_, binding) = bindings[0].as_ref().expect("bound preview texture");
-        slot.draw(frame, |mark| (mark == SCENE_EFFECT).then_some((binding, 0)));
+        slot.draw(frame, |mark, crop| {
+            (mark == SCENE_EFFECT).then_some((binding, crop))
+        });
     }
 
     fn partial_frames(&self) -> bool {
@@ -143,7 +146,7 @@ impl Compositor<App> for ViewerCompositor {
         self.device = None;
         self.blit = None;
         self.sky = None;
-        self.transitions = None;
+        self.previews = None;
         if let Some(gpu) = &self.gpu {
             *gpu.lock() = GpuResources::default();
         }
@@ -151,12 +154,15 @@ impl Compositor<App> for ViewerCompositor {
 
     fn animating(&self) -> bool {
         self.terrain_moving
-            || self.transitions.is_some()
+            || self
+                .previews
+                .as_ref()
+                .is_some_and(|previews| previews.moving)
             || self.sky.as_ref().is_some_and(|sky| sky.moving)
     }
 
     fn draws_own(&self) -> bool {
-        self.blit.is_some() || self.sky.is_some() || self.transitions.is_some()
+        self.blit.is_some() || self.sky.is_some() || self.previews.is_some()
     }
 }
 
@@ -272,22 +278,27 @@ impl SlotPipeline {
     fn draw<'b>(
         &mut self,
         frame: &mut Frame<'_, App>,
-        layer: impl Fn(u32) -> Option<(&'b wgpu::BindGroup, u32)>,
+        layer: impl Fn(u32, u32) -> Option<(&'b wgpu::BindGroup, u32)>,
     ) {
         let clear = frame.rt.clear_color();
         frame.prepare_ui();
         frame
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {
-                let Some((binding, index)) = layer(site.mark) else {
-                    return;
-                };
                 let [x, y, width, height] = site.instance.rect;
                 let x = (x - site.origin[0]).max(0.0);
-                let y = (y - site.origin[1]).max(0.0);
+                let top = y - site.origin[1];
+                let y = top.max(0.0);
                 let width = width.min(site.size[0] as f32 - x);
-                let height = height.min(site.size[1] as f32 - y);
-                if width > 0.0 && height > 0.0 {
+                let visible = (top + height).min(site.size[1] as f32) - y;
+                if width > 0.0 && visible > 0.0 {
+                    // The GPU viewport must fit its target. Pass the cropped texture margins as unorm16s.
+                    let margin = |pixels: f32| (pixels / height * 65535.0).round() as u32;
+                    let crop = margin(y - top) | (margin(top + height - y - visible) << 16);
+                    let Some((binding, index)) = layer(site.mark, crop) else {
+                        return;
+                    };
+                    let height = visible;
                     pass.set_viewport(x, y, width, height, 0.0, 1.0);
                     pass.set_pipeline(self.pipeline(frame.device, site.format));
                     pass.set_bind_group(0, binding, &[]);
@@ -366,6 +377,6 @@ mod tests {
         assert!(uploads.acquire(0, &|| Ok(())).is_err());
         assert!(compositor.blit.is_none());
         assert!(compositor.sky.is_none());
-        assert!(compositor.transitions.is_none());
+        assert!(compositor.previews.is_none());
     }
 }

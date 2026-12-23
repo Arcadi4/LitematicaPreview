@@ -374,7 +374,9 @@ impl Chunk {
         let mut replaced = Counts::default();
         let stride = batch.vertex_stride as usize;
         let original = batch.geometry.len();
-        // Beyond this range f32 no longer distinguishes half-block corners.
+        // Core meshes absolute f32 positions before quantizing. Outside the
+        // half-block range, keep its batches intact rather than guessing which
+        // corners collapsed and cancelling the wrong cut faces.
         let aligned = batch
             .origin
             .iter()
@@ -672,16 +674,26 @@ impl Patch {
         let mut draws: Vec<(u32, Range<u32>)> = Vec::new();
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
+        // Merged patches start at the tile's first column. A seam uses the
+        // entering column's origin, including walls on its far edge.
+        let (x, _, z) = coord;
         for (i, face) in faces.iter().enumerate() {
             let [n, u, v] = axes(face.normal);
-            let mut corner = [0.0; 3];
-            corner[n] = face.plane as f32 - 0.5;
-            corner[u] = face.lo[0] as f32 - 0.5;
-            corner[v] = face.lo[1] as f32 - 0.5;
+            let mut corner = [0; 3];
+            corner[n] = face.plane;
+            corner[u] = face.lo[0];
+            corner[v] = face.lo[1];
+            // Keep the origin separate until the shader subtracts the camera
+            // origin. Only culling needs absolute floating-point bounds.
+            instances.extend_from_slice(&x.to_le_bytes());
+            instances.extend_from_slice(&z.to_le_bytes());
+            instances.push((corner[0] - x * WIDTH) as u8);
+            instances.push((corner[2] - z * WIDTH) as u8);
+            instances.extend_from_slice(&(corner[1] as i16).to_le_bytes());
             for axis in 0..3 {
-                min[axis] = min[axis].min(corner[axis]);
-                max[axis] = max[axis].max(corner[axis]);
-                instances.extend_from_slice(&corner[axis].to_le_bytes());
+                let value = corner[axis] as f32 - 0.5;
+                min[axis] = min[axis].min(value);
+                max[axis] = max[axis].max(value);
             }
             for (index, axis) in [u, v].into_iter().enumerate() {
                 max[axis] = max[axis].max(face.hi[index] as f32 - 0.5);

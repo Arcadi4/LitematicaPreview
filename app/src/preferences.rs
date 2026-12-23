@@ -26,8 +26,8 @@ use rune::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// The shipped vertical field of view, in degrees.
-pub const DEFAULT_FOV_DEGREES: f32 = 28.0;
+/// The shipped spectator field of view, in vertical degrees.
+pub const DEFAULT_FOV_DEGREES: f32 = 70.0;
 /// The shipped spectator look multiplier.
 pub const DEFAULT_SENSITIVITY: f32 = 1.0;
 /// Narrowest and widest accepted field of view, matching the camera's own clamp.
@@ -689,11 +689,14 @@ pub struct Preferences {
     pub theme: Theme,
     /// Spectator look multiplier applied on top of Rune's camera base speed.
     pub sensitivity: f32,
-    /// Vertical field of view in degrees.
+    /// Vertical field of view in spectator mode, in degrees.
     pub fov: f32,
+    /// Orbit projections. Spectator mode always uses perspective.
+    pub schematic_orthographic: bool,
+    pub world_orthographic: bool,
     /// Reverses both axes of mouse orbit, pan, and spectator look.
     pub invert_mouse: bool,
-    /// Reverses the mouse wheel's zoom and layer-step directions.
+    /// Reverses the wheel for zoom, layer steps, and spectator flight speed.
     pub invert_scroll: bool,
     pub auto_update: bool,
     pub update_source: crate::update::Source,
@@ -715,6 +718,8 @@ impl Default for Preferences {
             theme: Theme::System,
             sensitivity: DEFAULT_SENSITIVITY,
             fov: DEFAULT_FOV_DEGREES,
+            schematic_orthographic: false,
+            world_orthographic: true,
             invert_mouse: false,
             invert_scroll: false,
             auto_update: true,
@@ -1243,6 +1248,15 @@ mod tests {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert!(!loaded.invert_mouse);
         assert!(!loaded.invert_scroll);
+    }
+
+    #[test]
+    fn old_preferences_keep_their_field_of_view_and_gain_per_view_projections() {
+        let loaded: Preferences = serde_json::from_str(r#"{"fov":28}"#).unwrap();
+        let loaded = loaded.normalized();
+        assert_eq!(loaded.fov, 28.0);
+        assert!(!loaded.schematic_orthographic);
+        assert!(loaded.world_orthographic);
     }
 
     #[test]

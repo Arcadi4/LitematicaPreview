@@ -17,7 +17,11 @@
 Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It previews `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure`, `.mca`, and `.nusn` files locally in 3D.
 
 <p align="center">
-  <img src="assets/screenshots/viewer.png" alt="Main window with six schematics open in tabs, showing the Garden demo" width="100%"/>
+  <img src="assets/screenshots/world.webp" alt="A Minecraft world streamed around the camera, with forests, rivers and shadows" width="100%"/>
+</p>
+<p align="center">
+  <img src="assets/screenshots/schematic.webp" alt="Four schematics open in tabs, showing the CMIS storage system by Civic Dude" width="49%"/>
+  <img src="assets/screenshots/sun.webp" alt="The World Previews page, with a sun to drag above a floating island" width="49%"/>
 </p>
 
 ## Highlights

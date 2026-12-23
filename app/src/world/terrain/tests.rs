@@ -488,18 +488,10 @@ fn read_frame(
         },
         texture.size(),
     );
-    let submission = queue.submit(Some(encoder.finish()));
-    CaptureJob::new(
-        device.clone(),
-        pixels,
-        submission,
-        128,
-        128,
-        512,
-        TARGET_FORMAT,
-    )
-    .finish()
-    .unwrap()
+    queue.submit(Some(encoder.finish()));
+    CaptureJob::new(device.clone(), pixels, 128, 128, 512, TARGET_FORMAT)
+        .finish()
+        .unwrap()
 }
 
 #[test]
@@ -926,18 +918,10 @@ fn columns_rise_and_sink_independently_of_the_merged_surface() {
             },
             texture.size(),
         );
-        let submission = queue.submit(Some(encoder.finish()));
-        let image = CaptureJob::new(
-            device.clone(),
-            pixels,
-            submission,
-            128,
-            128,
-            512,
-            TARGET_FORMAT,
-        )
-        .finish()
-        .unwrap();
+        queue.submit(Some(encoder.finish()));
+        let image = CaptureJob::new(device.clone(), pixels, 128, 128, 512, TARGET_FORMAT)
+            .finish()
+            .unwrap();
         (image, moving, changed)
     };
     let frame = |scene: &mut LiveScene, dt, reduced| {

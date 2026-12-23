@@ -325,12 +325,14 @@ mod tests {
             .factory()
             .map(LiveScene::fork)
             .expect("the factory was installed");
+        let uploads = scene.upload_window(1);
         slot.lock().set_scene(Some(Arc::new(Mutex::new(scene))));
 
         compositor.release_gpu();
 
         assert!(slot.lock().device_queue().is_none());
         assert!(slot.lock().scene().is_none());
+        assert!(uploads.acquire(0, &|| Ok(())).is_err());
         assert!(compositor.blit.is_none());
         assert!(compositor.sky.is_none());
     }

@@ -3,7 +3,7 @@
 //! or dropping an unused permit returns them.
 
 use rune::wgpu;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
@@ -125,24 +125,31 @@ fn admits(progress: &Progress, capacity: usize, bytes: usize) -> bool {
     }
 }
 
+/// Workers may hold a window for as long as they like: it never keeps the device alive.
 pub struct UploadWindow {
-    device: Arc<DeviceStatus>,
+    device: Weak<DeviceStatus>,
     capacity: usize,
     state: Arc<UploadState>,
 }
 
 impl UploadWindow {
-    pub fn with_device(device: Arc<DeviceStatus>, capacity: usize) -> Self {
+    pub fn with_device(device: &Arc<DeviceStatus>, capacity: usize) -> Self {
         let state = Arc::new(UploadState {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
             failure: Arc::clone(&device.failure),
         });
         Self {
-            device,
+            device: Arc::downgrade(device),
             capacity,
             state,
         }
+    }
+
+    fn device(&self) -> Result<Arc<DeviceStatus>, String> {
+        self.device
+            .upgrade()
+            .ok_or_else(|| String::from("The graphics device was released."))
     }
 
     /// Reserves staging capacity before taking the renderer lock or allocating GPU resources.
@@ -161,7 +168,8 @@ impl UploadWindow {
         }
         loop {
             current()?;
-            self.device.check()?;
+            let device = self.device()?;
+            device.check()?;
             let mut progress = self
                 .state
                 .progress
@@ -174,12 +182,12 @@ impl UploadWindow {
                 progress.pending += 1;
                 progress.pending_bytes += bytes;
                 return Ok(UploadPermit {
-                    device: self.device.device.clone(),
+                    device: device.device.clone(),
                     state: Some(Arc::clone(&self.state)),
                     reserved_bytes: bytes,
                 });
             }
-            self.wait(progress, current)?;
+            self.wait(&device, progress, current)?;
         }
     }
 
@@ -187,7 +195,8 @@ impl UploadWindow {
     pub fn drain(&self, current: &impl Fn() -> Result<(), String>) -> Result<(), String> {
         loop {
             current()?;
-            self.device.check()?;
+            let device = self.device()?;
+            device.check()?;
             let progress = self
                 .state
                 .progress
@@ -196,12 +205,13 @@ impl UploadWindow {
             if progress.pending == 0 {
                 return Ok(());
             }
-            self.wait(progress, current)?;
+            self.wait(&device, progress, current)?;
         }
     }
 
     fn wait(
         &self,
+        device: &DeviceStatus,
         mut progress: std::sync::MutexGuard<'_, Progress>,
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
@@ -216,7 +226,7 @@ impl UploadWindow {
         } else {
             progress.waiting_since.get_or_insert_with(Instant::now);
             drop(progress);
-            match self.device.device.poll(wgpu::PollType::Wait {
+            match device.device.poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: Some(POLL_SLICE),
             }) {
@@ -233,21 +243,21 @@ impl UploadWindow {
                     drop(progress);
                     if stalled {
                         fail(
-                            &self.device.failure,
+                            &device.failure,
                             String::from("The graphics device stopped completing preview uploads."),
                         );
                     }
                 }
                 Err(error) => {
                     fail(
-                        &self.device.failure,
+                        &device.failure,
                         format!("The graphics device could not complete an upload: {error}"),
                     );
                 }
             }
         }
         current()?;
-        self.device.check()
+        device.check()
     }
 }
 

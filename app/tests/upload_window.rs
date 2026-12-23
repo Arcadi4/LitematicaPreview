@@ -31,7 +31,8 @@ fn native_device() -> (wgpu::Device, wgpu::Queue) {
 #[ignore = "Requires a native graphics adapter"]
 fn staged_byte_budget_blocks_until_a_permit_returns() {
     let (device, _queue) = native_device();
-    let window = Arc::new(UploadWindow::with_device(DeviceStatus::new(device), 3));
+    let status = DeviceStatus::new(device);
+    let window = Arc::new(UploadWindow::with_device(&status, 3));
     let ok = || Ok::<(), String>(());
     let first = window.acquire(32 * MIB, &ok).unwrap();
     let second = window.acquire(31 * MIB, &ok).unwrap();
@@ -62,7 +63,8 @@ fn staged_byte_budget_blocks_until_a_permit_returns() {
 #[ignore = "Requires a native graphics adapter"]
 fn one_oversized_batch_passes_only_through_an_empty_window() {
     let (device, _queue) = native_device();
-    let window = Arc::new(UploadWindow::with_device(DeviceStatus::new(device), 2));
+    let status = DeviceStatus::new(device);
+    let window = Arc::new(UploadWindow::with_device(&status, 2));
     let ok = || Ok::<(), String>(());
     let hold = window.acquire(1024, &ok).unwrap();
     let (sender, receiver) = mpsc::channel();
@@ -92,7 +94,8 @@ fn one_oversized_batch_passes_only_through_an_empty_window() {
 #[ignore = "Requires a native graphics adapter"]
 fn a_cancelled_reservation_wakes_without_consuming_its_credit() {
     let (device, _queue) = native_device();
-    let window = Arc::new(UploadWindow::with_device(DeviceStatus::new(device), 1));
+    let status = DeviceStatus::new(device);
+    let window = Arc::new(UploadWindow::with_device(&status, 1));
     let ok = || Ok::<(), String>(());
     let guard = window.acquire(1024, &ok).unwrap();
     let generation = Arc::new(AtomicUsize::new(0));
@@ -132,10 +135,8 @@ fn a_cancelled_reservation_wakes_without_consuming_its_credit() {
 #[ignore = "Requires a native graphics adapter"]
 fn a_failed_device_stops_granting_reservations() {
     let (device, _queue) = native_device();
-    let window = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(device.clone());
+    let window = Arc::new(UploadWindow::with_device(&status, 1));
     let ok = || Ok::<(), String>(());
     let _rejected = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("regression oversized buffer"),
@@ -158,10 +159,8 @@ fn a_failed_device_stops_granting_reservations() {
 #[ignore = "Requires a native graphics adapter"]
 fn drain_waits_for_the_gpu_callback_to_return_staged_bytes() {
     let (device, queue) = native_device();
-    let window = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(device.clone());
+    let window = Arc::new(UploadWindow::with_device(&status, 1));
     let ok = || Ok::<(), String>(());
     let permit = window.acquire(4096, &ok).unwrap();
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -183,7 +182,8 @@ fn drain_waits_for_the_gpu_callback_to_return_staged_bytes() {
 #[ignore = "Requires a native graphics adapter"]
 fn an_empty_window_cannot_grant_reservations() {
     let (device, _queue) = native_device();
-    let window = Arc::new(UploadWindow::with_device(DeviceStatus::new(device), 0));
+    let status = DeviceStatus::new(device);
+    let window = Arc::new(UploadWindow::with_device(&status, 0));
     let ok = || Ok::<(), String>(());
     assert!(matches!(
         window.acquire(1024, &ok),

@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -126,7 +126,7 @@ pub(crate) struct Start<'a> {
     pub layout: Layout,
     pub settings: WorldSettings,
     pub layers: &'a [PackLayer],
-    pub scene: Arc<Mutex<LiveScene>>,
+    pub scene: &'a Arc<Mutex<LiveScene>>,
     pub upload: Arc<UploadWindow>,
     pub dispatch: crate::app::Dispatch,
     pub focus: [f32; 3],
@@ -142,7 +142,7 @@ impl Streamer {
             layout: start.layout,
             settings: start.settings.sanitized(),
             layers: start.layers.to_vec(),
-            scene: start.scene,
+            scene: Arc::downgrade(start.scene),
             upload: start.upload,
             dispatch: start.dispatch,
             focus: start.focus,
@@ -200,7 +200,8 @@ struct State {
     layout: Layout,
     settings: WorldSettings,
     layers: Vec<PackLayer>,
-    scene: Arc<Mutex<LiveScene>>,
+    /// The window owns the scene, so a busy worker cannot hold on to a lost device.
+    scene: Weak<Mutex<LiveScene>>,
     upload: Arc<UploadWindow>,
     dispatch: crate::app::Dispatch,
     focus: [f32; 3],
@@ -209,11 +210,18 @@ struct State {
     thread_count: Option<u8>,
 }
 
+impl State {
+    fn scene(&self) -> Result<Arc<Mutex<LiveScene>>, String> {
+        self.scene.upgrade().ok_or_else(|| CANCELLED.into())
+    }
+}
+
 fn worker(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) {
     let result = catch_unwind(AssertUnwindSafe(|| stream(state, commands, cancel)))
         .unwrap_or_else(|panic| Err(preview::panic_message(panic)));
     if let Err(message) = result
         && !cancel.load(Ordering::Relaxed)
+        && state.scene.strong_count() > 0
     {
         emit(state, Event::Failed { message });
     }
@@ -285,11 +293,11 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut wanted = desired(focus, forward, settings.block_radius());
     let mut admission = Admission::new(wanted.nearest.len());
     let (min, max) = initial_bounds(focus, settings.block_radius());
-    state.scene.lock().prepare(min, max);
+    state.scene()?.lock().prepare(min, max);
     // The session never releases the atlas, so terrain gets the whole budget on top of it.
     let atlas_bytes = if let Some(texture) = session.core.take_atlas() {
         state
-            .scene
+            .scene()?
             .lock()
             .upload_texture(&texture)
             .map_err(|error| error.to_string())?;
@@ -509,7 +517,7 @@ fn upload(
     let permit = state.upload.acquire(bytes, check)?;
     check()?;
     state
-        .scene
+        .scene()?
         .lock()
         .update_terrain(batch, removed, update, permit)
         .map_err(|error| error.to_string())

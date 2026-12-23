@@ -200,7 +200,7 @@ impl LiveScene {
     /// A staging-credit window sized for `workers` concurrent uploaders.
     pub fn upload_window(&self, workers: usize) -> Arc<UploadWindow> {
         Arc::new(UploadWindow::with_device(
-            Arc::clone(&self.device_status),
+            &self.device_status,
             workers.max(1),
         ))
     }
@@ -793,7 +793,7 @@ impl ThumbnailRenderer {
         let samples = preferred_samples(device);
         let pipelines = Pipelines::new(device, queue, samples, TARGET_FORMAT, DEPTH_FORMAT);
         let scene = Scene::new(device.clone(), queue.clone());
-        let uploads = Arc::new(UploadWindow::with_device(Arc::clone(&status), 1));
+        let uploads = Arc::new(UploadWindow::with_device(&status, 1));
         Self {
             device: device.clone(),
             queue: queue.clone(),

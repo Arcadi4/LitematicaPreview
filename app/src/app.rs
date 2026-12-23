@@ -1061,7 +1061,7 @@ impl App {
             layout,
             settings: self.preferences.world.clone(),
             layers: &layers,
-            scene,
+            scene: &scene,
             upload,
             dispatch,
             focus,

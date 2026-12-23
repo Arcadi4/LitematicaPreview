@@ -339,10 +339,8 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth24Plus,
     );
-    let uploads = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
     for (compact, alpha_mode, alpha) in [
         (true, 0, 255),
         (false, 0, 255),
@@ -551,10 +549,8 @@ fn section_clip_uses_block_cells_not_shifted_integers() {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth24Plus,
     );
-    let uploads = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(gpu.device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(gpu.device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
     let (batch, camera) = section_quad();
     let bounds = (batch.info.min, batch.info.max);
     let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
@@ -687,10 +683,8 @@ fn quantized_upper_bottom_face_is_not_kept_at_the_cut() {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth24Plus,
     );
-    let uploads = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(gpu.device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(gpu.device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
     let (batch, camera) = boundary_quads();
     let bounds = (batch.info.min, batch.info.max);
     let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();

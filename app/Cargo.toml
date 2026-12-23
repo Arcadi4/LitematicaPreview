@@ -41,6 +41,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1
   "wgsl-compiler",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
+  "menu",
   "shell-layout",
 ] }
 semver = "1"

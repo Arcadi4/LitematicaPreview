@@ -1,6 +1,7 @@
 //! Where a preview comes from: a file, or a demo embedded in the executable.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -32,10 +33,7 @@ impl Source {
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
                 .into_owned(),
-            Self::Demo(demo) => {
-                let info = demo.info();
-                format!("{} by {}", info.name, info.author)
-            }
+            Self::Demo(demo) => demo.info().name.into(),
             Self::Woodlands((x, z)) => format!("r.{x}.{z}"),
         }
     }
@@ -43,7 +41,7 @@ impl Source {
     pub(crate) fn location(&self) -> String {
         match self {
             Self::File(path) => path.display().to_string(),
-            Self::Demo(_) => "Built-in schematic".into(),
+            Self::Demo(demo) => format!("Built-in schematic by {}", demo.info().author),
             Self::Woodlands(_) => "Built-in world".into(),
         }
     }
@@ -117,17 +115,63 @@ impl World {
         }
     }
 
-    /// The world or dimension folder above `region/`, or a generic name when it has none.
+    /// The save's folder name, after the dimension's name outside the Overworld.
     pub(crate) fn title(&self) -> String {
-        match self {
-            Self::Folder(directory) => directory
-                .parent()
-                .and_then(Path::file_name)
-                .map(|name| name.to_string_lossy().into_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "Anvil regions".into()),
-            Self::Woodlands => "Woodlands".into(),
+        let Some(dimension) = self.dimension() else {
+            return match self {
+                Self::Folder(_) => "Anvil regions".into(),
+                Self::Woodlands => "Woodlands".into(),
+            };
+        };
+        let save = dimension.save.file_name().map(OsStr::to_string_lossy);
+        match save {
+            Some(save) if dimension.name == OVERWORLD => save.into_owned(),
+            Some(save) => format!("{} ({save})", dimension.name),
+            None => dimension.name.into_owned(),
         }
+    }
+
+    /// Where the region folder sits in its save, for a world on disk.
+    pub(crate) fn dimension(&self) -> Option<Dimension<'_>> {
+        let Self::Folder(regions) = self else {
+            return None;
+        };
+        let folder = regions.parent()?;
+        let id = folder.file_name();
+        let in_save = |save, name| {
+            Some(Dimension {
+                save,
+                name,
+                folder: id?,
+            })
+        };
+        let parent = folder.parent();
+        match (parent, id.and_then(OsStr::to_str)) {
+            (Some(save), Some("DIM-1")) => return in_save(save, "Nether".into()),
+            (Some(save), Some("DIM1")) => return in_save(save, "The End".into()),
+            _ => {}
+        }
+        // `<save>/dimensions/<namespace>/<dimension>/region`
+        if let Some(dimensions) = parent.and_then(Path::parent)
+            && dimensions.file_name() == Some(OsStr::new("dimensions"))
+            && let Some(save) = dimensions.parent()
+        {
+            let name = id?.to_string_lossy();
+            return in_save(
+                save,
+                match &*name {
+                    "overworld" => OVERWORLD.into(),
+                    "the_nether" => "Nether".into(),
+                    "the_end" => "The End".into(),
+                    _ => name,
+                },
+            );
+        }
+        Some(Dimension {
+            save: folder,
+            name: OVERWORLD.into(),
+            folder: regions.file_name()?,
+        })
     }
 
     pub(crate) fn location(&self) -> String {
@@ -155,6 +199,21 @@ impl World {
         }
         Ok(version)
     }
+}
+
+const OVERWORLD: &str = "Overworld";
+
+pub(crate) struct Dimension<'a> {
+    pub(crate) save: &'a Path,
+    /// The name Minecraft shows, or the id of a dimension from a data pack.
+    pub(crate) name: Cow<'a, str>,
+    /// A folder name that tells it from the save's other dimensions.
+    pub(crate) folder: &'a OsStr,
+}
+
+/// The `region` folder that `path` is a region of.
+pub(crate) fn region_folder(path: &Path) -> Option<&Path> {
+    region_directory(path).filter(|_| region_coord(path).is_some())
 }
 
 fn region_directory(path: &Path) -> Option<&Path> {

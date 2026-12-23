@@ -1,4 +1,3 @@
-pub mod browse;
 pub mod browse_thumbnail;
 pub mod formats;
 pub mod loader;
@@ -15,6 +14,8 @@ mod app;
 mod compositor;
 mod diorama;
 mod icons;
+mod library;
+mod library_ui;
 mod memory;
 mod preferences_ui;
 mod section;
@@ -129,6 +130,7 @@ pub fn run() -> Result<(), String> {
         .on_focus(|s, focused, _| {
             if focused {
                 s.check_source();
+                s.rescan_library();
             } else {
                 s.stop_flying();
             }

@@ -85,6 +85,7 @@ impl Compositor<App> for ViewerCompositor {
         let resized = s.scene_size.replace(size) != Some(size);
         let capture = s.capture.take();
         let fog = s.world_fog();
+        let sun = s.world_sun();
         let transition = s.preferences.world.transition;
         let Some(tab) = s.active_tab_mut() else {
             frame.draw_ui();
@@ -95,6 +96,7 @@ impl Compositor<App> for ViewerCompositor {
         }
         let mut scene = scene.lock();
         scene.set_world_fog(fog);
+        scene.set_world_sun(sun);
         scene.set_column_transition(transition);
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
         // Time spent idle or decoding a column must not skip its entrance.

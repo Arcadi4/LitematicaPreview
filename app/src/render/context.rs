@@ -13,10 +13,12 @@
 //! only consumes it. Scene state lives in [`crate::render::scene::Scene`];
 //! camera math lives in [`crate::render::camera::Camera`].
 
-use crate::render::camera::{Camera, FrameCamera};
+use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
+use crate::render::daylight::{Daylight, DaylightFrame};
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
+use crate::render::sun::ShadowView;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
@@ -93,6 +95,12 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     fog: bool,
+    /// Minute of the day that places the sun over a streamed world.
+    sun: Option<f32>,
+    /// Surroundings drawn with the scene. Not part of the shadow map's content.
+    daylight: Option<(Daylight, DaylightFrame)>,
+    /// Seconds of terrain motion so far; ages the shadow map.
+    clock: f32,
     transition: ColumnTransition,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
@@ -110,6 +118,20 @@ struct EncodedFrame {
     scene: FrameCamera,
     grid_visible: bool,
     revision: u64,
+    daylight: Option<DaylightFrame>,
+}
+
+/// Seconds between shadow redraws while columns move.
+const SHADOW_INTERVAL: f32 = 0.1;
+
+/// What the shared shadow map currently holds.
+#[derive(Clone, Copy)]
+struct ShadowContent {
+    scene: u64,
+    revision: u64,
+    animate: bool,
+    view: ShadowView,
+    drawn: f32,
 }
 
 /// A size-stable sRGB texture the Rune compositor samples.
@@ -128,6 +150,7 @@ struct Targets {
     color_view: Option<wgpu::TextureView>,
     /// Scene identity and snapshot of the frame currently in the presentation.
     content: Option<(u64, EncodedFrame)>,
+    shadow: Option<ShadowContent>,
 }
 
 impl LiveScene {
@@ -155,6 +178,9 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            sun: None,
+            daylight: None,
+            clock: 0.0,
             transition: ColumnTransition::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
@@ -182,10 +208,23 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            sun: None,
+            daylight: None,
+            clock: 0.0,
             transition: self.transition,
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
             revision: 0,
+        }
+    }
+
+    /// Starts an empty scene that can be encoded into the same command buffer as this one: it
+    /// shares the compiled pipelines but has its own cameras and targets.
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            pipelines: Arc::new(self.pipelines.sibling(&self.device)),
+            targets: Arc::default(),
+            ..self.fork()
         }
     }
 
@@ -324,6 +363,26 @@ impl LiveScene {
         }
     }
 
+    pub(crate) fn set_world_sun(&mut self, minute: Option<f32>) {
+        if self.sun != minute {
+            self.sun = minute;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Surrounds the live view with a sky and an orbiting sun. Captures leave them out.
+    pub(crate) fn set_daylight(&mut self, frame: DaylightFrame) {
+        match &mut self.daylight {
+            Some((_, current)) => *current = frame,
+            None => {
+                let daylight = self
+                    .pipelines
+                    .daylight(&self.device, self.samples, self.format);
+                self.daylight = Some((daylight, frame));
+            }
+        }
+    }
+
     pub(crate) fn set_column_transition(&mut self, transition: ColumnTransition) {
         if self.transition != transition {
             self.transition = transition;
@@ -335,6 +394,7 @@ impl LiveScene {
         let Some(scene) = &mut self.scene else {
             return false;
         };
+        self.clock += dt;
         if scene.advance(dt, reduced_motion) {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -353,7 +413,7 @@ impl LiveScene {
     /// the first encode with a visible batch for the current size.
     ///
     /// If the shared presentation already holds this scene's frame at the same
-    /// size, both camera frames, grid visibility and
+    /// size, both camera frames, grid visibility, daylight and
     /// [`Self::revision`], no commands are recorded and the second item is
     /// `false`. Encoding any other scene overwrites the cache.
     pub fn encode(
@@ -367,6 +427,7 @@ impl LiveScene {
         let grid = camera.frame_camera(true);
         let scene_frame = camera.frame_camera(false);
         let grid_visible = camera.grid_visible();
+        let daylight = self.daylight.as_ref().map(|(_, frame)| *frame);
         let mut targets = self.targets.lock();
         let unchanged = targets
             .presentation
@@ -379,6 +440,7 @@ impl LiveScene {
                     && last.grid == grid
                     && last.scene == scene_frame
                     && last.grid_visible == grid_visible
+                    && last.daylight == daylight
             });
         if unchanged {
             return Ok((
@@ -392,13 +454,23 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        let visible = self.has_visible_batch || self.scene.as_ref().is_some_and(Scene::animating);
+        let visible = self.has_visible_batch
+            || daylight.is_some()
+            || self.scene.as_ref().is_some_and(Scene::animating);
         if visible && targets.depth_view.is_none() {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
-        self.pipelines
-            .write_environment(&self.queue, self.fog.then_some(camera), self.transition);
+        if let Some((daylight, frame)) = &self.daylight {
+            daylight.write(&self.queue, frame);
+        }
+        let sun = self.encode_shadow(encoder, &mut targets.shadow, camera, true);
+        self.pipelines.write_environment(
+            &self.queue,
+            self.fog.then_some(camera),
+            self.transition,
+            sun.as_ref().map(|(view, frame)| (view, frame)),
+        );
         let target = targets
             .presentation
             .as_ref()
@@ -420,6 +492,7 @@ impl LiveScene {
                 scene: scene_frame,
                 grid_visible,
                 revision: self.revision,
+                daylight,
             },
         ));
         Ok((view, true))
@@ -429,8 +502,9 @@ impl LiveScene {
     ///
     /// The caller waits for [`CaptureJob::finish`] on a background task. The
     /// presentation texture, its MSAA/depth attachments and the host camera
-    /// are untouched; only the shared camera uniforms are rewritten, and the
-    /// next scene pass rewrites them again before it draws.
+    /// are untouched; only the shared camera and environment uniforms and the
+    /// shadow map are rewritten, and the next scene pass refreshes them before
+    /// it draws.
     pub fn capture(&self, size: (u32, u32), camera: &Camera) -> Result<CaptureJob, RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         if !self.has_visible_batch || self.scene.is_none() {
@@ -479,13 +553,18 @@ impl LiveScene {
             camera.frame_camera(true),
             camera.frame_camera(false),
         );
-        self.pipelines
-            .write_environment(&self.queue, None, ColumnTransition::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
+        let sun = self.encode_shadow(&mut encoder, &mut self.targets.lock().shadow, camera, false);
+        self.pipelines.write_environment(
+            &self.queue,
+            None,
+            ColumnTransition::default(),
+            sun.as_ref().map(|(view, frame)| (view, frame)),
+        );
         self.encode_pass(
             &mut encoder,
             &view,
@@ -521,6 +600,58 @@ impl LiveScene {
             stride,
             self.format,
         ))
+    }
+
+    /// Redraws the shared shadow map when `content` is out of date, and returns the sun's
+    /// view for the scene pass. `None` without a sun.
+    fn encode_shadow(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        content: &mut Option<ShadowContent>,
+        camera: &Camera,
+        animate: bool,
+    ) -> Option<(ShadowView, FrameCamera)> {
+        let scene = self.scene.as_ref()?;
+        let view = ShadowView::new(self.sun?, camera)?;
+        let frame = view.frame(camera.frame_camera(false).offset);
+        let moving = animate && scene.animating();
+        let current = content.is_some_and(|last| {
+            last.scene == self.id
+                && last.animate == animate
+                && last.view == view
+                && (last.revision == self.revision
+                    || moving && self.clock - last.drawn < SHADOW_INTERVAL)
+        });
+        if !current {
+            *content = Some(ShadowContent {
+                scene: self.id,
+                revision: self.revision,
+                animate,
+                view,
+                drawn: self.clock,
+            });
+            let map = self
+                .pipelines
+                .begin_shadow(&self.device, &self.queue, &frame);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sun shadows"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: map,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let frustum = Frustum::from_view_projection(&frame.view_projection, frame.offset);
+            scene.draw_shadows(&self.pipelines, &mut pass, camera, frustum, animate);
+        }
+        Some((view, frame))
     }
 
     /// Encodes the clear and scene into `target`, resolving MSAA when enabled.
@@ -560,10 +691,17 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let daylight = self.daylight.as_ref().filter(|_| animate);
+        if let Some((daylight, _)) = daylight {
+            daylight.draw_behind(&mut pass);
+        }
         if let Some(scene) = &self.scene
             && (self.has_visible_batch || (animate && scene.animating()))
         {
             scene.draw_frame(&self.pipelines, &mut pass, camera, animate, self.transition)?;
+        }
+        if let Some((daylight, frame)) = daylight {
+            daylight.draw_around(&mut pass, frame);
         }
         Ok(())
     }
@@ -1052,6 +1190,78 @@ mod tests {
             .expect("encoding a scene succeeds");
         let _ = encoder.finish();
         result
+    }
+
+    #[test]
+    fn siblings_keep_their_own_view_in_one_command_buffer() {
+        use crate::render::daylight::{DaylightFrame, DaylightView};
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let frame = |minute: f32| {
+            let mut camera = Camera::new();
+            camera.resize(64.0, 64.0);
+            camera.set_island([0.0; 3], 72.0, 122.0, 0.1);
+            let view = DaylightView {
+                centre: [0.0; 3],
+                orbit: 54.0,
+                minute,
+                first: 420.0,
+                last: 1020.0,
+                clock: 0.0,
+                glow: 0.0,
+                size: [64.0; 2],
+                scale: 1.0,
+                corner: 0.0,
+            };
+            (DaylightFrame::new(&camera, &view), camera)
+        };
+        let render = |minutes: &[f32]| -> Vec<Vec<u8>> {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut scenes: Vec<_> = minutes.iter().map(|_| factory.sibling()).collect();
+            let mut buffers = Vec::new();
+            for (scene, &minute) in scenes.iter_mut().zip(minutes) {
+                let (daylight, camera) = frame(minute);
+                scene.prepare([-1.0; 3], [1.0; 3]);
+                scene.set_daylight(daylight);
+                let (view, _) = scene.encode(&mut encoder, (64, 64), &camera).unwrap();
+                let pixels = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: 256 * 64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    view.texture().as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &pixels,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256),
+                            rows_per_image: None,
+                        },
+                    },
+                    view.texture().size(),
+                );
+                buffers.push(pixels);
+            }
+            gpu.queue.submit(Some(encoder.finish()));
+            for buffer in &buffers {
+                buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            }
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            buffers
+                .iter()
+                .map(|buffer| buffer.slice(..).get_mapped_range().unwrap().to_vec())
+                .collect()
+        };
+        let together = render(&[450.0, 720.0]);
+        assert!(together[0] != together[1]);
+        assert!(together[0] == render(&[450.0])[0] && together[1] == render(&[720.0])[0]);
     }
 
     #[test]

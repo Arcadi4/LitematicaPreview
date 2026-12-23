@@ -9,8 +9,10 @@ use litematica_preview_core::{
 };
 use rune::wgpu;
 
+use super::surface::{Heightfield, Tile};
 use super::terrain::Terrain;
 use super::{Coord, WIDTH, focus_column, region_focus};
+use crate::diorama::Diorama;
 use crate::preview;
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
@@ -33,6 +35,7 @@ pub(crate) struct Sample {
     min: [f32; 3],
     max: [f32; 3],
     ring: Option<Vec<Coord>>,
+    heights: Heightfield,
 }
 
 struct Cache {
@@ -68,6 +71,15 @@ impl Cache {
 }
 
 impl Sample {
+    pub(crate) fn centre(&self) -> [f32; 3] {
+        std::array::from_fn(|i| (self.min[i] + self.max[i]) * 0.5)
+    }
+
+    /// Where a ray first meets the sample's terrain.
+    pub(crate) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
+        self.heights.pick(origin, dir)
+    }
+
     pub(crate) fn cottage(path: &Path) -> Option<&'static Result<Self, String>> {
         static CACHE: Cache = Cache::new();
         CACHE.load(path, Self::mesh_schematic)
@@ -103,10 +115,11 @@ impl Sample {
             min: metadata.min,
             max: metadata.max,
             ring: None,
+            heights: Heightfield::default(),
         })
     }
 
-    fn mesh_world(directory: &Path) -> Result<Self, String> {
+    pub(crate) fn mesh_world(directory: &Path) -> Result<Self, String> {
         let path = crate::resources::world_demo(directory, true)?;
         let pack = preview::vanilla_pack()?;
         let atlas = PackAtlas::build(&pack, preview::MAX_ATLAS_SIDE)?;
@@ -140,10 +153,16 @@ impl Sample {
         });
         session.set_requests(&order);
         let mut columns = Vec::with_capacity(order.len());
+        let mut heights = Heightfield::default();
         loop {
             match session.step(&|| Ok(()))? {
                 RegionStep::Batch(mut batch) => {
                     textures.append(&mut batch.textures);
+                    if let Some(coord) = batch.chunk_coord
+                        && let Some(tile) = Tile::extract(coord, &batch)
+                    {
+                        heights.insert(coord, tile);
+                    }
                     columns.push(batch);
                 }
                 RegionStep::Empty(coord) => return Err(format!("Missing demo column {coord:?}")),
@@ -151,12 +170,15 @@ impl Sample {
             }
         }
         let info = session.info();
+        let centre = std::array::from_fn(|i| f64::from(info.min[i] + info.max[i]) * 0.5);
+        heights.set_bounds(centre, (RADIUS * WIDTH + WIDTH / 2) as f32);
         Ok(Self {
             batches: columns,
             textures,
             min: info.min,
             max: info.max,
             ring: Some(order),
+            heights,
         })
     }
 
@@ -208,12 +230,10 @@ struct Stage {
 
 impl Preview {
     pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        mut scene: LiveScene,
         sample: &'static Sample,
         transition: Option<ColumnTransition>,
     ) -> Result<Self, String> {
-        let mut scene = LiveScene::new(device, queue);
         scene.prepare(sample.min, sample.max);
         for texture in &sample.textures {
             scene
@@ -222,8 +242,7 @@ impl Preview {
         }
         let mut camera = Camera::new();
         if sample.ring.is_some() {
-            let center = std::array::from_fn(|i| (sample.min[i] + sample.max[i]) * 0.5);
-            camera.set_world(center, 256.0, true);
+            camera.set_world(sample.centre(), 256.0, true);
             scene.set_world_fog(true);
         } else {
             camera.set_model_bounds(sample.min, sample.max);
@@ -254,6 +273,26 @@ impl Preview {
             sample,
             fitted: None,
         })
+    }
+
+    /// Draws the sample as the island `diorama` looks at.
+    pub(crate) fn encode_diorama(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        diorama: &Diorama,
+        size: (u32, u32),
+        scale: f32,
+        corner: f32,
+    ) -> Result<wgpu::TextureView, String> {
+        self.scene.set_world_fog(false);
+        self.scene.set_world_sun(Some(diorama.minute()));
+        self.scene
+            .set_daylight(diorama.daylight(size, scale, corner));
+        let (view, _) = self
+            .scene
+            .encode(encoder, size, diorama.camera())
+            .map_err(|error| error.to_string())?;
+        Ok(view)
     }
 
     pub(crate) fn advance(

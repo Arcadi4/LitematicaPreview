@@ -572,40 +572,18 @@ impl Scene {
             pass.draw(0..grid.count, 0..1);
         }
         pass.set_bind_group(0, pipelines.scene_camera(), &[]);
-        let transitions = (animate && self.transitions.has_tiles()).then_some(&self.transitions);
-        pass.set_bind_group(3, &pipelines.settled, &[]);
+        let transitions = self.playing(animate);
         let mut draw = Draw {
             pipelines,
             frustum: camera.frustum(),
+            shadow: false,
             animating: transitions.is_some(),
             interior: transition.shows_interior(),
             pipeline: None,
             texture: None,
         };
+        self.draw_solid(&mut draw, pass, camera, transitions);
         let tile_motion = |coord: Option<Coord>| transitions.and_then(|t| t.binding(tile(coord?)));
-        let moving = |batch: &GeometryBatch| {
-            transitions.is_some_and(|t| batch.coord.is_some_and(|c| t.moving(c)))
-        };
-        for (key, patch) in &self.patches {
-            let motion = transitions.and_then(|t| t.binding(*key));
-            self.draw_patch(&mut draw, pass, patch, Role::Merged, motion);
-        }
-        for (patch, motion) in transitions.into_iter().flat_map(Transitions::seams) {
-            self.draw_patch(&mut draw, pass, patch, Role::Seam, Some(motion));
-        }
-        for batch in self.batches.iter().filter(|batch| !moving(batch)) {
-            self.draw_batch(&mut draw, pass, batch, tile_motion(batch.coord), false);
-        }
-        if let Some(transitions) = transitions {
-            for flight in self.flights(transitions, camera) {
-                if let Some(patch) = flight.terrain {
-                    self.draw_patch(&mut draw, pass, patch, Role::Column, Some(flight.motion));
-                }
-                if let Some(batch) = flight.batch {
-                    self.draw_batch(&mut draw, pass, batch, Some(flight.motion), false);
-                }
-            }
-        }
         let active = self
             .batches
             .iter()
@@ -615,6 +593,67 @@ impl Scene {
             self.draw_batch(&mut draw, pass, batch, motion, true);
         }
         Ok(())
+    }
+
+    /// Draws everything that casts a shadow: opaque and cutout geometry inside `frustum`.
+    pub(super) fn draw_shadows(
+        &self,
+        pipelines: &Pipelines,
+        pass: &mut wgpu::RenderPass,
+        camera: &Camera,
+        frustum: Frustum,
+        animate: bool,
+    ) {
+        pass.set_bind_group(0, pipelines.sun_camera(), &[]);
+        let transitions = self.playing(animate);
+        let mut draw = Draw {
+            pipelines,
+            frustum,
+            shadow: true,
+            animating: transitions.is_some(),
+            interior: false,
+            pipeline: None,
+            texture: None,
+        };
+        self.draw_solid(&mut draw, pass, camera, transitions);
+    }
+
+    fn playing(&self, animate: bool) -> Option<&Transitions> {
+        (animate && self.transitions.has_tiles()).then_some(&self.transitions)
+    }
+
+    fn draw_solid(
+        &self,
+        draw: &mut Draw,
+        pass: &mut wgpu::RenderPass,
+        camera: &Camera,
+        transitions: Option<&Transitions>,
+    ) {
+        pass.set_bind_group(3, &draw.pipelines.settled, &[]);
+        let tile_motion = |coord: Option<Coord>| transitions.and_then(|t| t.binding(tile(coord?)));
+        let moving = |batch: &GeometryBatch| {
+            transitions.is_some_and(|t| batch.coord.is_some_and(|c| t.moving(c)))
+        };
+        for (key, patch) in &self.patches {
+            let motion = transitions.and_then(|t| t.binding(*key));
+            self.draw_patch(draw, pass, patch, Role::Merged, motion);
+        }
+        for (patch, motion) in transitions.into_iter().flat_map(Transitions::seams) {
+            self.draw_patch(draw, pass, patch, Role::Seam, Some(motion));
+        }
+        for batch in self.batches.iter().filter(|batch| !moving(batch)) {
+            self.draw_batch(draw, pass, batch, tile_motion(batch.coord), false);
+        }
+        if let Some(transitions) = transitions {
+            for flight in self.flights(transitions, camera) {
+                if let Some(patch) = flight.terrain {
+                    self.draw_patch(draw, pass, patch, Role::Column, Some(flight.motion));
+                }
+                if let Some(batch) = flight.batch {
+                    self.draw_batch(draw, pass, batch, Some(flight.motion), false);
+                }
+            }
+        }
     }
 
     /// Columns in flight, back to front along the viewing rays.
@@ -669,7 +708,9 @@ impl Scene {
         }
         let interior = draw.interior && role == Role::Column;
         if draw.pipeline != Some(Bound::Terrain(interior)) {
-            pass.set_pipeline(if interior {
+            pass.set_pipeline(if draw.shadow {
+                draw.pipelines.terrain_shadow()
+            } else if interior {
                 draw.pipelines.terrain_interior()
             } else {
                 draw.pipelines.terrain_pipeline()
@@ -714,10 +755,13 @@ impl Scene {
             }
             let key = Bound::Scene(batch.compact, part.alpha_mode);
             if draw.pipeline != Some(key) {
-                pass.set_pipeline(
+                pass.set_pipeline(if draw.shadow {
                     draw.pipelines
-                        .scene_pipeline(batch.compact, part.alpha_mode),
-                );
+                        .shadow_pipeline(batch.compact, part.alpha_mode)
+                } else {
+                    draw.pipelines
+                        .scene_pipeline(batch.compact, part.alpha_mode)
+                });
                 draw.pipeline = Some(key);
             }
             draw.bind_texture(pass, &self.textures, part.texture_index);
@@ -758,6 +802,8 @@ enum Bound {
 struct Draw<'a> {
     pipelines: &'a Pipelines,
     frustum: Frustum,
+    /// Depth only, from the sun.
+    shadow: bool,
     animating: bool,
     /// In-flight columns draw back faces; see [`ColumnTransition::shows_interior`].
     interior: bool,

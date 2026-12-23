@@ -11,6 +11,7 @@ use rune::{Drag, Key, KeyEvent, Live, Phase, Tx, Waker, WheelEvent, wgpu};
 
 use crate::browse::{self, BrowseSelection};
 use crate::browse_thumbnail::{FileVersion, ThumbnailCache, ThumbnailSource, file_version};
+use crate::diorama::Diorama;
 use crate::loader::Loader;
 use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
@@ -376,6 +377,7 @@ pub(crate) struct App {
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) demos: Vec<PathBuf>,
     pub(crate) world_demo_dir: PathBuf,
+    pub(crate) diorama: Diorama,
     pub(crate) thumbnails: HashMap<PathBuf, rune::Image>,
     pub(crate) gpu: Arc<Mutex<GpuResources>>,
     /// Parsed texture packs shared by both loaders and every region stream.
@@ -442,6 +444,7 @@ impl App {
             preferences.preview.chunk_size,
         );
         Self {
+            diorama: Diorama::new(preferences.world.sun_minute),
             projections: [
                 preferences.schematic_orthographic,
                 preferences.world_orthographic,
@@ -1738,6 +1741,12 @@ impl App {
 
     pub(crate) fn world_fog(&self) -> bool {
         self.streamer.is_some() && self.preferences.world.fog
+    }
+
+    pub(crate) fn world_sun(&self) -> Option<f32> {
+        self.streamer
+            .is_some()
+            .then_some(self.preferences.world.sun_minute as f32)
     }
 
     fn begin_stream(&mut self, layout: world::Layout) {

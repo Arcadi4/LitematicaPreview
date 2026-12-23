@@ -446,7 +446,7 @@ fn alpha(image: &crate::preview_image::PreviewImage) -> Vec<u8> {
     image.rgba().iter().skip(3).step_by(4).copied().collect()
 }
 
-fn animated_frame(
+pub(crate) fn animated_frame(
     device: &rune::wgpu::Device,
     queue: &rune::wgpu::Queue,
     scene: &mut crate::render::context::LiveScene,
@@ -563,6 +563,100 @@ fn translated_columns_keep_the_same_seam_motion_and_fog() {
             .any(|p| (1..255).contains(&p[3]))
     );
     assert!(near.rgba() == far.rgba(), "the translated frame changed");
+}
+
+#[test]
+fn a_block_shades_what_lies_behind_it_from_the_sun() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the shadow test");
+        return;
+    };
+    let factory = LiveScene::new(&device, &queue);
+    // Brightness at the top of a block, seen from straight above.
+    let top = |sun: Option<f32>, casters: &[[i32; 3]]| {
+        let mut scene = factory.fork();
+        let window = scene.upload_window(1);
+        let mut terrain = Terrain::default();
+        let mut camera = Camera::new();
+        camera.resize(128.0, 128.0);
+        camera.set_world([0.0, -8.0, 15.0], 48.0, true);
+        camera.set_orientation(0.0, std::f32::consts::FRAC_PI_2);
+        scene.prepare([-8.5, -8.5, -8.5], [8.5, 8.5, 32.5]);
+        scene.set_world_sun(sun);
+        for &[x, y, z] in [[0, -8, 15]].iter().chain(casters) {
+            let coord = (x.div_euclid(WIDTH), 0, z.div_euclid(WIDTH));
+            let mut batch = stone([x, y, z]);
+            batch.chunk_coord = Some(coord);
+            let mut patches = terrain.insert(coord, &mut batch);
+            let permit = window.acquire(4096, &|| Ok(())).unwrap();
+            scene
+                .update_terrain(Some(&batch), &[], &mut patches, permit)
+                .unwrap();
+        }
+        scene.advance_terrain(1.0, true);
+        let image = animated_frame(&device, &queue, &mut scene, &camera, 0.0);
+        let export = scene.capture((128, 128), &camera).unwrap();
+        assert!(image.rgba() == export.finish().unwrap().rgba());
+        image.rgba()[(64 * 128 + 64) * 4]
+    };
+    let noon = Some(12.0 * 60.0);
+    let open = top(noon, &[]);
+    assert_eq!(open, top(None, &[]), "sunlit tops keep their brightness");
+    // The noon sun leans south, so the caster stands high to the south.
+    let south = [[0, 4, 22]];
+    assert!(top(noon, &south) < open - 20);
+    assert_eq!(top(None, &south), open);
+    // By mid-afternoon the sun has moved west, and the same shadow falls elsewhere.
+    assert_eq!(top(Some(15.0 * 60.0), &south), open);
+}
+
+#[test]
+fn a_sinking_column_does_not_shade_itself() {
+    use crate::render::camera::Camera;
+    use crate::render::context::{LiveScene, request_headless_device};
+
+    let Ok((device, queue, _)) = request_headless_device() else {
+        eprintln!("No headless adapter for the sinking shadow test");
+        return;
+    };
+    let factory = LiveScene::new(&device, &queue);
+    // Brightness of a leaving block's top between two redraws of the shadow map.
+    let tops = |sun: Option<f32>| {
+        let mut scene = factory.fork();
+        let window = scene.upload_window(1);
+        let mut terrain = Terrain::default();
+        let mut camera = Camera::new();
+        camera.resize(128.0, 128.0);
+        camera.set_world([0.0, -8.0, 15.0], 48.0, true);
+        camera.set_orientation(0.0, std::f32::consts::FRAC_PI_2);
+        scene.prepare([-8.5, -8.5, -8.5], [8.5, 8.5, 32.5]);
+        scene.set_world_sun(sun);
+        let coord = (0, 0, 0);
+        let mut batch = stone([0, -8, 15]);
+        batch.chunk_coord = Some(coord);
+        let mut patches = terrain.insert(coord, &mut batch);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(Some(&batch), &[], &mut patches, permit)
+            .unwrap();
+        scene.advance_terrain(1.0, true);
+        animated_frame(&device, &queue, &mut scene, &camera, 0.0);
+        let mut patches = terrain.remove(&[coord]);
+        let permit = window.acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(None, &[coord], &mut patches, permit)
+            .unwrap();
+        [0.0, 0.03, 0.03].map(|dt| {
+            let image = animated_frame(&device, &queue, &mut scene, &camera, dt);
+            image.rgba()[(64 * 128 + 64) * 4]
+        })
+    };
+    let open = tops(None);
+    assert!(open[2] > 0, "the column is still visible");
+    assert_eq!(tops(Some(12.0 * 60.0)), open);
 }
 
 #[test]

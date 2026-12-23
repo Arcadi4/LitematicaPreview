@@ -12,6 +12,7 @@ pub mod update;
 
 mod app;
 mod compositor;
+mod diorama;
 mod icons;
 mod memory;
 mod preferences_ui;

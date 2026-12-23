@@ -1,10 +1,30 @@
 use rune::compose::Frame;
-use rune::wgpu;
+use rune::{Runtime, wgpu};
 
 use super::Blit;
 use crate::app::App;
-use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewPane};
+use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewChoice, PreviewPane};
+use crate::render::context::LiveScene;
 use crate::world::demo::{Preview, Sample};
+
+fn overlaps([left, top, width, height]: [f32; 4], [x, y, w, h]: [f32; 4]) -> bool {
+    width >= 1.0
+        && height >= 1.0
+        && top + height > y
+        && top < y + h
+        && left + width > x
+        && left < x + w
+}
+
+/// An empty scene for one picture, which shares the viewer's compiled pipelines.
+fn scene(rt: &Runtime<App>) -> Option<LiveScene> {
+    rt.state.gpu.lock().factory().map(LiveScene::sibling)
+}
+
+fn pixels(width: f32, height: f32, scale: f32) -> (u32, u32) {
+    let round = |x: f32| (x * scale).round().max(1.0) as u32;
+    (round(width), round(height))
+}
 
 pub(super) struct PreviewStage {
     section: PreferencesSection,
@@ -28,11 +48,15 @@ impl PreviewStage {
     }
 
     pub(super) fn draw(&mut self, frame: &mut Frame<'_, App>, clip: [f32; 4]) {
-        let rt = &frame.rt;
-        let section = rt.state.preferences_section;
+        let section = frame.rt.state.preferences_section;
         if section != self.section {
             *self = Self::new(frame.device, section);
         }
+        self.moving = false;
+        if let Some(index) = section.panes().iter().position(|p| *p == PreviewPane::Sun) {
+            self.draw_diorama(frame, index, clip);
+        }
+        let rt = &frame.rt;
         let reduced_motion = rt.reduced_motion();
         let scale = rt.env().scale;
         let [x, y, w, h] = clip;
@@ -53,28 +77,24 @@ impl PreviewStage {
                 following |= (target - *aim).abs() > 0.001;
             }
         }
-        self.moving = false;
         let mut cycling = false;
         for (index, &pane) in section.panes().iter().enumerate() {
-            let Some(([left, top, width, height], _)) = rt.presented(pane.key()) else {
+            let PreviewPane::Choice(choice) = pane else {
                 continue;
             };
-            if top + height <= y
-                || top >= y + h
-                || left + width <= x
-                || left >= x + w
-                || width < 1.0
-                || height < 1.0
-            {
+            let Some((rect @ [_, _, width, height], _)) = rt.presented(pane.key()) else {
+                continue;
+            };
+            if !overlaps(rect, clip) {
                 continue;
             }
-            let (orthographic, transition) = match pane {
-                PreviewPane::Schematic(ortho) | PreviewPane::World(ortho) => (ortho, None),
-                PreviewPane::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
+            let (orthographic, transition) = match choice {
+                PreviewChoice::Schematic(ortho) | PreviewChoice::World(ortho) => (ortho, None),
+                PreviewChoice::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
             };
             if self.previews[index].is_none() {
-                let sample = match pane {
-                    PreviewPane::Schematic(_) => {
+                let sample = match choice {
+                    PreviewChoice::Schematic(_) => {
                         let Some(path) = rt.state.demos.first() else {
                             continue;
                         };
@@ -89,7 +109,10 @@ impl PreviewStage {
                 let Ok(sample) = sample else {
                     continue;
                 };
-                match Preview::new(frame.device, frame.queue, sample, transition) {
+                let Some(scene) = scene(rt) else {
+                    continue;
+                };
+                match Preview::new(scene, sample, transition) {
                     Ok(preview) => self.previews[index] = Some(preview),
                     Err(error) => {
                         eprintln!("Failed to prepare {}: {error}", pane.key());
@@ -111,10 +134,7 @@ impl PreviewStage {
                 std::f32::consts::FRAC_PI_4 + orbit + self.aim[0] * 0.35,
                 0.52 - self.aim[1] * 0.16,
             ];
-            let size = (
-                (width * scale).round().max(1.0) as u32,
-                (height * scale).round().max(1.0) as u32,
-            );
+            let size = pixels(width, height, scale);
             let result = preview
                 .advance(self.clock, dt, reduced_motion)
                 .and_then(|()| preview.encode(frame.encoder, orthographic, size, orientation));
@@ -133,5 +153,54 @@ impl PreviewStage {
             let (_, binding) = bindings.get(index)?.as_ref()?;
             Some((binding, crop))
         });
+    }
+
+    fn draw_diorama(&mut self, frame: &mut Frame<'_, App>, index: usize, clip: [f32; 4]) {
+        let key = PreviewPane::Sun.key();
+        let Some((rect @ [_, _, width, height], _)) = frame.rt.presented(key) else {
+            return;
+        };
+        if !overlaps(rect, clip) {
+            return;
+        }
+        let Some(sample) = Sample::woodlands(&frame.rt.state.world_demo_dir) else {
+            self.moving = true;
+            return;
+        };
+        let Ok(sample) = sample else {
+            return;
+        };
+        let preview = match &mut self.previews[index] {
+            Some(preview) => preview,
+            empty => {
+                let Some(scene) = scene(frame.rt) else {
+                    return;
+                };
+                match Preview::new(scene, sample, None) {
+                    Ok(preview) => empty.insert(preview),
+                    Err(error) => {
+                        eprintln!("Failed to prepare {key}: {error}");
+                        return;
+                    }
+                }
+            }
+        };
+        let reduced_motion = frame.rt.reduced_motion();
+        let scale = frame.rt.env().scale;
+        let state = &mut frame.rt.state;
+        let diorama = &mut state.diorama;
+        diorama.place(sample);
+        diorama.resize([width, height]);
+        self.moving = diorama.advance(
+            (frame.dt as f32).min(0.05),
+            state.preferences.world.sun_minute,
+            reduced_motion,
+        );
+        let size = pixels(width, height, scale);
+        let corner = rune_kit::Kit::neutral(true).radius.lg;
+        match preview.encode_diorama(frame.encoder, diorama, size, scale, corner) {
+            Ok(view) => self.blit.bind(frame.device, index, &view),
+            Err(error) => eprintln!("Failed to render {key}: {error}"),
+        }
     }
 }

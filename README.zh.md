@@ -17,13 +17,19 @@
 Litematica Preview 是一款适用于 Windows、macOS 和 Linux 的原生桌面应用，支持在本地以 3D 方式预览 `.litematic`、`.schem`、`.schematic`、`.nbt`、`.snbt`、`.mcstructure`、`.mca` 和 `.nusn` 文件。
 
 <p align="center">
-  <img src="assets/screenshots/viewer.png" alt="主窗口中打开六个投影标签页，并显示花园投影" width="100%"/>
+  <img src="assets/screenshots/world.webp" alt="围绕镜头流式加载的 Minecraft 世界，可见森林、河流和阴影" width="100%"/>
+</p>
+<p align="center">
+  <img src="assets/screenshots/schematic.webp" alt="在标签页中打开四个投影，当前显示 Civic Dude 的 CMIS 仓储系统" width="49%"/>
+  <img src="assets/screenshots/sun.webp" alt="“World Previews”页面，可拖动浮空岛上方的太阳" width="49%"/>
 </p>
 
 ## 亮点
 
 - 在同一个窗口中用标签页打开多个投影。打开文件夹或单个文件时，可以通过已缓存的缩略图浏览同目录中的投影。
-- 支持旋转、平移、缩放和旁观飞行。可在偏好设置中为两种模式设置快捷键，并调整旁观模式的视野和鼠标灵敏度。
+- 支持旋转、平移，并以指针位置为中心缩放。可在偏好设置中并排比较正交和透视视角：世界的视角在 **World Previews** 中选择，投影的视角在 **Controls** 中选择。
+- 阴影让地形起伏一目了然。在偏好设置的 **World Previews** 中拖动浮空岛上方的太阳，即可调整时间。
+- 按 V 进入飞行，滚动滚轮调整速度，按 Escape 返回旋转视角。可在偏好设置中修改快捷键、视野和鼠标灵敏度。
 - 可将预览复制到剪贴板，或保存为 PNG、JPEG 图片。支持按优先级叠加 Minecraft Java 资源包，缺失纹理使用内置资源。
 - 大型投影可以边加载边预览，支持调整分块大小和工作线程数。
 

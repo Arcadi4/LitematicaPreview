@@ -110,7 +110,7 @@ pub(crate) struct Frustum {
 
 impl Frustum {
     /// Gribb/Hartmann extraction for wgpu clip space (`z` in `[0, 1]`).
-    fn from_view_projection(matrix: &Mat4, offset: Vec3) -> Self {
+    pub(super) fn from_view_projection(matrix: &Mat4, offset: Vec3) -> Self {
         let row = |index: usize| {
             [
                 matrix[index],
@@ -583,6 +583,25 @@ impl Camera {
     fn plane(&self) -> (Vec3, Vec3) {
         let right = [self.yaw.cos(), 0.0, -self.yaw.sin()];
         (right, cross3(right, self.forward()))
+    }
+
+    /// Right and up vectors across half the perspective view at distance 1.
+    pub(crate) fn lens(&self) -> [Vec3; 2] {
+        let (right, up) = self.plane();
+        let tan = self.half_fov_tan();
+        [mul3(right, tan * self.aspect), mul3(up, tan)]
+    }
+
+    /// Where a point in front of the eye appears, from -1 to 1 rightward and upward.
+    pub(crate) fn project(&self, point: Vec3) -> [f32; 2] {
+        let FrameCamera {
+            view_projection: m,
+            offset,
+            ..
+        } = self.frame_camera(false);
+        let [x, y, z] = add3(point, offset);
+        let row = |i: usize| m[i] * x + m[4 + i] * y + m[8 + i] * z + m[12 + i];
+        [row(0) / row(3), row(1) / row(3)]
     }
 
     /// Distance that fits the bounds with `FIT_PADDING`.

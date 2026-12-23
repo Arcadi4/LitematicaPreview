@@ -10,16 +10,19 @@
 //!   translucent layers still stack in blend order.
 
 use crate::render::camera::{Camera, FrameCamera};
+use crate::render::daylight::Daylight;
 use crate::render::scene::ColumnTransition;
+use crate::render::sun::{SHADOW_SIDE, ShadowView};
 use rune::wgpu;
+use std::sync::{Arc, OnceLock};
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
 /// 16-aligned offset and section vector.
 pub const CAMERA_UNIFORM_BYTES: u64 = 96;
 /// Batch origin and extent, each followed by one horizontal chunk coordinate.
 pub const PART_UNIFORM_BYTES: u64 = 32;
-/// The shader `Environment` struct: two 16-byte `vec4`s.
-const ENVIRONMENT_UNIFORM_BYTES: u64 = 32;
+/// The shader `Environment` struct: fog, motion, sun projection and sun.
+const ENVIRONMENT_UNIFORM_BYTES: u64 = 112;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
 /// UNORM8x4 color — the attribute offsets from core's `MeshPart` packing.
@@ -129,15 +132,94 @@ const TERRAIN_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexB
     ],
 };
 
-pub struct Pipelines {
-    part_layout: wgpu::BindGroupLayout,
-    texture_layout: wgpu::BindGroupLayout,
+/// The shadow map and the scene bindings that sample it.
+struct Shadow {
+    map: wgpu::TextureView,
+    scene_camera: wgpu::BindGroup,
+}
+
+/// What one scene writes while it encodes a frame. Scenes sharing a command buffer need their
+/// own, because buffer writes land before any of the recorded passes run.
+struct Views {
     /// Grid uses a zero offset; scene geometry is relative to the render origin.
     grid_camera_buffer: wgpu::Buffer,
     scene_camera_buffer: wgpu::Buffer,
+    sun_camera_buffer: wgpu::Buffer,
     environment_buffer: wgpu::Buffer,
     grid_camera: wgpu::BindGroup,
     scene_camera: wgpu::BindGroup,
+    sun_camera: wgpu::BindGroup,
+    /// Created by the first sunlit scene.
+    shadow: OnceLock<Shadow>,
+}
+
+impl Views {
+    fn new(
+        device: &wgpu::Device,
+        depth_format: wgpu::TextureFormat,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
+        let create_camera = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: CAMERA_UNIFORM_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let grid_camera_buffer = create_camera("grid camera uniform");
+        let scene_camera_buffer = create_camera("scene camera uniform");
+        let sun_camera_buffer = create_camera("sun camera uniform");
+        let environment_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene environment uniform"),
+            size: ENVIRONMENT_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // The layout needs a map even when nothing samples it.
+        let unshadowed = shadow_map(device, depth_format, 1);
+        let bind_camera = |label, camera| {
+            camera_bindings(
+                device,
+                label,
+                layout,
+                camera,
+                &environment_buffer,
+                &unshadowed,
+                sampler,
+            )
+        };
+        let grid_camera = bind_camera("grid camera bind group", &grid_camera_buffer);
+        let scene_camera = bind_camera("scene camera bind group", &scene_camera_buffer);
+        let sun_camera = bind_camera("sun camera bind group", &sun_camera_buffer);
+        Self {
+            grid_camera_buffer,
+            scene_camera_buffer,
+            sun_camera_buffer,
+            environment_buffer,
+            grid_camera,
+            scene_camera,
+            sun_camera,
+            shadow: OnceLock::new(),
+        }
+    }
+}
+
+/// Compiled pipelines and the state they share, cheap to clone.
+#[derive(Clone)]
+pub struct Pipelines {
+    views: Arc<Views>,
+    /// Compiled by the first scene with a sky.
+    daylight: Arc<OnceLock<Daylight>>,
+    depth_format: wgpu::TextureFormat,
+    camera_layout: wgpu::BindGroupLayout,
+    shadow_sampler: wgpu::Sampler,
+    terrain_shadow: wgpu::RenderPipeline,
+    compact_shadow: [wgpu::RenderPipeline; 2],
+    float_shadow: [wgpu::RenderPipeline; 2],
+    part_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
     /// Terrain carries its own transform per instance, but shares the part layout.
     terrain_part: wgpu::BindGroup,
     motion_layout: wgpu::BindGroupLayout,
@@ -199,6 +281,22 @@ impl Pipelines {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
         let part_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -237,50 +335,14 @@ impl Pipelines {
                 },
             ],
         });
-        let create_camera = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: CAMERA_UNIFORM_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let grid_camera_buffer = create_camera("grid camera uniform");
-        let scene_camera_buffer = create_camera("scene camera uniform");
-        let environment_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene environment uniform"),
-            size: ENVIRONMENT_UNIFORM_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::GreaterEqual),
+            ..Default::default()
         });
-        let grid_camera = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grid camera bind group"),
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: grid_camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: environment_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let scene_camera = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene camera bind group"),
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: scene_camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: environment_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let views = Views::new(device, depth_format, &camera_layout, &shadow_sampler);
         let terrain_part_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain part uniform"),
             size: PART_UNIFORM_BYTES,
@@ -507,6 +569,65 @@ impl Pipelines {
             0,
             multisample,
         );
+        let shadow_pipeline = |label: &'static str,
+                               entry_point: &'static str,
+                               vertex_layout: wgpu::VertexBufferLayout<'static>,
+                               alpha_mode: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&scene_layout),
+                vertex: wgpu::VertexState {
+                    module: &model,
+                    entry_point: Some(entry_point),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(vertex_layout)],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    // Depth is reversed, so a negative slope pushes casters away from the sun.
+                    bias: wgpu::DepthBiasState {
+                        constant: 0,
+                        slope_scale: -1.5,
+                        clamp: 0.0,
+                    },
+                    ..depth_stencil.clone()
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &model,
+                    entry_point: Some("fragment_shadow"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("alpha_mode", f64::from(alpha_mode))],
+                        ..Default::default()
+                    },
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let terrain_shadow = shadow_pipeline(
+            "terrain shadow",
+            "vertex_terrain",
+            TERRAIN_INSTANCE_LAYOUT,
+            0,
+        );
+        let compact_shadow = [0, 1].map(|alpha_mode| {
+            shadow_pipeline(
+                "compact mesh shadow",
+                "vertex_compact",
+                COMPACT_VERTEX_LAYOUT,
+                alpha_mode,
+            )
+        });
+        let float_shadow = [0, 1].map(|alpha_mode| {
+            shadow_pipeline(
+                "float mesh shadow",
+                "vertex_float",
+                FLOAT_VERTEX_LAYOUT,
+                alpha_mode,
+            )
+        });
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&grid_layout),
@@ -544,13 +665,16 @@ impl Pipelines {
         });
 
         Self {
+            depth_format,
+            camera_layout,
+            shadow_sampler,
+            views: Arc::new(views),
+            daylight: Arc::default(),
+            terrain_shadow,
+            compact_shadow,
+            float_shadow,
             part_layout,
             texture_layout,
-            grid_camera_buffer,
-            scene_camera_buffer,
-            environment_buffer,
-            grid_camera,
-            scene_camera,
             terrain_part,
             motion_layout,
             settled,
@@ -568,22 +692,73 @@ impl Pipelines {
         }
     }
 
+    /// The same pipelines with cameras, environment and shadow map of their own.
+    pub(super) fn sibling(&self, device: &wgpu::Device) -> Self {
+        let views = Views::new(
+            device,
+            self.depth_format,
+            &self.camera_layout,
+            &self.shadow_sampler,
+        );
+        Self {
+            views: Arc::new(views),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn daylight(
+        &self,
+        device: &wgpu::Device,
+        samples: u32,
+        color: wgpu::TextureFormat,
+    ) -> Daylight {
+        self.daylight
+            .get_or_init(|| Daylight::new(device, samples, color, self.depth_format))
+            .sibling(device)
+    }
+
     pub(super) fn column_motion(&self, device: &wgpu::Device) -> (wgpu::Buffer, wgpu::BindGroup) {
         column_uniform(device, &self.motion_layout)
     }
 
     /// Uploads both camera uniforms, including the grid's zero offset.
     pub fn write_cameras(&self, queue: &wgpu::Queue, grid: FrameCamera, scene: FrameCamera) {
-        queue.write_buffer(&self.grid_camera_buffer, 0, &grid.encode());
-        queue.write_buffer(&self.scene_camera_buffer, 0, &scene.encode());
+        queue.write_buffer(&self.views.grid_camera_buffer, 0, &grid.encode());
+        queue.write_buffer(&self.views.scene_camera_buffer, 0, &scene.encode());
     }
 
-    /// Uploads the fog and column motion used by the next scene pass.
+    /// Uploads the sun's camera and returns the shadow map to render into.
+    pub(super) fn begin_shadow(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &FrameCamera,
+    ) -> &wgpu::TextureView {
+        queue.write_buffer(&self.views.sun_camera_buffer, 0, &frame.encode());
+        let shadow = self.views.shadow.get_or_init(|| {
+            let side = SHADOW_SIDE.min(device.limits().max_texture_dimension_2d);
+            let map = shadow_map(device, self.depth_format, side);
+            let scene_camera = camera_bindings(
+                device,
+                "sunlit scene camera bind group",
+                &self.camera_layout,
+                &self.views.scene_camera_buffer,
+                &self.views.environment_buffer,
+                &map,
+                &self.shadow_sampler,
+            );
+            Shadow { map, scene_camera }
+        });
+        &shadow.map
+    }
+
+    /// Uploads the fog, column motion and sun used by the next scene pass.
     pub(super) fn write_environment(
         &self,
         queue: &wgpu::Queue,
         fog: Option<&Camera>,
         transition: ColumnTransition,
+        sun: Option<(&ShadowView, &FrameCamera)>,
     ) {
         let mut bytes = [0u8; ENVIRONMENT_UNIFORM_BYTES as usize];
         if let Some(camera) = fog {
@@ -600,15 +775,47 @@ impl Pipelines {
         let [style, travel] = transition.uniform();
         bytes[16..20].copy_from_slice(&style.to_le_bytes());
         bytes[20..24].copy_from_slice(&travel.to_le_bytes());
-        queue.write_buffer(&self.environment_buffer, 0, &bytes);
+        if let Some((view, frame)) = sun {
+            let values = frame.view_projection.into_iter().chain(view.toward);
+            for (slot, value) in bytes[32..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(values.chain([view.texel()]))
+            {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        queue.write_buffer(&self.views.environment_buffer, 0, &bytes);
     }
 
     pub(crate) fn grid_camera(&self) -> &wgpu::BindGroup {
-        &self.grid_camera
+        &self.views.grid_camera
     }
 
     pub(crate) fn scene_camera(&self) -> &wgpu::BindGroup {
-        &self.scene_camera
+        self.views
+            .shadow
+            .get()
+            .map_or(&self.views.scene_camera, |shadow| &shadow.scene_camera)
+    }
+
+    pub(crate) fn sun_camera(&self) -> &wgpu::BindGroup {
+        &self.views.sun_camera
+    }
+
+    pub(crate) fn terrain_shadow(&self) -> &wgpu::RenderPipeline {
+        &self.terrain_shadow
+    }
+
+    /// The shadow pipeline for a part's vertex stride and opaque or cutout alpha mode.
+    pub(crate) fn shadow_pipeline(&self, compact: bool, alpha_mode: u32) -> &wgpu::RenderPipeline {
+        let pipelines = if compact {
+            &self.compact_shadow
+        } else {
+            &self.float_shadow
+        };
+        &pipelines[usize::from(alpha_mode != 0)]
     }
 
     pub(crate) fn terrain_part(&self) -> &wgpu::BindGroup {
@@ -682,6 +889,58 @@ impl Pipelines {
             (false, _) => &self.float_nocull,
         }
     }
+}
+
+fn shadow_map(device: &wgpu::Device, format: wgpu::TextureFormat, side: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow map"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn camera_bindings(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    camera: &wgpu::Buffer,
+    environment: &wgpu::Buffer,
+    shadow: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: environment.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(shadow),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 fn column_uniform(

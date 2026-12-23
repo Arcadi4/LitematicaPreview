@@ -7,6 +7,7 @@ use super::{
 pub(super) struct World {
     pub home: Point,
     pub radius: f32,
+    pub minimum_pitch: f32,
 }
 
 impl World {
@@ -38,11 +39,21 @@ impl Camera {
         self.world = Some(World {
             home: focus.map(f64::from),
             radius,
+            minimum_pitch: 20.0_f32.to_radians(),
         });
         self.has_model = true;
         self.section = None;
         self.orthographic = orthographic;
         self.fit();
+    }
+
+    /// A small world seen whole, in perspective and from as low as `minimum_pitch`.
+    pub(crate) fn set_island(&mut self, focus: Vec3, radius: f32, span: f32, minimum_pitch: f32) {
+        self.set_world(focus, radius, false);
+        if let Some(world) = &mut self.world {
+            world.minimum_pitch = minimum_pitch;
+        }
+        self.distance = span / (2.0 * self.half_fov_tan());
     }
 
     pub(crate) fn set_world_radius(&mut self, radius: f32) {
@@ -90,10 +101,9 @@ impl Camera {
     }
 
     pub(super) fn minimum_pitch(&self) -> f32 {
-        if self.is_world() && self.flight.is_none() {
-            20.0_f32.to_radians()
-        } else {
-            -PITCH_LIMIT
+        match self.world {
+            Some(world) if self.flight.is_none() => world.minimum_pitch,
+            _ => -PITCH_LIMIT,
         }
     }
 
@@ -118,6 +128,19 @@ impl Camera {
 
     pub(crate) fn span(&self) -> f32 {
         2.0 * self.distance * self.half_fov_tan()
+    }
+
+    /// Radius around [`Self::focus`] that holds the terrain in view. `None` outside worlds.
+    pub(crate) fn ground_reach(&self) -> Option<f32> {
+        /// Hills above and below the focus shift where the view meets the ground.
+        const RELIEF: f32 = 64.0;
+        let radius = self.world?.radius;
+        if !self.is_orthographic() {
+            return Some(radius);
+        }
+        let half = self.span() * 0.5;
+        let depth = half / self.minimum_pitch().max(self.pitch).sin();
+        Some(((half * self.aspect).hypot(depth) + RELIEF).min(radius))
     }
 
     pub(crate) fn aspect(&self) -> f32 {

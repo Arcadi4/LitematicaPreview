@@ -17,13 +17,18 @@
 Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It previews `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure`, `.mca`, and `.nusn` files locally in 3D.
 
 <p align="center">
-  <img src="assets/screenshots/viewer.png" alt="Main window with six schematics open in tabs, showing the Garden demo" width="100%"/>
+  <img src="assets/screenshots/world.webp" alt="A Minecraft world streamed around the camera, with forests, rivers and shadows" width="100%"/>
+</p>
+<p align="center">
+  <img src="assets/screenshots/schematic.webp" alt="Four schematics open in tabs, showing the CMIS storage system by Civic Dude" width="49%"/>
+  <img src="assets/screenshots/sun.webp" alt="The World Previews page, with a sun to drag above a floating island" width="49%"/>
 </p>
 
 ## Highlights
 
 - Open several schematics in one window with tabs. Open a folder or a single file to browse nearby schematics with cached thumbnails.
 - Orbit, pan and zoom toward the pointer. In Preferences, compare orthographic and perspective views side by side. Choose a view for worlds under **World Previews** and for schematics under **Controls**.
+- See the shape of the land by its shadows. Grab the sun above a floating island in Preferences → **World Previews** to change the time of day.
 - Press V to fly, scroll to change speed and press Escape to return to orbit. Adjust key bindings, field of view and mouse sensitivity in Preferences.
 - Copy the preview or save it as PNG or JPEG. Stack Minecraft Java resource packs in priority order, with bundled textures as the fallback.
 - Preview large schematics progressively with configurable chunk sizes and worker counts.

@@ -302,7 +302,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut last_info = Instant::now()
         .checked_sub(INFO_INTERVAL)
         .unwrap_or_else(Instant::now);
-    let mut last_warning: Option<String> = None;
+    let mut warnings = Warnings::default();
     let mut seen_geometry = false;
     let mut settings_dirty = false;
     let mut reconcile_due = true;
@@ -421,7 +421,9 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 break;
             }
         }
-        drain_warnings(state, &mut session.core, &mut last_warning);
+        for message in warnings.merge(session.core.take_warnings()) {
+            emit(state, Event::Warning { message });
+        }
         if info_dirty && maybe_info(state, &session, &mut last_info, seen_geometry) {
             info_dirty = false;
         }
@@ -513,13 +515,44 @@ fn upload(
         .map_err(|error| error.to_string())
 }
 
-fn drain_warnings(state: &State, session: &mut RegionSession<'_>, last: &mut Option<String>) {
-    for message in session.take_warnings() {
-        if last.as_deref() == Some(message.as_str()) {
-            continue;
+/// Reports each problem once, and unreadable chunks as one running count.
+#[derive(Default)]
+struct Warnings {
+    seen: HashSet<String>,
+    chunks: usize,
+}
+
+impl Warnings {
+    fn merge(&mut self, messages: Vec<String>) -> Vec<String> {
+        let mut shown = Vec::new();
+        let mut latest = None;
+        for message in messages {
+            // Core names the chunk first: `Chunk (3, -4) could not be read …`.
+            let chunk = message
+                .strip_prefix("Chunk (")
+                .and_then(|rest| rest.split_once(')'))
+                .map(|(position, _)| position.to_owned());
+            match chunk {
+                Some(position) => {
+                    if self.seen.insert(position) {
+                        self.chunks += 1;
+                        latest = Some(message);
+                    }
+                }
+                None => {
+                    if self.seen.insert(message.clone()) {
+                        shown.push(message);
+                    }
+                }
+            }
         }
-        *last = Some(message.clone());
-        emit(state, Event::Warning { message });
+        if let Some(message) = latest {
+            shown.push(match self.chunks {
+                1 => message,
+                count => format!("{count} chunks could not be shown. Latest: {message}"),
+            });
+        }
+        shown
     }
 }
 
@@ -719,6 +752,22 @@ mod tests {
         let path = directory.join(name);
         fs::write(&path, []).unwrap();
         path
+    }
+
+    #[test]
+    fn unreadable_chunks_share_one_running_count() {
+        let chunk = |x| format!("Chunk ({x}, 0) could not be read and is empty: bad data");
+        let mut warnings = Warnings::default();
+        assert_eq!(warnings.merge(vec![chunk(1)]), [chunk(1)]);
+        assert!(warnings.merge(vec![chunk(1)]).is_empty(), "read again");
+        assert_eq!(
+            warnings.merge(vec![chunk(2), "Region file lost.".into(), chunk(3)]),
+            [
+                "Region file lost.".to_owned(),
+                format!("3 chunks could not be shown. Latest: {}", chunk(3)),
+            ]
+        );
+        assert!(warnings.merge(vec!["Region file lost.".into()]).is_empty());
     }
 
     #[test]

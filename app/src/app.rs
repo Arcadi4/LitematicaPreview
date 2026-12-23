@@ -888,12 +888,29 @@ impl App {
         let Some(path) = self.active_tab().map(|tab| tab.path.clone()) else {
             return;
         };
-        if self.preferences.world.enabled
-            && let Some(layout) = world::detect(&path)
-        {
-            self.begin_stream(layout);
+        if self.preferences.world.enabled && world::region_path(&path) {
+            self.preview = Preview::Loading("Loading region", 0, 0);
+            let load_id = self.load_id;
+            let region = path.clone();
+            self.background(
+                move || Ok(world::detect(&region)),
+                move |s, layout, _| {
+                    if s.load_id != load_id {
+                        return;
+                    }
+                    match layout {
+                        Ok(Some(layout)) => s.begin_stream(layout),
+                        Ok(None) => s.load_file(path),
+                        Err(error) => s.fail_preview(error),
+                    }
+                },
+            );
             return;
         }
+        self.load_file(path);
+    }
+
+    fn load_file(&mut self, path: PathBuf) {
         self.preview = Preview::Loading("Opening schematic", 0, 0);
         let forked = self.gpu.lock().factory().map(LiveScene::fork);
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
@@ -1491,7 +1508,7 @@ impl App {
             let streaming = self.streamer.is_some();
             let region = self
                 .active_tab()
-                .is_some_and(|tab| world::detect(&tab.path).is_some());
+                .is_some_and(|tab| world::region_path(&tab.path));
             if self.active.is_some() && (streaming || region) {
                 self.begin_preview();
             }

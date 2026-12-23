@@ -9,6 +9,7 @@ use crate::render::camera::Camera;
 use crate::render::daylight::{DaylightFrame, DaylightView};
 use crate::render::math::{Vec3, add3, mul3};
 use crate::render::sun;
+use crate::world::demo::Sample;
 
 /// Blocks from the island's centre to the sun.
 const ORBIT: f32 = 54.0;
@@ -22,6 +23,11 @@ const MIN_PITCH: f32 = 0.1;
 const MAX_PITCH: f32 = 1.25;
 /// Points around the sun that still grab it.
 const GRAB: f32 = 34.0;
+/// Points the sun may move along its path per point the pointer moves. Going around the path
+/// takes more than going straight, but the sun must not leap to its far side.
+const LEAD: f32 = 2.0;
+/// Points the sun may move on top of that, so slow drags reach the next minute.
+const SLACK: f32 = 2.0;
 /// Radians per dragged point.
 const TURN: [f32; 2] = [0.008, 0.006];
 /// Seconds without input before the island drifts.
@@ -33,8 +39,11 @@ const LAST: f32 = WorldSettings::MAX_SUN_MINUTE as f32;
 #[derive(Clone, Copy, PartialEq)]
 enum Gesture {
     None,
-    /// Keeps the pointer where it took hold of the sun.
-    Sun([f32; 2]),
+    Sun {
+        /// From the pointer to the sun when it was grabbed.
+        hold: [f32; 2],
+        last: [f32; 2],
+    },
     /// The last pointer position.
     Turn([f32; 2]),
 }
@@ -42,6 +51,7 @@ enum Gesture {
 pub(crate) struct Diorama {
     camera: Camera,
     centre: Vec3,
+    island: Option<&'static Sample>,
     size: [f32; 2],
     view: [f32; 2],
     /// Radians per second left over from a turn.
@@ -63,6 +73,7 @@ impl Diorama {
         let mut diorama = Self {
             camera: Camera::new(),
             centre: [0.0; 3],
+            island: None,
             size: [630.0, 400.0],
             view: HOME,
             spin: [0.0; 2],
@@ -91,9 +102,10 @@ impl Diorama {
         self.gesture != Gesture::None
     }
 
-    pub(crate) fn place(&mut self, centre: Vec3) {
-        if self.centre != centre {
-            self.centre = centre;
+    pub(crate) fn place(&mut self, island: &'static Sample) {
+        if self.island.is_none() {
+            self.island = Some(island);
+            self.centre = island.centre();
             self.frame_island();
         }
     }
@@ -115,9 +127,12 @@ impl Diorama {
         self.camera.set_orientation(self.view[0], self.view[1]);
     }
 
+    fn position(&self, minute: f32) -> Vec3 {
+        add3(self.centre, mul3(sun::direction(minute), ORBIT))
+    }
+
     fn project(&self, minute: f32) -> [f32; 2] {
-        let sun = add3(self.centre, mul3(sun::direction(minute), ORBIT));
-        let [x, y] = self.camera.project(sun);
+        let [x, y] = self.camera.project(self.position(minute));
         [
             (x * 0.5 + 0.5) * self.size[0],
             (0.5 - y * 0.5) * self.size[1],
@@ -129,28 +144,42 @@ impl Diorama {
         self.project(self.minute)
     }
 
-    fn reaches_sun(&self, [x, y]: [f32; 2]) -> bool {
-        let [sx, sy] = self.sun();
-        (x - sx).hypot(y - sy) <= GRAB
+    /// Whether `point` is on the sun and no terrain is in front of it there.
+    fn reaches_sun(&self, point: [f32; 2]) -> bool {
+        if distance(self.sun(), point) > GRAB {
+            return false;
+        }
+        let (eye, ray) = self.camera.ray(point);
+        let depth =
+            |to: [f64; 3]| -> f64 { (0..3).map(|i| (to[i] - eye[i]) * f64::from(ray[i])).sum() };
+        let sun = depth(self.position(self.minute).map(f64::from));
+        self.island
+            .and_then(|island| island.pick(eye, ray))
+            .is_none_or(|terrain| depth(terrain) > sun)
     }
 
-    /// The minute whose sun appears nearest to `point`. Where the path crosses itself on
-    /// screen, the side the sun is already on wins.
-    fn nearest(&self, point: [f32; 2]) -> f32 {
-        const STAY: f32 = 0.08;
-        let cost = |minute: f32| {
-            let [x, y] = self.project(minute);
-            (x - point[0]).hypot(y - point[1]) + (minute - self.minute).abs() * STAY
-        };
-        let best = |from: f32, to: f32, step: f32| {
-            let count = ((to - from) / step) as u32;
-            (0..=count)
-                .map(|i| from + i as f32 * step)
-                .min_by(|a, b| cost(*a).total_cmp(&cost(*b)))
-                .unwrap_or(from)
-        };
-        let near = best(FIRST, LAST, 10.0);
-        best((near - 10.0).max(FIRST), (near + 10.0).min(LAST), 1.0)
+    /// The minute whose sun appears nearest to `point`, no further than `reach` points along
+    /// the path from where the sun is.
+    fn nearest(&self, point: [f32; 2], reach: f32) -> f32 {
+        let start = self.sun();
+        let mut best = (distance(start, point), self.minute);
+        for step in [-1.0, 1.0] {
+            let (mut minute, mut at, mut left) = (self.minute, start, reach);
+            while minute != (minute + step).clamp(FIRST, LAST) {
+                minute = (minute + step).clamp(FIRST, LAST);
+                let next = self.project(minute);
+                left -= distance(at, next);
+                if left < 0.0 {
+                    break;
+                }
+                at = next;
+                let miss = distance(at, point);
+                if miss < best.0 {
+                    best = (miss, minute);
+                }
+            }
+        }
+        best.1
     }
 
     pub(crate) fn hover(&mut self, point: [f32; 2]) {
@@ -175,15 +204,20 @@ impl Diorama {
                 drag.data = chosen as f32;
                 self.gesture = if self.reaches_sun(point) {
                     let sun = self.sun();
-                    Gesture::Sun([sun[0] - point[0], sun[1] - point[1]])
+                    Gesture::Sun {
+                        hold: [sun[0] - point[0], sun[1] - point[1]],
+                        last: point,
+                    }
                 } else {
                     self.returning = drag.clicks == 2;
                     Gesture::Turn(point)
                 };
                 None
             }
-            (Phase::Move, Gesture::Sun(hold)) => {
-                self.minute = self.nearest([point[0] + hold[0], point[1] + hold[1]]);
+            (Phase::Move, Gesture::Sun { hold, last }) => {
+                let reach = distance(last, point) * LEAD + SLACK;
+                self.minute = self.nearest([point[0] + hold[0], point[1] + hold[1]], reach);
+                self.gesture = Gesture::Sun { hold, last: point };
                 Some(self.minute)
             }
             (Phase::Move, Gesture::Turn(last)) => {
@@ -201,7 +235,7 @@ impl Diorama {
             }
             (Phase::Up, gesture) => {
                 self.gesture = Gesture::None;
-                (drag.cancelled() && matches!(gesture, Gesture::Sun(_))).then_some(drag.data)
+                (drag.cancelled() && matches!(gesture, Gesture::Sun { .. })).then_some(drag.data)
             }
             (Phase::Move, Gesture::None) => None,
         }
@@ -222,7 +256,7 @@ impl Diorama {
                 -(-rate * dt).exp_m1()
             }
         };
-        let holding_sun = matches!(self.gesture, Gesture::Sun(_));
+        let holding_sun = matches!(self.gesture, Gesture::Sun { .. });
         if !holding_sun {
             self.minute += (minute as f32 - self.minute) * ease(7.0);
             if (minute as f32 - self.minute).abs() < 0.1 {
@@ -284,6 +318,10 @@ impl Diorama {
     }
 }
 
+fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,14 +333,55 @@ mod tests {
             diorama.view = [yaw, 0.4];
             diorama.turn([0.0; 2]);
             // Small steps, as a pointer takes them, starting where the sun is.
+            let mut last = diorama.sun();
             for minute in (720..=1020).chain((420..=1020).rev()).step_by(6) {
                 let target = diorama.project(minute as f32);
-                diorama.minute = diorama.nearest(target);
+                diorama.minute = diorama.nearest(target, distance(last, target) * LEAD + SLACK);
+                last = target;
                 let [x, y] = diorama.sun();
                 let miss = (x - target[0]).hypot(y - target[1]);
                 assert!(miss < 6.0, "yaw {yaw}, minute {minute}: {miss} points off");
             }
         }
+    }
+
+    #[test]
+    fn a_pointer_off_the_path_never_makes_the_sun_leap() {
+        for yaw in [0.0, 0.62, 1.9, 3.1, 4.6] {
+            for start in [430.0, 720.0, 1020.0] {
+                for heading in 0..12 {
+                    let mut diorama = Diorama::new(start as u32);
+                    diorama.view = [yaw, 0.4];
+                    diorama.turn([0.0; 2]);
+                    let (sin, cos) = (heading as f32 * TAU / 12.0).sin_cos();
+                    let mut point = diorama.sun();
+                    for _ in 0..80 {
+                        point = [point[0] + 6.0 * cos, point[1] + 6.0 * sin];
+                        let before = diorama.sun();
+                        diorama.minute = diorama.nearest(point, 6.0 * LEAD + SLACK);
+                        let moved = distance(before, diorama.sun());
+                        assert!(moved <= 14.1, "yaw {yaw}, {start}: the sun leapt {moved}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_in_front_of_the_sun_turns_the_view_instead() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let island: &'static Sample = Box::leak(Box::new(Sample::mesh_world(&directory).unwrap()));
+        std::fs::remove_dir_all(directory).unwrap();
+        let mut diorama = Diorama::new(420);
+        diorama.place(island);
+        let mut reached = [0, 0];
+        for step in 0..48 {
+            diorama.view = [step as f32 * TAU / 48.0, 0.12];
+            diorama.turn([0.0; 2]);
+            reached[usize::from(diorama.reaches_sun(diorama.sun()))] += 1;
+        }
+        let [hidden, open] = reached;
+        assert!(hidden > 0 && open > hidden, "{hidden} hidden, {open} open");
     }
 
     #[test]
@@ -339,7 +418,7 @@ mod tests {
         let mut scene = LiveScene::new(&device, &queue);
         for (minute, yaw) in [(450, 0.62), (720, 2.4), (960, 4.0)] {
             let mut diorama = Diorama::new(minute);
-            diorama.place([800.0, 70.0, -400.0]);
+            diorama.centre = [800.0, 70.0, -400.0];
             diorama.resize([128.0, 128.0]);
             diorama.view = [yaw, 0.4];
             diorama.turn([0.0; 2]);

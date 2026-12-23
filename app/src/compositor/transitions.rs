@@ -175,7 +175,7 @@ impl PreviewStage {
         let scale = frame.rt.env().scale;
         let state = &mut frame.rt.state;
         let diorama = &mut state.diorama;
-        diorama.place(sample.centre());
+        diorama.place(sample);
         diorama.resize([width, height]);
         self.moving = diorama.advance(
             (frame.dt as f32).min(0.05),

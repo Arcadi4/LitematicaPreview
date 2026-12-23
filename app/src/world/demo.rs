@@ -9,6 +9,7 @@ use litematica_preview_core::{
 };
 use rune::wgpu;
 
+use super::surface::{Heightfield, Tile};
 use super::terrain::Terrain;
 use super::{Coord, WIDTH, focus_column, region_focus};
 use crate::diorama::Diorama;
@@ -34,6 +35,7 @@ pub(crate) struct Sample {
     min: [f32; 3],
     max: [f32; 3],
     ring: Option<Vec<Coord>>,
+    heights: Heightfield,
 }
 
 struct Cache {
@@ -73,6 +75,11 @@ impl Sample {
         std::array::from_fn(|i| (self.min[i] + self.max[i]) * 0.5)
     }
 
+    /// Where a ray first meets the sample's terrain.
+    pub(crate) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
+        self.heights.pick(origin, dir)
+    }
+
     pub(crate) fn cottage(path: &Path) -> Option<&'static Result<Self, String>> {
         static CACHE: Cache = Cache::new();
         CACHE.load(path, Self::mesh_schematic)
@@ -108,10 +115,11 @@ impl Sample {
             min: metadata.min,
             max: metadata.max,
             ring: None,
+            heights: Heightfield::default(),
         })
     }
 
-    fn mesh_world(directory: &Path) -> Result<Self, String> {
+    pub(crate) fn mesh_world(directory: &Path) -> Result<Self, String> {
         let path = crate::resources::world_demo(directory, true)?;
         let pack = preview::vanilla_pack()?;
         let atlas = PackAtlas::build(&pack, preview::MAX_ATLAS_SIDE)?;
@@ -145,10 +153,16 @@ impl Sample {
         });
         session.set_requests(&order);
         let mut columns = Vec::with_capacity(order.len());
+        let mut heights = Heightfield::default();
         loop {
             match session.step(&|| Ok(()))? {
                 RegionStep::Batch(mut batch) => {
                     textures.append(&mut batch.textures);
+                    if let Some(coord) = batch.chunk_coord
+                        && let Some(tile) = Tile::extract(coord, &batch)
+                    {
+                        heights.insert(coord, tile);
+                    }
                     columns.push(batch);
                 }
                 RegionStep::Empty(coord) => return Err(format!("Missing demo column {coord:?}")),
@@ -156,12 +170,15 @@ impl Sample {
             }
         }
         let info = session.info();
+        let centre = std::array::from_fn(|i| f64::from(info.min[i] + info.max[i]) * 0.5);
+        heights.set_bounds(centre, (RADIUS * WIDTH + WIDTH / 2) as f32);
         Ok(Self {
             batches: columns,
             textures,
             min: info.min,
             max: info.max,
             ring: Some(order),
+            heights,
         })
     }
 

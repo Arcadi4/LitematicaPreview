@@ -94,13 +94,8 @@ impl PreviewStage {
             };
             if self.previews[index].is_none() {
                 let sample = match choice {
-                    PreviewChoice::Schematic(_) => {
-                        let Some(path) = rt.state.demos.first() else {
-                            continue;
-                        };
-                        Sample::cottage(path)
-                    }
-                    _ => Sample::woodlands(&rt.state.world_demo_dir),
+                    PreviewChoice::Schematic(_) => Sample::cottage(),
+                    _ => Sample::woodlands(),
                 };
                 let Some(sample) = sample else {
                     self.moving = true;
@@ -163,7 +158,7 @@ impl PreviewStage {
         if !overlaps(rect, clip) {
             return;
         }
-        let Some(sample) = Sample::woodlands(&frame.rt.state.world_demo_dir) else {
+        let Some(sample) = Sample::woodlands() else {
             self.moving = true;
             return;
         };

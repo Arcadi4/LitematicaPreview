@@ -369,9 +369,7 @@ mod tests {
 
     #[test]
     fn terrain_in_front_of_the_sun_turns_the_view_instead() {
-        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let island: &'static Sample = Box::leak(Box::new(Sample::mesh_world(&directory).unwrap()));
-        std::fs::remove_dir_all(directory).unwrap();
+        let island: &'static Sample = Box::leak(Box::new(Sample::mesh_world().unwrap()));
         let mut diorama = Diorama::new(420);
         diorama.place(island);
         let mut reached = [0, 0];

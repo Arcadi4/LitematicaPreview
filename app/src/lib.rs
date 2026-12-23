@@ -7,6 +7,7 @@ pub mod preview;
 pub mod preview_image;
 pub mod render;
 pub mod resources;
+pub mod source;
 pub mod texture_packs;
 pub mod update;
 

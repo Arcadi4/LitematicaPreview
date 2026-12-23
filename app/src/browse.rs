@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::{formats, world};
+use crate::formats;
+use crate::source::{Source, World};
 
 /// The files a browser offers plus the index of the file to open.
 ///
@@ -13,25 +14,13 @@ pub struct BrowseSelection {
     pub index: usize,
 }
 
-/// Region files from one directory, grouped as a single browser row when the directory
-/// holds at least two of them. Computed from paths alone, never from the filesystem.
+/// Regions of one world, grouped as a single browser row when at least two are listed.
+/// Computed from the sources alone, never from the filesystem.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RegionGroup {
-    pub(crate) directory: PathBuf,
-    /// Indices into the browsed paths, in browse order.
+    pub(crate) world: World,
+    /// Indices into the browsed sources, in browse order.
     pub(crate) members: Vec<usize>,
-}
-
-impl RegionGroup {
-    /// The world or dimension folder above `region/`, or a generic name when it has none.
-    pub(crate) fn label(&self) -> String {
-        self.directory
-            .parent()
-            .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "Anvil regions".into())
-    }
 }
 
 /// One row of the sidebar browser: an ungrouped file, or a region group with its members
@@ -46,36 +35,31 @@ pub(crate) enum BrowseRow {
     Group(usize),
 }
 
-/// Collects region files by their own directory, keeping only directories with at least
-/// two peers. Different directories, and so different dimensions, never share a group.
-pub(crate) fn region_groups(paths: &[PathBuf]) -> Vec<RegionGroup> {
-    let mut groups: HashMap<&Path, Vec<usize>> = HashMap::new();
-    for (index, path) in paths.iter().enumerate() {
-        if world::region_path(path)
-            && let Some(directory) = path.parent()
-        {
-            groups.entry(directory).or_default().push(index);
+/// Collects regions by world, keeping only worlds with at least two of them. Different
+/// dimensions never share a group.
+pub(crate) fn region_groups(sources: &[Source]) -> Vec<RegionGroup> {
+    let mut groups: HashMap<World, Vec<usize>> = HashMap::new();
+    for (index, source) in sources.iter().enumerate() {
+        if let Some(world) = source.world() {
+            groups.entry(world).or_default().push(index);
         }
     }
     groups
         .into_iter()
         .filter(|(_, members)| members.len() >= 2)
-        .map(|(directory, members)| RegionGroup {
-            directory: directory.to_owned(),
-            members,
-        })
+        .map(|(world, members)| RegionGroup { world, members })
         .collect()
 }
 
-/// Flattens paths and groups into visible rows. A collapsed group replaces its members with
+/// Flattens sources and groups into visible rows. A collapsed group replaces its members with
 /// one group row at their first place; an expanded one keeps the row and lists its members
-/// beneath it. `expanded` reads the app's expansion state for a group's directory.
+/// beneath it. `expanded` reads the app's expansion state for a group's world.
 pub(crate) fn layout(
-    paths: &[PathBuf],
+    sources: &[Source],
     groups: &[RegionGroup],
-    expanded: impl Fn(&Path) -> bool,
+    expanded: impl Fn(&World) -> bool,
 ) -> Vec<BrowseRow> {
-    let mut owner = vec![None; paths.len()];
+    let mut owner = vec![None; sources.len()];
     for (index, group) in groups.iter().enumerate() {
         for &member in &group.members {
             owner[member] = Some(index);
@@ -90,7 +74,7 @@ pub(crate) fn layout(
                     continue;
                 }
                 rows.push(BrowseRow::Group(id));
-                if expanded(&group.directory) {
+                if expanded(&group.world) {
                     rows.extend(group.members.iter().map(|&index| BrowseRow::File {
                         index,
                         grouped: true,
@@ -291,7 +275,7 @@ mod tests {
 
     #[test]
     fn expanding_one_dimension_preserves_the_other_group_and_loose_files() {
-        let paths = [
+        let sources = [
             "world/region/r.-1.0.mca",
             "world/DIM-1/region/r.-1.0.mca",
             "world/region/loose.mca",
@@ -299,9 +283,10 @@ mod tests {
             "world/DIM-1/region/r.0.0.mca",
             "other/region/r.0.0.mca",
         ]
-        .map(PathBuf::from);
-        let groups = region_groups(&paths);
-        let rows = layout(&paths, &groups, |dir| dir == Path::new("world/region"));
+        .map(|path| Source::File(path.into()));
+        let groups = region_groups(&sources);
+        let opened = World::Folder("world/region".into());
+        let rows = layout(&sources, &groups, |world| *world == opened);
         let visible: Vec<_> = rows
             .iter()
             .filter_map(|row| match row {
@@ -310,8 +295,8 @@ mod tests {
             })
             .collect();
         assert_eq!(visible, [0, 3, 2, 5]);
-        assert!(matches!(rows[0], BrowseRow::Group(i) if groups[i].label() == "world"));
-        assert!(matches!(rows[3], BrowseRow::Group(i) if groups[i].label() == "DIM-1"));
+        assert!(matches!(rows[0], BrowseRow::Group(i) if groups[i].world.title() == "world"));
+        assert!(matches!(rows[3], BrowseRow::Group(i) if groups[i].world.title() == "DIM-1"));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! image cache: `ImageCache::load` for [`ThumbnailCache::lookup`] bytes or
 //! `ImageCache::file` for [`ThumbnailCache::cached_path`].
 
+use crate::source::Source;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
@@ -47,22 +48,20 @@ fn finish_hash(hasher: Sha256) -> String {
     hex
 }
 
-/// Streams the file through SHA-256 without holding it in memory. `current`
+/// Streams a source through SHA-256 without holding a file in memory. `current`
 /// runs before every chunk so a superseded browse job can stop promptly.
-fn hash_file_checked(
-    path: &Path,
+fn hash_checked(
+    source: &Source,
     current: &impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
-    let file =
-        File::open(path).map_err(|error| format!("Unable to read {}: {error}", path.display()))?;
-    let mut reader = BufReader::with_capacity(HASH_CHUNK_BYTES, file);
+    let mut reader = BufReader::with_capacity(HASH_CHUNK_BYTES, source.open()?);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
     loop {
         current()?;
         let read = reader
             .read(&mut buffer)
-            .map_err(|error| format!("Unable to read {}: {error}", path.display()))?;
+            .map_err(|error| format!("Unable to read {}: {error}", source.location()))?;
         if read == 0 {
             break;
         }
@@ -107,49 +106,46 @@ pub(crate) fn file_version(path: &Path) -> io::Result<Option<FileVersion>> {
     }
 }
 
-/// A source file identified by its exact content.
+/// A [`Source`] identified by its exact content.
 ///
-/// `open` hashes the streamed bytes and returns `None` when the file changes
+/// `open` hashes the streamed bytes and returns `None` when a file changes
 /// while it is being read, so an unstable source never yields a key. Callers
-/// that decode from the same path later re-validate with
+/// that decode the same source later re-validate with
 /// [`ThumbnailSource::is_current`] before persisting.
 #[derive(Clone, Debug)]
 pub struct ThumbnailSource {
-    path: PathBuf,
+    source: Source,
     key: String,
 }
 
 impl ThumbnailSource {
-    /// Hashes `path`, retrying once if it changes during the read.
-    pub fn open(path: impl Into<PathBuf>) -> Result<Option<Self>, String> {
-        Self::open_checked(path, || Ok(()))
+    /// Hashes `source`, retrying once if it changes during the read.
+    pub fn open(source: impl Into<Source>) -> Result<Option<Self>, String> {
+        Self::open_checked(source, || Ok(()))
     }
 
     /// Like [`Self::open`], but checks `current` before every streamed chunk so
     /// a superseded background job yields promptly on a large file.
     pub fn open_checked(
-        path: impl Into<PathBuf>,
+        source: impl Into<Source>,
         current: impl Fn() -> Result<(), String>,
     ) -> Result<Option<Self>, String> {
-        let path = path.into();
+        let source = source.into();
+        let inspect = |error| format!("Unable to inspect {}: {error}", source.location());
         for _ in 0..2 {
             current()?;
-            let Some(before) = file_version(&path)
-                .map_err(|error| format!("Unable to inspect {}: {error}", path.display()))?
-            else {
+            let Some(before) = source.version().map_err(inspect)? else {
                 return Ok(None);
             };
-            let key = hash_file_checked(&path, &current)?;
-            let after = file_version(&path)
-                .map_err(|error| format!("Unable to inspect {}: {error}", path.display()))?;
-            if after == Some(before) {
-                return Ok(Some(Self { path, key }));
+            let key = hash_checked(&source, &current)?;
+            if source.version().map_err(inspect)? == Some(before) {
+                return Ok(Some(Self { source, key }));
             }
         }
         Ok(None)
     }
 
-    /// Lowercase 64-character SHA-256 of the file bytes.
+    /// Lowercase 64-character SHA-256 of the source bytes.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -166,14 +162,12 @@ impl ThumbnailSource {
         current: impl Fn() -> Result<(), String>,
     ) -> Result<bool, String> {
         current()?;
-        let Some(before) = file_version(&self.path)
-            .map_err(|error| format!("Unable to inspect {}: {error}", self.path.display()))?
-        else {
+        let inspect = |error| format!("Unable to inspect {}: {error}", self.source.location());
+        let Some(before) = self.source.version().map_err(inspect)? else {
             return Ok(false);
         };
-        let key = hash_file_checked(&self.path, &current)?;
-        let after = file_version(&self.path)
-            .map_err(|error| format!("Unable to inspect {}: {error}", self.path.display()))?;
+        let key = hash_checked(&self.source, &current)?;
+        let after = self.source.version().map_err(inspect)?;
         Ok(after == Some(before) && key == self.key)
     }
 }
@@ -345,8 +339,8 @@ mod tests {
         let cache = ThumbnailCache::at(directory.join("cache")).unwrap();
         let first = write_source(&directory, "first.schem", b"the same bytes");
         let second = write_source(&directory, "second.schem", b"the same bytes");
-        let first = ThumbnailSource::open(&first).unwrap().unwrap();
-        let second = ThumbnailSource::open(&second).unwrap().unwrap();
+        let first = ThumbnailSource::open(first).unwrap().unwrap();
+        let second = ThumbnailSource::open(second).unwrap().unwrap();
         assert_eq!(first.key(), second.key());
         assert_eq!(first.key().len(), 64);
 
@@ -378,13 +372,13 @@ mod tests {
         let directory = scratch_dir();
         let cache = ThumbnailCache::at(directory.join("cache")).unwrap();
         let path = write_source(&directory, "model.schem", b"first content");
-        let original = ThumbnailSource::open(&path).unwrap().unwrap();
+        let original = ThumbnailSource::open(path.clone()).unwrap().unwrap();
         cache.store(original.key(), &thumbnail_png(120)).unwrap();
         assert!(original.is_current().unwrap());
 
         std::fs::write(&path, b"second content").unwrap();
         assert!(!original.is_current().unwrap());
-        let changed = ThumbnailSource::open(&path).unwrap().unwrap();
+        let changed = ThumbnailSource::open(path.clone()).unwrap().unwrap();
         assert_ne!(original.key(), changed.key());
         assert_eq!(changed.key(), content_hash(b"second content"));
         assert!(!cache.contains(changed.key()));
@@ -450,21 +444,21 @@ mod tests {
         let directory = scratch_dir();
         let cache = ThumbnailCache::at(directory.join("cache")).unwrap();
         let path = write_source(&directory, "model.schem", b"stable content");
-        let source = ThumbnailSource::open(&path).unwrap().unwrap();
+        let source = ThumbnailSource::open(path.clone()).unwrap().unwrap();
         assert_eq!(cache.lookup(source.key()), None);
 
         let png = thumbnail_png(90);
         assert!(store_source_thumbnail_checked(&cache, &source, &png, || Ok(())).unwrap());
         assert_eq!(cache.lookup(source.key()), Some(png));
 
-        let changed = ThumbnailSource::open(&path).unwrap().unwrap();
+        let changed = ThumbnailSource::open(path.clone()).unwrap().unwrap();
         std::fs::write(&path, b"new content").unwrap();
         assert!(
             !store_source_thumbnail_checked(&cache, &changed, &thumbnail_png(30), || Ok(()))
                 .unwrap()
         );
         assert_eq!(
-            ThumbnailSource::open(&path).unwrap().unwrap().key(),
+            ThumbnailSource::open(path.clone()).unwrap().unwrap().key(),
             content_hash(b"new content")
         );
         assert_eq!(cache.lookup(content_hash(b"new content").as_str()), None);

@@ -1,11 +1,11 @@
 //! Preference panes share the decoded samples but render into independent GPU targets.
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::{Arc, Once, OnceLock};
 
 use litematica_preview_core::{
-    MeshBatch, PackAtlas, PreviewOptions, RegionSession, RegionSessionOptions, RegionStep, Texture,
+    MeshBatch, PackAtlas, PreviewOptions, RegionSession, RegionSessionOptions, RegionSource,
+    RegionStep, Texture,
 };
 use rune::wgpu;
 
@@ -18,6 +18,8 @@ use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
 use crate::render::scene::ColumnTransition;
 use crate::render::upload::UploadWindow;
+use crate::resources::{self, Demo};
+use crate::source::Source;
 
 const RADIUS: i32 = 2;
 /// Seconds before the outer ring first enters; the centre loads meanwhile.
@@ -53,13 +55,11 @@ impl Cache {
 
     fn load(
         &'static self,
-        path: &Path,
-        mesh: fn(&Path) -> Result<Sample, String>,
+        mesh: fn() -> Result<Sample, String>,
     ) -> Option<&'static Result<Sample, String>> {
         self.start.call_once(|| {
-            let path = path.to_owned();
             std::thread::spawn(move || {
-                let result = mesh(&path);
+                let result = mesh();
                 if let Err(error) = &result {
                     eprintln!("Failed to prepare preference preview: {error}");
                 }
@@ -80,21 +80,21 @@ impl Sample {
         self.heights.pick(origin, dir)
     }
 
-    pub(crate) fn cottage(path: &Path) -> Option<&'static Result<Self, String>> {
+    pub(crate) fn cottage() -> Option<&'static Result<Self, String>> {
         static CACHE: Cache = Cache::new();
-        CACHE.load(path, Self::mesh_schematic)
+        CACHE.load(Self::mesh_schematic)
     }
 
-    pub(crate) fn woodlands(path: &Path) -> Option<&'static Result<Self, String>> {
+    pub(crate) fn woodlands() -> Option<&'static Result<Self, String>> {
         static CACHE: Cache = Cache::new();
-        CACHE.load(path, Self::mesh_world)
+        CACHE.load(Self::mesh_world)
     }
 
-    fn mesh_schematic(path: &Path) -> Result<Self, String> {
+    fn mesh_schematic() -> Result<Self, String> {
         let mut batches = Vec::new();
         let metadata = preview::decode(
             preview::PreviewRequest {
-                path,
+                source: &Source::Demo(Demo::MedievalCottage),
                 layers: &[],
                 options: PreviewOptions::default(),
                 max_texture_side: preview::MAX_ATLAS_SIDE,
@@ -119,8 +119,12 @@ impl Sample {
         })
     }
 
-    pub(crate) fn mesh_world(directory: &Path) -> Result<Self, String> {
-        let path = crate::resources::world_demo(directory, true)?;
+    pub(crate) fn mesh_world() -> Result<Self, String> {
+        let region = resources::WOODLANDS_START;
+        let source = RegionSource::Memory {
+            region,
+            bytes: resources::woodlands(region)?.into(),
+        };
         let pack = preview::vanilla_pack()?;
         let atlas = PackAtlas::build(&pack, preview::MAX_ATLAS_SIDE)?;
         let options = RegionSessionOptions {
@@ -130,16 +134,10 @@ impl Sample {
             },
             limits: preview::stream_decode_limits(),
         };
-        let mut session = RegionSession::open_columns(
-            std::slice::from_ref(&path),
-            &pack,
-            atlas,
-            options,
-            &|| Ok(()),
-        )
-        .map_err(|error| error.to_string())?;
+        let mut session = RegionSession::open_columns([source], &pack, atlas, options, &|| Ok(()))
+            .map_err(|error| error.to_string())?;
         let mut textures: Vec<_> = session.take_atlas().into_iter().collect();
-        let (cx, cz) = focus_column(region_focus(&path).ok_or("Invalid demo region name")?);
+        let (cx, cz) = focus_column(region_focus(region));
         let mut order: Vec<_> = (cx - RADIUS..=cx + RADIUS)
             .flat_map(|x| (cz - RADIUS..=cz + RADIUS).map(move |z| (x, 0, z)))
             .collect();

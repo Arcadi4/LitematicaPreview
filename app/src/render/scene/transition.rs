@@ -118,13 +118,14 @@ impl Transitions {
     fn start(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         pipelines: &Pipelines,
         coord: Coord,
         leaving: bool,
     ) -> &mut Column {
         self.active.insert(tile(coord));
         let motion = self.tiles.entry(tile(coord)).or_insert_with(|| {
-            let (buffer, binding) = pipelines.column_motion(device);
+            let (buffer, binding) = pipelines.column_motion(device, queue);
             Motion {
                 columns: Vec::new(),
                 buffer,
@@ -155,8 +156,14 @@ impl Transitions {
         columns.last_mut().unwrap()
     }
 
-    pub fn enter(&mut self, device: &wgpu::Device, pipelines: &Pipelines, coord: Coord) {
-        self.start(device, pipelines, coord, false);
+    pub fn enter(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: &Pipelines,
+        coord: Coord,
+    ) {
+        self.start(device, queue, pipelines, coord, false);
     }
 
     /// Keeps the neighbouring cut faces an entering column cancelled until it
@@ -179,6 +186,7 @@ impl Transitions {
     pub fn retire(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         pipelines: &Pipelines,
         removed: &[Coord],
         batches: &mut Vec<GeometryBatch>,
@@ -192,7 +200,7 @@ impl Transitions {
                         .iter()
                         .any(|column| column.coord == coord)
             {
-                self.start(device, pipelines, coord, true);
+                self.start(device, queue, pipelines, coord, true);
             }
         }
         for batch in batches.extract_if(.., |batch| {
@@ -202,7 +210,7 @@ impl Transitions {
             let bytes = batch.geometry.size();
             if self.retained + bytes <= MOTION_BYTES {
                 self.retained += bytes;
-                self.start(device, pipelines, coord, true).batch = Some(batch);
+                self.start(device, queue, pipelines, coord, true).batch = Some(batch);
             }
         }
     }
@@ -230,7 +238,7 @@ impl Transitions {
             }
             column.terrain = Some(TerrainPatch::upload(device, queue, patch));
         } else if self.retained + bytes <= MOTION_BYTES {
-            self.start(device, pipelines, coord, true).terrain =
+            self.start(device, queue, pipelines, coord, true).terrain =
                 Some(TerrainPatch::upload(device, queue, patch));
         } else {
             return;

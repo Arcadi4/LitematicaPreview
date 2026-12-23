@@ -222,7 +222,7 @@ impl LiveScene {
     /// shares the compiled pipelines but has its own cameras and targets.
     pub(crate) fn sibling(&self) -> Self {
         Self {
-            pipelines: Arc::new(self.pipelines.sibling(&self.device)),
+            pipelines: Arc::new(self.pipelines.sibling(&self.device, &self.queue)),
             targets: Arc::default(),
             ..self.fork()
         }

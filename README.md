@@ -18,7 +18,6 @@ Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It 
 
 <p align="center">
   <img src="assets/screenshots/viewer.png" alt="Main window with six schematics open in tabs, showing the Garden demo" width="100%"/>
-  <img src="assets/screenshots/lighting.png" alt="Lighting preferences with ambient light, sunlight, and sun direction sliders above a live schematic preview" width="100%"/>
 </p>
 
 ## Highlights
@@ -26,7 +25,6 @@ Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It 
 - Open several schematics in one window with tabs. Open a folder or a single file to browse nearby schematics with cached thumbnails.
 - Orbit, pan and zoom toward the pointer. In Preferences, compare orthographic and perspective views side by side. Choose a view for worlds under **World Previews** and for schematics under **Controls**.
 - Press V to fly, scroll to change speed and press Escape to return to orbit. Adjust key bindings, field of view and mouse sensitivity in Preferences.
-- Adjust ambient light, sunlight, and sun direction in Preferences against a live schematic preview.
 - Copy the preview or save it as PNG or JPEG. Stack Minecraft Java resource packs in priority order, with bundled textures as the fallback.
 - Preview large schematics progressively with configurable chunk sizes and worker counts.
 

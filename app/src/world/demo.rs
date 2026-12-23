@@ -14,7 +14,6 @@ use super::{Coord, WIDTH, focus_column, region_focus};
 use crate::preview;
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
-use crate::render::lighting::FrameLighting;
 use crate::render::scene::ColumnTransition;
 use crate::render::upload::UploadWindow;
 
@@ -314,7 +313,6 @@ impl Preview {
         encoder: &mut wgpu::CommandEncoder,
         orthographic: bool,
         size: (u32, u32),
-        lighting: FrameLighting,
         orientation: [f32; 2],
     ) -> Result<wgpu::TextureView, String> {
         self.camera.set_orthographic(orthographic);
@@ -329,7 +327,6 @@ impl Preview {
             }
         }
         self.camera.set_orientation(orientation[0], orientation[1]);
-        self.scene.set_lighting(lighting);
         let (view, _) = self
             .scene
             .encode(encoder, size, &self.camera)

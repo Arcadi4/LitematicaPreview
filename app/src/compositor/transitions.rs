@@ -35,7 +35,6 @@ impl PreviewStage {
         }
         let reduced_motion = rt.reduced_motion();
         let scale = rt.env().scale;
-        let lighting = rt.state.preferences.lighting.frame();
         let [x, y, w, h] = clip;
         let target = rt
             .pointer()
@@ -118,9 +117,7 @@ impl PreviewStage {
             );
             let result = preview
                 .advance(self.clock, dt, reduced_motion)
-                .and_then(|()| {
-                    preview.encode(frame.encoder, orthographic, size, lighting, orientation)
-                });
+                .and_then(|()| preview.encode(frame.encoder, orthographic, size, orientation));
             match result {
                 Ok(view) => self.blit.bind(frame.device, index, &view),
                 Err(error) => eprintln!("Failed to render {}: {error}", pane.key()),

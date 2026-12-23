@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Square edge of every browser thumbnail.
 pub const THUMBNAIL_SIDE: u32 = 128;
 
-/// Directory name the cache uses below the app cache directory.
-pub const CACHE_DIRECTORY: &str = "browse-thumbnails";
+/// Directory name the cache uses below the app cache directory. Rename it when
+/// the shading changes, because the keys cover only the source file.
+pub const CACHE_DIRECTORY: &str = "browse-thumbnails-v2";
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 /// A 128 × 128 PNG is far smaller; this bound keeps a corrupt or replaced

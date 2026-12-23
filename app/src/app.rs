@@ -219,10 +219,6 @@ impl GpuResources {
         self.factory.as_ref()
     }
 
-    pub(crate) fn factory_mut(&mut self) -> Option<&mut LiveScene> {
-        self.factory.as_mut()
-    }
-
     pub(crate) fn scene(&self) -> Option<Arc<Mutex<LiveScene>>> {
         self.scene.clone()
     }
@@ -694,8 +690,7 @@ impl App {
     }
 
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut factory = LiveScene::new(device, queue);
-        factory.set_lighting(self.preferences.lighting.frame());
+        let factory = LiveScene::new(device, queue);
         self.gpu.lock().install(device, queue, factory);
         self.reap_loader();
         if self.active.is_some() {
@@ -1362,8 +1357,7 @@ impl App {
             self.notice = entry.warning;
         }
         {
-            let mut scene = entry.scene.lock();
-            scene.set_lighting(self.preferences.lighting.frame());
+            let scene = entry.scene.lock();
             if entry.loading {
                 self.scene_visible = scene.has_visible_batch();
             }
@@ -2263,44 +2257,6 @@ impl App {
         self.page = page;
         self.recording = None;
         self.reset_confirming = false;
-    }
-
-    pub(crate) fn set_ambient_light(&mut self, value: f32) {
-        self.preferences.lighting.set_ambient(value);
-        self.lighting_changed();
-    }
-
-    pub(crate) fn set_sunlight(&mut self, value: f32) {
-        self.preferences.lighting.set_sunlight(value);
-        self.lighting_changed();
-    }
-
-    pub(crate) fn set_light_azimuth(&mut self, degrees: f32) {
-        self.preferences.lighting.set_azimuth(degrees);
-        self.lighting_changed();
-    }
-
-    pub(crate) fn set_light_elevation(&mut self, degrees: f32) {
-        self.preferences.lighting.set_elevation(degrees);
-        self.lighting_changed();
-    }
-
-    pub(crate) fn reset_lighting(&mut self) {
-        self.preferences.lighting = Default::default();
-        self.lighting_changed();
-    }
-
-    fn lighting_changed(&mut self) {
-        let lighting = self.preferences.lighting.frame();
-        let scene = self.gpu.lock().scene();
-        if let Some(scene) = scene {
-            scene.lock().set_lighting(lighting);
-        }
-        if let Some(factory) = self.gpu.lock().factory_mut() {
-            factory.set_lighting(lighting);
-        }
-        self.save_preferences();
-        self.request_frame();
     }
 
     fn apply_preview_preferences(&mut self) {

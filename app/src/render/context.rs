@@ -15,7 +15,6 @@
 
 use crate::render::camera::{Camera, FrameCamera};
 use crate::render::capture::CaptureJob;
-use crate::render::lighting::FrameLighting;
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
@@ -93,7 +92,6 @@ pub struct LiveScene {
     /// Source or final model bounds; used to fit canonical thumbnails.
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
-    lighting: FrameLighting,
     fog: bool,
     transition: ColumnTransition,
     /// Presentation and attachment targets shared by every fork of one scene.
@@ -111,7 +109,6 @@ struct EncodedFrame {
     grid: FrameCamera,
     scene: FrameCamera,
     grid_visible: bool,
-    lighting: FrameLighting,
     revision: u64,
 }
 
@@ -157,7 +154,6 @@ impl LiveScene {
             device_status: DeviceStatus::passive(device.clone()),
             model_bounds: None,
             has_visible_batch: false,
-            lighting: FrameLighting::default(),
             fog: false,
             transition: ColumnTransition::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
@@ -185,7 +181,6 @@ impl LiveScene {
             device_status: Arc::clone(&self.device_status),
             model_bounds: None,
             has_visible_batch: false,
-            lighting: self.lighting,
             fog: false,
             transition: self.transition,
             targets: Arc::clone(&self.targets),
@@ -199,14 +194,6 @@ impl LiveScene {
     /// its own camera state are unchanged.
     pub fn revision(&self) -> u64 {
         self.revision
-    }
-
-    /// Replaces the scene lighting and invalidates the cached frame.
-    pub fn set_lighting(&mut self, lighting: FrameLighting) {
-        if self.lighting != lighting {
-            self.lighting = lighting;
-            self.revision = self.revision.wrapping_add(1);
-        }
     }
 
     /// Largest texture extent this device accepts.
@@ -366,7 +353,7 @@ impl LiveScene {
     /// the first encode with a visible batch for the current size.
     ///
     /// If the shared presentation already holds this scene's frame at the same
-    /// size, both camera frames, grid visibility, lighting and
+    /// size, both camera frames, grid visibility and
     /// [`Self::revision`], no commands are recorded and the second item is
     /// `false`. Encoding any other scene overwrites the cache.
     pub fn encode(
@@ -392,7 +379,6 @@ impl LiveScene {
                     && last.grid == grid
                     && last.scene == scene_frame
                     && last.grid_visible == grid_visible
-                    && last.lighting == self.lighting
             });
         if unchanged {
             return Ok((
@@ -411,12 +397,8 @@ impl LiveScene {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
-        self.pipelines.write_environment(
-            &self.queue,
-            self.lighting,
-            self.fog.then_some(camera),
-            self.transition,
-        );
+        self.pipelines
+            .write_environment(&self.queue, self.fog.then_some(camera), self.transition);
         let target = targets
             .presentation
             .as_ref()
@@ -437,7 +419,6 @@ impl LiveScene {
                 grid,
                 scene: scene_frame,
                 grid_visible,
-                lighting: self.lighting,
                 revision: self.revision,
             },
         ));
@@ -498,7 +479,8 @@ impl LiveScene {
             camera.frame_camera(true),
             camera.frame_camera(false),
         );
-        self.pipelines.write_lighting(&self.queue, self.lighting);
+        self.pipelines
+            .write_environment(&self.queue, None, ColumnTransition::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

@@ -23,17 +23,15 @@ struct Part {
 
 override alpha_mode: u32;
 
-struct Light {
-    // xyz: direction toward the light; w: ambient level.
-    direction: vec4<f32>,
-    // Sunlight, fog mode (off / perspective / parallel), render eye or ray XZ.
-    levels: vec4<f32>,
+struct Environment {
+    // Fog mode (off / perspective / parallel), render eye or ray XZ.
+    fog: vec4<f32>,
     // `ColumnTransition::uniform`: style, then blocks a moving column travels.
     motion: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<uniform> lighting: Light;
+@group(0) @binding(1) var<uniform> environment: Environment;
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
@@ -160,7 +158,7 @@ fn render_origin(chunk: vec2<i32>) -> vec2<f32> {
 }
 
 fn project(position: vec3<f32>, drop: f32) -> vec4<f32> {
-    return camera.view_projection * vec4<f32>(position - vec3<f32>(0, drop * lighting.motion.y, 0), 1.0);
+    return camera.view_projection * vec4<f32>(position - vec3<f32>(0, drop * environment.motion.y, 0), 1.0);
 }
 
 struct VertexOutput {
@@ -277,6 +275,23 @@ fn vertex_terrain(
     return output;
 }
 
+// Linear brightness by the axis a face points along. Opposite sides share a
+// level, so any two faces meeting at a block edge differ from every viewpoint.
+const FACE_UP: f32 = 1.0;
+const FACE_DOWN: f32 = 0.42;
+const FACE_X: f32 = 0.56;
+const FACE_Z: f32 = 0.76;
+// Blended faces are not depth-sorted, so distinct levels would expose their
+// draw order. Core already shades the sides of liquids.
+const FACE_BLENDED: f32 = 0.92;
+
+fn face_light(normal: vec3<f32>) -> f32 {
+    if alpha_mode == 2u {
+        return FACE_BLENDED;
+    }
+    return dot(normal * normal, vec3<f32>(FACE_X, select(FACE_DOWN, FACE_UP, normal.y > 0.0), FACE_Z));
+}
+
 @fragment
 fn fragment_scene(
     input: VertexOutput,
@@ -320,7 +335,7 @@ fn fragment_scene(
     var fade = input.opacity;
     var mist = 0.0;
     if input.role != ROLE_SEAM && input.opacity < 1.0 {
-        if lighting.motion.x == STYLE_GROW {
+        if environment.motion.x == STYLE_GROW {
             let block = vec3<i32>(floor(
                 vec3<f32>(input.local_xz.x, input.block_y, input.local_xz.y) + 0.5
                     - input.normal.xyz * 0.25,
@@ -336,14 +351,12 @@ fn fragment_scene(
             mist = 1.0 - input.opacity;
         }
     }
-    let light = lighting.direction.w
-        + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
-    var color = base.rgb * light;
-    if lighting.levels.y > 0.0 && input.role != ROLE_SEAM {
+    var color = base.rgb * face_light(normal);
+    if environment.fog.x > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
-        var ray = lighting.levels.zw;
-        if lighting.levels.y == 1.0 {
-            let from_eye = (render_origin(input.chunk) + input.local_xz) - lighting.levels.zw;
+        var ray = environment.fog.yz;
+        if environment.fog.x == 1.0 {
+            let from_eye = (render_origin(input.chunk) + input.local_xz) - environment.fog.yz;
             ray = from_eye / max(length(from_eye), 16.0);
         }
         let haze = boundary_fog(index, point, ray, normal.xz);

@@ -26,7 +26,7 @@ pub enum ColumnTransition {
 impl ColumnTransition {
     pub const ALL: [ColumnTransition; 2] = [ColumnTransition::Rise, ColumnTransition::Grow];
 
-    /// Shader-uniform `[style, travel]`; see `Light::motion` in model.wgsl.
+    /// Shader-uniform `[style, travel]`; see `Environment::motion` in model.wgsl.
     pub(in crate::render) fn uniform(self) -> [f32; 2] {
         match self {
             ColumnTransition::Rise => [0.0, TRAVEL],

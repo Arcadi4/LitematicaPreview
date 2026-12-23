@@ -2,6 +2,7 @@
 //!
 //! Pipeline families selected by `scene.rs`:
 //! * `grid` — depth-tested, no blending;
+//! * `terrain` — instanced opaque greedy quads with back-face culling;
 //! * `compact_*` / `float_*` — opaque with back-face culling, cutout without
 //!   culling, transparent with back-face culling, blending and no depth
 //!   writes. Every translucent face is wound outward — two-sided sprites are
@@ -15,8 +16,7 @@ use rune::wgpu;
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
 /// 16-aligned `vec3<f32>` offset.
 pub const CAMERA_UNIFORM_BYTES: u64 = 96;
-/// Uniform byte length of the shader `Part` struct: two `vec3<f32>` plus an
-/// `f32`, padded to the struct's 16-byte alignment.
+/// Batch origin and extent, each a 16-aligned `vec3<f32>`.
 pub const PART_UNIFORM_BYTES: u64 = 32;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
@@ -88,6 +88,35 @@ const GRID_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffer
     }],
 };
 
+/// 24-byte merged-quad instance: float3 min corner, u16x2 width/height,
+/// SNORM8x4 normal and UNORM8x4 tint.
+const TERRAIN_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 24,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &[
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Uint16x2,
+            offset: 12,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Snorm8x4,
+            offset: 16,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Unorm8x4,
+            offset: 20,
+            shader_location: 3,
+        },
+    ],
+};
+
 pub struct Pipelines {
     part_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
@@ -97,9 +126,12 @@ pub struct Pipelines {
     light_buffer: wgpu::Buffer,
     grid_camera: wgpu::BindGroup,
     scene_camera: wgpu::BindGroup,
+    /// Identity part uniform: terrain positions are already absolute.
+    terrain_part: wgpu::BindGroup,
     clamp_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     grid_pipeline: wgpu::RenderPipeline,
+    terrain_pipeline: wgpu::RenderPipeline,
     compact_back: wgpu::RenderPipeline,
     compact_nocull: wgpu::RenderPipeline,
     compact_blend: wgpu::RenderPipeline,
@@ -155,10 +187,10 @@ impl Pipelines {
             ],
         });
         let part_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("batch alpha layout"),
+            label: Some("batch transform layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     // Even at offset zero, D3D12 binds a dynamic uniform without a view heap slot.
@@ -234,6 +266,26 @@ impl Pipelines {
                     resource: light_buffer.as_entire_binding(),
                 },
             ],
+        });
+        let terrain_part_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain part uniform"),
+            size: PART_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut terrain_part_bytes = [0u8; PART_UNIFORM_BYTES as usize];
+        for axis in 0..3 {
+            let at = 16 + axis * 4;
+            terrain_part_bytes[at..at + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        queue.write_buffer(&terrain_part_buffer, 0, &terrain_part_bytes);
+        let terrain_part = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain part bind group"),
+            layout: &part_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: terrain_part_buffer.as_entire_binding(),
+            }],
         });
         // NEAREST filtering, no mips; atlas and material samplers differ only
         // in address mode.
@@ -311,8 +363,9 @@ impl Pipelines {
                               entry_point: &'static str,
                               vertex_layout: wgpu::VertexBufferLayout<'static>,
                               cull: Option<wgpu::Face>,
-                              blended: bool,
+                              alpha_mode: u32,
                               multisample: wgpu::MultisampleState| {
+            let blended = alpha_mode == 2;
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -339,7 +392,10 @@ impl Pipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &model,
                     entry_point: Some("fragment_scene"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("alpha_mode", f64::from(alpha_mode))],
+                        ..Default::default()
+                    },
                     targets: &[Some(if blended {
                         blend_target.clone()
                     } else {
@@ -356,7 +412,7 @@ impl Pipelines {
             "vertex_compact",
             COMPACT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            false,
+            0,
             multisample,
         );
         let compact_nocull = scene_pipeline(
@@ -365,7 +421,7 @@ impl Pipelines {
             "vertex_compact",
             COMPACT_VERTEX_LAYOUT,
             None,
-            false,
+            1,
             multisample,
         );
         let compact_blend = scene_pipeline(
@@ -374,7 +430,7 @@ impl Pipelines {
             "vertex_compact",
             COMPACT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            true,
+            2,
             multisample,
         );
         let float_back = scene_pipeline(
@@ -383,7 +439,7 @@ impl Pipelines {
             "vertex_float",
             FLOAT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            false,
+            0,
             multisample,
         );
         let float_nocull = scene_pipeline(
@@ -392,7 +448,7 @@ impl Pipelines {
             "vertex_float",
             FLOAT_VERTEX_LAYOUT,
             None,
-            false,
+            1,
             multisample,
         );
         let float_blend = scene_pipeline(
@@ -401,7 +457,16 @@ impl Pipelines {
             "vertex_float",
             FLOAT_VERTEX_LAYOUT,
             Some(wgpu::Face::Back),
-            true,
+            2,
+            multisample,
+        );
+        let terrain_pipeline = scene_pipeline(
+            "opaque terrain",
+            &scene_layout,
+            "vertex_terrain",
+            TERRAIN_INSTANCE_LAYOUT,
+            Some(wgpu::Face::Back),
+            0,
             multisample,
         );
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -445,9 +510,11 @@ impl Pipelines {
             light_buffer,
             grid_camera,
             scene_camera,
+            terrain_part,
             clamp_sampler,
             repeat_sampler,
             grid_pipeline,
+            terrain_pipeline,
             compact_back,
             compact_nocull,
             compact_blend,
@@ -476,13 +543,17 @@ impl Pipelines {
         &self.scene_camera
     }
 
+    pub(crate) fn terrain_part(&self) -> &wgpu::BindGroup {
+        &self.terrain_part
+    }
+
     pub(crate) fn bind_part(
         &self,
         device: &wgpu::Device,
         uniform: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mesh batch alpha"),
+            label: Some("mesh batch transform"),
             layout: &self.part_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -520,6 +591,10 @@ impl Pipelines {
 
     pub(crate) fn grid_pipeline(&self) -> &wgpu::RenderPipeline {
         &self.grid_pipeline
+    }
+
+    pub(crate) fn terrain_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.terrain_pipeline
     }
 
     /// The scene pipeline for a part's vertex stride and alpha mode.

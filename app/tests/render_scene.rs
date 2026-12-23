@@ -1,8 +1,8 @@
 use litematica_preview::render;
 use rune::wgpu;
 
-use litematica_preview_core::{MeshBatch, MeshPart, PreviewInfo, Texture};
-use render::camera::FrameCamera;
+use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, Texture};
+use render::camera::{Camera, FrameCamera};
 use render::pipelines::Pipelines;
 use render::scene::Scene;
 use render::upload::{DeviceStatus, UploadWindow};
@@ -80,6 +80,8 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             vertex_offset: 0,
             index_offset,
             index_size: 2,
+            cut_side: CutSide::None,
+            cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
         }],
@@ -206,6 +208,7 @@ fn render_pixels(
     pipelines: &Pipelines,
     scene: &Scene,
     camera: FrameCamera,
+    bounds: ([f32; 3], [f32; 3]),
 ) -> Vec<u8> {
     pipelines.write_cameras(queue, camera, camera);
     let descriptor = wgpu::TextureDescriptor {
@@ -262,7 +265,9 @@ fn render_pixels(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        scene.draw(pipelines, &mut pass, false).unwrap();
+        let mut view = Camera::new();
+        view.set_model_bounds(bounds.0, bounds.1);
+        scene.draw(pipelines, &mut pass, &view).unwrap();
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -334,10 +339,8 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth24Plus,
     );
-    let uploads = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
     for (compact, alpha_mode, alpha) in [
         (true, 0, 255),
         (false, 0, 255),
@@ -345,13 +348,14 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
         (true, 2, 128),
     ] {
         let (batch, camera) = quad(compact, alpha_mode, alpha);
+        let bounds = (batch.info.min, batch.info.max);
         let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
         let mut scene = Scene::new(device.clone(), queue.clone());
         scene.attach_batch(&pipelines, &batch, permit).unwrap();
         drop(batch);
         // Upload-only progress must complete without relying on a rendered frame.
         uploads.drain(&|| Ok(())).unwrap();
-        let image = render_pixels(&device, &queue, &pipelines, &scene, camera);
+        let image = render_pixels(&device, &queue, &pipelines, &scene, camera, bounds);
         for (x, y) in [(16, 16), (32, 32), (47, 47)] {
             let at = (y * ROW_BYTES + x * 4) as usize;
             let pixel = &image[at..at + 4];
@@ -379,6 +383,7 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
     }
     for compact in [true, false] {
         let (mut batch, camera) = material_strips(compact);
+        let bounds = (batch.info.min, batch.info.max);
         let mut scene = Scene::new(device.clone(), queue.clone());
         // More compact batches than the test's D3D12 heap has slots, all sharing four textures.
         let rows = if compact { 40 } else { 1 };
@@ -391,7 +396,7 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
         }
         drop(batch);
         uploads.drain(&|| Ok(())).unwrap();
-        let image = render_pixels(&device, &queue, &pipelines, &scene, camera);
+        let image = render_pixels(&device, &queue, &pipelines, &scene, camera, bounds);
         for y in [14, 32, 49] {
             let at = (y * ROW_BYTES + 14 * 4) as usize;
             assert_eq!(image[at + 3], 255, "Missing strip at row {y}");
@@ -429,12 +434,13 @@ fn check_uploaded_meshes(device: wgpu::Device, queue: wgpu::Queue) {
             ("back-facing", reversed, camera),
             ("two-sided", batch, camera_two_sided),
         ] {
+            let bounds = (batch.info.min, batch.info.max);
             let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
             let mut scene = Scene::new(device.clone(), queue.clone());
             scene.attach_batch(&pipelines, &batch, permit).unwrap();
             drop(batch);
             uploads.drain(&|| Ok(())).unwrap();
-            let image = render_pixels(&device, &queue, &pipelines, &scene, camera);
+            let image = render_pixels(&device, &queue, &pipelines, &scene, camera, bounds);
             let pixel = &image[center..center + 4];
             if label == "back-facing" {
                 assert_eq!(
@@ -500,6 +506,8 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
             index_size: 2,
             alpha_mode: 0,
             texture_index: 0,
+            cut_side: CutSide::None,
+            cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
         }],
@@ -541,17 +549,16 @@ fn section_clip_uses_block_cells_not_shifted_integers() {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth24Plus,
     );
-    let uploads = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(gpu.device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(gpu.device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
     let (batch, camera) = section_quad();
+    let bounds = (batch.info.min, batch.info.max);
     let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
     let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
     scene.attach_batch(&pipelines, &batch, permit).unwrap();
     drop(batch);
     uploads.drain(&|| Ok(())).unwrap();
-    let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera);
+    let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera, bounds);
     let pixel = |x: u32, y: u32| {
         let at = (y * ROW_BYTES + x * 4) as usize;
         &image[at..at + 4]
@@ -633,6 +640,8 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
             index_size: 2,
             alpha_mode: 1,
             texture_index: 0,
+            cut_side: CutSide::None,
+            cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
         }],
@@ -674,17 +683,16 @@ fn quantized_upper_bottom_face_is_not_kept_at_the_cut() {
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Depth24Plus,
     );
-    let uploads = Arc::new(UploadWindow::with_device(
-        DeviceStatus::new(gpu.device.clone()),
-        1,
-    ));
+    let status = DeviceStatus::new(gpu.device.clone());
+    let uploads = Arc::new(UploadWindow::with_device(&status, 1));
     let (batch, camera) = boundary_quads();
+    let bounds = (batch.info.min, batch.info.max);
     let permit = uploads.acquire(staged_bytes(&batch), &|| Ok(())).unwrap();
     let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
     scene.attach_batch(&pipelines, &batch, permit).unwrap();
     drop(batch);
     uploads.drain(&|| Ok(())).unwrap();
-    let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera);
+    let image = render_pixels(&gpu.device, &gpu.queue, &pipelines, &scene, camera, bounds);
     let pixel = |x: u32, y: u32| {
         let at = (y * ROW_BYTES + x * 4) as usize;
         &image[at..at + 4]

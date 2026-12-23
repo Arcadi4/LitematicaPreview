@@ -12,6 +12,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Capture, Page, Preview, VIEWPORT, title};
+use crate::browse::{self, BrowseRow};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
@@ -381,11 +382,28 @@ fn sidebar(s: &App, kit: &Kit) -> El {
                 .build(kit)
                 .help(detail),
         );
-        let rows = kit.clone();
+        let count = if s.browse_rows.is_empty() {
+            all.len()
+        } else {
+            s.browse_rows.len()
+        };
+        let rows_kit = kit.clone();
         sidebar = sidebar.row_height(32.0).virtual_rows(
-            all.len(),
-            |_: &App, at| format!("browse-{at}").into(),
-            move |s: &App, at| browse_row(s, at, &rows),
+            count,
+            |s: &App, at| match s.browse_rows.get(at) {
+                Some(BrowseRow::Group(id)) => browse::group_key(&s.nearby_groups()[*id]).into(),
+                Some(BrowseRow::File { index, .. }) => format!("browse-{index}").into(),
+                None => format!("browse-{at}").into(),
+            },
+            move |s: &App, at| match s.browse_rows.get(at) {
+                Some(BrowseRow::Group(id)) => {
+                    region_group_row(s, &s.nearby_groups()[*id], &rows_kit)
+                }
+                Some(BrowseRow::File { index, grouped }) => {
+                    browse_file_row(s, *index, *grouped, &rows_kit)
+                }
+                None => browse_file_row(s, at, false, &rows_kit),
+            },
         );
     } else {
         sidebar = sidebar
@@ -453,8 +471,8 @@ fn sidebar(s: &App, kit: &Kit) -> El {
     browser
 }
 
-fn browse_row(s: &App, at: usize, kit: &Kit) -> El {
-    let Some((paths, index)) = s.nearby() else {
+fn browse_file_row(s: &App, at: usize, grouped: bool, kit: &Kit) -> El {
+    let Some((paths, selected)) = s.nearby() else {
         return col();
     };
     let Some(path) = paths.get(at) else {
@@ -462,9 +480,13 @@ fn browse_row(s: &App, at: usize, kit: &Kit) -> El {
     };
     let mut row = SidebarRow::new(title(path))
         .height(30.0)
-        .selected(at == index)
+        .depth(u8::from(grouped))
+        .selected(at == selected)
         .on_select(move |s: &mut App, tx: &mut Tx| s.browse_at(at, tx));
-    if let Some(image) = s.thumbnails.get(path) {
+    if grouped {
+        // A region file's whole-file thumbnail would misrepresent the streamed world.
+        row = row.icon(Icon::Cube.glyph());
+    } else if let Some(image) = s.thumbnails.get(path) {
         row = row.avatar(thumbnail(image));
     } else {
         row = row.icon(Icon::Cube.glyph());
@@ -474,6 +496,35 @@ fn browse_row(s: &App, at: usize, kit: &Kit) -> El {
         .h(32.0)
         .pb(2.0)
         .child(row.build(kit).w_full().help(path.display().to_string()))
+}
+
+fn region_group_row(s: &App, group: &browse::RegionGroup, kit: &Kit) -> El {
+    let collapsed = !s.region_group_expanded(&group.directory);
+    let active = s
+        .nearby()
+        .is_some_and(|(_, selected)| group.members.binary_search(&selected).is_ok());
+    let directory = group.directory.clone();
+    let help = format!(
+        "{} · {} regions",
+        group.directory.display(),
+        group.members.len()
+    );
+    let header = SidebarHeader::new(group.label())
+        .count(group.members.len())
+        .collapsed(collapsed)
+        .on_toggle(move |s: &mut App, tx: &mut Tx| {
+            s.toggle_region_group(directory.clone());
+            if active && let Some(key) = s.browse_selection_key() {
+                tx.scroll_into_view_in("schematic-browser", key);
+            }
+        })
+        .build(kit);
+    let header = if collapsed && active {
+        header.fill(kit.c.pressed)
+    } else {
+        header
+    };
+    col().w_full().h(32.0).center_y().child(header.help(help))
 }
 
 fn stage(s: &App, kit: &Kit) -> El {
@@ -914,7 +965,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .build(kit)
                 .key("zoom-in"),
         )
-        .child(
+        .children((!s.streaming()).then(|| {
             IconButton::new(Icon::Grid.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -931,8 +982,8 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 })
                 .on_press(|s: &mut App| s.toggle_grid())
                 .build(kit)
-                .key("toggle-grid"),
-        )
+                .key("toggle-grid")
+        }))
         .child(
             IconButton::new(Icon::Person.glyph())
                 .variant(IconButtonVariant::GhostMuted)

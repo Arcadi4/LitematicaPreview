@@ -16,6 +16,7 @@ mod icons;
 mod preferences_ui;
 mod section;
 mod view;
+mod world;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -41,6 +42,7 @@ fn initial_paths() -> Vec<PathBuf> {
         .iter()
         .filter_map(|arg| path_argument(arg))
         .chain(NON_UNICODE_PATHS.get().into_iter().flatten().cloned())
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
         .collect()
 }
 

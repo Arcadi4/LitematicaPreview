@@ -23,9 +23,9 @@ struct Part {
     // Batch origin/extent, or 0/1 for absolute float positions.
     origin: vec3<f32>,
     extent: vec3<f32>,
-    // 0 = opaque, 1 = cutout, 2 = blend.
-    alpha_mode: f32,
 };
+
+override alpha_mode: u32;
 
 struct Light {
     // xyz: direction toward the light; w: ambient level.
@@ -89,6 +89,42 @@ fn vertex_float(
     return output;
 }
 
+// Core's tiled UV orientation, with both triangles wound outwards.
+const TERRAIN_UV = array<vec2<f32>, 6>(
+    vec2<f32>(0, 0), vec2<f32>(1, 1), vec2<f32>(1, 0),
+    vec2<f32>(0, 0), vec2<f32>(0, 1), vec2<f32>(1, 1),
+);
+
+@vertex
+fn vertex_terrain(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) min_corner: vec3<f32>,
+    @location(1) size: vec2<u32>,
+    @location(2) normal: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+) -> VertexOutput {
+    let span = vec2<f32>(size);
+    let uv = TERRAIN_UV[vertex_index] * span;
+    let flipped = span - uv;
+    var offset: vec3<f32>;
+    if normal.y != 0.0 {
+        offset = vec3<f32>(uv.x, 0.0, select(uv.y, flipped.y, normal.y < 0.0));
+    } else if normal.x != 0.0 {
+        offset = vec3<f32>(0.0, flipped.y, select(uv.x, flipped.x, normal.x > 0.0));
+    } else {
+        offset = vec3<f32>(select(uv.x, flipped.x, normal.z < 0.0), flipped.y, 0.0);
+    }
+    let local = min_corner + offset;
+    let world = local + camera.offset;
+    var output: VertexOutput;
+    output.position = camera.view_projection * vec4<f32>(world, 1.0);
+    output.tex_uv = uv;
+    output.normal = normal;
+    output.tint = tint;
+    output.block_y = local.y;
+    return output;
+}
+
 @fragment
 fn fragment_scene(
     input: VertexOutput,
@@ -119,12 +155,12 @@ fn fragment_scene(
         }
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
-    if (part.alpha_mode == 1.0 && base.a < 0.5) {
+    if (alpha_mode == 1u && base.a < 0.5) {
         discard;
     }
     let normal = normalize(input.normal.xyz) * select(-1.0, 1.0, front_facing);
     let light = lighting.direction.w
         + lighting.levels.x * max(dot(normal, normalize(lighting.direction.xyz)), 0.0);
-    let alpha = select(1.0, base.a, part.alpha_mode == 2.0);
+    let alpha = select(1.0, base.a, alpha_mode == 2u);
     return vec4<f32>(base.rgb * light, alpha);
 }

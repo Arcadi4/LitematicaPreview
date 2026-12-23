@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::wgpu;
 
-use crate::app::{App, GpuResources, Preview, VIEWPORT};
+use crate::app::{App, GpuResources, VIEWPORT};
 use crate::preferences_ui::SKY;
 use crate::view::{LIGHTING_SCENE, SCENE_EFFECT};
 
@@ -87,7 +87,7 @@ impl Compositor<App> for ViewerCompositor {
             Err(error) => {
                 drop(scene);
                 s.gpu.lock().set_scene(None);
-                s.preview = Preview::Failed(error.to_string());
+                s.fail_preview(error.to_string());
                 s.request_frame();
                 frame.draw_ui();
                 return;
@@ -325,12 +325,14 @@ mod tests {
             .factory()
             .map(LiveScene::fork)
             .expect("the factory was installed");
+        let uploads = scene.upload_window(1);
         slot.lock().set_scene(Some(Arc::new(Mutex::new(scene))));
 
         compositor.release_gpu();
 
         assert!(slot.lock().device_queue().is_none());
         assert!(slot.lock().scene().is_none());
+        assert!(uploads.acquire(0, &|| Ok(())).is_err());
         assert!(compositor.blit.is_none());
         assert!(compositor.sky.is_none());
     }

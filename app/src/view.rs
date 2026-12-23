@@ -965,7 +965,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .build(kit)
                 .key("zoom-in"),
         )
-        .child(
+        .children((!s.streaming()).then(|| {
             IconButton::new(Icon::Grid.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -982,8 +982,8 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 })
                 .on_press(|s: &mut App| s.toggle_grid())
                 .build(kit)
-                .key("toggle-grid"),
-        )
+                .key("toggle-grid")
+        }))
         .child(
             IconButton::new(Icon::Person.glyph())
                 .variant(IconButtonVariant::GhostMuted)

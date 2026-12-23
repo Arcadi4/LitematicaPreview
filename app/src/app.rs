@@ -498,6 +498,11 @@ impl App {
         }
     }
 
+    /// Whether the viewer shows a streamed world instead of a whole schematic.
+    pub(crate) fn streaming(&self) -> bool {
+        self.streamer.is_some()
+    }
+
     pub(crate) fn active_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active)
     }

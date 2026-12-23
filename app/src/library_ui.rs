@@ -1,0 +1,759 @@
+//! The viewer's sidebar: the open [`Library`](crate::library::Library) as a tree, or the ways
+//! to open one.
+
+use rune::{Color, El, Key, Transition, Tx, col, el, icon, row, text};
+use rune_kit::shell::{Sidebar, SidebarRow};
+use rune_kit::{
+    ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Spinner, State, TextInput,
+    Tree, TreeItem, TreeStyle, context_menu,
+};
+
+use crate::app::{App, Page};
+use crate::icons::Icon;
+use crate::library::{self, Entry, Item, Place, TREE};
+use crate::resources::DemoInfo;
+use crate::source::Source;
+use crate::view::{self, OPEN_FOLDER_SHORTCUT, OPEN_SHORTCUT, SETTINGS_SHORTCUT};
+
+pub(crate) const FILTER: &str = "library-filter";
+const ROW_HEIGHT: f32 = 28.0;
+const DEMO_HEIGHT: f32 = 48.0;
+const GLYPH: f32 = 16.0;
+const PILL: f32 = 16.0;
+
+const FILTER_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘F"
+} else {
+    "Ctrl+F"
+};
+const SHOW_IN_FILES: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in Files"
+};
+
+/// Open menus go to `layers`.
+pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let mut sidebar = Sidebar::new()
+        .label("Schematics")
+        .inset(0.0)
+        .header_gap(2.0)
+        .header_padding(0.0, 8.0)
+        .row_gap(2.0);
+    match s.library.place() {
+        None => {
+            sidebar = sidebar
+                .header(
+                    SidebarRow::new("Open Files…")
+                        .icon(Icon::OpenFiles.glyph())
+                        .detail(OPEN_SHORTCUT)
+                        .height(32.0)
+                        .on_select(|s: &mut App, tx: &mut Tx| s.open_dialog(tx))
+                        .build(kit)
+                        .key("sidebar-open-files"),
+                )
+                .header(
+                    SidebarRow::new("Open Folder…")
+                        .icon(Icon::OpenFolder.glyph())
+                        .detail(OPEN_FOLDER_SHORTCUT)
+                        .height(32.0)
+                        .on_select(|s: &mut App, tx| s.open_folder(tx))
+                        .build(kit)
+                        .key("sidebar-open-folder"),
+                );
+        }
+        Some(Place::Demos) => {
+            sidebar = sidebar.header(heading(s, kit));
+            for item in s.library.matches() {
+                if let Source::Demo(demo) = item.source() {
+                    sidebar = sidebar.child(demo_row(s, demo.info(), item, kit));
+                }
+            }
+        }
+        Some(_) => {
+            let actions = row()
+                .gap(2.0)
+                .child(filter_button(s, kit))
+                .child(library_menu(s, kit, layers));
+            sidebar = sidebar.header(heading(s, kit).child(actions));
+            if let Some(edit) = &s.library_filter {
+                sidebar = sidebar.header(filter(edit, kit));
+            }
+            sidebar = sidebar.body(if s.library.tree.visible_len() == 0 {
+                empty(s, kit)
+            } else {
+                row_menu(s, tree(s, kit), kit, layers)
+            });
+        }
+    }
+    sidebar
+        .footer(
+            SidebarRow::new("Texture Packs")
+                .icon(Icon::BoxMultiple.glyph())
+                .height(32.0)
+                .on_select(|s: &mut App, _| s.open_page(Page::TexturePacks))
+                .build(kit)
+                .key("sidebar-texture-packs"),
+        )
+        .footer(
+            SidebarRow::new("Preferences")
+                .icon(Icon::Settings.glyph())
+                .detail(SETTINGS_SHORTCUT)
+                .height(32.0)
+                .on_select(|s: &mut App, _| s.open_page(Page::Preferences))
+                .build(kit)
+                .key("sidebar-preferences"),
+        )
+        .build(kit)
+}
+
+/// How many items something holds. The shape sets the number apart from the name before it.
+fn count_pill(count: impl Into<String>, highlighted: bool, kit: &Kit) -> El {
+    let (fill, ink) = if highlighted {
+        (kit.alpha(kit.c.bg_accent, 0.24), kit.c.text_accent)
+    } else {
+        (kit.alpha(kit.c.text_base, 0.09), kit.c.text_muted)
+    };
+    row()
+        .key("count")
+        .transition(Transition::opacity())
+        .h(PILL)
+        .min_w(PILL + 4.0)
+        .px(6.0)
+        .center()
+        .radius(PILL / 2.0)
+        .fill(fill)
+        .a11y_hidden()
+        .child(
+            text(count.into())
+                .key("count-number")
+                .font(kit.ty.text_xsmall_medium.features("'tnum' 1"))
+                .color(ink),
+        )
+}
+
+/// The library's name and how many items the list below it holds right now.
+fn heading(s: &App, kit: &Kit) -> El {
+    let library = &s.library;
+    let count = library.count();
+    let filtering = !library.query().is_empty();
+    let shown = if filtering {
+        library.matches().count()
+    } else {
+        count.total()
+    };
+    let mark = if filtering || shown > 0 {
+        let more = if library.is_incomplete() { "+" } else { "" };
+        Some(count_pill(format!("{shown}{more}"), filtering, kit))
+    } else if library.is_scanning() {
+        Some(
+            Spinner::new()
+                .size(12.0)
+                .color(kit.c.icon_muted)
+                .build(kit)
+                .key("library-scanning"),
+        )
+    } else {
+        None
+    };
+    let title = library.title();
+    row()
+        .key("library-heading")
+        .w_full()
+        .h(28.0)
+        .pl(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .role("heading")
+                .level(2)
+                .label(title.clone())
+                .description(if filtering {
+                    format!("{shown} of {count}")
+                } else {
+                    count.to_string()
+                })
+                .help(library.location())
+                .child(
+                    text(title)
+                        .key("library-title")
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .children(mark),
+        )
+}
+
+fn filter_button(s: &App, kit: &Kit) -> El {
+    let open = s.library_filter.is_some();
+    IconButton::new(Icon::Search.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Filter")
+        .help("Filter by name or folder")
+        .shortcut(FILTER_SHORTCUT)
+        .state(if open { State::Pressed } else { State::Rest })
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            if s.library_filter.is_some() {
+                s.close_filter(tx);
+            } else {
+                s.open_filter(tx);
+            }
+        })
+        .build(kit)
+        .key("library-filter-toggle")
+}
+
+fn filter(edit: &rune::TextEdit, kit: &Kit) -> El {
+    TextInput::new(edit)
+        .placeholder("Filter")
+        .clear_button()
+        .on_edit_opt(|s: &mut App| s.library_filter.as_mut())
+        .on_change(|s: &mut App, _| s.apply_filter())
+        .on_submit(|s: &mut App, tx: &mut Tx| {
+            let first = s.library.matches().next().cloned();
+            if let Some(item) = first {
+                s.open_item(&item, tx);
+            }
+        })
+        .on_key(|s: &mut App, event, tx| match event.key {
+            Key::Escape => {
+                s.close_filter(tx);
+                true
+            }
+            Key::Down => {
+                tx.focus(TREE, true);
+                true
+            }
+            _ => false,
+        })
+        .build(kit)
+        .w_full()
+        .mt(4.0)
+        .key(FILTER)
+}
+
+fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let trigger = IconButton::new(Icon::More.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Folder options")
+        .help("Folder options")
+        .state(if s.library_menu {
+            State::Pressed
+        } else {
+            State::Rest
+        })
+        .on_press(|s: &mut App| s.library_menu = !s.library_menu)
+        .build(kit);
+    let item = |label: &str, act: fn(&mut App, &mut Tx)| {
+        MenuItem::new(label).on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            s.library_menu = false;
+            act(s, tx);
+        })
+    };
+    let mut menu = Menu::new("library-menu")
+        .label("Folder options")
+        .trigger(trigger)
+        .open(s.library_menu)
+        .on_close(|s: &mut App| s.library_menu = false);
+    if let Some(root) = s.library.root() {
+        let at_launch = s.preferences.library_folder.as_deref() == Some(root);
+        menu = menu
+            .item(item("Refresh", |s, _| s.rescan_library()))
+            .item(item("Collapse All", |s, _| s.library.tree.collapse_all()))
+            .separator()
+            .item(
+                item("Open at Launch", |s, _| {
+                    let root = s.library.root().map(ToOwned::to_owned);
+                    let set = s.preferences.library_folder != root;
+                    s.set_launch_folder(root.filter(|_| set));
+                })
+                .checked(at_launch),
+            )
+            .item(item(SHOW_IN_FILES, |s, tx| {
+                if let Some(root) = s.library.root().map(ToOwned::to_owned) {
+                    show_in_files(s, &root, tx);
+                }
+            }))
+            .separator();
+    } else if let Some(Place::Files(Some(_))) = s.library.place() {
+        menu = menu
+            .item(item("Include Subfolders", |s, _| {
+                if let Some(Place::Files(Some(folder))) = s.library.place() {
+                    s.open_library(folder.clone(), false);
+                }
+            }))
+            .separator();
+    }
+    menu = menu.item(item("Open Folder…", App::open_folder).shortcut(OPEN_FOLDER_SHORTCUT));
+    if s.library.root().is_some() {
+        menu = menu.item(item("Close Folder", App::close_library));
+    }
+    menu.build(kit, layers)
+}
+
+fn show_in_files(s: &mut App, path: &std::path::Path, tx: &mut Tx) {
+    if let Err(error) = tx.reveal_path(path) {
+        s.notice = Some(error.to_string());
+    }
+}
+
+/// The menu of the row that [`App::row_menu`] names, over `tree`.
+fn row_menu(s: &App, tree: El, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let target = s.row_menu.as_ref();
+    let mut menu = context_menu("row-menu", tree, target.map(|(_, point)| *point))
+        .on_close(|s: &mut App| s.row_menu = None);
+    if let Some((id, _)) = target {
+        if s.library.item(id).is_some() {
+            let id = id.clone();
+            menu = menu.item(MenuItem::new("Open").on_select_tx(
+                move |s: &mut App, tx: &mut Tx| {
+                    s.row_menu = None;
+                    s.open_row(&id, tx);
+                },
+            ));
+        }
+        if let Some(path) = s.library.path(id) {
+            let copied = path.display().to_string();
+            menu = menu
+                .item(
+                    MenuItem::new(SHOW_IN_FILES).on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.row_menu = None;
+                        show_in_files(s, &path, tx);
+                    }),
+                )
+                .item(
+                    MenuItem::new("Copy Path").on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                        s.row_menu = None;
+                        tx.copy(&copied);
+                    }),
+                );
+        }
+    }
+    menu.build(kit, layers)
+}
+
+fn tree(s: &App, kit: &Kit) -> El {
+    let mut style = TreeStyle::from_kit(kit)
+        .gap(6.0)
+        .radius(kit.radius.md)
+        .chevron_only_folders(true)
+        .label(kit.ty.ui, kit.c.text_muted, kit.c.text_base);
+    style.row_height = ROW_HEIGHT;
+    style.indent = 14.0;
+    style.padding = 8.0;
+    style.selected = kit.c.pressed;
+    let (padding, indent) = (style.padding, style.indent);
+
+    let word = s.library.query().split_whitespace().next();
+    let word = word.unwrap_or_default().to_owned();
+    let muted = kit.c.icon_muted;
+    let rows_kit = kit.clone();
+    Tree::new(
+        |s: &App| &s.library.tree,
+        |s: &mut App| &mut s.library.tree,
+        library::label,
+    )
+    .name("Schematics")
+    .style(style)
+    .scroll_bar(true)
+    .row(move |node, row| {
+        let closed = row.expanded == Some(false);
+        let row = TreeItem::new(library::label(node)).highlight(word.clone());
+        match &node.data {
+            // An open folder shows its items, and a filter leaves fewer than it holds.
+            Some(Entry::Folder(count)) if closed && word.is_empty() => {
+                row.trailing(count_pill(count.total().to_string(), false, &rows_kit))
+            }
+            Some(Entry::Item {
+                item: Item::World { .. },
+                ..
+            }) => row.icon(Icon::Globe.glyph()).icon_color(muted),
+            Some(Entry::Folder(_)) => row,
+            // Holds the place of the thumbnail, which only `row_el` can look up.
+            _ => row.icon(Icon::Cube.glyph()).icon_color(Color::TRANSPARENT),
+        }
+    })
+    .row_el(move |s: &App, node, row, built| match &node.data {
+        Some(Entry::Folder(count)) => built.description(count.to_string()),
+        Some(Entry::Item { item, .. }) => {
+            let help = match item {
+                Item::Schematic(source) => source.location(),
+                Item::World { world, regions, .. } => {
+                    let plural = if *regions == 1 { "" } else { "s" };
+                    format!("{} · {regions} region{plural}", world.location())
+                }
+            };
+            let built = built.help(help);
+            let Item::Schematic(source) = item else {
+                return built;
+            };
+            let glyph = match s.thumbnails.get(source) {
+                Some(image) => view::thumbnail(image),
+                None => icon(Icon::Cube.glyph(), GLYPH).color(muted),
+            };
+            built.child(
+                el().key("thumbnail")
+                    .pin(
+                        Some(padding + row.depth as f32 * indent),
+                        Some((ROW_HEIGHT - GLYPH) / 2.0),
+                        None,
+                        None,
+                    )
+                    .size(GLYPH, GLYPH)
+                    .a11y_hidden()
+                    .child(glyph),
+            )
+        }
+        None => built,
+    })
+    .open_on_click(true)
+    .on_open(App::open_row)
+    .on_toggle(|s: &mut App, id, open, _| {
+        if open {
+            s.queue_thumbnails(Some(id));
+        }
+    })
+    .on_menu(|s: &mut App, id, point, _| s.row_menu = Some((id.to_owned(), point)))
+    .build(s, kit)
+}
+
+/// Shown in place of a tree without rows.
+fn empty(s: &App, kit: &Kit) -> El {
+    let message = if !s.library.query().is_empty() {
+        "Nothing matches the filter."
+    } else if s.library.is_scanning() {
+        ""
+    } else {
+        "Nothing to preview here or in the folders below."
+    };
+    col().key("library-empty").px(8.0).child(
+        text(message)
+            .font(kit.ty.caption())
+            .color(kit.c.text_muted)
+            .wrap(),
+    )
+}
+
+fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
+    let source = item.source();
+    let selected = s.active_tab().is_some_and(|tab| tab.source == *source);
+    let opened = item.clone();
+    let mut row = SidebarRow::new(demo.name)
+        .subtitle(format!("by {}", demo.author))
+        .height(DEMO_HEIGHT - 2.0)
+        .selected(selected)
+        .on_select(move |s: &mut App, tx: &mut Tx| s.open_item(&opened, tx))
+        .trailing(
+            IconButton::new(Icon::Open.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Open credits for {}", demo.name))
+                .help(demo.url)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if let Err(error) = tx.open_url(demo.url) {
+                        s.notice = Some(error.to_string());
+                    }
+                })
+                .build(kit)
+                .key(format!("demo-credit-{}", demo.name)),
+        );
+    row = match s.thumbnails.get(source) {
+        Some(image) => row.avatar(view::thumbnail(image)),
+        None => row.icon(Icon::Cube.glyph()),
+    };
+    row.build(kit).key(format!("demo-{}", demo.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rune::{Env, KeyEvent, Mods, Runtime};
+
+    use super::*;
+    use crate::preferences::Preferences;
+
+    struct Files(PathBuf);
+
+    impl Files {
+        fn new(files: &[&str]) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "litematica-preview-sidebar-{}",
+                uuid::Uuid::new_v4()
+            ));
+            for file in files {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, []).unwrap();
+            }
+            Self(root)
+        }
+
+        /// A window without a GPU, so tabs open but never finish loading.
+        fn window(&self) -> Window {
+            let mut app = App::new();
+            app.preferences = Preferences::default();
+            app.preferences_path = self.0.join("preferences.json");
+            self.start(app)
+        }
+
+        fn start(&self, mut app: App) -> Window {
+            app.setup(Arc::new(|| ()));
+            let mut window = Window(Runtime::new(
+                app,
+                view::view,
+                (1120.0, 740.0),
+                Env::new(true, 1.0),
+            ));
+            window.0.on_key = Some(App::key);
+            window.0.update(|s, tx| {
+                s.poll(0.0, tx);
+            });
+            window.draw();
+            window
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Window(Runtime<App>);
+
+    impl Window {
+        /// Draws with every animation finished, so clicks land where things end up.
+        fn draw(&mut self) {
+            self.0.frame(0.0);
+            self.0.settle_all();
+            self.0.frame(0.0);
+        }
+
+        /// Runs background results until `done`.
+        fn wait(&mut self, done: impl Fn(&App) -> bool) {
+            let start = Instant::now();
+            while !done(&self.0.state) {
+                assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+                std::thread::sleep(Duration::from_millis(1));
+                self.0.update(|s, tx| {
+                    s.poll(0.0, tx);
+                });
+            }
+            self.draw();
+        }
+
+        fn open(&mut self, paths: &[&Path]) {
+            let paths: Vec<_> = paths.iter().map(|path| path.to_path_buf()).collect();
+            let folder = paths[0].is_dir();
+            let tabs = self.sources();
+            self.0.update(|s, _| s.open_paths(paths));
+            self.wait(|s| match folder {
+                true => s.library.root().is_some() && !s.library.is_scanning(),
+                false => s.tabs.iter().map(|tab| &tab.source).ne(tabs.iter()),
+            });
+        }
+
+        fn sources(&self) -> Vec<Source> {
+            let tabs = &self.0.state.tabs;
+            tabs.iter().map(|tab| tab.source.clone()).collect()
+        }
+
+        fn tabs(&self) -> Vec<String> {
+            self.0.state.tabs.iter().map(|tab| tab.title()).collect()
+        }
+
+        fn active(&self) -> Option<String> {
+            self.0.state.active_tab().map(|tab| tab.title())
+        }
+
+        fn highlighted(&self) -> Option<&str> {
+            self.0.state.library.tree.cursor()
+        }
+
+        fn click(&mut self, key: &str) {
+            let (x, y) = self.0.find(key).unwrap_or_else(|| panic!("{key} is drawn"));
+            self.0.pointer_move(x, y);
+            self.0.pointer_down(x, y);
+            self.0.pointer_up(x, y);
+            self.draw();
+        }
+
+        fn press(&mut self, key: Key) {
+            self.0.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            self.draw();
+        }
+
+        /// The number in the heading, or on the folder with this key.
+        fn count(&self, holder: &str) -> Option<String> {
+            let elements = self.0.elements();
+            let number = elements.iter().find(|element| {
+                element.key.as_deref() == Some("count-number")
+                    && element.path.contains(&format!("/{holder}/"))
+            })?;
+            number.text.clone()
+        }
+    }
+
+    const HEADING: &str = "library-heading";
+
+    #[test]
+    fn a_click_opens_while_arrow_keys_only_move_the_highlight() {
+        let files = Files::new(&["castles/keep.nbt", "castles/tower.nbt", "hut.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        assert!(window.tabs().is_empty(), "a folder opens nothing by itself");
+        assert_eq!(window.count(HEADING).as_deref(), Some("3"));
+
+        window.click("castles/keep.nbt");
+        assert_eq!(window.tabs(), ["keep"]);
+
+        window.0.update(|_, tx| tx.focus(TREE, true));
+        window.draw();
+        window.press(Key::Down);
+        assert_eq!(window.highlighted(), Some("castles/tower.nbt"));
+        assert_eq!(window.tabs(), ["keep"]);
+        window.press(Key::Enter);
+        assert_eq!(window.active().as_deref(), Some("tower"));
+
+        // The viewport has the focus now, where the arrows step between items.
+        window.press(Key::Right);
+        assert_eq!(window.active().as_deref(), Some("hut"));
+        assert_eq!(window.highlighted(), Some("hut.nbt"));
+    }
+
+    #[test]
+    fn a_world_keeps_one_tab_and_a_region_file_moves_it() {
+        let files = Files::new(&[
+            "saves/Survival/region/r.0.0.mca",
+            "saves/Survival/region/r.7.0.mca",
+            "saves/Survival/DIM-1/region/r.0.0.mca",
+            "saves/Survival/DIM-1/region/r.1.0.mca",
+            "hut.nbt",
+        ]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        assert_eq!(window.count(HEADING).as_deref(), Some("3"));
+        window.click("saves/Survival/region");
+        window.click("saves/Survival/DIM-1");
+        window.click("saves/Survival/region");
+        assert_eq!(window.tabs(), ["Survival", "Nether (Survival)"]);
+
+        let far = files.0.join("saves/Survival/region/r.7.0.mca");
+        window.open(&[&far]);
+        assert_eq!(window.tabs(), ["Survival", "Nether (Survival)"]);
+        assert_eq!(window.sources()[0], Source::File(far));
+        assert_eq!(window.highlighted(), Some("saves/Survival/region"));
+    }
+
+    #[test]
+    fn a_folder_outlives_its_tabs_and_loose_files_do_not() {
+        let files = Files::new(&["a/one.nbt", "a/two.nbt", "b/three.nbt"]);
+        let at = |name: &str| files.0.join(name);
+        let mut window = files.window();
+        window.open(&[&at("a/one.nbt")]);
+        assert_eq!(window.0.state.library.title(), "a");
+        window.open(&[&at("b/three.nbt")]);
+        assert_eq!(window.0.state.library.title(), "b");
+        window.click("tab-0");
+        window.wait(|s| s.library.title() == "a");
+        assert_eq!(window.highlighted(), Some("one.nbt"));
+        window.click("sidebar-home");
+        assert!(window.0.state.library.place().is_none());
+
+        window.open(&[&at("a")]);
+        window.open(&[&at("b/three.nbt")]);
+        assert_eq!(window.0.state.library.title(), "a", "the folder stays");
+        assert_eq!(window.highlighted(), None);
+        window.click("sidebar-home");
+        assert!(window.tabs().is_empty());
+        assert_eq!(window.count(HEADING).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_folder_with_one_item_opens_it() {
+        let files = Files::new(&["Survival/region/r.0.0.mca", "Survival/region/r.0.1.mca"]);
+        let mut window = files.window();
+        window.open(&[&files.0.join("Survival")]);
+        assert_eq!(window.tabs(), ["Survival"]);
+    }
+
+    #[test]
+    fn the_launch_folder_opens_without_a_tab() {
+        let files = Files::new(&["library/one.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0.join("library")]);
+        window.click("library-menu-trigger");
+        let menu = window.0.elements();
+        let launch = menu
+            .iter()
+            .find(|element| element.text.as_deref() == Some("Open at Launch"))
+            .expect("the menu is open");
+        let (x, y) = (launch.rect[0] + 4.0, launch.rect[1] + 4.0);
+        window.0.pointer_move(x, y);
+        window.0.pointer_down(x, y);
+        window.0.pointer_up(x, y);
+        window.draw();
+
+        let path = files.0.join("preferences.json");
+        let mut app = App::new();
+        app.preferences = Preferences::load(&path).unwrap();
+        app.preferences_path = path;
+        let mut next = files.start(app);
+        next.wait(|s| s.library.count().total() == 1);
+        assert_eq!(next.0.state.library.title(), "library");
+        assert!(next.tabs().is_empty());
+    }
+
+    #[test]
+    fn the_filter_opens_its_first_match_and_escape_restores_the_tree() {
+        let files = Files::new(&["castles/keep.nbt", "farms/iron.nbt", "farms/wheat.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        window.click("library-filter-toggle");
+        for letter in ["w", "h", "e"] {
+            window.press(Key::Text(letter.into()));
+        }
+        assert_eq!(window.count(HEADING).as_deref(), Some("1"));
+        assert!(window.0.find("farms/iron.nbt").is_none());
+        window.press(Key::Enter);
+        assert_eq!(window.tabs(), ["wheat"]);
+
+        window.click(FILTER);
+        window.press(Key::Escape);
+        assert!(window.0.state.library_filter.is_none());
+        assert_eq!(window.count(HEADING).as_deref(), Some("3"));
+        assert_eq!(window.highlighted(), Some("farms/wheat.nbt"));
+    }
+
+    #[test]
+    fn a_folder_counts_its_items_only_while_they_are_hidden() {
+        let files = Files::new(&["castles/keep.nbt", "castles/old/tower.nbt", "hut.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        assert_eq!(window.count("castles"), None);
+        window.click("castles");
+        assert_eq!(window.count("castles").as_deref(), Some("2"));
+        assert!(window.0.find("castles/keep.nbt").is_none());
+        window.click("castles");
+        assert_eq!(window.count("castles"), None);
+    }
+}

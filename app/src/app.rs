@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, Tx, Waker, WheelEvent, wgpu};
 
 use crate::browse::{self, BrowseSelection};
-use crate::browse_thumbnail::{FileVersion, ThumbnailCache, ThumbnailSource, file_version};
+use crate::browse_thumbnail::{FileVersion, ThumbnailCache, ThumbnailSource};
 use crate::diorama::Diorama;
 use crate::loader::Loader;
 use crate::preferences::{Action, Preferences};
@@ -18,7 +18,9 @@ use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::{LiveScene, ThumbnailRenderer};
+use crate::resources::Demo;
 use crate::section::{self, Bounds, Edge, LayerRange};
+use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::world::{self, Event};
 use crate::{formats, preferences_ui, preview_image, resources, update};
@@ -96,31 +98,31 @@ impl StreamView {
 
 #[derive(Clone, PartialEq, Eq)]
 enum CacheKey {
-    File(PathBuf),
-    World(PathBuf),
+    File(Source),
+    World(World),
 }
 
 impl CacheKey {
-    fn for_path(path: &Path, streaming: bool) -> Self {
-        if streaming && world::region_path(path) {
-            Self::World(path.parent().unwrap().to_owned())
-        } else {
-            Self::File(path.to_owned())
+    fn new(source: &Source, streaming: bool) -> Self {
+        match source.world() {
+            Some(world) if streaming => Self::World(world),
+            _ => Self::File(source.clone()),
         }
     }
 
     fn version(&self) -> Result<FileVersion, String> {
         match self {
-            Self::File(path) => source_version(path),
-            Self::World(directory) => world::source_version(directory),
+            Self::File(source) => source_version(source),
+            Self::World(world) => world.version(),
         }
     }
 }
 
-fn source_version(path: &Path) -> Result<FileVersion, String> {
-    file_version(path)
-        .map_err(|error| format!("Unable to inspect {}: {error}", path.display()))?
-        .ok_or_else(|| format!("{} was not found.", path.display()))
+fn source_version(source: &Source) -> Result<FileVersion, String> {
+    source
+        .version()
+        .map_err(|error| format!("Unable to inspect {}: {error}", source.location()))?
+        .ok_or_else(|| format!("{} was not found.", source.location()))
 }
 
 struct ParkedPreview {
@@ -253,7 +255,7 @@ pub(crate) enum Page {
 pub(crate) struct Tab {
     pub id: u64,
     pub tab_token: String,
-    pub path: PathBuf,
+    pub source: Source,
     pub camera: Camera,
     pub interacted: bool,
     /// Whether the first preview payload has framed this tab.
@@ -287,26 +289,60 @@ impl Tab {
 }
 
 struct Nearby {
-    paths: Vec<PathBuf>,
-    directory: Option<PathBuf>,
-    /// Region files by directory, kept from path names alone so redraws never touch disk.
+    sources: Vec<Source>,
+    /// What the sources share, and where that is.
+    heading: (String, String),
     groups: Vec<browse::RegionGroup>,
 }
 
 impl Nearby {
-    fn new(paths: Vec<PathBuf>) -> Self {
-        let directory = paths
-            .first()
-            .and_then(|path| path.parent())
-            .filter(|parent| paths.iter().all(|path| path.parent() == Some(*parent)))
-            .map(Path::to_path_buf);
-        let groups = browse::region_groups(&paths);
+    fn new(sources: impl IntoIterator<Item = impl Into<Source>>) -> Self {
+        let sources: Vec<Source> = sources.into_iter().map(Into::into).collect();
+        let heading = match sources.first() {
+            Some(Source::Demo(_)) => ("Schematics".into(), "Built-in schematics".into()),
+            Some(Source::Woodlands(_)) => (World::Woodlands.location(), World::Woodlands.title()),
+            _ => shared_folder(&sources).map_or_else(
+                || {
+                    (
+                        "Selected files".into(),
+                        "Schematics from multiple folders".into(),
+                    )
+                },
+                |folder| {
+                    let name = folder.file_name().unwrap_or(folder.as_os_str());
+                    (
+                        name.to_string_lossy().into_owned(),
+                        folder.to_string_lossy().into_owned(),
+                    )
+                },
+            ),
+        };
+        let groups = browse::region_groups(&sources);
         Self {
-            paths,
-            directory,
+            sources,
+            heading,
             groups,
         }
     }
+
+    /// Whether `source` belongs to a world listed as a group.
+    fn grouped(&self, source: &Source) -> bool {
+        self.groups.iter().any(|group| group.world.contains(source))
+    }
+}
+
+fn shared_folder(sources: &[Source]) -> Option<&Path> {
+    fn parent(source: &Source) -> Option<&Path> {
+        match source {
+            Source::File(path) => path.parent(),
+            Source::Demo(_) | Source::Woodlands(_) => None,
+        }
+    }
+    let folder = parent(sources.first()?)?;
+    sources
+        .iter()
+        .all(|source| parent(source) == Some(folder))
+        .then_some(folder)
 }
 
 #[derive(Default)]
@@ -336,8 +372,8 @@ pub(crate) struct App {
     notice_shown: Option<(String, f64)>,
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
-    /// Region group directories the user expanded; collapsed is the default.
-    expanded_groups: HashSet<PathBuf>,
+    /// Region groups the user expanded; collapsed is the default.
+    expanded_groups: HashSet<World>,
     pub(crate) browse_rows: Vec<browse::BrowseRow>,
     browse_direction: isize,
     pub(crate) page: Page,
@@ -375,19 +411,17 @@ pub(crate) struct App {
     pub(crate) drag_previous: [f32; 2],
     drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
-    pub(crate) demos: Vec<PathBuf>,
-    pub(crate) world_demo_dir: PathBuf,
     pub(crate) diorama: Diorama,
-    pub(crate) thumbnails: HashMap<PathBuf, rune::Image>,
+    pub(crate) thumbnails: HashMap<Source, rune::Image>,
     pub(crate) gpu: Arc<Mutex<GpuResources>>,
     /// Parsed texture packs shared by both loaders and every region stream.
     parsed_packs: preview::PackCache,
     loader: Loader,
     loader_job: Option<u64>,
-    /// Files whose scenes outgrew the parked budget, so they are not preloaded again.
-    oversized: HashMap<PathBuf, FileVersion>,
+    /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
+    oversized: HashMap<Source, FileVersion>,
     thumbnail_loader: Loader,
-    thumbnail_pending: Vec<PathBuf>,
+    thumbnail_pending: Vec<Source>,
     thumbnail_job: u64,
     images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
@@ -492,8 +526,6 @@ impl App {
             drag_previous: [0.0; 2],
             drag_height: 0.0,
             look_previous: None,
-            demos: Vec::new(),
-            world_demo_dir: cache_dir.join("demos/Woodlands/region"),
             thumbnails: HashMap::new(),
             gpu: Arc::new(Mutex::new(GpuResources::default())),
             loader: Loader::new(parsed_packs.clone()),
@@ -553,14 +585,6 @@ impl App {
         if !self.started && self.dispatch.is_some() {
             self.started = true;
             self.pending_paths.extend(crate::initial_paths());
-            let demos_dir = self.cache_dir.join("demos/schematics");
-            self.background(
-                move || resources::demos(&demos_dir),
-                |s, result, _| match result {
-                    Ok(demos) => s.demos = demos,
-                    Err(error) => s.notice = Some(error),
-                },
-            );
             if self.auto_check_pending && self.update_mode == update::Mode::SelfUpdate {
                 self.auto_check_pending = false;
                 self.check_update();
@@ -920,14 +944,21 @@ impl App {
         );
     }
 
-    pub(crate) fn open_world_demo(&mut self) {
-        let region = self.world_demo_dir.clone();
-        self.background(
-            move || {
-                let path = resources::world_demo(&region, false)?;
-                browse::selection_for_picked(vec![path]).map(|value| Some((value, false)))
-            },
-            |s, result, tx| s.apply_selection(result, tx),
+    pub(crate) fn open_demos(&mut self, tx: &mut Tx) {
+        self.open_nearby(Nearby::new(Demo::ALL.map(Source::Demo)), 0, true, tx);
+    }
+
+    pub(crate) fn open_world_demo(&mut self, tx: &mut Tx) {
+        let regions = resources::WOODLANDS;
+        let start = regions
+            .iter()
+            .position(|region| *region == resources::WOODLANDS_START)
+            .unwrap_or_default();
+        self.open_nearby(
+            Nearby::new(regions.map(Source::Woodlands)),
+            start,
+            false,
+            tx,
         );
     }
 
@@ -965,17 +996,18 @@ impl App {
                 return;
             }
         };
-        let nearby = Arc::new(Nearby::new(selection.paths));
-        let mut selected = None;
+        self.open_nearby(Nearby::new(selection.paths), selection.index, many, tx);
+    }
+
+    /// Shows `nearby` at `index`, with a tab for every source when `many`.
+    fn open_nearby(&mut self, nearby: Nearby, index: usize, many: bool, tx: &mut Tx) {
+        let nearby = Arc::new(nearby);
         if many {
-            for index in 0..nearby.paths.len() {
-                let id = self.add_tab(index, Arc::clone(&nearby));
-                if index == selection.index {
-                    selected = Some(id);
-                }
+            for index in 0..nearby.sources.len() {
+                self.add_tab(index, Arc::clone(&nearby));
             }
         }
-        let id = selected.unwrap_or_else(|| self.add_tab(selection.index, nearby));
+        let id = self.add_tab(index, nearby);
         self.activate(id, tx);
     }
 
@@ -987,8 +1019,8 @@ impl App {
     }
 
     fn add_tab(&mut self, index: usize, nearby: Arc<Nearby>) -> u64 {
-        let path = &nearby.paths[index];
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| &tab.path == path) {
+        let source = &nearby.sources[index];
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| &tab.source == source) {
             tab.nearby = nearby;
             tab.nearby_index = index;
             return tab.id;
@@ -999,7 +1031,7 @@ impl App {
         self.tabs.push(Tab {
             id,
             tab_token: id.to_string(),
-            path: path.clone(),
+            source: source.clone(),
             camera,
             interacted: false,
             loaded: false,
@@ -1027,19 +1059,19 @@ impl App {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        let path = self.tabs.remove(index).path;
-        let region = self.preferences.world.enabled && world::region_path(&path);
-        let shared_world = region
-            && self
-                .tabs
-                .iter()
-                .any(|tab| tab.path.parent() == path.parent() && world::region_path(&tab.path));
+        let source = self.tabs.remove(index).source;
+        let world = source.world().filter(|_| self.preferences.world.enabled);
+        let shared_world = world
+            .as_ref()
+            .is_some_and(|world| self.tabs.iter().any(|tab| world.contains(&tab.source)));
         {
             let mut gpu = self.gpu.lock();
-            if region && !shared_world {
-                gpu.take_parked(&CacheKey::World(path.parent().unwrap().to_owned()));
+            if let Some(world) = world
+                && !shared_world
+            {
+                gpu.take_parked(&CacheKey::World(world));
             }
-            gpu.take_parked(&CacheKey::File(path));
+            gpu.take_parked(&CacheKey::File(source));
         }
         self.reap_loader();
         if self.active == Some(id) {
@@ -1065,13 +1097,15 @@ impl App {
         self.begin_preview();
     }
 
-    pub(crate) fn nearby(&self) -> Option<(&[PathBuf], usize)> {
+    pub(crate) fn nearby(&self) -> Option<(&[Source], usize)> {
         let tab = self.active_tab()?;
-        Some((&tab.nearby.paths, tab.nearby_index))
+        Some((&tab.nearby.sources, tab.nearby_index))
     }
 
-    pub(crate) fn nearby_directory(&self) -> Option<&Path> {
-        self.active_tab()?.nearby.directory.as_deref()
+    /// The browser's title, and where its sources are.
+    pub(crate) fn nearby_heading(&self) -> Option<(&str, &str)> {
+        let (title, location) = &self.active_tab()?.nearby.heading;
+        Some((title, location))
     }
 
     /// Region groups for the active tab when streaming is enabled, otherwise none.
@@ -1083,14 +1117,14 @@ impl App {
             .map_or(&[], |tab| tab.nearby.groups.as_slice())
     }
 
-    pub(crate) fn region_group_expanded(&self, directory: &Path) -> bool {
-        self.expanded_groups.contains(directory)
+    pub(crate) fn region_group_expanded(&self, world: &World) -> bool {
+        self.expanded_groups.contains(world)
     }
 
     /// Expands or collapses a region group.
-    pub(crate) fn toggle_region_group(&mut self, directory: PathBuf) {
-        if !self.expanded_groups.remove(&directory) {
-            self.expanded_groups.insert(directory);
+    pub(crate) fn toggle_region_group(&mut self, world: World) {
+        if !self.expanded_groups.remove(&world) {
+            self.expanded_groups.insert(world);
         }
         self.refresh_browser();
     }
@@ -1098,9 +1132,10 @@ impl App {
     fn refresh_browser(&mut self) {
         let groups = self.nearby_groups();
         if !groups.is_empty()
-            && let Some((paths, _)) = self.nearby()
+            && let Some((sources, _)) = self.nearby()
         {
-            self.browse_rows = browse::layout(paths, groups, |dir| self.region_group_expanded(dir));
+            self.browse_rows =
+                browse::layout(sources, groups, |world| self.region_group_expanded(world));
         } else {
             self.browse_rows.clear();
         }
@@ -1114,7 +1149,7 @@ impl App {
             .nearby_groups()
             .iter()
             .find(|group| group.members.binary_search(&index).is_ok())
-            && !self.region_group_expanded(&group.directory)
+            && !self.region_group_expanded(&group.world)
         {
             return Some(browse::group_key(group));
         }
@@ -1123,14 +1158,14 @@ impl App {
 
     /// The sibling range whose thumbnails are rendered: [`THUMBNAIL_RADIUS`] either side of the
     /// selection, shifted in at either end instead of shrinking.
-    pub(crate) fn thumbnail_window(&self) -> Option<&[PathBuf]> {
-        let (paths, index) = self.nearby()?;
-        Some(&paths[thumbnail_range(paths.len(), index)])
+    pub(crate) fn thumbnail_window(&self) -> Option<&[Source]> {
+        let (sources, index) = self.nearby()?;
+        Some(&sources[thumbnail_range(sources.len(), index)])
     }
 
     pub(crate) fn browse_at(&mut self, index: usize, tx: &mut Tx) {
         if let Some(tab) = self.active_tab()
-            && index < tab.nearby.paths.len()
+            && index < tab.nearby.sources.len()
         {
             let id = self.add_tab(index, Arc::clone(&tab.nearby));
             self.activate(id, tx);
@@ -1139,14 +1174,14 @@ impl App {
 
     fn browse_step(&mut self, delta: isize, tx: &mut Tx) -> bool {
         self.browse_direction = delta.signum();
-        let Some((paths, index)) = self.nearby() else {
+        let Some((sources, index)) = self.nearby() else {
             return false;
         };
-        if paths.len() <= 1 {
+        if sources.len() <= 1 {
             return false;
         }
         if let Some(next) = index.checked_add_signed(delta)
-            && next < paths.len()
+            && next < sources.len()
         {
             self.browse_at(next, tx);
         }
@@ -1239,7 +1274,7 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
             return;
         };
-        let key = CacheKey::for_path(&tab.path, self.preferences.world.enabled);
+        let key = CacheKey::new(&tab.source, self.preferences.world.enabled);
         if self.streamer.is_some() && self.active_key.as_ref() == Some(&key) {
             self.active = Some(id);
             self.reset_preview_view();
@@ -1250,7 +1285,7 @@ impl App {
         let cached = {
             let mut gpu = self.gpu.lock();
             gpu.take_parked(&key).or_else(|| match key {
-                CacheKey::World(_) => gpu.take_parked(&CacheKey::File(tab.path.clone())),
+                CacheKey::World(_) => gpu.take_parked(&CacheKey::File(tab.source.clone())),
                 CacheKey::File(_) => None,
             })
         };
@@ -1301,31 +1336,31 @@ impl App {
         };
         tab.layers = None;
         tab.loaded = false;
-        let path = tab.path.clone();
-        if self.preferences.world.enabled && world::region_path(&path) {
+        let source = tab.source.clone();
+        if self.preferences.world.enabled && source.region().is_some() {
             self.cancel_thumbnails();
             self.preview = Preview::Loading("Loading region", 0, 0);
             let load_id = self.load_id;
-            let region = path.clone();
+            let region = source.clone();
             self.background(
-                move || Ok(world::detect(&region)),
+                move || world::detect(&region),
                 move |s, layout, _| {
                     if s.load_id != load_id {
                         return;
                     }
                     match layout {
                         Ok(Some(layout)) => s.begin_stream(layout),
-                        Ok(None) => s.load_file(path),
+                        Ok(None) => s.load_file(source),
                         Err(error) => s.fail_preview(error),
                     }
                 },
             );
             return;
         }
-        self.load_file(path);
+        self.load_file(source);
     }
 
-    fn load_file(&mut self, path: PathBuf) {
+    fn load_file(&mut self, source: Source) {
         let orthographic = self.preferences.schematic_orthographic;
         if let Some(tab) = self.active_tab_mut()
             && tab.camera.is_world()
@@ -1334,8 +1369,8 @@ impl App {
             tab.camera.set_orthographic(orthographic);
         }
         self.preview = Preview::Loading("Opening schematic", 0, 0);
-        self.active_key = Some(CacheKey::File(path.clone()));
-        self.submit_file(path, false);
+        self.active_key = Some(CacheKey::File(source.clone()));
+        self.submit_file(source, false);
         self.queue_placeholder();
     }
 
@@ -1423,37 +1458,37 @@ impl App {
         if self.scene_visible || !matches!(self.preview, Preview::Loading(..) | Preview::None) {
             return None;
         }
-        self.thumbnails.get(&self.active_tab()?.path)
+        self.thumbnails.get(&self.active_tab()?.source)
     }
 
     fn schedule_preload(&mut self) {
         if self.loader_job.is_some() || self.dispatch.is_none() {
             return;
         }
-        let Some((paths, index)) = self.nearby() else {
+        let Some((sources, index)) = self.nearby() else {
             return;
         };
         let Some(candidate) = index
             .checked_add_signed(self.browse_direction)
-            .and_then(|next| paths.get(next))
+            .and_then(|next| sources.get(next))
         else {
             return;
         };
-        if candidate == &paths[index]
-            || (self.preferences.world.enabled && world::region_path(candidate))
+        if candidate == &sources[index]
+            || (self.preferences.world.enabled && candidate.region().is_some())
             || self
                 .gpu
                 .lock()
                 .parked
                 .iter()
-                .any(|entry| matches!(&entry.key, CacheKey::File(path) if path == candidate))
+                .any(|entry| matches!(&entry.key, CacheKey::File(source) if source == candidate))
         {
             return;
         }
         self.submit_file(candidate.clone(), true);
     }
 
-    fn submit_file(&mut self, path: PathBuf, preload: bool) {
+    fn submit_file(&mut self, source: Source, preload: bool) {
         let Some(dispatch) = self.dispatch.clone() else {
             return;
         };
@@ -1481,7 +1516,7 @@ impl App {
             gpu.parked.retain(|entry| !entry.loading);
             if preload {
                 gpu.park(ParkedPreview {
-                    key: CacheKey::File(path.clone()),
+                    key: CacheKey::File(source.clone()),
                     scene: Arc::clone(&scene),
                     preview: Preview::Loading("Opening schematic", 0, 0),
                     source: None,
@@ -1503,7 +1538,7 @@ impl App {
         }
         self.loader_job = Some(load_id);
         let gpu = Arc::clone(&self.gpu);
-        let rejected = self.oversized.get(&path).copied();
+        let rejected = self.oversized.get(&source).copied();
         // The window owns the scene, so a busy loader cannot hold on to a lost device.
         let scene = Arc::downgrade(&scene);
         self.loader.submit(move |packs, current| {
@@ -1513,7 +1548,7 @@ impl App {
                     .upgrade()
                     .ok_or_else(|| String::from("The preview was closed."))
             };
-            let sources = source_version(&path)
+            let sources = source_version(&source)
                 .and_then(|version| library.layers().map(|layers| (version, layers)));
             let (version, layers) = match sources {
                 Ok(sources) => sources,
@@ -1530,7 +1565,7 @@ impl App {
                 return;
             }
             let request = PreviewRequest {
-                path: &path,
+                source: &source,
                 layers: &layers,
                 options,
                 max_texture_side,
@@ -1598,9 +1633,9 @@ impl App {
                 },
             );
             if let Some(version) = oversized {
-                let path = path.clone();
+                let source = source.clone();
                 dispatch.update(move |s, _| {
-                    s.oversized.insert(path, version);
+                    s.oversized.insert(source, version);
                     false
                 });
             }
@@ -1691,11 +1726,12 @@ impl App {
         };
         let mut unframed = None;
         if !tab.camera.is_world()
-            && let Some(focus) = world::region_focus(&tab.path)
+            && let Some(region) = tab.source.region()
         {
+            let focus = world::region_focus(region);
             tab.interacted = false;
             tab.camera.set_world(focus, radius, ortho);
-            unframed = Some((tab.id, tab.path.clone(), focus));
+            unframed = Some((tab.id, tab.source.clone(), focus));
         }
         // Terrain that is already resident sends no event to finish this tab's setup.
         tab.loaded |= ready;
@@ -1709,9 +1745,9 @@ impl App {
         if let Some(streamer) = &self.streamer {
             streamer.set_view(view);
         }
-        if let Some((id, path, centre)) = unframed {
+        if let Some((id, source, centre)) = unframed {
             self.background(
-                move || Ok(world::start_focus(&path)),
+                move || Ok(world::start_focus(&source)),
                 move |s, focus, _| {
                     if let Ok(Some(focus)) = focus
                         && focus != centre
@@ -1751,7 +1787,7 @@ impl App {
 
     fn begin_stream(&mut self, layout: world::Layout) {
         self.load_started = Some(Instant::now());
-        self.active_key = Some(CacheKey::World(layout.directory.clone()));
+        self.active_key = Some(CacheKey::World(layout.world.clone()));
         self.preview = Preview::Loading("Loading region", 0, 0);
         let forked = self.gpu.lock().factory().map(LiveScene::fork);
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
@@ -1902,45 +1938,40 @@ impl App {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        if self.thumbnails.contains_key(&tab.path) {
+        if self.thumbnails.contains_key(&tab.source) {
             self.cancel_thumbnails();
         } else {
-            self.submit_thumbnails(vec![tab.path.clone()], None);
+            self.submit_thumbnails(vec![tab.source.clone()], None);
         }
     }
 
     fn queue_thumbnails(&mut self) {
         self.trim_thumbnails();
-        let Some(window) = self.thumbnail_window() else {
+        let (Some(tab), Some(window)) = (self.active_tab(), self.thumbnail_window()) else {
             return;
         };
-        let groups = self.nearby_groups();
-        let paths: Vec<PathBuf> = window
+        let streaming = self.preferences.world.enabled;
+        let sources: Vec<Source> = window
             .iter()
-            .filter(|path| !self.thumbnails.contains_key(*path))
-            .filter(|path| {
-                !(world::region_path(path)
-                    && groups
-                        .iter()
-                        .any(|group| path.parent() == Some(group.directory.as_path())))
-            })
+            .filter(|source| !self.thumbnails.contains_key(*source))
+            .filter(|source| !(streaming && tab.nearby.grouped(source)))
             .cloned()
             .collect();
-        if paths
+        if sources
             .iter()
-            .all(|path| self.thumbnail_pending.contains(path))
+            .all(|source| self.thumbnail_pending.contains(source))
         {
             return;
         }
         let handles = self.gpu.lock().device_queue();
         if handles.is_some() {
-            self.submit_thumbnails(paths, handles);
+            self.submit_thumbnails(sources, handles);
         }
     }
 
     fn submit_thumbnails(
         &mut self,
-        paths: Vec<PathBuf>,
+        sources: Vec<Source>,
         handles: Option<(wgpu::Device, wgpu::Queue)>,
     ) {
         let Some(dispatch) = self.dispatch.clone() else {
@@ -1949,7 +1980,7 @@ impl App {
         let directory = self.cache_dir.clone();
         self.thumbnail_job += 1;
         let token = self.thumbnail_job;
-        self.thumbnail_pending.clone_from(&paths);
+        self.thumbnail_pending.clone_from(&sources);
         self.thumbnail_loader.submit(move |packs, current| {
             let cache = ThumbnailCache::from_path(directory);
             let lookup_only = handles.is_none();
@@ -1971,34 +2002,35 @@ impl App {
                 return finish();
             };
             let mut renderer = None;
-            for path in paths {
+            for source in sources {
                 if current().is_err() {
                     break;
                 }
-                let Ok(Some(source)) = ThumbnailSource::open_checked(&path, current) else {
+                let Ok(Some(content)) = ThumbnailSource::open_checked(source.clone(), current)
+                else {
                     continue;
                 };
-                let png = cache.lookup(source.key()).or_else(|| {
+                let png = cache.lookup(content.key()).or_else(|| {
                     let (device, queue) = handles.as_ref()?;
                     let renderer = renderer
                         .get_or_insert_with(|| ThumbnailRenderer::from_device(device, queue));
-                    thumbnail(&source, &path, renderer, packs, &cache, current).ok()
+                    thumbnail(&content, &source, renderer, packs, &cache, current).ok()
                 });
                 if let Some(png) = png {
                     dispatch.update(move |s, _| {
                         if s.thumbnail_job == token {
-                            s.thumbnail_pending.retain(|pending| pending != &path);
+                            s.thumbnail_pending.retain(|pending| pending != &source);
                         }
                         let Some(images) = &s.images else {
                             return false;
                         };
                         if s.active_tab()
-                            .is_none_or(|tab| !tab.nearby.paths.contains(&path))
+                            .is_none_or(|tab| !tab.nearby.sources.contains(&source))
                         {
                             return false;
                         }
                         s.thumbnails
-                            .insert(path, images.load(Arc::<[u8]>::from(png)));
+                            .insert(source, images.load(Arc::<[u8]>::from(png)));
                         true
                     });
                 }
@@ -2016,33 +2048,27 @@ impl App {
         let nearby = Arc::clone(&tab.nearby);
         let index = tab.nearby_index;
         let streaming = self.preferences.world.enabled;
-        self.thumbnails.retain(|path, _| {
-            nearby.paths.contains(path)
-                && !(streaming
-                    && world::region_path(path)
-                    && nearby
-                        .groups
-                        .iter()
-                        .any(|group| path.parent() == Some(group.directory.as_path())))
+        self.thumbnails.retain(|source, _| {
+            nearby.sources.contains(source) && !(streaming && nearby.grouped(source))
         });
         let excess = self.thumbnails.len().saturating_sub(RESIDENT_THUMBNAILS);
         if excess == 0 {
             return;
         }
-        let mut farthest: Vec<(usize, PathBuf)> = self
+        let mut farthest: Vec<(usize, Source)> = self
             .thumbnails
             .keys()
-            .filter_map(|path| {
+            .filter_map(|source| {
                 nearby
-                    .paths
+                    .sources
                     .iter()
-                    .position(|candidate| candidate == path)
-                    .map(|at| (at.abs_diff(index), path.clone()))
+                    .position(|candidate| candidate == source)
+                    .map(|at| (at.abs_diff(index), source.clone()))
             })
             .collect();
         farthest.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, path) in farthest.into_iter().take(excess) {
-            self.thumbnails.remove(&path);
+        for (_, source) in farthest.into_iter().take(excess) {
+            self.thumbnails.remove(&source);
         }
     }
 
@@ -2074,7 +2100,7 @@ impl App {
         }
         let name = self
             .active_tab()
-            .map_or_else(|| "Schematic".into(), |tab| title(&tab.path));
+            .map_or_else(|| "Schematic".into(), |tab| tab.source.title());
         tx.save_file(
             rune::FileDialogOptions {
                 title: "Save preview image".into(),
@@ -2304,7 +2330,9 @@ impl App {
         if toggled || chunks_changed {
             self.gpu.lock().parked.retain(|entry| match &entry.key {
                 CacheKey::World(_) => !toggled,
-                CacheKey::File(path) => !chunks_changed && !(toggled && world::region_path(path)),
+                CacheKey::File(source) => {
+                    !chunks_changed && !(toggled && source.region().is_some())
+                }
             });
             self.reap_loader();
         }
@@ -2312,7 +2340,7 @@ impl App {
             // A region opened alone sits at its own origin, so its framing never fits the world.
             let camera = self.new_camera();
             for tab in &mut self.tabs {
-                if world::region_path(&tab.path) {
+                if tab.source.region().is_some() {
                     tab.camera = camera.clone();
                     tab.interacted = false;
                     tab.loaded = false;
@@ -2323,7 +2351,7 @@ impl App {
             if self.streamer.is_some()
                 || self
                     .active_tab()
-                    .is_some_and(|tab| world::region_path(&tab.path))
+                    .is_some_and(|tab| tab.source.region().is_some())
             {
                 self.begin_preview();
             }
@@ -2405,7 +2433,7 @@ impl App {
                 Ok(Some(path)) => s.change_packs(move |library| {
                     let bytes = std::fs::read(&path)
                         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                    let name = title(&path);
+                    let name = path.file_stem().unwrap_or_default().to_string_lossy();
                     library.import(&name, &bytes, |bytes| {
                         preview::validate_texture_pack(&name, bytes)
                     })?;
@@ -2560,8 +2588,8 @@ impl App {
 }
 
 fn thumbnail(
-    source: &ThumbnailSource,
-    path: &Path,
+    content: &ThumbnailSource,
+    source: &Source,
     renderer: &mut ThumbnailRenderer,
     packs: &preview::PackCache,
     cache: &ThumbnailCache,
@@ -2574,7 +2602,7 @@ fn thumbnail(
     renderer.reset();
     let work = RefCell::new(renderer);
     let request = PreviewRequest {
-        path,
+        source,
         layers: &[],
         options: Default::default(),
         max_texture_side,
@@ -2602,17 +2630,10 @@ fn thumbnail(
         .begin_capture_checked(THUMBNAIL_SIDE, check)
         .map_err(|e| e.to_string())?;
     let png = capture.finish().map_err(|e| e.to_string())?.png_bytes()?;
-    if !crate::browse_thumbnail::store_source_thumbnail_checked(cache, source, &png, check)? {
+    if !crate::browse_thumbnail::store_source_thumbnail_checked(cache, content, &png, check)? {
         return Err("The schematic changed while building its thumbnail.".into());
     }
     Ok(png)
-}
-
-pub(crate) fn title(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
 }
 
 #[cfg(test)]
@@ -2620,16 +2641,20 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    fn file(path: &str) -> Source {
+        Source::File(path.into())
+    }
+
     fn app_with_layers(min: i32, max: i32) -> App {
         let mut app = App::new();
-        let path = PathBuf::from("/tmp/section-test.schematic");
-        let nearby = Arc::new(Nearby::new(vec![path.clone()]));
+        let source = file("/tmp/section-test.schematic");
+        let nearby = Arc::new(Nearby::new([source.clone()]));
         let mut camera = Camera::new();
         camera.set_model_bounds([-0.5; 3], [15.5; 3]);
         app.tabs.push(Tab {
             id: 0,
             tab_token: "0".into(),
-            path,
+            source,
             camera,
             interacted: false,
             loaded: true,
@@ -2663,7 +2688,7 @@ mod tests {
         app.preview = Preview::Ready(metadata(0));
         app.next_tab = 1;
         app.load_id = app.fresh_load();
-        app.active_key = Some(CacheKey::File(app.tabs[0].path.clone()));
+        app.active_key = Some(CacheKey::File(app.tabs[0].source.clone()));
         app
     }
 
@@ -2684,12 +2709,12 @@ mod tests {
     }
 
     fn version() -> FileVersion {
-        source_version(&std::env::current_exe().unwrap()).unwrap()
+        source_version(&std::env::current_exe().unwrap().into()).unwrap()
     }
 
     fn parked(factory: &LiveScene, id: u64, bytes: usize, seconds: u64) -> ParkedPreview {
         ParkedPreview {
-            key: CacheKey::File(format!("{id}.nbt").into()),
+            key: CacheKey::File(file(&format!("{id}.nbt"))),
             source: Some(version()),
             noticed: None,
             scene: Arc::new(Mutex::new(factory.fork())),
@@ -2748,7 +2773,7 @@ mod tests {
         let mut app = ready_app(Some(LayerRange::new(3, 9)));
         app.source = Some(version());
         let id = app.load_id;
-        let other = app.add_tab(0, Arc::new(Nearby::new(vec!["other.nbt".into()])));
+        let other = app.add_tab(0, Arc::new(Nearby::new([file("other.nbt")])));
         let scene = Arc::new(Mutex::new(LiveScene::new(&gpu.device, &gpu.queue)));
         scene.lock().prepare([0.0; 3], [15.0; 3]);
         app.gpu.lock().set_scene(Some(Arc::clone(&scene)));
@@ -2779,7 +2804,6 @@ mod tests {
         entry.visible = false;
         entry.source = None;
         entry.started = Some(Instant::now());
-        let path = PathBuf::from(format!("{id}.nbt"));
         app.gpu.lock().park(entry);
         app.loader_job = Some(id);
         let version = version();
@@ -2796,7 +2820,8 @@ mod tests {
             assert!(entry.source == Some(version));
             assert_eq!(entry.bytes, 456);
         }
-        let tab = app.add_tab(0, Arc::new(Nearby::new(vec![path])));
+        let source = file(&format!("{id}.nbt"));
+        let tab = app.add_tab(0, Arc::new(Nearby::new([source])));
         app.switch_preview(tab);
         assert_eq!(app.load_id, id);
         assert!(app.active_tab().unwrap().loaded);
@@ -2818,7 +2843,7 @@ mod tests {
         assert!(resources.discard_loading(1));
         assert!(!resources.discard_loading(1));
         resources
-            .take_parked(&CacheKey::File("2.nbt".into()))
+            .take_parked(&CacheKey::File(file("2.nbt")))
             .unwrap();
         assert!(!resources.discard_loading(2));
     }
@@ -2842,17 +2867,17 @@ mod tests {
         };
         let mut app = ready_app(None);
         let factory = LiveScene::new(&gpu.device, &gpu.queue);
-        let region = PathBuf::from("world/region/r.0.1.mca");
+        let region = file("world/region/r.0.1.mca");
         for (id, key) in [
-            (2, CacheKey::File("2.nbt".into())),
+            (2, CacheKey::File(file("2.nbt"))),
             (3, CacheKey::File(region.clone())),
-            (4, CacheKey::World("world/region".into())),
+            (4, CacheKey::World(World::Folder("world/region".into()))),
         ] {
             let mut entry = parked(&factory, id, 1, 1);
             entry.key = key;
             app.gpu.lock().park(entry);
         }
-        app.add_tab(0, Arc::new(Nearby::new(vec![region])));
+        app.add_tab(0, Arc::new(Nearby::new([region])));
         app.tabs[1].camera.set_model_bounds([500.0; 3], [600.0; 3]);
         app.tabs[1].interacted = true;
         app.tabs[1].finish_file(&metadata(0));
@@ -2873,7 +2898,7 @@ mod tests {
         app.source = Some(version());
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::write(&path, b"changed").unwrap();
-        let changed = source_version(&path).unwrap();
+        let changed = source_version(&path.clone().into()).unwrap();
         std::fs::remove_file(path).unwrap();
         let previous = app.load_id;
         app.load_id = app.fresh_load();
@@ -2891,7 +2916,7 @@ mod tests {
         let factory = LiveScene::new(&gpu.device, &gpu.queue);
         let mut app = ready_app(None);
         app.source = Some(version());
-        app.active_key = Some(CacheKey::File("shown.nbt".into()));
+        app.active_key = Some(CacheKey::File(file("shown.nbt")));
         app.cacheable = true;
         app.gpu
             .lock()
@@ -2927,7 +2952,7 @@ mod tests {
         let mut app = ready_app(None);
         let factory = LiveScene::new(&gpu.device, &gpu.queue);
         let mut world = parked(&factory, 3, 1, 1);
-        world.key = CacheKey::World("region".into());
+        world.key = CacheKey::World(World::Woodlands);
         app.gpu.lock().park(world);
         app.gpu.lock().park(parked(&factory, 2, 1, 1));
         app.gpu
@@ -3103,20 +3128,21 @@ mod tests {
         };
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let region = root.join("region");
-        let opened = resources::world_demo(&region, true).unwrap();
-        let mut bytes = std::fs::read(&opened).unwrap();
+        std::fs::create_dir_all(&region).unwrap();
+        let mut bytes = resources::woodlands(resources::WOODLANDS_START).unwrap();
         for (chunk, location) in bytes[..4096].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if chunk % 32 >= 4 || chunk / 32 < 28 {
                 *location = [0; 4];
             }
         }
+        let [opened, sibling] = ["r.1.0.mca", "r.0.0.mca"].map(|name| region.join(name));
         std::fs::write(&opened, bytes).unwrap();
-        let sibling = region.join("r.0.0.mca");
         std::fs::write(&sibling, [0; 8192]).unwrap();
+        let [opened, sibling] = [opened, sibling].map(Source::File);
         assert_eq!(world::start_focus(&opened), Some([568.0, 64.0, 456.0]));
-        assert_eq!(world::start_focus(&sibling), world::region_focus(&sibling));
+        assert_eq!(world::start_focus(&sibling), Some([256.0, 64.0, 256.0]));
 
-        let nearby = Arc::new(Nearby::new(vec![opened, sibling]));
+        let nearby = Arc::new(Nearby::new([opened, sibling]));
         for empty_view in [false, true] {
             let mut app = App::new();
             app.preferences.world = Default::default();

@@ -18,16 +18,18 @@ use std::time::{Duration, Instant};
 
 use litematica_preview_core::{
     MeshBatch, PackAtlas, PreviewInfo, PreviewOptions, RegionSession, RegionSessionOptions,
-    RegionStep,
+    RegionSource, RegionStep,
 };
 use parking_lot::{Mutex, RwLock};
 
-use crate::browse_thumbnail::{FileVersion, file_version};
+use crate::browse_thumbnail::FileVersion;
 use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer};
 use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
+use crate::resources;
+use crate::source::{Source, World, region_coord};
 use surface::Heightfield;
 use terrain::Terrain;
 
@@ -42,26 +44,35 @@ const WORLD_LAYERS: (i32, i32) = RegionSession::COLUMN_LAYERS;
 const CANCELLED: &str = "The region stream was cancelled.";
 
 pub(crate) struct Layout {
-    pub paths: Vec<PathBuf>,
-    pub directory: PathBuf,
+    pub world: World,
+    pub regions: Vec<RegionSource>,
     /// Where the first view looks; see [`start_focus`].
     pub focus: [f32; 3],
 }
 
-pub(crate) fn region_focus(path: &Path) -> Option<[f32; 3]> {
-    let (x, z) = region_coord(path)?;
-    Some([x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0])
+pub(crate) fn region_focus((x, z): (i32, i32)) -> [f32; 3] {
+    [x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0]
 }
 
+/// A region starts with one location per chunk, zeroed for chunks that were never saved.
+const LOCATIONS: usize = 4096;
+
 /// The region's centre, or the saved chunk nearest to it when the centre was never generated.
-pub(crate) fn start_focus(path: &Path) -> Option<[f32; 3]> {
-    let [x, y, z] = region_focus(path)?;
-    // The file starts with one location per chunk, zeroed for chunks that were never saved.
-    let mut locations = [0; 4096];
-    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut locations));
-    if read.is_err() {
-        return Some([x, y, z]);
-    }
+pub(crate) fn start_focus(source: &Source) -> Option<[f32; 3]> {
+    let region = source.region()?;
+    let mut locations = [0; LOCATIONS];
+    let read = source
+        .open()
+        .is_ok_and(|mut reader| reader.read_exact(&mut locations).is_ok());
+    Some(if read {
+        saved_focus(region, &locations)
+    } else {
+        region_focus(region)
+    })
+}
+
+fn saved_focus(region: (i32, i32), locations: &[u8]) -> [f32; 3] {
+    let [x, y, z] = region_focus(region);
     let nearest = locations
         .as_chunks::<4>()
         .0
@@ -71,28 +82,47 @@ pub(crate) fn start_focus(path: &Path) -> Option<[f32; 3]> {
         .map(|(index, _)| [index % 32, index / 32].map(|chunk| chunk as f32 * WIDTH as f32 - 248.0))
         .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])));
     match nearest {
-        Some([dx, dz]) if dx.abs().max(dz.abs()) > WIDTH as f32 * 0.5 => Some([x + dx, y, z + dz]),
-        _ => Some([x, y, z]),
+        Some([dx, dz]) if dx.abs().max(dz.abs()) > WIDTH as f32 * 0.5 => [x + dx, y, z + dz],
+        _ => [x, y, z],
     }
 }
 
-pub(crate) fn region_path(path: &Path) -> bool {
-    path.parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("region"))
-        && region_coord(path).is_some()
+/// The world `source` belongs to, or None for a source that previews on its own: anything but
+/// `<world>/region/r.<x>.<z>.mca` (case-insensitive) with at least one sibling region, or a
+/// built-in region.
+pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
+    match source {
+        Source::File(path) => Ok(detect_folder(source, path)),
+        Source::Demo(_) => Ok(None),
+        Source::Woodlands(start) => {
+            let mut focus = region_focus(*start);
+            let regions = resources::WOODLANDS
+                .into_iter()
+                .map(|region| {
+                    let bytes = resources::woodlands(region)?;
+                    if region == *start
+                        && let Some(locations) = bytes.get(..LOCATIONS)
+                    {
+                        focus = saved_focus(region, locations);
+                    }
+                    Ok(RegionSource::Memory {
+                        region,
+                        bytes: bytes.into(),
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            Ok(Some(Layout {
+                world: World::Woodlands,
+                regions,
+                focus,
+            }))
+        }
+    }
 }
 
-/// Some only for `<world>/region/r.<x>.<z>.mca` (case-insensitive) with at
-/// least one sibling `r.<x>.<z>.mca`. This is the "Minecraft dimension"
-/// pattern; a loose .mca or a renamed file stays a single-file preview.
-pub(crate) fn detect(path: &Path) -> Option<Layout> {
-    if !region_path(path) {
-        return None;
-    }
-    let directory = path.parent()?;
-    let mut paths: Vec<PathBuf> = fs::read_dir(directory)
+fn detect_folder(source: &Source, path: &Path) -> Option<Layout> {
+    let world = source.world()?;
+    let mut paths: Vec<PathBuf> = fs::read_dir(path.parent()?)
         .ok()?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -107,39 +137,10 @@ pub(crate) fn detect(path: &Path) -> Option<Layout> {
         return None;
     }
     Some(Layout {
-        paths,
-        directory: directory.to_path_buf(),
-        focus: start_focus(path)?,
+        world,
+        regions: paths.into_iter().map(RegionSource::File).collect(),
+        focus: start_focus(source)?,
     })
-}
-
-/// Identity of every region file in `directory`. Minecraft rewrites them in place, which
-/// leaves the directory's own metadata unchanged.
-pub(crate) fn source_version(directory: &Path) -> Result<FileVersion, String> {
-    let inspect = |error| format!("Unable to inspect {}: {error}", directory.display());
-    let mut version = FileVersion::default();
-    for entry in fs::read_dir(directory).map_err(inspect)? {
-        let path = entry.map_err(inspect)?.path();
-        if region_coord(&path).is_some()
-            && let Some(file) = file_version(&path).map_err(inspect)?
-        {
-            version = version.merge(file);
-        }
-    }
-    Ok(version)
-}
-
-fn region_coord(path: &Path) -> Option<(i32, i32)> {
-    let mut parts = path.file_name()?.to_str()?.split('.');
-    if !parts.next()?.eq_ignore_ascii_case("r") {
-        return None;
-    }
-    let x = parts.next()?.parse().ok()?;
-    let z = parts.next()?.parse().ok()?;
-    if !parts.next()?.eq_ignore_ascii_case("mca") || parts.next().is_some() {
-        return None;
-    }
-    Some((x, z))
 }
 
 pub(crate) enum Event {
@@ -318,19 +319,15 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             Ok(())
         }
     };
-    emit(
-        state,
-        Event::Source(source_version(&state.layout.directory)?),
-    );
+    emit(state, Event::Source(state.layout.world.version()?));
     // The resolved pack must outlive the session that borrows it.
     let pack = state.packs.resolve(&state.layers, &check)?;
     // Atlas packing has no cancellation hook; it is the only phase that cannot stop early.
     let atlas = PackAtlas::build(&pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
-    if state
-        .layout
-        .directory
-        .parent()
-        .is_some_and(|root| root.join("entities").is_dir())
+    if let World::Folder(directory) = &state.layout.world
+        && directory
+            .parent()
+            .is_some_and(|root| root.join("entities").is_dir())
     {
         emit(
             state,
@@ -351,11 +348,12 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         },
         limits: preview::stream_decode_limits(),
     };
-    let core = RegionSession::open_columns(&state.layout.paths, &pack, atlas, options, &check)
-        .map_err(|error| {
+    let regions = state.layout.regions.iter().cloned();
+    let core =
+        RegionSession::open_columns(regions, &pack, atlas, options, &check).map_err(|error| {
             format!(
                 "Could not open the region files in {}: {error}",
-                state.layout.directory.display()
+                state.layout.world.location()
             )
         })?;
     check()?;
@@ -889,6 +887,21 @@ mod tests {
         path
     }
 
+    fn layout(path: &Path) -> Option<Layout> {
+        detect(&Source::File(path.into())).unwrap()
+    }
+
+    fn files(layout: &Layout) -> Vec<&PathBuf> {
+        layout
+            .regions
+            .iter()
+            .filter_map(|region| match region {
+                RegionSource::File(path) => Some(path),
+                RegionSource::Memory { .. } => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn unreadable_chunks_share_one_running_count() {
         let chunk = |x| format!("Chunk ({x}, 0) could not be read and is empty: bad data");
@@ -911,11 +924,11 @@ mod tests {
         let region = root.join("region");
         let first = region_file(&region, "r.0.0.mca");
         let second = region_file(&region, "r.1.0.mca");
-        let layout = detect(&second).expect("two region files make a layout");
-        assert_eq!(layout.paths, vec![first.clone(), second.clone()]);
+        let layout = layout(&second).expect("two region files make a layout");
+        assert_eq!(files(&layout), [&first, &second]);
         assert_eq!(layout.focus, [768.0, 64.0, 256.0]);
-        assert_eq!(layout.directory, region);
-        let sibling = detect(&first).expect("the sibling opens too");
+        assert_eq!(layout.world, World::Folder(region));
+        let sibling = self::layout(&first).expect("the sibling opens too");
         assert_eq!(sibling.focus, [256.0, 64.0, 256.0]);
         let _ = fs::remove_dir_all(root);
     }
@@ -925,7 +938,7 @@ mod tests {
         let root = temp_dir("single");
         let region = root.join("region");
         let only = region_file(&region, "r.0.0.mca");
-        assert!(detect(&only).is_none());
+        assert!(layout(&only).is_none());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -935,11 +948,12 @@ mod tests {
         let region = root.join("region");
         let first = region_file(&region, "r.0.0.mca");
         region_file(&region, "r.1.0.mca");
-        let before = source_version(&region).unwrap();
+        let world = World::Folder(region.clone());
+        let before = world.version().unwrap();
         fs::write(region.join("notes.txt"), b"unrelated").unwrap();
-        assert!(source_version(&region).unwrap() == before);
+        assert!(world.version().unwrap() == before);
         fs::write(&first, b"saved").unwrap();
-        assert!(source_version(&region).unwrap() != before);
+        assert!(world.version().unwrap() != before);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -949,7 +963,7 @@ mod tests {
         let directory = root.join("schematics");
         let first = region_file(&directory, "r.0.0.mca");
         region_file(&directory, "r.1.0.mca");
-        assert!(detect(&first).is_none());
+        assert!(layout(&first).is_none());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1025,8 +1039,8 @@ mod tests {
         let region = root.join("REGION");
         let first = region_file(&region, "R.0.0.MCA");
         region_file(&region, "r.1.0.mca");
-        let layout = detect(&first).expect("case-insensitive region files detect");
-        assert_eq!(layout.paths.len(), 2);
+        let layout = layout(&first).expect("case-insensitive region files detect");
+        assert_eq!(files(&layout).len(), 2);
         let _ = fs::remove_dir_all(root);
     }
 }

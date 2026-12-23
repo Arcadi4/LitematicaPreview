@@ -11,14 +11,15 @@ use rune_kit::{
     ToastRegion,
 };
 
-use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP, title};
+use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP};
 use crate::browse::{self, BrowseRow};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay};
-use crate::{preferences_ui, preview, resources, update};
+use crate::source::Source;
+use crate::{preferences_ui, preview, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -202,11 +203,11 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
     let active = s.active_tab().map(|tab| tab.tab_token.as_str());
     let (surface, edge) = (kit.c.bg_base, kit.c.border_muted);
     let items = s.tabs.iter().map(|tab| {
-        let label = title(&tab.path);
-        let help = tab.path.display().to_string();
+        let label = tab.source.title();
+        let help = tab.source.location();
         let key = format!("tab-{}", tab.id);
         let mut item = TabItem::new(tab.tab_token.as_str(), label).closable(true);
-        if let Some(image) = s.thumbnails.get(&tab.path) {
+        if let Some(image) = s.thumbnails.get(&tab.source) {
             item = item.avatar(thumbnail(image));
         } else {
             item = item.icon(Icon::Cube.glyph());
@@ -321,26 +322,25 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .transition(reveal())
                 .enter_delay(stagger.delay(3, 5)),
         );
-    let mut examples = row().gap(8.0).items_center();
-    if !s.demos.is_empty() {
-        examples = examples.child(
+    let examples = row()
+        .gap(8.0)
+        .items_center()
+        .child(
             Button::new("Explore schematics")
                 .icon(Icon::BoxMultiple.glyph())
                 .variant(ButtonVariant::GhostMuted)
-                .on_press(|s: &mut App| s.open_paths(s.demos.clone()))
+                .on_press(App::open_demos)
                 .build(kit)
                 .key("welcome-examples"),
-        );
-    }
-    let examples = examples.child(
-        Button::new("Explore a world")
-            .icon(Icon::Globe.glyph())
-            .variant(ButtonVariant::GhostMuted)
-            .on_press(App::open_world_demo)
-            .build(kit)
-            .key("welcome-world"),
-    );
-    let examples = examples
+        )
+        .child(
+            Button::new("Explore a world")
+                .icon(Icon::Globe.glyph())
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(App::open_world_demo)
+                .build(kit)
+                .key("welcome-world"),
+        )
         .transition(reveal())
         .enter_delay(stagger.delay(4, 5));
     col()
@@ -367,29 +367,12 @@ fn sidebar(s: &App, kit: &Kit) -> El {
         .header_gap(2.0)
         .header_padding(0.0, 8.0)
         .row_gap(2.0);
-    if let Some((all, _)) = s.nearby() {
-        let (label, detail) = s.nearby_directory().map_or_else(
-            || {
-                (
-                    "Selected files".into(),
-                    "Schematics from multiple folders".into(),
-                )
-            },
-            |folder| {
-                (
-                    folder
-                        .file_name()
-                        .unwrap_or(folder.as_os_str())
-                        .to_string_lossy(),
-                    folder.to_string_lossy(),
-                )
-            },
-        );
+    if let (Some((all, _)), Some((label, detail))) = (s.nearby(), s.nearby_heading()) {
         sidebar = sidebar.header(
-            SidebarHeader::new(label.into_owned())
+            SidebarHeader::new(label.to_owned())
                 .count(all.len())
                 .build(kit)
-                .help(detail),
+                .help(detail.to_owned()),
         );
         let count = if s.browse_rows.is_empty() {
             all.len()
@@ -397,7 +380,7 @@ fn sidebar(s: &App, kit: &Kit) -> El {
             s.browse_rows.len()
         };
         let rows_kit = kit.clone();
-        let height = if all.first().is_some_and(|path| s.demos.contains(path)) {
+        let height = if matches!(all.first(), Some(Source::Demo(_))) {
             48.0
         } else {
             32.0
@@ -486,13 +469,14 @@ fn sidebar(s: &App, kit: &Kit) -> El {
 }
 
 fn browse_file_row(s: &App, at: usize, grouped: bool, height: f32, kit: &Kit) -> El {
-    let Some((paths, selected)) = s.nearby() else {
+    let Some((sources, selected)) = s.nearby() else {
         return col();
     };
-    let Some(path) = paths.get(at) else {
+    let Some(source) = sources.get(at) else {
         return col();
     };
-    let mut row = if let Some(demo) = resources::demo_for_path(&s.demos, path) {
+    let mut row = if let Source::Demo(demo) = source {
+        let demo = demo.info();
         SidebarRow::new(demo.name)
             .subtitle(format!("by {}", demo.author))
             .trailing(
@@ -510,7 +494,7 @@ fn browse_file_row(s: &App, at: usize, grouped: bool, height: f32, kit: &Kit) ->
                     .key(format!("demo-credit-{at}")),
             )
     } else {
-        SidebarRow::new(title(path))
+        SidebarRow::new(source.title())
     }
     .height(height - 2.0)
     .depth(u8::from(grouped))
@@ -519,7 +503,7 @@ fn browse_file_row(s: &App, at: usize, grouped: bool, height: f32, kit: &Kit) ->
     if grouped {
         // A region file's whole-file thumbnail would misrepresent the streamed world.
         row = row.icon(Icon::Cube.glyph());
-    } else if let Some(image) = s.thumbnails.get(path) {
+    } else if let Some(image) = s.thumbnails.get(source) {
         row = row.avatar(thumbnail(image));
     } else {
         row = row.icon(Icon::Cube.glyph());
@@ -528,25 +512,25 @@ fn browse_file_row(s: &App, at: usize, grouped: bool, height: f32, kit: &Kit) ->
         .w_full()
         .h(height)
         .pb(2.0)
-        .child(row.build(kit).w_full().help(path.display().to_string()))
+        .child(row.build(kit).w_full().help(source.location()))
 }
 
 fn region_group_row(s: &App, group: &browse::RegionGroup, kit: &Kit) -> El {
-    let collapsed = !s.region_group_expanded(&group.directory);
+    let collapsed = !s.region_group_expanded(&group.world);
     let active = s
         .nearby()
         .is_some_and(|(_, selected)| group.members.binary_search(&selected).is_ok());
-    let directory = group.directory.clone();
+    let world = group.world.clone();
     let help = format!(
         "{} · {} regions",
-        group.directory.display(),
+        group.world.location(),
         group.members.len()
     );
-    let header = SidebarHeader::new(group.label())
+    let header = SidebarHeader::new(group.world.title())
         .count(group.members.len())
         .collapsed(collapsed)
         .on_toggle(move |s: &mut App, tx: &mut Tx| {
-            s.toggle_region_group(directory.clone());
+            s.toggle_region_group(world.clone());
             if active && let Some(key) = s.browse_selection_key() {
                 tx.scroll_into_view_in("schematic-browser", key);
             }

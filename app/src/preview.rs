@@ -11,6 +11,7 @@ use nucleation::meshing::ResourcePackSource;
 use serde::{Deserialize, Serialize};
 
 use crate::resources;
+use crate::source::Source;
 
 pub const MAX_ATLAS_SIDE: u32 = 8192;
 const MAX_TEXTURE_PACK_BYTES: u64 = 256 * 1024 * 1024;
@@ -86,10 +87,10 @@ pub struct PackLayer {
 }
 
 /// A preview request always uses the embedded vanilla pack. Only the ordered
-/// user texture-pack layers and the schematic path are supplied per load.
+/// user texture-pack layers and the schematic are supplied per load.
 #[derive(Clone, Copy)]
 pub struct PreviewRequest<'a> {
-    pub path: &'a Path,
+    pub source: &'a Source,
     pub layers: &'a [PackLayer],
     pub options: PreviewOptions,
     pub max_texture_side: u32,
@@ -234,7 +235,7 @@ pub fn decode(
     mut progress: impl FnMut(&'static str, u64, u64),
 ) -> Result<Metadata, String> {
     let PreviewRequest {
-        path,
+        source,
         layers,
         options,
         max_texture_side,
@@ -243,7 +244,7 @@ pub fn decode(
     let result = catch_unwind(AssertUnwindSafe(|| {
         options.validate()?;
         progress("decode", 0, 0);
-        let data = read_file(path, "schematic", u64::MAX, &current)?;
+        let data = source.read(&current)?;
         let pack = packs.resolve(layers, &current)?;
         let source = litematica_preview_core::decode_with_options(
             &data,
@@ -379,6 +380,13 @@ pub(crate) fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
     format!("The preview worker encountered an internal error: {detail}")
 }
 
+pub(crate) fn read_schematic(
+    path: &Path,
+    current: impl Fn() -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    read_file(path, "schematic", u64::MAX, current)
+}
+
 fn read_resource_pack(
     path: &Path,
     current: impl Fn() -> Result<(), String>,
@@ -447,7 +455,7 @@ mod tests {
     #[test]
     fn stack_decodes_and_meshes_a_fixture() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let schematic = root.join("../fixtures/formats/Sponge.schem");
+        let schematic = Source::from(root.join("../fixtures/formats/Sponge.schem"));
         let layer = PackLayer {
             name: "Vanilla copy".into(),
             path: root.join("../assets/pack.zip"),
@@ -456,7 +464,7 @@ mod tests {
         let mut batches = 0;
         let metadata = decode(
             PreviewRequest {
-                path: &schematic,
+                source: &schematic,
                 layers: std::slice::from_ref(&layer),
                 options: PreviewOptions {
                     chunk_size: Some(32),
@@ -482,13 +490,12 @@ mod tests {
 
     #[test]
     fn solid_meshing_keeps_hidden_faces_for_section_caps() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let schematic = root.join("../fixtures/demos/中世纪小屋 by Linvin_.litematic");
+        let schematic = Source::Demo(resources::Demo::MedievalCottage);
         let run = |solid| {
             let packs = PackCache::default();
             decode(
                 PreviewRequest {
-                    path: &schematic,
+                    source: &schematic,
                     layers: &[],
                     options: PreviewOptions {
                         chunk_size: Some(32),

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use litematica_preview::preview::{self, MAX_ATLAS_SIDE, PackCache, PreviewRequest};
+use litematica_preview::source::Source;
 use litematica_preview_core::PreviewOptions;
 
 const DEFAULT_CHUNK_SIZE: u16 = 32;
@@ -97,13 +98,14 @@ fn value<T: std::str::FromStr>(
 }
 
 fn measure(fixture: &Path, options: PreviewOptions, packs: &PackCache) -> Result<Metrics, String> {
+    let source = Source::File(fixture.to_owned());
     let start = Instant::now();
     let mut decode_at = None;
     let mut first_batch_at = None;
 
     let _metadata = preview::decode(
         PreviewRequest {
-            path: fixture,
+            source: &source,
             layers: &[],
             options,
             max_texture_side: MAX_ATLAS_SIDE,

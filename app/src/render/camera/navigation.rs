@@ -111,6 +111,8 @@ impl Camera {
         let forward = self.forward();
         let altitude = (flight.eye[1] - self.target[1]) as f32;
         let depth = (altitude / (-forward[1]).max(0.2)).clamp(0.0, self.distance.max(32.0));
+        // Terrain loads around the focus; further ahead, it would miss the ground below the eye.
+        let depth = self.world.map_or(depth, |world| depth.min(world.radius));
         offset(flight.eye, forward, depth)
     }
 

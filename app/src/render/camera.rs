@@ -1126,6 +1126,36 @@ mod tests {
     }
 
     #[test]
+    fn level_flight_from_far_out_keeps_the_near_ground_in_the_loaded_radius() {
+        let radius = 384.0;
+        let mut camera = Camera::new();
+        camera.resize(700.0, 1000.0);
+        camera.set_world([0.0, 64.0, 0.0], radius, true);
+        camera.set_orientation(0.0, 1.5);
+        for _ in 0..40 {
+            camera.zoom_at(1.25, [350.0, 500.0], None);
+        }
+        camera.enter_flight(70.0);
+        camera.set_orientation(0.0, 0.0);
+        let mut checked = 0;
+        while camera.eye64()[1] > 80.0 {
+            // Where the bottom edge of the picture meets the ground.
+            let eye = camera.eye64();
+            let near = (eye[1] - 64.0) / f64::from(camera.half_fov_tan());
+            if near < f64::from(radius) {
+                let ahead = eye[2] - camera.focus()[2];
+                assert!(
+                    (ahead - near).abs() <= f64::from(radius),
+                    "{near} blocks ahead shows ground, loading is centred on {ahead}"
+                );
+                checked += 1;
+            }
+            camera.fly_move(0.0, 0.0, -1.0, 0.1);
+        }
+        assert!(checked > 10);
+    }
+
+    #[test]
     fn repeated_zoom_commands_accumulate_and_reverse_before_landing() {
         let mut camera = model_camera();
         let initial = camera.distance;

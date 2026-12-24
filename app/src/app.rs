@@ -3491,7 +3491,7 @@ mod tests {
         let mut rt = runtime(ready_app(None));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
-        let x = rail[0] + rail[2] * 0.5;
+        let x = rail[0] + section::TRACK_X;
         let y = rail[1] + rail[3] * 0.5;
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
@@ -3879,6 +3879,80 @@ mod tests {
             assert!(rt.state.section_entry.is_some());
             assert_eq!(shown(&rt), [rail, ruler, readout], "editing moves nothing");
         }
+    }
+
+    #[test]
+    fn empty_space_beside_the_track_orbits_instead_of_cutting() {
+        for app in [
+            world_app(Some(150)),
+            ready_app(Some(LayerRange::new(10, 50))),
+        ] {
+            let section = app.section();
+            let mut rt = runtime(app);
+            draw(&mut rt);
+            let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+            let (x, y) = (rail[0] + 40.0, rail[1] + rail[3] * 0.25);
+            rt.pointer_move(x, y);
+            draw(&mut rt);
+            let forward = rt.state.tabs[0].camera.forward();
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            assert_eq!(rt.state.section(), section);
+            rt.pointer_move(x + 40.0, y);
+            rt.frame(0.0);
+            rt.pointer_up(x + 40.0, y);
+            draw(&mut rt);
+            assert_eq!(rt.state.section(), section);
+            assert_ne!(rt.state.tabs[0].camera.forward(), forward, "no orbit");
+        }
+    }
+
+    #[test]
+    fn the_press_layer_keeps_the_cursors_below_it() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(10, 50))));
+        draw(&mut rt);
+        for (key, cursor) in [
+            ("section-high", rune::Cursor::ResizeRow),
+            ("section-band", rune::Cursor::Grab),
+        ] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is drawn"));
+            rt.pointer_move(x, y);
+            draw(&mut rt);
+            assert_eq!(rt.cursor(), cursor, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_double_click_clears_the_cut_wherever_the_handle_moves() {
+        for (start, y) in [(100, 103.0), (100, 100.0), (100, 250.0), (-20, 60.0)] {
+            let mut app = world_app(Some(150));
+            app.set_section(LayerRange::new(-64, start));
+            let mut rt = runtime(app);
+            draw(&mut rt);
+            let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+            let (x, y) = (rail[0] + section::TRACK_X, rail[1] + y);
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            for _ in 0..2 {
+                rt.pointer_down(x, y);
+                rt.frame(0.05);
+                rt.pointer_up(x, y);
+                rt.frame(0.05);
+            }
+            assert_eq!(rt.state.section(), None, "from {start} at {y}");
+        }
+        let mut rt = runtime(ready_app(Some(LayerRange::new(10, 50))));
+        draw(&mut rt);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.frame(0.05);
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+        }
+        assert_eq!(rt.state.section(), None);
     }
 
     /// Where fixed points of the world land on screen.

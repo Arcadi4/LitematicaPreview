@@ -491,7 +491,6 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .radius(section::CAP_HEIGHT * 0.5)
         .fill(kit.c.bg_accent)
         .hover(kit.alpha(kit.c.text_base, 0.18))
-        .cursor(Cursor::ResizeRow)
         .role("slider")
         .label(label)
         .help(label)
@@ -506,7 +505,6 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(edge, steps))
         .on_step_limit(move |s: &mut App, to_max, _| s.limit_section_edge(edge, to_max))
         .on_set_value(move |s: &mut App, value, _| s.set_section_edge(edge, value as i32))
-        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
 }
 
 fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> El {
@@ -703,7 +701,6 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         } else {
             "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
         })
-        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
         .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
         .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
 
@@ -726,11 +723,6 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 })
                 .group_opacity(0.75, 1.0)
                 .hover(kit.alpha(kit.c.text_base, 0.14))
-                .cursor(if ceiling {
-                    Cursor::ResizeRow
-                } else {
-                    Cursor::Grab
-                })
                 .on_hover_change_any(|_, _| {}),
         )
         .child(
@@ -792,7 +784,38 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             },
         ));
     }
+    // One layer takes every press, because a press can move a handle under the pointer and a
+    // double click only counts on a single element. Its zones only set the cursor.
+    let mut press = el()
+        .key("section-press")
+        .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, 0.0)
+        .size(section::CAP_WIDTH, section::RAIL_HEIGHT)
+        .hover_passes_below()
+        .cursor(if ceiling {
+            Cursor::ResizeRow
+        } else {
+            Cursor::Grab
+        })
+        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx));
+    if !ceiling {
+        for (key, top) in [
+            ("section-press-high", band.top),
+            (
+                "section-press-low",
+                band.top + band.height - section::CAP_HEIGHT,
+            ),
+        ] {
+            press = press.child(
+                el().key(key)
+                    .absolute(0.0, top)
+                    .size(section::CAP_WIDTH, section::CAP_HEIGHT)
+                    .hover_passes_below()
+                    .cursor(Cursor::ResizeRow),
+            );
+        }
+    }
     rail = rail
+        .child(press)
         .child(
             text(format!("{max}"))
                 .key("section-max-label")

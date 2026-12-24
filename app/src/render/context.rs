@@ -20,6 +20,7 @@ use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::sun::ShadowView;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
+use crate::section::HiddenLiquids;
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use parking_lot::Mutex;
@@ -117,6 +118,7 @@ struct EncodedFrame {
     grid: FrameCamera,
     scene: FrameCamera,
     grid_visible: bool,
+    hidden_liquids: HiddenLiquids,
     revision: u64,
     daylight: Option<DaylightFrame>,
 }
@@ -130,6 +132,7 @@ struct ShadowContent {
     scene: u64,
     revision: u64,
     animate: bool,
+    hidden_liquids: HiddenLiquids,
     view: ShadowView,
     drawn: f32,
 }
@@ -413,7 +416,7 @@ impl LiveScene {
     /// the first encode with a visible batch for the current size.
     ///
     /// If the shared presentation already holds this scene's frame at the same
-    /// size, both camera frames, grid visibility, daylight and
+    /// size, both camera frames, grid visibility, hidden liquids, daylight and
     /// [`Self::revision`], no commands are recorded and the second item is
     /// `false`. Encoding any other scene overwrites the cache.
     pub fn encode(
@@ -427,6 +430,7 @@ impl LiveScene {
         let grid = camera.frame_camera(true);
         let scene_frame = camera.frame_camera(false);
         let grid_visible = camera.grid_visible();
+        let hidden_liquids = camera.hidden_liquids();
         let daylight = self.daylight.as_ref().map(|(_, frame)| *frame);
         let mut targets = self.targets.lock();
         let unchanged = targets
@@ -440,6 +444,7 @@ impl LiveScene {
                     && last.grid == grid
                     && last.scene == scene_frame
                     && last.grid_visible == grid_visible
+                    && last.hidden_liquids == hidden_liquids
                     && last.daylight == daylight
             });
         if unchanged {
@@ -491,6 +496,7 @@ impl LiveScene {
                 grid,
                 scene: scene_frame,
                 grid_visible,
+                hidden_liquids,
                 revision: self.revision,
                 daylight,
             },
@@ -613,10 +619,12 @@ impl LiveScene {
         let scene = self.scene.as_ref()?;
         let view = ShadowView::new(self.sun?, camera)?;
         let frame = view.frame(camera.frame_camera(false).offset);
+        let hidden_liquids = camera.hidden_liquids();
         let moving = animate && scene.animating();
         let current = content.is_some_and(|last| {
             last.scene == self.id
                 && last.animate == animate
+                && last.hidden_liquids == hidden_liquids
                 && last.view == view
                 && (last.revision == self.revision
                     || moving && self.clock - last.drawn < SHADOW_INTERVAL)
@@ -626,6 +634,7 @@ impl LiveScene {
                 scene: self.id,
                 revision: self.revision,
                 animate,
+                hidden_liquids,
                 view,
                 drawn: self.clock,
             });
@@ -1173,7 +1182,25 @@ const _: () = {
 mod tests {
     use super::{LiveScene, backing_size, padded_stride};
     use crate::render::camera::Camera;
+    use crate::section::HiddenLiquids;
     use rune::wgpu;
+
+    #[test]
+    fn hiding_a_liquid_alone_reencodes_the_frame() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut camera = Camera::new();
+        encode_once(&gpu.device, &mut scene, &camera);
+        assert!(!encode_once(&gpu.device, &mut scene, &camera).1);
+        camera.set_hidden_liquids(HiddenLiquids {
+            water: true,
+            ..HiddenLiquids::default()
+        });
+        assert!(encode_once(&gpu.device, &mut scene, &camera).1);
+        assert!(!encode_once(&gpu.device, &mut scene, &camera).1);
+    }
 
     fn encode_once(
         device: &wgpu::Device,

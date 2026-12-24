@@ -391,6 +391,7 @@ impl Chunk {
             if aligned
                 && part.alpha_mode == 0
                 && part.texture_index != 0
+                && part.liquid.is_none()
                 && stride == VERTEX_STRIDE
                 && part.vertex_count.is_multiple_of(4)
                 && part.index_count == part.vertex_count / 4 * 6

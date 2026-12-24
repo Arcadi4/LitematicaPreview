@@ -1,7 +1,7 @@
 use super::*;
 use litematica_preview_core::{
-    CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture, VERTEX_STRIDE,
-    load_chunks,
+    CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture,
+    VERTEX_STRIDE, load_chunks,
 };
 
 fn stone([x, y, z]: [i32; 3]) -> MeshBatch {
@@ -119,6 +119,18 @@ fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
     );
 }
 
+#[test]
+fn opaque_repeating_lava_stays_individually_hideable() {
+    let mut batch = stone([0, 0, 0]);
+    for part in &mut batch.parts {
+        part.liquid = Some(Liquid::Lava);
+    }
+    let original = batch.geometry.clone();
+    let update = Terrain::default().insert((0, 0, 0), &mut batch);
+    assert!(update.patches.is_empty());
+    assert_eq!(batch.geometry, original);
+}
+
 fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
     let plane = match side {
         CutSide::NegX => (coord.0 * WIDTH) as f32 - 0.5,
@@ -222,9 +234,12 @@ fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
             texture_index: 0,
             cut_side: side,
             cut_group: group,
+            liquid: (group == CutGroup::Water).then_some(Liquid::Water),
+            cap: false,
             min: info.min,
             max: info.max,
         }],
+        caps: Vec::new(),
         textures: vec![Texture {
             index: 0,
             pixels: vec![255; 4],
@@ -305,9 +320,12 @@ fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -
             texture_index: 0,
             cut_side: CutSide::PosX,
             cut_group: group,
+            liquid: (group == CutGroup::Water).then_some(Liquid::Water),
+            cap: false,
             min: info.min,
             max: info.max,
         }],
+        caps: Vec::new(),
         textures: vec![Texture {
             index: 0,
             pixels: vec![255; 4],

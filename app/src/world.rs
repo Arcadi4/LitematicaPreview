@@ -29,6 +29,7 @@ use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
 use crate::resources;
+use crate::section::HiddenLiquids;
 use crate::source::{Source, World, region_coord};
 use surface::Heightfield;
 use terrain::Terrain;
@@ -244,12 +245,17 @@ impl Streamer {
         let _ = self.commands.send(Command::View(view));
     }
 
-    pub(crate) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
-        self.heights.read().pick(origin, dir)
+    pub(crate) fn pick(
+        &self,
+        origin: [f64; 3],
+        dir: [f32; 3],
+        hidden: HiddenLiquids,
+    ) -> Option<[f64; 3]> {
+        self.heights.read().pick(origin, dir, hidden)
     }
 
-    pub(crate) fn surface_y(&self, x: f64, z: f64) -> Option<f64> {
-        self.heights.read().surface_y(x, z)
+    pub(crate) fn surface_y(&self, x: f64, z: f64, hidden: HiddenLiquids) -> Option<f64> {
+        self.heights.read().surface_y(x, z, hidden)
     }
 
     pub(crate) fn set_settings(&self, settings: WorldSettings) {
@@ -359,6 +365,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             speed_first: state.thread_count.is_some(),
         },
         limits: preview::stream_decode_limits(),
+        caps: false,
     };
     let regions = state.layout.regions.iter().cloned();
     let core =

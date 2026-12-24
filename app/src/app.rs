@@ -3844,6 +3844,43 @@ mod tests {
         assert_eq!(rt.state.section(), Some(LayerRange::new(20, 20)));
     }
 
+    #[test]
+    fn a_short_schematic_types_layers_from_the_full_and_a_thin_range() {
+        let mut app = app_with_layers(0, 2);
+        app.preview = Preview::Ready(metadata(0));
+        let mut rt = typing(app);
+        assert_eq!(rt.state.section(), None);
+        type_layer(&mut rt, "section-low-number", "1");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(1, 2)));
+        assert!(rt.presented("section-ruler").is_some());
+        type_layer(&mut rt, "section-high-number", "1");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(1, 1)));
+        type_layer(&mut rt, "section-low-number", "0");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(0, 1)));
+        type_layer(&mut rt, "section-high-number", "2");
+        assert_eq!(rt.state.section(), None);
+    }
+
+    #[test]
+    fn a_thin_range_keeps_its_picker_beside_the_numbers() {
+        for layer in [0, 20, 37, 63] {
+            let mut rt = typing(ready_app(Some(LayerRange::new(layer, layer))));
+            let shown = |rt: &Runtime<App>| {
+                ["section-rail", "section-ruler", "section-readout"]
+                    .map(|key| rt.presented(key).expect(key).0)
+            };
+            let [rail, ruler, readout] = shown(&rt);
+            assert!(
+                readout[1] >= ruler[1] + ruler[3] || readout[1] + readout[3] <= ruler[1],
+                "layer {layer}: {ruler:?} {readout:?}"
+            );
+            assert!(readout[1] >= rail[1] && readout[1] + readout[3] <= rail[1] + rail[3]);
+            click(&mut rt, "section-high-number");
+            assert!(rt.state.section_entry.is_some());
+            assert_eq!(shown(&rt), [rail, ruler, readout], "editing moves nothing");
+        }
+    }
+
     /// Where fixed points of the world land on screen.
     fn picture(app: &App) -> [[f32; 2]; 3] {
         let frame = app.tabs[0].camera.frame_camera(false);

@@ -1199,12 +1199,17 @@ impl App {
     }
 
     pub(crate) fn close_filter(&mut self, tx: &mut Tx) {
+        self.clear_filter(tx);
+        tx.focus(library::TREE, false);
+    }
+
+    /// Like [`Self::close_filter`], but the focus stays where it is.
+    fn clear_filter(&mut self, tx: &mut Tx) {
         self.library_filter = None;
         self.library.filter("");
         if let Some(tab) = self.tabs.iter().find(|tab| Some(tab.id) == self.active) {
             self.library.reveal(&tab.source, tx);
         }
-        tx.focus(library::TREE, false);
     }
 
     pub(crate) fn apply_filter(&mut self) {
@@ -2515,6 +2520,10 @@ impl App {
         }
         if event.is_command('f') && !event.mods.shift && !event.mods.alt {
             self.open_filter(tx);
+            return true;
+        }
+        if matches!(event.key, Key::Escape) && self.library_filter.is_some() && !self.spectator {
+            self.clear_filter(tx);
             return true;
         }
         if self.active.is_none() {

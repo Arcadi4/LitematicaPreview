@@ -745,6 +745,25 @@ mod tests {
     }
 
     #[test]
+    fn escape_clears_the_filter_from_the_tree_and_the_viewport() {
+        let files = Files::new(&["castles/keep.nbt", "farms/iron.nbt", "farms/wheat.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        for (leave, tabs) in [(Key::Down, [].as_slice()), (Key::Enter, &["wheat"])] {
+            window.click("library-filter-toggle");
+            window.press(Key::Text("whe".into()));
+            assert_eq!(window.count(HEADING).as_deref(), Some("1"));
+            window.press(leave);
+            window.press(Key::Escape);
+            assert!(window.0.state.library_filter.is_none());
+            assert_eq!(window.count(HEADING).as_deref(), Some("3"));
+            assert_eq!(window.tabs(), tabs);
+        }
+        window.press(Key::Escape);
+        assert!(window.tabs().is_empty(), "then it cancels the load");
+    }
+
+    #[test]
     fn a_folder_counts_its_items_only_while_they_are_hidden() {
         let files = Files::new(&["castles/keep.nbt", "castles/old/tower.nbt", "hut.nbt"]);
         let mut window = files.window();

@@ -69,25 +69,54 @@ struct IndexedBatch {
     caps: Vec<CapRange>,
 }
 
+/// Blended parts write no depth and are unsorted, so each blended phase draws across every
+/// batch before the next one starts: glass blends over the water of any column behind it.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Solid,
+    Liquid,
+    Dry,
+    DryCaps,
+}
+
+impl Phase {
+    const BLENDED: [Phase; 3] = [Phase::Liquid, Phase::Dry, Phase::DryCaps];
+
+    fn of(part: &Part, cap: bool) -> Self {
+        if part.alpha_mode != 2 {
+            Phase::Solid
+        } else if part.liquid.is_some() {
+            Phase::Liquid
+        } else if cap {
+            Phase::DryCaps
+        } else {
+            Phase::Dry
+        }
+    }
+}
+
 impl IndexedBatch {
-    fn draws(&self, section: Option<LayerRange>) -> impl Iterator<Item = (&Part, Range<u32>, u32)> {
+    fn draws(
+        &self,
+        section: Option<LayerRange>,
+        phase: Phase,
+    ) -> impl Iterator<Item = (&Part, Range<u32>, u32)> {
         let caps = section.map_or(&[][..], |section| {
             at_layer(&self.caps, section.high, |range| range.layer)
         });
-        let liquid_end = caps.partition_point(|range| self.parts[range.part].liquid.is_some());
-        let cap = move |range: &CapRange| {
-            let part = &self.parts[range.part];
-            let indices = range.first_index..range.first_index + range.index_count;
-            (part, indices, u32::from(part.liquid != Some(Liquid::Lava)))
-        };
+        let caps = caps
+            .iter()
+            .map(|range| (&self.parts[range.part], range))
+            .filter(move |(part, _)| Phase::of(part, true) == phase)
+            .map(|(part, range)| {
+                let indices = range.first_index..range.first_index + range.index_count;
+                (part, indices, u32::from(part.liquid != Some(Liquid::Lava)))
+            });
         let ordinary = self.parts[..self.ordinary]
             .iter()
+            .filter(move |part| Phase::of(part, false) == phase)
             .map(|part| (part, 0..part.index_count, 0));
-        caps[..liquid_end]
-            .iter()
-            .map(cap)
-            .chain(ordinary)
-            .chain(caps[liquid_end..].iter().map(cap))
+        caps.chain(ordinary)
     }
 }
 
@@ -247,7 +276,7 @@ impl Scene {
                 });
             }
             let mut caps = batch.caps.clone();
-            caps.sort_unstable_by_key(|r| (r.layer, parts[r.part].liquid.is_none(), r.part));
+            caps.sort_unstable_by_key(|r| (r.layer, r.part));
             IndexedBatch {
                 geometry,
                 compact,
@@ -691,13 +720,15 @@ impl Scene {
         };
         self.draw_solid(&mut draw, pass, camera, transitions);
         let tile_motion = |coord: Option<Coord>| transitions.and_then(|t| t.binding(tile(coord?)));
-        let active = self
-            .batches
-            .iter()
-            .map(|batch| (batch, tile_motion(batch.coord)));
-        let leaving = transitions.into_iter().flat_map(Transitions::batches);
-        for (batch, motion) in active.chain(leaving) {
-            self.draw_batch(&mut draw, pass, batch, motion, true);
+        for phase in Phase::BLENDED {
+            let active = self
+                .batches
+                .iter()
+                .map(|batch| (batch, tile_motion(batch.coord)));
+            let leaving = transitions.into_iter().flat_map(Transitions::batches);
+            for (batch, motion) in active.chain(leaving) {
+                self.draw_batch(&mut draw, pass, batch, motion, phase);
+            }
         }
         Ok(())
     }
@@ -751,7 +782,7 @@ impl Scene {
             self.draw_patch(draw, pass, patch, Role::Seam, Some(motion));
         }
         for batch in self.batches.iter().filter(|batch| !moving(batch)) {
-            self.draw_batch(draw, pass, batch, tile_motion(batch.coord), false);
+            self.draw_batch(draw, pass, batch, tile_motion(batch.coord), Phase::Solid);
         }
         if let Some(transitions) = transitions {
             for flight in self.flights(transitions, camera) {
@@ -759,7 +790,7 @@ impl Scene {
                     self.draw_patch(draw, pass, patch, Role::Column, Some(flight.motion));
                 }
                 if let Some(batch) = flight.batch {
-                    self.draw_batch(draw, pass, batch, Some(flight.motion), false);
+                    self.draw_batch(draw, pass, batch, Some(flight.motion), Phase::Solid);
                 }
             }
         }
@@ -862,8 +893,9 @@ impl Scene {
         pass: &mut wgpu::RenderPass,
         batch: &GeometryBatch,
         motion: Option<&wgpu::BindGroup>,
-        blended: bool,
+        phase: Phase,
     ) {
+        let blended = phase != Phase::Solid;
         if (blended && !batch.indexed.as_ref().is_some_and(|b| b.has_blend))
             || !draw.in_view(batch.bounds, motion.is_some())
         {
@@ -886,10 +918,8 @@ impl Scene {
             return;
         };
         let mut bound = false;
-        for (part, indices, instance) in batch.draws(draw.section) {
-            if part.index_count == 0
-                || (part.alpha_mode == 2) != blended
-                || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
+        for (part, indices, instance) in batch.draws(draw.section, phase) {
+            if part.index_count == 0 || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
             {
                 continue;
             }

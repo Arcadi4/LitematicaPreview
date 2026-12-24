@@ -150,6 +150,8 @@ pub(crate) struct Library {
     count: Count,
     query: String,
     scan: Option<Running>,
+    /// Whether a scan was asked for while another ran, which may have passed the change already.
+    outdated: bool,
     scanned: bool,
     incomplete: bool,
 }
@@ -246,9 +248,11 @@ impl Library {
     /// `None` when there is nothing to scan or a scan already runs.
     pub(crate) fn begin_scan(&mut self) -> Option<(PathBuf, Arc<AtomicBool>)> {
         if self.scan.is_some() {
+            self.outdated = true;
             return None;
         }
         let root = self.root()?.to_owned();
+        self.outdated = false;
         let token = Arc::new(AtomicBool::new(false));
         self.scan = Some(Running(Arc::clone(&token)));
         Some((root, token))
@@ -264,6 +268,11 @@ impl Library {
             self.scan = None;
         }
         current
+    }
+
+    /// Whether another scan has to follow the one that just ended.
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.outdated
     }
 
     /// Lists what a scan found, keeping open folders open. True for the first scan.
@@ -1240,7 +1249,9 @@ mod tests {
     fn a_stale_scan_is_ignored() {
         let mut library = Library::folder("first".into(), true);
         let (_, first) = library.begin_scan().unwrap();
+        assert!(!library.is_outdated());
         assert!(library.begin_scan().is_none(), "one scan at a time");
+        assert!(library.is_outdated(), "another one has to follow");
         library = Library::folder("second".into(), true);
         let (_, second) = library.begin_scan().unwrap();
         assert!(
@@ -1249,5 +1260,6 @@ mod tests {
         );
         assert!(!library.finish_scan(&first));
         assert!(library.finish_scan(&second));
+        assert!(!library.is_outdated());
     }
 }

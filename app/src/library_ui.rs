@@ -756,4 +756,17 @@ mod tests {
         window.click("castles");
         assert_eq!(window.count("castles"), None);
     }
+
+    #[test]
+    fn a_refresh_during_a_scan_finds_what_the_scan_missed() {
+        let files = Files::new(&["one.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        window.0.update(|s, _| s.rescan_library());
+        // Long enough for the scan to read the folder. Its result waits for the next poll.
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(files.0.join("two.nbt"), []).unwrap();
+        window.0.update(|s, _| s.rescan_library());
+        window.wait(|s| s.library.count().total() == 2);
+    }
 }

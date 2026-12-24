@@ -995,6 +995,9 @@ impl App {
             move |s, found, tx| {
                 if s.library.finish_scan(&token) {
                     s.finish_scan(found, open_single, tx);
+                    if s.library.is_outdated() {
+                        s.rescan_library();
+                    }
                 }
             },
         );

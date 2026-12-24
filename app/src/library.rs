@@ -148,6 +148,8 @@ pub(crate) struct Library {
     folders: Vec<String>,
     order: Vec<String>,
     count: Count,
+    /// How many items the filter shows.
+    matched: usize,
     query: String,
     scan: Option<Running>,
     /// Whether a scan was asked for while another ran, which may have passed the change already.
@@ -442,6 +444,8 @@ impl Library {
         let Some(id) = self.find(source).map(str::to_owned) else {
             return false;
         };
+        // The tree brings the row back when the filter hides it.
+        self.matched += usize::from(!self.tree.is_match(&id));
         self.tree.reveal(&id, tx)
     }
 
@@ -470,18 +474,18 @@ impl Library {
     /// Up to `limit` schematics in the rows nearest to `id`, or to the top, nearest first.
     pub(crate) fn near(&self, id: Option<&str>, limit: usize) -> Vec<Source> {
         let at = id.and_then(|id| self.tree.visible_row(id)).unwrap_or(0);
-        let mut rows: Vec<(usize, &Source)> = (0..self.tree.visible_len())
+        (0..self.tree.visible_len())
+            .flat_map(|away| [at.checked_sub(away), (away > 0).then_some(at + away)])
+            .flatten()
             .filter_map(|row| match &self.tree.row(row)?.0.data {
                 Some(Entry::Item {
                     item: Item::Schematic(source),
                     ..
-                }) => Some((row.abs_diff(at), source)),
+                }) => Some(source.clone()),
                 _ => None,
             })
-            .collect();
-        rows.sort_by_key(|(distance, _)| *distance);
-        rows.truncate(limit);
-        rows.into_iter().map(|(_, source)| source.clone()).collect()
+            .take(limit)
+            .collect()
     }
 
     pub(crate) fn query(&self) -> &str {
@@ -500,18 +504,27 @@ impl Library {
     fn apply_filter(&mut self) {
         if self.query.is_empty() {
             self.tree.clear_filter();
+            self.matched = self.order.len();
             return;
         }
         let words: Vec<&str> = self.query.split_whitespace().collect();
+        let matched = std::cell::Cell::new(0);
         self.tree.filter(|node| {
             let Some(Entry::Item { label, .. }) = &node.data else {
                 return false;
             };
             let (path, label) = (node.path.to_lowercase(), label.to_lowercase());
-            words
+            let keep = words
                 .iter()
-                .all(|word| path.contains(word) || label.contains(word))
+                .all(|word| path.contains(word) || label.contains(word));
+            matched.set(matched.get() + usize::from(keep));
+            keep
         });
+        self.matched = matched.get();
+    }
+
+    pub(crate) fn matched(&self) -> usize {
+        self.matched
     }
 
     /// Items the filter keeps, top to bottom.
@@ -1137,15 +1150,17 @@ mod tests {
         library.filter("  CASTLE k");
         assert_eq!(shown(&library), ["castles", "  keep"]);
         library.filter("castle");
-        assert_eq!(library.matches().count(), 3);
+        assert_eq!(library.matched(), 3);
         library.filter("castles");
         assert_eq!(next(&library, "castles/tower.nbt", 1), None);
         assert_eq!(
             next(&library, "castles/tower.nbt", -1).as_deref(),
             Some("keep")
         );
+        assert!(library.reveal(&at("farms/iron.nbt"), &mut Tx::default()));
+        assert_eq!(library.matched(), library.matches().count());
         library.filter("");
-        assert_eq!(library.matches().count(), 4);
+        assert_eq!(library.matched(), 4);
     }
 
     #[test]

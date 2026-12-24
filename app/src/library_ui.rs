@@ -139,11 +139,7 @@ fn heading(s: &App, kit: &Kit) -> El {
     let library = &s.library;
     let count = library.count();
     let filtering = !library.query().is_empty();
-    let shown = if filtering {
-        library.matches().count()
-    } else {
-        count.total()
-    };
+    let shown = library.matched();
     let mark = if filtering || shown > 0 {
         let more = if library.is_incomplete() { "+" } else { "" };
         Some(count_pill(format!("{shown}{more}"), filtering, kit))

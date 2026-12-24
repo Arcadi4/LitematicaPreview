@@ -508,15 +508,18 @@ fn overlay(section: Option<LayerRange>, hover: bool, drag: Option<Drag>) -> Opti
 
 /// The layer typed as `text`, saturated to `i32`; the rail clamps it to its bounds.
 pub(crate) fn parse_layer(text: &str) -> Option<i32> {
-    use std::num::IntErrorKind;
-    match text.trim().parse::<i32>() {
-        Ok(layer) => Some(layer),
-        Err(error) => match error.kind() {
-            IntErrorKind::PosOverflow => Some(i32::MAX),
-            IntErrorKind::NegOverflow => Some(i32::MIN),
-            _ => None,
-        },
+    let text = text.trim();
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
+    // Only overflow is left to fail.
+    let limit = if text.starts_with('-') {
+        i32::MIN
+    } else {
+        i32::MAX
+    };
+    Some(text.parse().unwrap_or(limit))
 }
 
 /// Vertical position of `layer` on the rail, top layer at zero.
@@ -755,7 +758,18 @@ mod tests {
         assert_eq!(parse_layer(" -12 "), Some(-12));
         assert_eq!(parse_layer("99999999999"), Some(i32::MAX));
         assert_eq!(parse_layer("-99999999999"), Some(i32::MIN));
-        for text in ["", "-", "1.5", "y64"] {
+        assert_eq!(parse_layer("+7"), Some(7));
+        for text in [
+            "",
+            "-",
+            "1.5",
+            "y64",
+            "+-1",
+            "- 1",
+            "999999999999x",
+            "-999999999999x",
+            "999999999999 1",
+        ] {
             assert_eq!(parse_layer(text), None, "{text:?}");
         }
     }

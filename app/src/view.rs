@@ -17,7 +17,7 @@ use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
-use crate::section::{self, Bounds, LayerRange, Overlay};
+use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
 use crate::{library_ui, preferences_ui, preview, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
@@ -573,8 +573,13 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
     picker
 }
 
-fn section_readout(kit: &Kit, range: LayerRange, band: section::Band) -> El {
-    let top = (band.top + band.height * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
+fn section_readout(kit: &Kit, rail: Rail, range: LayerRange, band: section::Band) -> El {
+    let (centre, label) = if rail.is_ceiling() {
+        (section::CAP_HEIGHT, format!("Y {}", range.high))
+    } else {
+        (band.height, format!("{}–{}", range.low, range.high))
+    };
+    let top = (band.top + centre * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
     col()
         .key("section-readout")
         .absolute(0.0, top)
@@ -586,7 +591,7 @@ fn section_readout(kit: &Kit, range: LayerRange, band: section::Band) -> El {
         .border(1.0, kit.c.border_base)
         .inert()
         .child(
-            text(format!("{}–{}", range.low, range.high))
+            text(label)
                 .w_full()
                 .align(rune::Align::Center)
                 .font(TextStyle {
@@ -602,12 +607,13 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     if !matches!(s.preview, Preview::Ready(_)) {
         return None;
     }
-    let tab = s.active_tab()?;
-    let (min, max) = tab.layers?;
-    let bounds = Bounds { min, max };
-    let section = tab.camera.section();
+    let model = s.rail()?;
+    let bounds = model.bounds;
+    let Bounds { min, max } = bounds;
+    let ceiling = model.is_ceiling();
+    let section = s.section();
     let range = section.unwrap_or_else(|| bounds.all());
-    let band = section::band(range, bounds, section::RAIL_HEIGHT);
+    let band = model.band(range, section::RAIL_HEIGHT);
     let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
 
     let mut rail = row()
@@ -616,10 +622,12 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .drawn_rect_into(&s.section_rail)
         .hover_group()
         .role("group")
-        .label("Layer section")
-        .help(
-            "Drag the top or bottom edge to show a layer range. Scroll to step. Double-click to show every layer.",
-        )
+        .label(if ceiling { "Layer cut" } else { "Layer section" })
+        .help(if ceiling {
+            "Drag or click to hide everything above a layer. Scroll to step. The line marks the highest loaded layer. Double-click to show every layer."
+        } else {
+            "Drag the top or bottom edge to show a layer range. Scroll to step. Double-click to show every layer."
+        })
         .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
         .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
         .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
@@ -643,7 +651,11 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 })
                 .group_opacity(0.75, 1.0)
                 .hover(kit.alpha(kit.c.text_base, 0.14))
-                .cursor(Cursor::Grab)
+                .cursor(if ceiling {
+                    Cursor::ResizeRow
+                } else {
+                    Cursor::Grab
+                })
                 .on_hover_change_any(|_, _| {}),
         )
         .child(
@@ -657,7 +669,20 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .inert(),
         );
 
-    if !full && range.low == range.high {
+    if let Some(y) = model.marker_y(section::RAIL_HEIGHT) {
+        rail = rail.child(
+            el().key("section-marker")
+                .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, y - 1.0)
+                .w(section::CAP_WIDTH)
+                .h(2.0)
+                .radius(1.0)
+                .fill(kit.c.icon_muted)
+                .inert()
+                .a11y_hidden(),
+        );
+    }
+
+    if !full && !ceiling && range.low == range.high {
         rail = rail.child(
             el().key("section-layer-line")
                 .absolute(
@@ -670,18 +695,18 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         );
     }
 
-    rail = rail
-        .child(section_handle(
-            kit,
-            section::Edge::High,
-            band.top,
-            range.high,
-            LayerRange {
-                low: range.low,
-                high: max,
-            },
-        ))
-        .child(section_handle(
+    rail = rail.child(section_handle(
+        kit,
+        section::Edge::High,
+        band.top,
+        range.high,
+        LayerRange {
+            low: range.low,
+            high: max,
+        },
+    ));
+    if !ceiling {
+        rail = rail.child(section_handle(
             kit,
             section::Edge::Low,
             band.top + band.height - section::CAP_HEIGHT,
@@ -690,7 +715,9 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 low: min,
                 high: range.high,
             },
-        ))
+        ));
+    }
+    rail = rail
         .child(
             text(format!("{max}"))
                 .key("section-max-label")
@@ -716,7 +743,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    match section::overlay(section, s.section_hover, s.section_drag) {
+    match model.overlay(section, s.section_hover, s.section_drag) {
         Some(Overlay::Picker {
             centre,
             interactive,
@@ -724,7 +751,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             rail = rail.child(section_picker(kit, bounds, centre, interactive));
         }
         Some(Overlay::Readout(range)) => {
-            rail = rail.child(section_readout(kit, range, band));
+            rail = rail.child(section_readout(kit, model, range, band));
         }
         None => {}
     }

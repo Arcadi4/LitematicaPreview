@@ -29,6 +29,7 @@ pub(crate) enum Role {
     Column,
     /// Neighbouring cut faces an entering column cancelled, drawn until it settles.
     Seam,
+    Cap,
 }
 
 impl Role {
@@ -38,18 +39,39 @@ impl Role {
     }
 }
 
+pub(crate) type TextureDraw = (u32, Range<u32>);
+
 pub(crate) struct Patch {
     pub coord: Coord,
     pub role: Role,
     pub bounds: ([f32; 3], [f32; 3]),
     pub instances: Vec<u8>,
-    pub draws: Vec<(u32, Range<u32>)>,
+    pub draws: Vec<TextureDraw>,
+}
+
+#[derive(Default)]
+pub(crate) struct Caps<B = Vec<u8>> {
+    pub instances: B,
+    pub draws: Vec<(i32, TextureDraw)>,
+}
+
+pub(crate) fn at_layer<T>(ranges: &[T], layer: i32, key: impl Fn(&T) -> i32) -> &[T] {
+    let start = ranges.partition_point(|r| key(r) < layer);
+    let rest = &ranges[start..];
+    &rest[..rest.partition_point(|r| key(r) == layer)]
+}
+
+impl<B> Caps<B> {
+    pub fn at(&self, layer: i32) -> &[(i32, TextureDraw)] {
+        at_layer(&self.draws, layer, |r| r.0)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct TerrainUpdate {
     pub patches: Vec<Patch>,
     pub cuts: Vec<CutUpdate>,
+    pub caps: Caps,
 }
 
 pub(crate) struct CutUpdate {
@@ -119,12 +141,20 @@ impl Terrain {
     }
 
     pub fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> TerrainUpdate {
-        let chunk = Chunk::extract(coord, batch);
-        if chunk.faces.is_empty() && chunk.cut_parts.is_empty() {
+        let (chunk, caps) = Chunk::extract(coord, batch);
+        let isolated = chunk.faces.is_empty() && chunk.cut_parts.is_empty();
+        if isolated && caps.instances.is_empty() {
             return TerrainUpdate::default();
         }
         self.replaced.add(chunk.replaced);
         self.retained += chunk.bytes();
+        if isolated {
+            self.chunks.insert(coord, chunk);
+            return TerrainUpdate {
+                caps,
+                ..TerrainUpdate::default()
+            };
+        }
         let mut dirty = HashSet::new();
         if !chunk.faces.is_empty() {
             self.mark(coord, &chunk, &mut dirty);
@@ -147,6 +177,7 @@ impl Terrain {
         TerrainUpdate {
             patches: updates,
             cuts,
+            caps,
         }
     }
 
@@ -178,6 +209,9 @@ impl Terrain {
             if let Some(chunk) = self.chunks.remove(&coord) {
                 self.replaced.subtract(chunk.replaced);
                 self.retained -= chunk.bytes();
+                if chunk.faces.is_empty() && chunk.cut_parts.is_empty() {
+                    continue;
+                }
                 if !chunk.faces.is_empty() {
                     self.mark(coord, &chunk, &mut dirty);
                 }
@@ -208,9 +242,13 @@ impl Terrain {
                 cuts.push(self.cut_update(at, chunk));
             }
         }
+        if self.chunks.is_empty() {
+            self.scratch = Vec::new();
+        }
         TerrainUpdate {
             patches: updates,
             cuts,
+            caps: Caps::default(),
         }
     }
 
@@ -320,11 +358,74 @@ fn neighbour((x, y, z): Coord, side: usize) -> Coord {
     (x + dx, y, z + dz)
 }
 
+fn batch_bytes(batch: &MeshBatch) -> usize {
+    batch.geometry.len() + size_of_val(batch.parts.as_slice()) + size_of_val(batch.caps.as_slice())
+}
+
+fn tiled(part: &MeshPart) -> bool {
+    part.alpha_mode == 0
+        && part.texture_index != 0
+        && part.liquid.is_none()
+        && part.vertex_count.is_multiple_of(4)
+        && part.index_count == part.vertex_count / 4 * 6
+}
+
+impl Caps {
+    fn extract(coord: Coord, batch: &mut MeshBatch) -> Self {
+        let mut ranges = Vec::new();
+        let mut quads = 0;
+        let mut next_part = 0;
+        let mut removed = 0;
+        // Core orders cap ranges by part, then layer. Remap before compacting the parts.
+        batch.caps.retain_mut(|range| {
+            if tiled(&batch.parts[range.part]) {
+                quads += range.index_count as usize / 6;
+                ranges.push(*range);
+                return false;
+            }
+            while next_part < range.part {
+                removed += usize::from(tiled(&batch.parts[next_part]));
+                next_part += 1;
+            }
+            range.part -= removed;
+            true
+        });
+        ranges.sort_unstable_by_key(|r| (r.layer, batch.parts[r.part].texture_index));
+        let mut instances = Vec::with_capacity(quads * 24);
+        let mut draws: Vec<(i32, TextureDraw)> = Vec::with_capacity(ranges.len());
+        let mut first = 0;
+        for range in ranges {
+            let part = &batch.parts[range.part];
+            let texture = part.texture_index;
+            let start = part.vertex_offset + range.first_index as usize / 6 * 4 * VERTEX_STRIDE;
+            let count = range.index_count / 6;
+            let end = start + count as usize * 4 * VERTEX_STRIDE;
+            for vertices in batch.geometry[start..end]
+                .as_chunks::<{ 4 * VERTEX_STRIDE }>()
+                .0
+            {
+                Quad::decode(vertices, batch.origin, batch.extent, texture)
+                    .pack(coord, &mut instances);
+            }
+            if let Some((layer, (slot, draw))) = draws.last_mut()
+                && (*layer, *slot) == (range.layer, texture)
+            {
+                draw.end += count;
+            } else {
+                draws.push((range.layer, (texture, first..first + count)));
+            }
+            first += count;
+        }
+        Self { instances, draws }
+    }
+}
+
 struct Chunk {
     faces: Box<[Quad]>,
     cuts: [Vec<u16>; 4],
     cut_masks: [HashMap<CutGroup, Vec<u16>>; 4],
     cut_parts: Vec<CutPart>,
+    cap_bytes: usize,
     replaced: Counts,
 }
 
@@ -344,7 +445,8 @@ struct CutQuad {
 
 impl Chunk {
     fn bytes(&self) -> usize {
-        size_of_val(&*self.faces)
+        self.cap_bytes
+            + size_of_val(&*self.faces)
             + self
                 .cuts
                 .iter()
@@ -367,13 +469,13 @@ impl Chunk {
                 .sum::<usize>()
     }
 
-    fn extract(coord: Coord, batch: &mut MeshBatch) -> Self {
+    fn extract(coord: Coord, batch: &mut MeshBatch) -> (Self, Caps) {
         let mut faces = Vec::new();
         let mut cuts: [Vec<u16>; 4] = Default::default();
         let mut kept = 0;
         let mut replaced = Counts::default();
         let stride = batch.vertex_stride as usize;
-        let original = batch.geometry.len();
+        let original = batch_bytes(batch);
         // Core meshes absolute f32 positions before quantizing. Outside the
         // half-block range, keep its batches intact rather than guessing which
         // corners collapsed and cancelling the wrong cut faces.
@@ -382,20 +484,20 @@ impl Chunk {
             .iter()
             .chain(&batch.info.max)
             .all(|p| p.abs() < 8_388_608.0);
+        let compact = aligned && stride == VERTEX_STRIDE;
+        let caps = if compact {
+            Caps::extract(coord, batch)
+        } else {
+            Caps::default()
+        };
         batch.parts.retain_mut(|part| {
             let start = part.vertex_offset;
             let end = (part.index_offset + (part.index_count * part.index_size) as usize)
                 .next_multiple_of(4);
-            // Core emits independent, uniformly tinted quads for opaque repeat
-            // materials. Atlas slot zero also contains arbitrary model geometry.
-            if aligned
-                && part.alpha_mode == 0
-                && part.texture_index != 0
-                && part.liquid.is_none()
-                && stride == VERTEX_STRIDE
-                && part.vertex_count.is_multiple_of(4)
-                && part.index_count == part.vertex_count / 4 * 6
-            {
+            if compact && tiled(part) {
+                if part.cap {
+                    return false;
+                }
                 let vertices = &batch.geometry[start..part.index_offset];
                 for bytes in vertices.as_chunks::<{ 4 * VERTEX_STRIDE }>().0 {
                     let face = Quad::decode(bytes, batch.origin, batch.extent, part.texture_index);
@@ -426,13 +528,16 @@ impl Chunk {
         });
         batch.geometry.truncate(kept);
         batch.info.triangle_count = u64::from(batch.index_count / 3);
-        batch.info.part_count = batch.parts.len() as u32;
+        batch.info.part_count -= replaced.parts as u32;
         replaced.quads = faces.len();
-        replaced.bytes = original - kept + replaced.parts * size_of::<MeshPart>();
+        replaced.bytes = original - batch_bytes(batch);
         let mut cut_masks: [HashMap<CutGroup, Vec<u16>>; 4] = Default::default();
         let mut cut_parts = Vec::new();
-        if aligned && stride == VERTEX_STRIDE {
+        if compact {
             for (part_index, part) in batch.parts.iter().enumerate() {
+                if part.cap {
+                    break;
+                }
                 if part.alpha_mode != 2
                     || part.cut_group == CutGroup::None
                     || !part.vertex_count.is_multiple_of(4)
@@ -480,13 +585,15 @@ impl Chunk {
                 });
             }
         }
-        Self {
+        let chunk = Self {
             faces: faces.into_boxed_slice(),
             cuts,
             cut_masks,
             cut_parts,
+            cap_bytes: caps.instances.len() + size_of_val(caps.draws.as_slice()),
             replaced,
-        }
+        };
+        (chunk, caps)
     }
 
     fn full_cut_update(&self, coord: Coord) -> CutUpdate {
@@ -555,6 +662,27 @@ impl Quad {
             lo: [a[0].min(b[0]), a[1].min(b[1])],
             hi: [a[0].max(b[0]), a[1].max(b[1])],
         }
+    }
+
+    fn pack(self, (x, _, z): Coord, instances: &mut Vec<u8>) -> ([i32; 3], [usize; 2]) {
+        let [n, u, v] = axes(self.normal);
+        let mut corner = [0; 3];
+        corner[n] = self.plane;
+        corner[u] = self.lo[0];
+        corner[v] = self.lo[1];
+        // Keep the column origin separate until the shader subtracts the camera origin.
+        instances.extend_from_slice(&x.to_le_bytes());
+        instances.extend_from_slice(&z.to_le_bytes());
+        instances.push((corner[0] - x * WIDTH) as u8);
+        instances.push((corner[2] - z * WIDTH) as u8);
+        instances.extend_from_slice(&(corner[1] as i16).to_le_bytes());
+        for i in 0..2 {
+            let length = (self.hi[i] - self.lo[i]) as u16;
+            instances.extend_from_slice(&length.to_le_bytes());
+        }
+        instances.extend_from_slice(&self.normal);
+        instances.extend_from_slice(&self.tint);
+        (corner, [u, v])
     }
 
     fn row_bits(self, origin: i32) -> u16 {
@@ -672,37 +800,19 @@ impl Patch {
 
     fn pack(coord: Coord, faces: &[Quad]) -> Self {
         let mut instances = Vec::with_capacity(24 * faces.len());
-        let mut draws: Vec<(u32, Range<u32>)> = Vec::new();
+        let mut draws: Vec<TextureDraw> = Vec::new();
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
-        // Merged patches start at the tile's first column. A seam uses the
-        // entering column's origin, including walls on its far edge.
-        let (x, _, z) = coord;
         for (i, face) in faces.iter().enumerate() {
-            let [n, u, v] = axes(face.normal);
-            let mut corner = [0; 3];
-            corner[n] = face.plane;
-            corner[u] = face.lo[0];
-            corner[v] = face.lo[1];
-            // Keep the origin separate until the shader subtracts the camera
-            // origin. Only culling needs absolute floating-point bounds.
-            instances.extend_from_slice(&x.to_le_bytes());
-            instances.extend_from_slice(&z.to_le_bytes());
-            instances.push((corner[0] - x * WIDTH) as u8);
-            instances.push((corner[2] - z * WIDTH) as u8);
-            instances.extend_from_slice(&(corner[1] as i16).to_le_bytes());
+            let (corner, axes) = face.pack(coord, &mut instances);
             for axis in 0..3 {
                 let value = corner[axis] as f32 - 0.5;
                 min[axis] = min[axis].min(value);
                 max[axis] = max[axis].max(value);
             }
-            for (index, axis) in [u, v].into_iter().enumerate() {
+            for (index, axis) in axes.into_iter().enumerate() {
                 max[axis] = max[axis].max(face.hi[index] as f32 - 0.5);
-                let length = (face.hi[index] - face.lo[index]) as u16;
-                instances.extend_from_slice(&length.to_le_bytes());
             }
-            instances.extend_from_slice(&face.normal);
-            instances.extend_from_slice(&face.tint);
             if let Some((texture, range)) = draws.last_mut()
                 && *texture == face.texture
             {

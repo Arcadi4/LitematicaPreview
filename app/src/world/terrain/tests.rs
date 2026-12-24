@@ -1,6 +1,6 @@
 use super::*;
 use litematica_preview_core::{
-    CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture,
+    CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture,
     VERTEX_STRIDE, load_chunks,
 };
 
@@ -117,6 +117,161 @@ fn entering_column_keeps_the_cut_faces_it_cancels_as_a_seam() {
             .iter()
             .all(|p| p.role != Role::Seam)
     );
+}
+
+fn append_caps(batch: &mut MeshBatch, texture: u32, layers: &[i32]) {
+    let vertex_offset = batch.geometry.len();
+    for (i, &layer) in layers.iter().enumerate() {
+        let y = ((layer as f32 + 0.5 - batch.origin[1]) / batch.extent[1] * 65535.0).round() as u16;
+        for (x, z) in [(0, 0), (0, u16::MAX), (u16::MAX, u16::MAX), (u16::MAX, 0)] {
+            for component in [x, y, z, 0] {
+                batch.geometry.extend_from_slice(&component.to_le_bytes());
+            }
+            batch.geometry.extend_from_slice(&[0; 8]);
+            batch
+                .geometry
+                .extend_from_slice(&[0, 127, 0, 0, 255, 255, 255, 255]);
+        }
+        batch.caps.push(CapRange {
+            part: batch.parts.len(),
+            layer,
+            first_index: i as u32 * 6,
+            index_count: 6,
+        });
+    }
+    let index_offset = batch.geometry.len();
+    for quad in 0..layers.len() as u16 {
+        for index in [0, 1, 2, 0, 2, 3] {
+            batch
+                .geometry
+                .extend_from_slice(&(quad * 4 + index).to_le_bytes());
+        }
+    }
+    batch.parts.push(MeshPart {
+        vertex_offset,
+        index_offset,
+        vertex_count: layers.len() as u32 * 4,
+        index_count: layers.len() as u32 * 6,
+        index_size: 2,
+        alpha_mode: 0,
+        texture_index: texture,
+        cut_side: CutSide::None,
+        cut_group: CutGroup::None,
+        liquid: None,
+        cap: true,
+        min: batch.info.min,
+        max: batch.info.max,
+    });
+}
+
+#[test]
+fn cap_only_columns_draw_one_layer_and_release_all_storage() {
+    let mut terrain = Terrain::default();
+    let initial = terrain.resident_bytes(0);
+    let coord = (0, 0, 0);
+    let mut batch = stone([0, 0, 0]);
+    batch.parts.clear();
+    batch.geometry.clear();
+    batch.vertex_count = 0;
+    batch.index_count = 0;
+    batch.info.part_count = 0;
+    batch.info.triangle_count = 0;
+    append_caps(&mut batch, 3, &[-1, 0]);
+    append_caps(&mut batch, 2, &[-1]);
+    let core = batch_bytes(&batch);
+    let update = terrain.insert(coord, &mut batch);
+    assert!(update.patches.is_empty() && update.cuts.is_empty());
+    assert!(batch.geometry.is_empty() && batch.parts.is_empty() && batch.caps.is_empty());
+    let caps = update.caps;
+    assert_eq!(caps.at(-1), &[(-1, (2, 0..1)), (-1, (3, 1..2))]);
+    assert_eq!(caps.at(0), &[(0, (3, 2..3))]);
+    assert!(caps.at(-2).is_empty() && caps.at(1).is_empty());
+    for (layer, (_, range)) in &caps.draws {
+        for index in range.clone() {
+            let start = index as usize * 24 + 10;
+            let y = i16::from_le_bytes(caps.instances[start..start + 2].try_into().unwrap());
+            assert_eq!(i32::from(y), layer + 1);
+        }
+    }
+    let retained = 3 * 24 + size_of_val(caps.draws.as_slice());
+    assert_eq!(terrain.geometry_bytes(coord, core), retained);
+    assert_eq!(terrain.resident_bytes(core), initial + retained);
+    let info = terrain.info(PreviewInfo::default());
+    assert_eq!((info.triangle_count, info.part_count), (0, 0));
+    terrain.remove(&[coord]);
+    assert_eq!(terrain.resident_bytes(0), initial);
+}
+
+#[test]
+fn caps_leave_tiles_columns_and_seams_unchanged() {
+    let join = |capped: bool| {
+        let mut terrain = Terrain::default();
+        let mut near = stone([15, 0, 0]);
+        let mut far = stone([16, 0, 0]);
+        if capped {
+            append_caps(&mut near, 1, &[0]);
+            append_caps(&mut far, 1, &[0]);
+        }
+        terrain.insert((0, 0, 0), &mut near);
+        let joined = terrain.insert((1, 0, 0), &mut far);
+        terrain.remove(&[(0, 0, 0), (1, 0, 0)]);
+        assert_eq!(terrain.resident_bytes(0), 0);
+        joined
+            .patches
+            .into_iter()
+            .map(|p| {
+                // The mesher does not order the faces of one block.
+                let mut instances = p.instances.as_chunks::<24>().0.to_vec();
+                instances.sort_unstable();
+                (p.role, p.bounds, instances, p.draws)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(join(true), join(false));
+}
+
+#[test]
+fn compaction_keeps_cut_and_liquid_indices_in_their_own_parts() {
+    let coord = (0, 0, 0);
+    let mut batch = stone([15, 0, 0]);
+    let mut water = cut_batch(coord, CutSide::PosX, CutGroup::Water);
+    let mut part = water.parts[0];
+    for vertex in water.geometry[..part.index_offset]
+        .as_chunks_mut::<VERTEX_STRIDE>()
+        .0
+    {
+        vertex[..2].copy_from_slice(&u16::MAX.to_le_bytes());
+    }
+    part.vertex_offset = batch.geometry.len();
+    part.index_offset += part.vertex_offset;
+    batch.geometry.extend_from_slice(&water.geometry);
+    batch.parts.push(part);
+    batch.vertex_count += part.vertex_count;
+    batch.index_count += part.index_count;
+    batch.info.part_count += 1;
+    append_caps(&mut batch, 3, &[-1]);
+    append_caps(&mut batch, 0, &[0]);
+    append_caps(&mut batch, 2, &[0]);
+    append_caps(&mut batch, 4, &[-1, 0]);
+    batch.parts.last_mut().unwrap().liquid = Some(Liquid::Lava);
+    let mut terrain = Terrain::default();
+    let update = terrain.insert(coord, &mut batch);
+    let cut = &update.cuts[0].parts[0];
+    assert_eq!(batch.parts[cut.part_index].liquid, Some(Liquid::Water));
+    assert_eq!(cut.index_count, 6);
+    assert_eq!(batch.geometry[..water.geometry.len()], water.geometry);
+    assert_eq!(
+        batch.caps.iter().map(|r| r.part).collect::<Vec<_>>(),
+        [1, 2, 2]
+    );
+    assert_eq!(batch.parts[1].texture_index, 0);
+    assert_eq!(batch.parts[2].liquid, Some(Liquid::Lava));
+    assert_eq!(batch.caps[2].first_index, 6);
+    assert_eq!((batch.info.part_count, batch.info.triangle_count), (1, 2));
+    assert_eq!(update.caps.at(0), &[(0, (2, 1..2))]);
+    let mut neighbour = stone([16, 0, 0]);
+    let joined = terrain.insert((1, 0, 0), &mut neighbour);
+    assert_eq!(cut_index_count(&joined, coord), 0);
 }
 
 #[test]

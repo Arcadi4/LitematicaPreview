@@ -49,6 +49,7 @@ struct Environment {
 const ROLE_MERGED: u32 = 0u;
 const ROLE_COLUMN: u32 = 1u;
 const ROLE_SEAM: u32 = 2u;
+const ROLE_CAP: u32 = 3u;
 
 fn cell_index(column: vec2<i32>) -> u32 {
     let cell = vec2<u32>(column + 2) & vec2<u32>(3u);
@@ -167,6 +168,30 @@ fn settle(position: vec3<f32>, drop: f32) -> vec3<f32> {
     return position - vec3<f32>(0, drop * environment.motion.y, 0);
 }
 
+// Block centers sit on integer source layers and block cells span half a
+// layer either side. A fragment belongs to the cell containing it, except
+// on a horizontal cell boundary: the face of a full block belongs to the
+// block on the opposite side of its outward normal. Faces inside a cell
+// (slabs, stairs) keep the cell regardless of their normal.
+fn outside_section(y: f32, normal_y: f32) -> bool {
+    if camera.section.z <= 0.5 {
+        return false;
+    }
+    var layer = floor(y + 0.5);
+    // Quantized positions can land just either side of a half-layer
+    // boundary, so test both sides before snapping to the plane.
+    let f = fract(y + 0.5);
+    if f < 0.01 || f > 0.99 {
+        let plane = floor(y) + 0.5;
+        if normal_y > 0.5 {
+            layer = floor(plane);
+        } else if normal_y < -0.5 {
+            layer = floor(plane) + 1.0;
+        }
+    }
+    return layer < camera.section.x || layer > camera.section.y;
+}
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) tex_uv: vec2<f32>,
@@ -190,6 +215,7 @@ fn mesh_vertex(
     tex_uv: vec2<f32>,
     normal: vec4<f32>,
     tint: vec4<f32>,
+    instance: u32,
 ) -> VertexOutput {
     var output: VertexOutput;
     let chunk = vec2<i32>(part.chunk_x, part.chunk_z);
@@ -205,31 +231,34 @@ fn mesh_vertex(
     output.block_y = local.y;
     output.local_xz = local.xz;
     output.chunk = chunk;
-    output.role = ROLE_COLUMN;
+    // Lava caps draw as instance 0, so they never carry the hatch.
+    output.role = select(ROLE_COLUMN, ROLE_CAP, instance == 1u);
     return output;
 }
 
 // Compact positions are normalized within the batch's bounding box.
 @vertex
 fn vertex_compact(
+    @builtin(instance_index) instance: u32,
     @location(0) packed_position: vec4<f32>,
     @location(1) tex_uv: vec2<f32>,
     @location(2) normal: vec4<f32>,
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
-    return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, tint);
+    return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, tint, instance);
 }
 
 // 28-byte wide vertex: float3 position relative to the part origin, float2 uv,
 // SNORM8x4 normal, UNORM8x4 color.
 @vertex
 fn vertex_float(
+    @builtin(instance_index) instance: u32,
     @location(0) position: vec3<f32>,
     @location(1) tex_uv: vec2<f32>,
     @location(2) normal: vec4<f32>,
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
-    return mesh_vertex(position, tex_uv, normal, tint);
+    return mesh_vertex(position, tex_uv, normal, tint, instance);
 }
 
 // Core's tiled UV orientation, with both triangles wound outwards.
@@ -265,7 +294,7 @@ fn vertex_terrain(
     var output: VertexOutput;
     let role = vertex_index / 6u;
     let cell = cell_index(chunk);
-    let drop = select(0.0, displacement(cell), role == ROLE_COLUMN);
+    let drop = select(0.0, displacement(cell), role == ROLE_COLUMN || role == ROLE_CAP);
     output.relative = vec3<f32>(origin.x, camera.offset.y, origin.y) + local;
     output.position = camera.view_projection * vec4<f32>(settle(output.relative, drop), 1.0);
     output.opacity = 1.0 - drop;
@@ -345,9 +374,61 @@ fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return mix(shade, lit, min(facing, sun_exposure(relative, lift)));
 }
 
+const HATCH_LIT: f32 = 0.25;
+const HATCH_SHADED: f32 = 0.25;
+// Keeps the lit stripe visible on near-black blocks.
+const HATCH_LIFT: f32 = 0.015;
+// Pixels between stripes, give or take half an octave. Up close they are a block apart instead.
+const HATCH_SPACING: f32 = 16.0;
+// Periods run 2:1 across blocks, so they stay diagonal from above and in the isometric view.
+const HATCH_SLOPE = vec2<f32>(2.0, -1.0);
+
+// How much of a pixel `width` periods wide falls on stripes covering the first quarter of
+// every period.
+fn stripe(phase: f32, width: f32) -> f32 {
+    let ends = phase + vec2<f32>(-0.5, 0.5) * width;
+    let covered = floor(ends) * 0.25 + min(fract(ends), vec2<f32>(0.25));
+    return (covered.y - covered.x) / width;
+}
+
+// A period spans 16 cells of `1 << octave` texels. Cells come from integer world texels, so
+// stripes line up between columns at any distance from the origin. One pixel spans `rate`
+// texels along `HATCH_SLOPE` and `footprint` along its longest side.
+fn hatch_octave(world: vec2<i32>, inset: vec2<f32>, octave: u32, rate: f32, footprint: f32) -> vec2<f32> {
+    let size = 1i << octave;
+    let cell = world >> vec2<u32>(octave);
+    let within = (vec2<f32>(world & vec2<i32>(size - 1)) + inset) / f32(size);
+    // Cells too small to see would only roughen the edges, so there the phase runs smoothly.
+    let offset = mix(0.5, dot(within, HATCH_SLOPE), smoothstep(0.25, 0.75, footprint / f32(size)));
+    let phase = (f32((2 * cell.x - cell.y) & 15) + offset) / 16.0;
+    let width = max(rate / (16.0 * f32(size)), 0.001);
+    return vec2<f32>(stripe(phase, width), stripe(phase - 0.25, width));
+}
+
+// Grooves on cut rock, a lit stripe against a shaded one, spaced evenly on screen at any zoom.
+// `across` and `down` are the texels one pixel spans along each screen axis.
+fn hatch(color: vec3<f32>, chunk: vec2<i32>, local_xz: vec2<f32>, across: vec2<f32>, down: vec2<f32>) -> vec3<f32> {
+    let texel = (local_xz + 0.5) * 16.0;
+    let world = chunk * 256 + vec2<i32>(floor(texel));
+    let inset = fract(texel);
+    let rate = length(vec2<f32>(dot(across, HATCH_SLOPE), dot(down, HATCH_SLOPE)));
+    let footprint = max(length(across), length(down));
+    let level = log2(clamp(rate * HATCH_SPACING / 16.0, 1.0, 4096.0));
+    let octave = u32(level);
+    let stripes = mix(
+        hatch_octave(world, inset, octave, rate, footprint),
+        hatch_octave(world, inset, octave + 1u, rate, footprint),
+        smoothstep(0.25, 0.75, fract(level)),
+    );
+    return color * (1.0 + HATCH_LIT * stripes.x - HATCH_SHADED * stripes.y) + HATCH_LIFT * stripes.x;
+}
+
 // Depth-only pass from the sun.
 @fragment
 fn fragment_shadow(input: VertexOutput) {
+    if outside_section(input.block_y, input.normal.y) {
+        discard;
+    }
     let alpha = textureSample(block_texture, block_sampler, input.tex_uv).a * input.tint.a;
     let owner = floor((input.local_xz + 0.5 - input.normal.xz * 0.25) / 16.0);
     let index = cell_index(input.chunk + vec2<i32>(owner));
@@ -364,29 +445,12 @@ fn fragment_scene(
     input: VertexOutput,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    // Block centers sit on integer source layers and block cells span half a
-    // layer either side. A fragment belongs to the cell containing it, except
-    // on a horizontal cell boundary: the face of a full block belongs to the
-    // block on the opposite side of its outward normal. Faces inside a cell
-    // (slabs, stairs) keep the cell regardless of their normal.
-    if camera.section.z > 0.5 {
-        let y = input.block_y;
-        let cell = floor(y + 0.5);
-        var layer = cell;
-        // Quantized positions can land just either side of a half-layer
-        // boundary, so test both sides before snapping to the plane.
-        let f = fract(y + 0.5);
-        if f < 0.01 || f > 0.99 {
-            let plane = floor(y) + 0.5;
-            if input.normal.y > 0.5 {
-                layer = floor(plane);
-            } else if input.normal.y < -0.5 {
-                layer = floor(plane) + 1.0;
-            }
-        }
-        if layer < camera.section.x || layer > camera.section.y {
-            discard;
-        }
+    // Derivatives need uniform control flow. Centroid positions jump at quad edges, so
+    // `relative` stands in for `local_xz`.
+    let across = dpdx(input.relative.xz) * 16.0;
+    let down = dpdy(input.relative.xz) * 16.0;
+    if outside_section(input.block_y, input.normal.y) {
+        discard;
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
     let owner = floor((input.local_xz + 0.5 - input.normal.xz * 0.25) / 16.0);
@@ -418,7 +482,11 @@ fn fragment_scene(
             mist = 1.0 - input.opacity;
         }
     }
-    var color = base.rgb * face_light(normal) * sunlight(input.relative, normal);
+    var albedo = base.rgb;
+    if input.role == ROLE_CAP && alpha_mode != 2u {
+        albedo = hatch(albedo, input.chunk, input.local_xz, across, down);
+    }
+    var color = albedo * face_light(normal) * sunlight(input.relative, normal);
     if environment.fog.x > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
         var ray = environment.fog.yz;

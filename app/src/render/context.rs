@@ -20,7 +20,7 @@ use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::sun::ShadowView;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
-use crate::section::HiddenLiquids;
+use crate::section::{HiddenLiquids, LayerRange};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
 use parking_lot::Mutex;
@@ -132,6 +132,7 @@ struct ShadowContent {
     scene: u64,
     revision: u64,
     animate: bool,
+    section: Option<LayerRange>,
     hidden_liquids: HiddenLiquids,
     view: ShadowView,
     drawn: f32,
@@ -618,12 +619,14 @@ impl LiveScene {
     ) -> Option<(ShadowView, FrameCamera)> {
         let scene = self.scene.as_ref()?;
         let view = ShadowView::new(self.sun?, camera)?;
-        let frame = view.frame(camera.frame_camera(false).offset);
+        let frame = view.frame(camera.frame_camera(false));
+        let section = camera.section();
         let hidden_liquids = camera.hidden_liquids();
         let moving = animate && scene.animating();
         let current = content.is_some_and(|last| {
             last.scene == self.id
                 && last.animate == animate
+                && last.section == section
                 && last.hidden_liquids == hidden_liquids
                 && last.view == view
                 && (last.revision == self.revision
@@ -634,6 +637,7 @@ impl LiveScene {
                 scene: self.id,
                 revision: self.revision,
                 animate,
+                section,
                 hidden_liquids,
                 view,
                 drawn: self.clock,
@@ -1181,9 +1185,148 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::{LiveScene, backing_size, padded_stride};
-    use crate::render::camera::Camera;
-    use crate::section::HiddenLiquids;
+    use crate::render::camera::{Camera, Preset};
+    use crate::section::{HiddenLiquids, LayerRange};
+    use crate::world::terrain::{Caps, TerrainUpdate};
+    use litematica_preview_core::{
+        CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, Texture,
+    };
     use rune::wgpu;
+
+    const SIDE: u32 = 256;
+
+    /// A grey column with one part per `([low, high], layer)`: a square between those block
+    /// edges on both axes, facing up from the top of a layer in `0..=4`.
+    fn column((x, z): (i32, i32), squares: &[([f32; 2], i32)]) -> MeshBatch {
+        let origin = [x as f32 * 16.0 - 0.5, 0.5, z as f32 * 16.0 - 0.5];
+        let extent = [16.0, 4.0, 16.0];
+        let max = std::array::from_fn(|axis| origin[axis] + extent[axis]);
+        let mut geometry = Vec::new();
+        let mut parts = Vec::new();
+        for &([low, high], layer) in squares {
+            let vertex_offset = geometry.len();
+            for [x, z] in [[low, low], [low, high], [high, high], [high, low]] {
+                for (value, extent) in [x, layer as f32, z].into_iter().zip(extent) {
+                    let value = (value / extent * 65535.0).round() as u16;
+                    geometry.extend_from_slice(&value.to_le_bytes());
+                }
+                geometry.extend_from_slice(&[0; 10]);
+                geometry.extend_from_slice(&[0, 127, 0, 0]);
+                geometry.extend_from_slice(&[255; 4]);
+            }
+            let index_offset = geometry.len();
+            for index in [0u16, 1, 2, 0, 2, 3] {
+                geometry.extend_from_slice(&index.to_le_bytes());
+            }
+            parts.push(MeshPart {
+                vertex_offset,
+                index_offset,
+                vertex_count: 4,
+                index_count: 6,
+                index_size: 2,
+                alpha_mode: 0,
+                texture_index: 0,
+                cut_side: CutSide::None,
+                cut_group: CutGroup::None,
+                min: origin,
+                max,
+                liquid: None,
+                cap: false,
+            });
+        }
+        MeshBatch {
+            geometry,
+            vertex_stride: 24,
+            vertex_count: parts.len() as u32 * 4,
+            index_count: parts.len() as u32 * 6,
+            parts,
+            textures: vec![Texture {
+                index: 0,
+                width: 1,
+                height: 1,
+                pixels: vec![128, 128, 128, 255],
+                repeat: false,
+            }],
+            origin,
+            extent,
+            source_min: origin,
+            source_max: max,
+            chunk_coord: Some((x, 0, z)),
+            caps: Vec::new(),
+            info: PreviewInfo {
+                min: origin,
+                max,
+                ..PreviewInfo::default()
+            },
+        }
+    }
+
+    /// Looks straight down at the middle `span` blocks of a column.
+    fn overhead((x, z): (i32, i32), span: f32) -> Camera {
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        let focus = [x as f32 * 16.0 + 7.5, 0.5, z as f32 * 16.0 + 7.5];
+        camera.set_world(focus, span, true);
+        camera.preset(Preset::Top);
+        camera
+    }
+
+    fn load(gpu: &rune::Gpu, batch: &MeshBatch, caps: Caps) -> LiveScene {
+        let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+        scene.prepare(batch.info.min, batch.info.max);
+        let bytes = batch.geometry.len() + caps.instances.len() + 4;
+        let permit = scene
+            .upload_window(1)
+            .acquire(bytes, &|| Ok(()))
+            .expect("an empty window admits the batch");
+        let mut update = TerrainUpdate {
+            caps,
+            ..TerrainUpdate::default()
+        };
+        scene
+            .update_terrain(Some(batch), &[], &mut update, permit)
+            .expect("the batch is well formed");
+        scene
+    }
+
+    fn capture(scene: &LiveScene, camera: &Camera) -> Vec<u8> {
+        let job = scene.capture((SIDE, SIDE), camera).unwrap();
+        job.finish().unwrap().into_rgba()
+    }
+
+    #[test]
+    fn hiding_a_caster_alone_clears_its_shadow() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut batch = column((0, 0), &[([0.0, 16.0], 0), ([6.0, 10.0], 4)]);
+        batch.parts[1].liquid = Some(Liquid::Lava);
+        let mut scene = load(&gpu, &batch, Caps::default());
+        scene.set_world_sun(Some(600.0));
+        // The ten o'clock sun moves the caster's shadow about 2.5 blocks toward the low corner.
+        let floor = |image: &[u8], block: u32| {
+            let pixel = (block - 4) * 32;
+            image[((pixel * SIDE + pixel) * 4) as usize]
+        };
+        let hide: [fn(&mut Camera); 2] = [
+            |camera| camera.set_section(Some(LayerRange::new(-64, 0))),
+            |camera| {
+                camera.set_hidden_liquids(HiddenLiquids {
+                    lava: true,
+                    ..HiddenLiquids::default()
+                });
+            },
+        ];
+        for hide in hide {
+            let mut camera = overhead((0, 0), 8.0);
+            let image = capture(&scene, &camera);
+            let (shaded, open) = (floor(&image, 5), floor(&image, 11));
+            assert!(shaded + 20 < open, "no shadow to clear: {shaded} {open}");
+            hide(&mut camera);
+            let image = capture(&scene, &camera);
+            assert_eq!(floor(&image, 5), open, "a hidden caster still shades");
+        }
+    }
 
     #[test]
     fn hiding_a_liquid_alone_reencodes_the_frame() {
@@ -1200,6 +1343,87 @@ mod tests {
         });
         assert!(encode_once(&gpu.device, &mut scene, &camera).1);
         assert!(!encode_once(&gpu.device, &mut scene, &camera).1);
+    }
+
+    /// The top of layer 0 under a cut at that layer, as an ordinary face or as a cap.
+    fn cut_face(
+        gpu: &rune::Gpu,
+        span: f32,
+        (alpha_mode, liquid): (u32, Option<Liquid>),
+        cap: bool,
+    ) -> Vec<u8> {
+        let mut batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        let part = &mut batch.parts[0];
+        (part.alpha_mode, part.liquid, part.cap) = (alpha_mode, liquid, cap);
+        if cap {
+            batch.caps.push(CapRange {
+                part: 0,
+                layer: 0,
+                first_index: 0,
+                index_count: 6,
+            });
+        }
+        let mut camera = overhead((0, 0), span);
+        camera.set_section(Some(LayerRange::new(-64, 0)));
+        capture(&load(gpu, &batch, Caps::default()), &camera)
+    }
+
+    /// From two pixels per texel down to two pixels per block.
+    const SPANS: [f32; 4] = [8.0, 32.0, 90.0, 128.0];
+
+    #[test]
+    fn only_dry_caps_are_hatched_lighter_and_darker() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        for span in SPANS {
+            for material in [(0, None), (1, None)] {
+                let plain = cut_face(&gpu, span, material, false);
+                let capped = cut_face(&gpu, span, material, true);
+                let change = || {
+                    let pairs = plain.iter().zip(&capped);
+                    pairs.map(|(plain, capped)| i16::from(*capped) - i16::from(*plain))
+                };
+                let (darker, lighter) = (change().min().unwrap(), change().max().unwrap());
+                assert!(
+                    darker < -8 && lighter > 8,
+                    "too faint across {span} blocks: {darker} {lighter}"
+                );
+            }
+            for material in [(2, Some(Liquid::Water)), (0, Some(Liquid::Lava))] {
+                let plain = cut_face(&gpu, span, material, false);
+                assert!(plain.iter().any(|value| *value != 0));
+                let capped = cut_face(&gpu, span, material, true);
+                assert!(plain == capped, "{material:?} is hatched");
+            }
+        }
+    }
+
+    #[test]
+    fn instanced_caps_far_from_the_origin_match_indexed_ones_at_it() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let far = (262_144, -262_144);
+        let mut instances = Vec::new();
+        instances.extend_from_slice(&i32::to_le_bytes(far.0));
+        instances.extend_from_slice(&i32::to_le_bytes(far.1));
+        instances.extend_from_slice(&[0, 0]);
+        instances.extend_from_slice(&1i16.to_le_bytes());
+        instances.extend_from_slice(&[16, 0, 16, 0]);
+        instances.extend_from_slice(&[0, 127, 0, 0]);
+        instances.extend_from_slice(&[255; 4]);
+        for span in SPANS {
+            let caps = Caps {
+                instances: instances.clone(),
+                draws: vec![(0, (0, 0..1))],
+            };
+            let mut camera = overhead(far, span);
+            camera.set_section(Some(LayerRange::new(-64, 0)));
+            let instanced = capture(&load(&gpu, &column(far, &[]), caps), &camera);
+            let indexed = cut_face(&gpu, span, (0, None), true);
+            assert!(instanced == indexed, "caps differ across {span} blocks");
+        }
     }
 
     fn encode_once(

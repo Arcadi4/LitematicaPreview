@@ -155,7 +155,7 @@ impl Diorama {
             |to: [f64; 3]| -> f64 { (0..3).map(|i| (to[i] - eye[i]) * f64::from(ray[i])).sum() };
         let sun = depth(self.position(self.minute).map(f64::from));
         self.island
-            .and_then(|island| island.pick(eye, ray, HiddenLiquids::default()))
+            .and_then(|island| island.pick(eye, ray, None, HiddenLiquids::default()))
             .is_none_or(|terrain| depth(terrain) > sun)
     }
 

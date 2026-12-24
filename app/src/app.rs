@@ -858,10 +858,7 @@ impl App {
     }
 
     pub(crate) fn open_folder(&mut self, tx: &mut Tx) {
-        self.choose_folder("Open schematic folder", tx, |s, folder| {
-            s.page = Page::Viewer;
-            s.open_library(folder, true);
-        });
+        self.choose_folder("Open schematic folder", tx, Self::show_folder);
     }
 
     pub(crate) fn choose_launch_folder(&mut self, tx: &mut Tx) {
@@ -925,10 +922,7 @@ impl App {
         self.background(
             move || library::resolve(paths),
             |s, request, tx| match request {
-                Ok(Request::Folder(root)) => {
-                    s.page = Page::Viewer;
-                    s.open_library(root, true);
-                }
+                Ok(Request::Folder(root)) => s.show_folder(root),
                 Ok(Request::Files { open, list }) => s.open_files(open, list, tx),
                 Err(error) => s.notice = Some(error),
             },
@@ -965,6 +959,13 @@ impl App {
             self.library = library;
             self.library_filter = None;
         }
+    }
+
+    /// Opens a folder someone asked for, where they can see it.
+    fn show_folder(&mut self, root: PathBuf) {
+        self.page = Page::Viewer;
+        self.sidebar.set_open(true);
+        self.open_library(root, true);
     }
 
     /// Opens a folder in the sidebar. With `open_single`, the only item in it opens too.

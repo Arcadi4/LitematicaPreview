@@ -19,7 +19,7 @@ use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange};
+use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange, Mode, Rail};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
@@ -124,6 +124,7 @@ struct ParkedPreview {
     scene: Arc<Mutex<LiveScene>>,
     preview: Preview,
     streamer: Option<world::Streamer>,
+    world_layers: Option<(i32, i32)>,
     load_id: u64,
     loading: bool,
     visible: bool,
@@ -252,8 +253,10 @@ pub(crate) struct Tab {
     pub interacted: bool,
     /// Whether the first preview payload has framed this tab.
     pub loaded: bool,
-    /// Inclusive source block layers in the loaded schematic.
+    /// Inclusive source block layers in the loaded schematic, or in the world's dimension.
     pub layers: Option<(i32, i32)>,
+    /// The highest source block layer loaded in the streamed world.
+    pub highest: Option<i32>,
     /// The world this tab streams, when `source` is one of its regions.
     pub world: Option<World>,
 }
@@ -289,6 +292,23 @@ impl Tab {
         let section = self.camera.section().unwrap_or_else(|| bounds.all());
         self.camera.set_section(bounds.section(section));
         self.apply_bounds(metadata.min, metadata.max);
+    }
+
+    /// Frames the world around `focus`. A section on a tab that already shows a world is its
+    /// cut and stays; one from a schematic does not.
+    fn enter_world(&mut self, focus: [f32; 3], radius: f32, orthographic: bool) {
+        let in_world = self.world.is_some() || self.camera.is_world();
+        let cut = self.camera.section().filter(|_| in_world);
+        self.camera.set_world(focus, radius, orthographic);
+        self.camera.set_section(cut);
+    }
+
+    fn set_world_layers(&mut self, (min, max): (i32, i32)) {
+        self.layers = Some((min, max));
+        let bounds = Bounds { min, max };
+        let cut = self.camera.section();
+        self.camera
+            .set_section(cut.and_then(|cut| bounds.ceiling(cut.high)));
     }
 
     /// Starts over with `camera`, keeping what this tab hides.
@@ -338,6 +358,8 @@ pub(crate) struct App {
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
     streamer: Option<world::Streamer>,
+    /// Layers of the dimension `streamer` shows.
+    world_layers: Option<(i32, i32)>,
     active_key: Option<CacheKey>,
     source: Option<FileVersion>,
     pub(crate) source_changed: bool,
@@ -454,6 +476,7 @@ impl App {
             active: None,
             preview: Preview::None,
             streamer: None,
+            world_layers: None,
             active_key: None,
             source: None,
             source_changed: false,
@@ -731,7 +754,7 @@ impl App {
         let stream = self.streamer.as_ref()?;
         let camera = &self.active_tab()?.camera;
         let (origin, ray) = camera.ray(point);
-        stream.pick(origin, ray, camera.hidden_liquids())
+        stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
     }
 
     pub(crate) fn start_drag(&mut self, point: [f32; 2], panning: bool) {
@@ -1089,6 +1112,7 @@ impl App {
             interacted: false,
             loaded: false,
             layers: None,
+            highest: None,
             world,
         });
         id
@@ -1102,7 +1126,9 @@ impl App {
             && tab.source != source
         {
             tab.source = source;
+            let cut = tab.camera.section();
             tab.replace_camera(camera);
+            tab.camera.set_section(cut);
             tab.interacted = false;
             tab.loaded = false;
             if self.active == Some(id) {
@@ -1311,6 +1337,7 @@ impl App {
         self.source_changed = false;
         self.scene_visible = false;
         self.streamer = None;
+        self.world_layers = None;
         self.stream_view = None;
         self.gpu.lock().set_scene(None);
         self.preview = Preview::Failed(message);
@@ -1354,6 +1381,7 @@ impl App {
             scene,
             preview: std::mem::take(&mut self.preview),
             streamer: self.streamer.take(),
+            world_layers: self.world_layers.take(),
             bytes,
         });
     }
@@ -1418,6 +1446,7 @@ impl App {
         self.source = None;
         self.scene_visible = false;
         self.streamer = None;
+        self.world_layers = None;
         self.preview = Preview::None;
         self.gpu.lock().set_scene(None);
         let Some(tab) = self.active_tab_mut() else {
@@ -1425,6 +1454,7 @@ impl App {
             return;
         };
         tab.layers = None;
+        tab.highest = None;
         tab.loaded = false;
         let source = tab.source.clone();
         if self.preferences.world.enabled && source.region().is_some() {
@@ -1506,6 +1536,7 @@ impl App {
         self.gpu.lock().set_scene(Some(entry.scene));
         self.preview = entry.preview;
         self.streamer = entry.streamer;
+        self.world_layers = entry.world_layers;
         if let Some(streamer) = &self.streamer {
             streamer.set_settings(self.preferences.world.clone());
             streamer.set_paused(false);
@@ -1613,6 +1644,7 @@ impl App {
                     source: None,
                     noticed: None,
                     streamer: None,
+                    world_layers: None,
                     load_id,
                     loading: true,
                     visible: false,
@@ -1803,7 +1835,7 @@ impl App {
         if let Some(camera) = self.active_tab().map(|tab| &tab.camera)
             && let Some([x, _, z]) = camera.home()
             && let Some(streamer) = &self.streamer
-            && let Some(y) = streamer.surface_y(x, z, camera.hidden_liquids())
+            && let Some(y) = streamer.surface_y(x, z, ceiling(camera), camera.hidden_liquids())
             && let Some(tab) = self.active_tab_mut()
         {
             tab.camera.set_home_height(y, initial);
@@ -1814,7 +1846,11 @@ impl App {
         self.stream_view = None;
         let radius = self.preferences.world.block_radius();
         let ortho = self.preferences.world_orthographic;
-        let ready = matches!(self.preview, Preview::Ready(_));
+        let (ready, highest) = match &self.preview {
+            Preview::Ready(metadata) => (true, highest_loaded(metadata)),
+            _ => (false, None),
+        };
+        let layers = self.world_layers;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1824,11 +1860,15 @@ impl App {
         {
             let focus = world::region_focus(region);
             tab.interacted = false;
-            tab.camera.set_world(focus, radius, ortho);
+            tab.enter_world(focus, radius, ortho);
             unframed = Some((tab.id, tab.source.clone(), focus));
         }
         // Terrain that is already resident sends no event to finish this tab's setup.
         tab.loaded |= ready;
+        tab.highest = highest;
+        if let Some(layers) = layers {
+            tab.set_world_layers(layers);
+        }
         if !tab.interacted {
             self.resolve_home(true);
         }
@@ -1866,7 +1906,7 @@ impl App {
         if tab.interacted || !tab.camera.is_world() {
             return;
         }
-        tab.camera.set_world(focus, radius, ortho);
+        tab.enter_world(focus, radius, ortho);
         if self.streamer.is_some() && self.active == Some(id) {
             self.focus_world();
         }
@@ -1904,14 +1944,16 @@ impl App {
         self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
         let radius = self.preferences.world.block_radius();
         let ortho = self.preferences.world_orthographic;
+        self.world_layers = Some(layout.layers);
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        tab.world = Some(layout.world.clone());
         if !tab.camera.is_world() {
             tab.interacted = false;
-            tab.camera.set_world(layout.focus, radius, ortho);
+            tab.enter_world(layout.focus, radius, ortho);
         }
+        tab.world = Some(layout.world.clone());
+        tab.set_world_layers(layout.layers);
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         let options = self.preferences.preview_options();
         let start = world::Start {
@@ -2004,8 +2046,10 @@ impl App {
                 if self.active_tab().is_some_and(|tab| !tab.interacted) {
                     self.resolve_home(true);
                 }
+                let highest = highest_loaded(&metadata);
                 if let Some(tab) = self.active_tab_mut() {
                     tab.loaded = true;
+                    tab.highest = highest;
                 }
                 if bounded {
                     let scene = self.gpu.lock().scene();
@@ -2116,9 +2160,24 @@ impl App {
         }
     }
 
+    pub(crate) fn rail(&self) -> Option<Rail> {
+        let tab = self.active_tab()?;
+        let (min, max) = tab.layers?;
+        let mode = if tab.camera.is_world() {
+            Mode::Ceiling {
+                marker: self.section_drag.map_or(tab.highest, section::Drag::marker),
+            }
+        } else {
+            Mode::Range
+        };
+        (min <= max).then_some(Rail {
+            bounds: Bounds { min, max },
+            mode,
+        })
+    }
+
     fn section_bounds(&self) -> Option<Bounds> {
-        let (min, max) = self.active_tab()?.layers?;
-        (min <= max).then_some(Bounds { min, max })
+        self.rail().map(|rail| rail.bounds)
     }
 
     pub(crate) fn section(&self) -> Option<LayerRange> {
@@ -2144,7 +2203,11 @@ impl App {
     }
 
     pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
-        self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
+        if self.rail().is_some_and(Rail::is_ceiling) {
+            self.step_section(delta);
+        } else {
+            self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
+        }
     }
 
     pub(crate) fn limit_section_edge(&mut self, edge: Edge, to_max: bool) {
@@ -2172,27 +2235,27 @@ impl App {
         if delta == 0 {
             return;
         }
-        let Some(bounds) = self.section_bounds() else {
+        let Some(rail) = self.rail() else {
             return;
         };
-        self.apply_section(bounds.step(self.section(), delta));
+        self.apply_section(rail.step(self.section(), delta));
     }
 
     pub(crate) fn section_drag(&mut self, drag: &mut Drag, tx: &mut Tx) {
-        let Some(bounds) = self.section_bounds() else {
+        let Some(rail) = self.rail() else {
             return;
         };
         let [_, rail_y, _, rail_h] = self.section_rail.get();
         if rail_h <= 0.0 {
             return;
         }
-        let y = (drag.window_point()[1] - rail_y).clamp(0.0, rail_h);
+        let y = drag.window_point()[1] - rail_y;
         match drag.phase {
             Phase::Down => {
                 if drag.clicks == 2 {
                     self.reset_section();
                 } else {
-                    let state = section::Drag::start(self.section(), y, bounds, rail_h);
+                    let mut state = rail.drag(self.section(), y, rail_h);
                     if let Some(edge) = state.edge() {
                         tx.focus(
                             match edge {
@@ -2202,12 +2265,16 @@ impl App {
                             false,
                         );
                     }
+                    if rail.is_ceiling() {
+                        self.set_section(state.follow(y, rail.bounds));
+                    }
                     self.section_drag = Some(state);
                 }
             }
             Phase::Move => {
-                if let Some(state) = self.section_drag {
-                    self.set_section(state.range(y, bounds));
+                if let Some(state) = &mut self.section_drag {
+                    let range = state.follow(y, rail.bounds);
+                    self.set_section(range);
                 }
             }
             Phase::Up => {
@@ -2273,9 +2340,9 @@ impl App {
         }
         let streamer = self.streamer.as_ref();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
-            let hidden = tab.camera.hidden_liquids();
+            let (ceiling, hidden) = (ceiling(&tab.camera), tab.camera.hidden_liquids());
             tab.camera
-                .leave_flight(|eye, forward| streamer?.pick(eye, forward, hidden));
+                .leave_flight(|eye, forward| streamer?.pick(eye, forward, ceiling, hidden));
         }
         self.spectator = false;
         self.movement.clear();
@@ -2342,6 +2409,7 @@ impl App {
                     tab.interacted = false;
                     tab.loaded = false;
                     tab.layers = None;
+                    tab.highest = None;
                     let world = enabled.then(|| self.library.world_of(&tab.source));
                     tab.world = world.flatten();
                 }
@@ -2606,6 +2674,14 @@ impl App {
     }
 }
 
+fn ceiling(camera: &Camera) -> Option<i32> {
+    camera.section().map(|range| range.high)
+}
+
+fn highest_loaded(metadata: &Metadata) -> Option<i32> {
+    (metadata.part_count > 0).then_some(metadata.max_layer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2628,6 +2704,7 @@ mod tests {
             interacted: false,
             loaded: true,
             layers: Some((min, max)),
+            highest: None,
             world: None,
         });
         app.active = Some(0);
@@ -2688,6 +2765,7 @@ mod tests {
             scene: Arc::new(Mutex::new(factory.fork())),
             preview: Preview::Ready(metadata(bytes)),
             streamer: None,
+            world_layers: None,
             load_id: id,
             visible: true,
             loading: false,
@@ -2781,12 +2859,15 @@ mod tests {
         assert_eq!(app.hidden_liquids(), water);
 
         let tab = &mut app.tabs[1];
-        tab.camera.set_world([256.0, 64.0, 256.0], 384.0, true);
+        tab.enter_world([256.0, 64.0, 256.0], 384.0, true);
+        tab.set_world_layers((-64, 319));
+        tab.camera.set_section(Some(LayerRange::new(-64, 40)));
         let moved = app.open_region_or_tab(file("world/region/r.1.0.mca"), Some(world));
         assert_eq!(moved, id);
         let tab = &mut app.tabs[1];
         assert!(!tab.camera.is_world(), "the camera was replaced");
-        tab.camera.set_world([768.0, 64.0, 256.0], 384.0, true);
+        tab.enter_world([768.0, 64.0, 256.0], 384.0, true);
+        assert_eq!(tab.camera.section(), Some(LayerRange::new(-64, 40)));
         assert_eq!(tab.camera.hidden_liquids(), lava);
 
         app.preferences.world.enabled = false;
@@ -3192,6 +3273,9 @@ mod tests {
             let id = app.add_tab(sibling.clone(), None);
             app.switch_preview(id);
             assert!(app.active_tab().unwrap().loaded);
+            let [shown, new] = [&app.tabs[0], &app.tabs[1]];
+            assert!(new.layers.is_some() && new.layers == shown.layers);
+            assert!(new.highest.is_some() && new.highest == shown.highest);
 
             // A region shown for the first time beside its loaded neighbour.
             app.tabs[0].camera = app.new_camera();
@@ -3513,6 +3597,16 @@ mod tests {
         assert_eq!(app.section(), Some(LayerRange::new(10, 14)));
     }
 
+    fn world_app(highest: Option<i32>) -> App {
+        let mut app = ready_app(None);
+        app.preferences.set_invert_scroll(false);
+        let tab = &mut app.tabs[0];
+        tab.camera.set_world([8.0, 64.0, 8.0], 384.0, true);
+        tab.set_world_layers((-64, 319));
+        tab.highest = highest;
+        app
+    }
+
     fn draw(rt: &mut Runtime<App>) {
         rt.frame(0.0);
         rt.settle_all();
@@ -3526,6 +3620,85 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         draw(rt);
+    }
+
+    fn drag_to(rt: &mut Runtime<App>, x: f32, y: f32) -> LayerRange {
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.state.section().expect("the drag keeps a section")
+    }
+
+    #[test]
+    fn a_world_rail_moves_only_the_top_edge() {
+        let mut app = world_app(Some(150));
+        app.set_section(LayerRange::new(-64, 100));
+        let mut rt = runtime(app);
+        rt.frame(0.0);
+        assert!(rt.presented("section-high").is_some());
+        assert!(rt.presented("section-low").is_none());
+        assert!(rt.presented("section-marker").is_some());
+
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let x = rail[0] + section::TRACK_X;
+        rt.pointer_move(x, rail[1] + rail[3] - 2.0);
+        rt.pointer_down(x, rail[1] + rail[3] - 2.0);
+        rt.frame(0.0);
+        let pressed = rt.state.section().expect("a press cuts the world");
+        assert_eq!(pressed.low, -64);
+        assert!(pressed.high < -55, "{pressed:?}");
+        let moved = drag_to(&mut rt, x, rail[1] + rail[3] * 0.5);
+        assert_eq!(moved.low, -64);
+        assert!((120..=135).contains(&moved.high), "{moved:?}");
+        assert!(rt.presented("section-ruler").is_none());
+    }
+
+    #[test]
+    fn world_steps_start_at_the_marker_and_clear_at_the_top() {
+        let high = |app: &App| app.section().map(|cut| cut.high);
+        let mut wheel = WheelEvent::new(0.0, -24.0);
+        wheel.ticks = Some(-1.0);
+        let mut app = world_app(Some(150));
+        app.section_wheel(&wheel);
+        assert_eq!(high(&app), Some(150));
+        app.section_wheel(&wheel);
+        assert_eq!(high(&app), Some(149));
+        app.step_section(1);
+        app.step_section(1);
+        assert_eq!(high(&app), Some(151));
+        app.step_section(168);
+        assert_eq!(high(&app), None);
+        app.adjust_section_edge(Edge::High, -1);
+        assert_eq!(high(&app), Some(150));
+
+        let mut app = world_app(None);
+        app.section_wheel(&wheel);
+        assert_eq!(high(&app), Some(318));
+    }
+
+    #[test]
+    fn streaming_does_not_move_the_marker_or_the_cut_during_a_drag() {
+        let marker = |rt: &Runtime<App>| rt.state.rail().expect("the world has a rail").mode;
+        let mut rt = runtime(world_app(Some(150)));
+        rt.frame(0.0);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.section(),
+            None,
+            "a press on the handle cuts nothing"
+        );
+        rt.update(|s, _| s.tabs[0].highest = Some(250));
+        assert_eq!(drag_to(&mut rt, x, y + 6.0).high, 150);
+        rt.update(|s, _| s.tabs[0].highest = Some(90));
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+        assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(150) });
+        rt.pointer_up(x, y + 6.0);
+        rt.frame(0.0);
+        assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(90) });
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
     }
 
     #[test]

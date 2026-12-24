@@ -2,7 +2,8 @@
 //!
 //! The scene clips to an inclusive range of source block layers. The rail maps
 //! that range onto a vertical track with a minimum-size band so a one-layer
-//! section stays as easy to grab as a tall one.
+//! section stays as easy to grab as a tall one. In a world only the top edge
+//! moves; see [`Mode`].
 
 use litematica_preview_core::Liquid;
 
@@ -54,7 +55,7 @@ impl HiddenLiquids {
     }
 }
 
-/// Every source block layer in the loaded schematic.
+/// Every source block layer in the loaded schematic or world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Bounds {
     pub min: i32,
@@ -66,7 +67,7 @@ impl Bounds {
         (self.max - self.min).max(1) as f32
     }
 
-    /// The whole schematic, which the rail draws as no section at all.
+    /// Every layer, which the rail draws as no section at all.
     pub(crate) fn all(self) -> LayerRange {
         LayerRange {
             low: self.min,
@@ -74,11 +75,24 @@ impl Bounds {
         }
     }
 
-    /// Clamps `range` to the schematic; the whole range means no section.
+    /// Clamps `range` to these layers; the whole range means no section.
     pub(crate) fn section(self, range: LayerRange) -> Option<LayerRange> {
         let low = range.low.clamp(self.min, self.max);
         let high = range.high.clamp(low, self.max);
         (low > self.min || high < self.max).then_some(LayerRange { low, high })
+    }
+
+    /// The section that hides every layer above `high`.
+    pub(crate) fn ceiling(self, high: i32) -> Option<LayerRange> {
+        self.section(LayerRange {
+            low: self.min,
+            high,
+        })
+    }
+
+    /// Where a cut from no cut lands: `marker`, or one below it when it is the top layer.
+    fn snap(self, marker: i32) -> i32 {
+        marker.min(self.max - 1).max(self.min)
     }
 
     /// Steps the free edge; a one-layer section moves as a whole.
@@ -153,6 +167,78 @@ pub(crate) struct Band {
     pub height: f32,
 }
 
+/// Which edges the rail moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Both edges of a schematic's layer range.
+    Range,
+    /// Only the top edge, hiding everything above it in a world. `marker` is the highest loaded
+    /// layer, where the first move down from no cut lands.
+    Ceiling { marker: Option<i32> },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rail {
+    pub bounds: Bounds,
+    pub mode: Mode,
+}
+
+impl Rail {
+    pub(crate) fn is_ceiling(self) -> bool {
+        matches!(self.mode, Mode::Ceiling { .. })
+    }
+
+    pub(crate) fn step(self, section: Option<LayerRange>, delta: i32) -> Option<LayerRange> {
+        let Mode::Ceiling { marker } = self.mode else {
+            return self.bounds.step(section, delta);
+        };
+        let high = match (section, marker) {
+            (None, Some(marker)) if delta < 0 => self.bounds.snap(marker),
+            _ => section.map_or(self.bounds.max, |cut| cut.high) + delta,
+        };
+        self.bounds.ceiling(high)
+    }
+
+    pub(crate) fn drag(self, section: Option<LayerRange>, y: f32, rail_h: f32) -> Drag {
+        match self.mode {
+            Mode::Range => Drag::start(section, y, self.bounds, rail_h),
+            Mode::Ceiling { marker } => Drag::ceiling(section, y, marker, self.bounds, rail_h),
+        }
+    }
+
+    pub(crate) fn band(self, range: LayerRange, rail_h: f32) -> Band {
+        if !self.is_ceiling() {
+            return band(range, self.bounds, rail_h);
+        }
+        let top = handle_top(range.high, self.bounds, rail_h);
+        Band {
+            top,
+            height: rail_h - top,
+        }
+    }
+
+    /// Centre of the marker, level with a handle on the same layer.
+    pub(crate) fn marker_y(self, rail_h: f32) -> Option<f32> {
+        let Mode::Ceiling { marker } = self.mode else {
+            return None;
+        };
+        Some(handle_top(marker?, self.bounds, rail_h) + CAP_HEIGHT * 0.5)
+    }
+
+    pub(crate) fn overlay(
+        self,
+        section: Option<LayerRange>,
+        hover: bool,
+        drag: Option<Drag>,
+    ) -> Option<Overlay> {
+        let range = section.unwrap_or_else(|| self.bounds.all());
+        if !self.is_ceiling() {
+            return overlay(section, hover, drag);
+        }
+        (hover || drag.is_some()).then_some(Overlay::Readout(range))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Zone {
     HighCap,
@@ -196,12 +282,24 @@ impl Grab {
 /// What a rail gesture changes as the pointer moves.
 #[derive(Clone, Copy, Debug)]
 enum Axis {
-    Edge { edge: Edge, fixed: i32 },
-    Body { start_low: i32, span: i32 },
+    Edge {
+        edge: Edge,
+        fixed: i32,
+    },
+    Body {
+        start_low: i32,
+        span: i32,
+    },
+    /// The top edge of a world cut. `marker` is fixed at the press because streaming moves it;
+    /// `open` while nothing is cut.
+    Ceiling {
+        marker: Option<i32>,
+        open: bool,
+    },
 }
 
-/// One rail gesture, from press to release. A press alone changes nothing; only
-/// a move does, so a click on the full band leaves the section untouched.
+/// One rail gesture, from press to release. In a range a press alone changes nothing; only a
+/// move does, so a click on the full band leaves the section untouched.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Drag {
     axis: Axis,
@@ -242,24 +340,68 @@ impl Drag {
         }
     }
 
-    /// The section this gesture shows at pointer position `y`.
-    pub(crate) fn range(self, y: f32, bounds: Bounds) -> LayerRange {
+    /// The gesture a press at `y` starts on a world cut. Off the handle, the press itself moves
+    /// the cut there, but from no cut never above the marker.
+    fn ceiling(
+        section: Option<LayerRange>,
+        y: f32,
+        marker: Option<i32>,
+        bounds: Bounds,
+        rail_h: f32,
+    ) -> Self {
+        let high = section.map_or(bounds.max, |cut| cut.high);
+        let top = handle_top(high, bounds, rail_h);
+        let pressed = layer_at(y, bounds, rail_h);
+        let layer = if (top..=top + CAP_HEIGHT).contains(&y) {
+            high
+        } else if let Some(marker) = marker
+            && section.is_none()
+            && pressed < bounds.max
+        {
+            pressed.min(bounds.snap(marker))
+        } else {
+            pressed
+        };
+        Self {
+            axis: Axis::Ceiling {
+                marker,
+                open: layer == bounds.max,
+            },
+            grab: Grab::new(y, layer, bounds, rail_h),
+            from: section,
+        }
+    }
+
+    pub(crate) fn follow(&mut self, y: f32, bounds: Bounds) -> LayerRange {
         let layer = self.grab.layer_at(y, bounds);
-        match self.axis {
+        match &mut self.axis {
             Axis::Edge {
                 edge: Edge::High,
                 fixed,
-            } => LayerRange::new(fixed, layer),
+            } => LayerRange::new(*fixed, layer),
             Axis::Edge {
                 edge: Edge::Low,
                 fixed,
-            } => LayerRange::new(layer, fixed),
+            } => LayerRange::new(layer, *fixed),
             Axis::Body { start_low, span } => {
-                let low = start_low + layer - self.grab.layer;
-                let low = low.clamp(bounds.min, bounds.max - span);
+                let low = *start_low + layer - self.grab.layer;
+                let low = low.clamp(bounds.min, bounds.max - *span);
                 LayerRange {
                     low,
-                    high: low + span,
+                    high: low + *span,
+                }
+            }
+            Axis::Ceiling { marker, open } => {
+                let starts = *open && layer < bounds.max;
+                *open = layer == bounds.max;
+                let mut high = layer;
+                if starts && let Some(marker) = *marker {
+                    high = bounds.snap(marker);
+                    self.grab.offset = y - edge_y(high, bounds, self.grab.rail_h);
+                }
+                LayerRange {
+                    low: bounds.min,
+                    high,
                 }
             }
         }
@@ -269,6 +411,7 @@ impl Drag {
     pub(crate) fn edge(self) -> Option<Edge> {
         match self.axis {
             Axis::Edge { edge, .. } => Some(edge),
+            Axis::Ceiling { .. } => Some(Edge::High),
             Axis::Body { .. } => None,
         }
     }
@@ -278,12 +421,21 @@ impl Drag {
         self.from
     }
 
+    /// The marker as it was at the press.
+    pub(crate) fn marker(self) -> Option<i32> {
+        match self.axis {
+            Axis::Ceiling { marker, .. } => marker,
+            Axis::Edge { .. } | Axis::Body { .. } => None,
+        }
+    }
+
     /// The layer the layer picker centres on.
     pub(crate) fn picker_centre(self, current: LayerRange) -> i32 {
         match self.axis {
             Axis::Edge {
                 edge: Edge::High, ..
-            } => current.high,
+            }
+            | Axis::Ceiling { .. } => current.high,
             Axis::Edge { .. } | Axis::Body { .. } => current.low,
         }
     }
@@ -296,13 +448,9 @@ pub(crate) enum Overlay {
     Picker { centre: i32, interactive: bool },
 }
 
-/// The rail panel for the current hover and gesture, if any. A thin section
+/// The rail panel of a range for the current hover and gesture, if any. A thin section
 /// shows its neighbouring layers; a tall one shows its range.
-pub(crate) fn overlay(
-    section: Option<LayerRange>,
-    hover: bool,
-    drag: Option<Drag>,
-) -> Option<Overlay> {
+fn overlay(section: Option<LayerRange>, hover: bool, drag: Option<Drag>) -> Option<Overlay> {
     let range = section?;
     if let Some(drag) = drag {
         return Some(if range.is_thin() {
@@ -336,6 +484,11 @@ pub(crate) fn edge_y(layer: i32, bounds: Bounds, rail_h: f32) -> f32 {
     rail_h * t.clamp(0.0, 1.0)
 }
 
+/// Top of a world cut's handle, which stays on the rail at the lowest layers.
+fn handle_top(layer: i32, bounds: Bounds, rail_h: f32) -> f32 {
+    edge_y(layer, bounds, rail_h).min(rail_h - CAP_HEIGHT)
+}
+
 /// Layer under `y`, clamping beyond either end.
 pub(crate) fn layer_at(y: f32, bounds: Bounds, rail_h: f32) -> i32 {
     if rail_h <= 0.0 || bounds.max <= bounds.min {
@@ -346,7 +499,7 @@ pub(crate) fn layer_at(y: f32, bounds: Bounds, rail_h: f32) -> i32 {
 }
 
 /// Band rectangle after enforcing the minimum grab height and keeping it on the rail.
-pub(crate) fn band(range: LayerRange, bounds: Bounds, rail_h: f32) -> Band {
+fn band(range: LayerRange, bounds: Bounds, rail_h: f32) -> Band {
     let high_y = edge_y(range.high, bounds, rail_h);
     let low_y = edge_y(range.low, bounds, rail_h);
     let top = high_y.min(low_y);
@@ -456,15 +609,15 @@ mod tests {
 
     #[test]
     fn a_full_band_drag_anchors_the_nearest_end() {
-        let upper = Drag::start(None, HEIGHT * 0.25, BOUNDS, HEIGHT);
+        let mut upper = Drag::start(None, HEIGHT * 0.25, BOUNDS, HEIGHT);
         assert_eq!(upper.edge(), Some(Edge::Low));
-        let low = upper.range(HEIGHT * 0.4, BOUNDS);
+        let low = upper.follow(HEIGHT * 0.4, BOUNDS);
         assert_eq!(low.high, BOUNDS.max);
         assert!(low.low < BOUNDS.max);
 
-        let lower = Drag::start(None, HEIGHT * 0.75, BOUNDS, HEIGHT);
+        let mut lower = Drag::start(None, HEIGHT * 0.75, BOUNDS, HEIGHT);
         assert_eq!(lower.edge(), Some(Edge::High));
-        let high = lower.range(HEIGHT * 0.6, BOUNDS);
+        let high = lower.follow(HEIGHT * 0.6, BOUNDS);
         assert_eq!(high.low, BOUNDS.min);
         assert!(high.high > BOUNDS.min);
     }
@@ -473,9 +626,9 @@ mod tests {
     fn an_edge_drag_keeps_the_grab_offset() {
         let range = LayerRange::new(40, 60);
         let y = edge_y(60, BOUNDS, HEIGHT) + 3.0;
-        let drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
-        assert_eq!(drag.range(y, BOUNDS), range);
-        let moved = drag.range(y + 40.0, BOUNDS);
+        let mut drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
+        assert_eq!(drag.follow(y, BOUNDS), range);
+        let moved = drag.follow(y + 40.0, BOUNDS);
         assert_eq!(moved.low, range.low);
         assert!(moved.high < range.high);
     }
@@ -484,11 +637,62 @@ mod tests {
     fn a_body_drag_keeps_its_span_and_clamps() {
         let range = LayerRange::new(40, 60);
         let y = edge_y(50, BOUNDS, HEIGHT);
-        let drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
-        let moved = drag.range(y + HEIGHT, BOUNDS);
+        let mut drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
+        let moved = drag.follow(y + HEIGHT, BOUNDS);
         assert_eq!(moved.span(), range.span());
         assert_eq!(moved.low, BOUNDS.min);
         assert_eq!(drag.from(), Some(range));
+    }
+
+    const WORLD: Bounds = Bounds { min: -64, max: 319 };
+
+    fn world(marker: Option<i32>) -> Rail {
+        Rail {
+            bounds: WORLD,
+            mode: Mode::Ceiling { marker },
+        }
+    }
+
+    #[test]
+    fn a_world_drag_starts_at_the_marker_and_passes_it_on_the_way_up() {
+        let mut drag = world(Some(150)).drag(None, 5.0, HEIGHT);
+        assert_eq!(drag.follow(5.0, WORLD), WORLD.all());
+        assert_eq!(drag.follow(7.0, WORLD), LayerRange::new(-64, 150));
+        assert_eq!(drag.follow(20.0, WORLD).high, 135);
+        assert_eq!(drag.follow(-60.0, WORLD).high, 225);
+        assert_eq!(drag.follow(-HEIGHT, WORLD), WORLD.all());
+    }
+
+    #[test]
+    fn a_world_press_moves_the_top_edge_wherever_it_lands() {
+        let pressed = |section, y| {
+            let mut drag = world(Some(150)).drag(section, y, HEIGHT);
+            assert_eq!(drag.edge(), Some(Edge::High));
+            drag.follow(y, WORLD)
+        };
+        let above = edge_y(223, WORLD, HEIGHT);
+        let below = edge_y(32, WORLD, HEIGHT);
+        assert_eq!(pressed(None, above), LayerRange::new(-64, 150));
+        assert_eq!(pressed(None, below), LayerRange::new(-64, 32));
+        let cut = WORLD.ceiling(0);
+        assert_eq!(pressed(cut, above), LayerRange::new(-64, 223));
+        assert_eq!(pressed(cut, HEIGHT), LayerRange::new(-64, -64));
+    }
+
+    #[test]
+    fn world_steps_snap_only_down_from_no_cut() {
+        let step = |marker, high, delta| {
+            let next = world(marker).step(WORLD.ceiling(high), delta);
+            next.map(|cut| cut.high)
+        };
+        assert_eq!(step(Some(150), 319, -8), Some(150));
+        assert_eq!(step(Some(319), 319, -1), Some(318));
+        assert_eq!(step(None, 319, -8), Some(311));
+        assert_eq!(step(Some(150), 150, -1), Some(149));
+        assert_eq!(step(Some(150), 149, 8), Some(157));
+        assert_eq!(step(Some(150), 318, 1), None);
+        assert_eq!(step(Some(150), 319, 1), None);
+        assert_eq!(step(Some(150), -64, -1), Some(-64));
     }
 
     #[test]

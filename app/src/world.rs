@@ -1,6 +1,7 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
 pub(crate) mod demo;
+mod height;
 mod planner;
 mod surface;
 pub(crate) mod terrain;
@@ -47,6 +48,7 @@ const CANCELLED: &str = "The region stream was cancelled.";
 pub(crate) struct Layout {
     pub world: World,
     pub regions: Vec<RegionSource>,
+    pub layers: (i32, i32),
     /// Where the first view looks; see [`start_focus`].
     pub focus: [f32; 3],
 }
@@ -114,6 +116,7 @@ pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
                 .collect::<Result<_, String>>()?;
             Ok(Some(Layout {
                 world: World::Woodlands,
+                layers: height::bounds(&World::Woodlands),
                 regions,
                 focus,
             }))
@@ -135,6 +138,7 @@ fn detect_folder(source: &Source, path: &Path) -> Option<Layout> {
     let mut paths = sibling_regions(path)?;
     paths.sort_by_cached_key(|path| region_coord(path));
     Some(Layout {
+        layers: height::bounds(&world),
         world,
         regions: paths.into_iter().map(RegionSource::File).collect(),
         focus: start_focus(source)?,
@@ -249,13 +253,20 @@ impl Streamer {
         &self,
         origin: [f64; 3],
         dir: [f32; 3],
+        ceiling: Option<i32>,
         hidden: HiddenLiquids,
     ) -> Option<[f64; 3]> {
-        self.heights.read().pick(origin, dir, hidden)
+        self.heights.read().pick(origin, dir, ceiling, hidden)
     }
 
-    pub(crate) fn surface_y(&self, x: f64, z: f64, hidden: HiddenLiquids) -> Option<f64> {
-        self.heights.read().surface_y(x, z, hidden)
+    pub(crate) fn surface_y(
+        &self,
+        x: f64,
+        z: f64,
+        ceiling: Option<i32>,
+        hidden: HiddenLiquids,
+    ) -> Option<f64> {
+        self.heights.read().surface_y(x, z, ceiling, hidden)
     }
 
     pub(crate) fn set_settings(&self, settings: WorldSettings) {
@@ -365,7 +376,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             speed_first: state.thread_count.is_some(),
         },
         limits: preview::stream_decode_limits(),
-        caps: false,
+        caps: true,
     };
     let regions = state.layout.regions.iter().cloned();
     let core =
@@ -638,6 +649,7 @@ fn upload(
         .iter()
         .map(|patch| patch.instances.len())
         .sum();
+    bytes += update.caps.instances.len();
     bytes += update
         .cuts
         .iter()

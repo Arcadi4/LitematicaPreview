@@ -81,9 +81,10 @@ impl Sample {
         &self,
         origin: [f64; 3],
         dir: [f32; 3],
+        ceiling: Option<i32>,
         hidden: HiddenLiquids,
     ) -> Option<[f64; 3]> {
-        self.heights.pick(origin, dir, hidden)
+        self.heights.pick(origin, dir, ceiling, hidden)
     }
 
     pub(crate) fn cottage() -> Option<&'static Result<Self, String>> {

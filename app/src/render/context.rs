@@ -1481,33 +1481,46 @@ pub(crate) mod tests {
         capture(&load(gpu, &batch, Caps::default()), &camera)
     }
 
-    /// From two pixels per texel down to two pixels per block.
-    const SPANS: [f32; 4] = [8.0, 32.0, 90.0, 128.0];
+    /// Spans whose blocks are large enough on screen for full stripes, and too small for any.
+    const NEAR: f32 = 2.0;
+    const FAR: [f32; 2] = [32.0, 128.0];
 
     #[test]
-    fn only_dry_caps_are_hatched_lighter_and_darker() {
+    fn dry_caps_are_striped_up_close_and_evenly_darker_far_away() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
-        for span in SPANS {
-            for material in [(0, None), (1, None)] {
-                let plain = cut_face(&gpu, span, material, false);
-                let capped = cut_face(&gpu, span, material, true);
-                let change = || {
-                    let pairs = plain.iter().zip(&capped);
-                    pairs.map(|(plain, capped)| i16::from(*capped) - i16::from(*plain))
-                };
-                let (darker, lighter) = (change().min().unwrap(), change().max().unwrap());
+        let change = |span, material| {
+            let plain = cut_face(&gpu, span, material, false);
+            let capped = cut_face(&gpu, span, material, true);
+            let pairs = plain.iter().zip(&capped);
+            let change = pairs.map(|(plain, capped)| i16::from(*capped) - i16::from(*plain));
+            (change.clone().min().unwrap(), change.max().unwrap())
+        };
+        for material in [(0, None), (1, None)] {
+            let (darker, lighter) = change(NEAR, material);
+            assert!(darker < -8 && lighter > 8, "{darker} {lighter}");
+            for span in FAR {
+                let (darker, lighter) = change(span, material);
                 assert!(
-                    darker < -8 && lighter > 8,
-                    "too faint across {span} blocks: {darker} {lighter}"
+                    darker < -4 && lighter == 0,
+                    "striped across {span} blocks: {darker} {lighter}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cut_liquids_look_like_uncut_ones() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        for span in [NEAR, FAR[0]] {
             for material in [(2, Some(Liquid::Water)), (0, Some(Liquid::Lava))] {
                 let plain = cut_face(&gpu, span, material, false);
                 assert!(plain.iter().any(|value| *value != 0));
                 let capped = cut_face(&gpu, span, material, true);
-                assert!(plain == capped, "{material:?} is hatched");
+                assert!(plain == capped, "{material:?} is marked as cut");
             }
         }
     }
@@ -1526,7 +1539,7 @@ pub(crate) mod tests {
         instances.extend_from_slice(&[16, 0, 16, 0]);
         instances.extend_from_slice(&[0, 127, 0, 0]);
         instances.extend_from_slice(&[255; 4]);
-        for span in SPANS {
+        for span in [NEAR, 4.0, FAR[0]] {
             let caps = Caps {
                 instances: instances.clone(),
                 draws: vec![(0, (0, 0..1))],

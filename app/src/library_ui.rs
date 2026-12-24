@@ -665,6 +665,43 @@ mod tests {
     }
 
     #[test]
+    fn turning_streaming_on_leaves_one_tab_for_each_world() {
+        let files = Files::new(&[
+            "library/S/region/r.0.0.mca",
+            "library/S/region/r.1.0.mca",
+            "library/Lone/region/r.5.0.mca",
+            "Other/region/r.0.0.mca",
+            "Other/region/r.2.0.mca",
+        ]);
+        let stream = |window: &mut Window, enabled| {
+            window.0.update(|s, _| {
+                s.preferences.world.enabled = enabled;
+                s.save_preferences();
+            });
+            window.draw();
+        };
+        let other = ["r.0.0", "r.2.0"].map(|name| files.0.join(format!("Other/region/{name}.mca")));
+        let mut window = files.window();
+        stream(&mut window, false);
+        window.open(&[&other[0], &other[1]]);
+        window.open(&[&files.0.join("library")]);
+        window.click("Lone/region/r.5.0.mca");
+        window.click("S/region/r.0.0.mca");
+        window.click("S/region/r.1.0.mca");
+        assert_eq!(window.tabs().len(), 5);
+
+        stream(&mut window, true);
+        assert_eq!(window.tabs(), ["Other", "r.5.0", "S"]);
+        let far = Source::File(files.0.join("library/S/region/r.1.0.mca"));
+        assert_eq!(window.0.state.active_tab().unwrap().source, far);
+        assert_eq!(window.highlighted(), Some("S"));
+
+        stream(&mut window, false);
+        assert_eq!(window.tabs(), ["r.0.0", "r.5.0", "r.1.0"]);
+        assert_eq!(window.highlighted(), Some("S/region/r.1.0.mca"));
+    }
+
+    #[test]
     fn a_folder_outlives_its_tabs_and_loose_files_do_not() {
         let files = Files::new(&["a/one.nbt", "a/two.nbt", "b/three.nbt"]);
         let at = |name: &str| files.0.join(name);

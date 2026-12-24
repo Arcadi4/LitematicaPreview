@@ -2352,24 +2352,41 @@ impl App {
         if toggled {
             // A region opened alone sits at its own origin, so its framing never fits the world.
             let camera = self.new_camera();
+            self.library.set_streaming(enabled);
             for tab in &mut self.tabs {
                 if tab.source.region().is_some() {
                     tab.camera = camera.clone();
                     tab.interacted = false;
                     tab.loaded = false;
                     tab.layers = None;
-                    tab.world = tab.source.world().filter(|_| enabled);
+                    tab.world = match self.library.find(&tab.source) {
+                        _ if !enabled => None,
+                        Some(id) => self.library.item(id).and_then(Item::world).cloned(),
+                        None => world::world_of(&tab.source),
+                    };
                 }
             }
-            self.library.set_streaming(enabled);
-            if self.streamer.is_some()
-                || self
-                    .active_tab()
-                    .is_some_and(|tab| tab.source.region().is_some())
-            {
+            let active = self.active_tab().map(|tab| tab.source.clone());
+            let active = active.filter(|source| source.region().is_some());
+            if let Some(source) = &active {
+                self.library.select(source);
+            }
+            self.merge_world_tabs();
+            if self.streamer.is_some() || active.is_some() {
                 self.begin_preview();
             }
         }
+    }
+
+    /// Leaves one tab for each world, the active one if it shows that world.
+    fn merge_world_tabs(&mut self) {
+        let active = self.active;
+        let shown = self.active_tab().and_then(|tab| tab.world.clone());
+        let mut worlds: HashSet<World> = shown.into_iter().collect();
+        self.tabs.retain(|tab| {
+            let first = |world: &World| worlds.insert(world.clone());
+            Some(tab.id) == active || tab.world.as_ref().is_none_or(first)
+        });
     }
 
     pub(crate) fn save_preferences(&mut self) {

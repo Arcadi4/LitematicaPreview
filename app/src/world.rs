@@ -170,6 +170,8 @@ pub(crate) enum Event {
         min_layer: i32,
         max_layer: i32,
         resident_bytes: usize,
+        /// Whether `info` holds the bounds of any geometry, cut faces included.
+        bounded: bool,
         /// The first view has finished loading.
         settled: bool,
     },
@@ -275,6 +277,24 @@ impl Streamer {
 
     pub(crate) fn set_paused(&self, paused: bool) {
         let _ = self.commands.send(Command::Paused(paused));
+    }
+}
+
+#[cfg(test)]
+impl Streamer {
+    /// A stream without a worker, over one column whose cells hold `surfaces`: the height of
+    /// each and whether only a cut exposes it.
+    pub(crate) fn idle(load_id: u64, surfaces: &[(f32, bool)]) -> Self {
+        let mut heights = Heightfield::default();
+        heights.set_bounds([0.0; 3], 384.0);
+        heights.insert((0, 0, 0), surface::Tile::flat(surfaces));
+        Self {
+            load_id,
+            commands: mpsc::channel().0,
+            heights: Arc::new(RwLock::new(heights)),
+            cancel: Arc::default(),
+            join: None,
+        }
     }
 }
 
@@ -733,6 +753,7 @@ fn maybe_info(
             min_layer,
             max_layer,
             resident_bytes: resident_bytes(session),
+            bounded: session.core.bounds().is_some(),
             settled,
         },
     );

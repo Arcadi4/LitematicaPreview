@@ -697,7 +697,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .role("group")
         .label(if ceiling { "Layer cut" } else { "Layer section" })
         .help(if ceiling {
-            "Drag or click to hide everything above a layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. The line marks the highest loaded layer. Double-click to show every layer."
+            "Drag or click to hide everything above a layer. Drags stick to the line, which marks the highest loaded layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. Double-click to show every layer."
         } else {
             "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
         })

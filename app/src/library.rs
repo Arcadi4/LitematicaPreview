@@ -646,7 +646,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
 fn start<'a>(regions: &[&'a PathBuf]) -> Option<&'a PathBuf> {
     regions.iter().copied().min_by_key(|path| {
         let (x, z) = region_coord(path).unwrap_or_default();
-        let centre = |at: i32| (i64::from(at) * 2 + 1).pow(2);
+        let centre = |at: i32| (i128::from(at) * 2 + 1).pow(2);
         (centre(x) + centre(z), x, z)
     })
 }
@@ -1271,5 +1271,12 @@ mod tests {
         assert!(!library.finish_scan(&first));
         assert!(library.finish_scan(&second));
         assert!(!library.is_outdated());
+    }
+
+    #[test]
+    fn a_world_starts_near_the_origin_however_far_it_reaches() {
+        let regions = [i32::MIN, 0, i32::MAX].map(|x| PathBuf::from(format!("r.{x}.{x}.mca")));
+        let members: Vec<&PathBuf> = regions.iter().collect();
+        assert_eq!(start(&members), Some(&regions[1]));
     }
 }

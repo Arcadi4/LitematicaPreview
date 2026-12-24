@@ -2025,6 +2025,7 @@ impl App {
                 min_layer,
                 max_layer,
                 resident_bytes,
+                bounded,
                 settled,
             } => {
                 if let Some(started) = self.load_started {
@@ -2048,12 +2049,6 @@ impl App {
                     texture_count: info.texture_count,
                     part_count: info.part_count,
                 };
-                let bounded = info.part_count > 0
-                    && info
-                        .min
-                        .iter()
-                        .chain(info.max.iter())
-                        .all(|value| value.is_finite());
                 if self.active_tab().is_some_and(|tab| !tab.interacted) {
                     self.resolve_home(true);
                 }
@@ -2721,7 +2716,7 @@ fn ceiling(camera: &Camera) -> Option<i32> {
 }
 
 fn highest_loaded(metadata: &Metadata) -> Option<i32> {
-    (metadata.part_count > 0).then_some(metadata.max_layer)
+    (metadata.block_count > 0).then_some(metadata.max_layer)
 }
 
 #[cfg(test)]
@@ -3822,6 +3817,36 @@ mod tests {
         assert_eq!(rt.state.section(), Some(LayerRange::new(20, 63)));
         type_layer(&mut rt, "section-high-number", "5");
         assert_eq!(rt.state.section(), Some(LayerRange::new(20, 20)));
+    }
+
+    fn info(blocks: i64, parts: u32, bounded: bool) -> Event {
+        Event::Info {
+            info: litematica_preview_core::PreviewInfo {
+                block_count: blocks,
+                part_count: parts,
+                ..Default::default()
+            },
+            min_layer: -64,
+            max_layer: if blocks > 0 { 90 } else { 319 },
+            resident_bytes: 0,
+            bounded,
+            settled: false,
+        }
+    }
+
+    #[test]
+    fn terrain_with_only_cut_faces_still_marks_its_highest_layer() {
+        let mut app = world_app(None);
+        app.streamer = Some(world::Streamer::idle(7, &[(64.5, false)]));
+        app.stream_event(7, info(0, 0, false));
+        assert_eq!(app.tabs[0].highest, None);
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(-64, 318)));
+        app.reset_section();
+        app.stream_event(7, info(5, 0, true));
+        assert_eq!(app.tabs[0].highest, Some(90));
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(-64, 90)));
     }
 
     #[test]

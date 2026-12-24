@@ -130,6 +130,15 @@ impl Tile {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn flat(surfaces: &[(f32, bool)]) -> Box<Self> {
+        let mut tile = Self::default();
+        for &(y, cap) in surfaces {
+            tile.add(0..SIDE, 0..SIDE, (y * SCALE) as i16, None, cap);
+        }
+        tile.finish().expect("a tile holds a surface")
+    }
+
     fn finish(mut self) -> Option<Box<Self>> {
         if self.surfaces.is_empty()
             && self.dry.masks.is_empty()

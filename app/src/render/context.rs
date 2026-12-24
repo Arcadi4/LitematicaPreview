@@ -1274,6 +1274,11 @@ mod tests {
     fn load(gpu: &rune::Gpu, batch: &MeshBatch, caps: Caps) -> LiveScene {
         let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
         scene.prepare(batch.info.min, batch.info.max);
+        attach(&mut scene, batch, caps);
+        scene
+    }
+
+    fn attach(scene: &mut LiveScene, batch: &MeshBatch, caps: Caps) {
         let bytes = batch.geometry.len() + caps.instances.len() + 4;
         let permit = scene
             .upload_window(1)
@@ -1286,7 +1291,6 @@ mod tests {
         scene
             .update_terrain(Some(batch), &[], &mut update, permit)
             .expect("the batch is well formed");
-        scene
     }
 
     fn capture(scene: &LiveScene, camera: &Camera) -> Vec<u8> {
@@ -1325,6 +1329,115 @@ mod tests {
             hide(&mut camera);
             let image = capture(&scene, &camera);
             assert_eq!(floor(&image, 5), open, "a hidden caster still shades");
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Surface {
+        Water,
+        Glass,
+        GlassCap,
+    }
+
+    /// A blended red surface high in one column and a blended blue one low in the next.
+    fn stacked(upper: Surface, lower: Surface) -> [MeshBatch; 2] {
+        [
+            (upper, 0, 4, [255, 0, 0, 160]),
+            (lower, 1, 0, [0, 0, 255, 160]),
+        ]
+        .map(|(surface, x, layer, tint)| {
+            let mut batch = column((x, 0), &[([0.0, 16.0], layer)]);
+            batch.textures[0].pixels = vec![255; 4];
+            let part = &mut batch.parts[0];
+            part.alpha_mode = 2;
+            part.liquid = (surface == Surface::Water).then_some(Liquid::Water);
+            part.cap = surface == Surface::GlassCap;
+            for vertex in batch.geometry[..part.index_offset].chunks_mut(24) {
+                vertex[20..].copy_from_slice(&tint);
+            }
+            if part.cap {
+                batch.caps.push(CapRange {
+                    part: 0,
+                    layer,
+                    first_index: 0,
+                    index_count: 6,
+                });
+            }
+            batch
+        })
+    }
+
+    /// Looks east at the lowest pitch, through the high surface at the low one behind it.
+    fn across() -> Camera {
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([10.0, 4.5, 7.5], 8.0, true);
+        camera.set_orientation(-std::f32::consts::FRAC_PI_2, 0.0);
+        camera.set_section(Some(LayerRange::new(-64, 4)));
+        camera
+    }
+
+    fn middle(image: &[u8], side: u32) -> [u8; 4] {
+        let at = ((side / 2 * side + side / 2) * 4) as usize;
+        image[at..at + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn blending_across_columns_does_not_depend_on_their_load_order() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        for (upper, lower) in [
+            (Surface::Glass, Surface::Water),
+            (Surface::GlassCap, Surface::Water),
+            (Surface::GlassCap, Surface::Glass),
+        ] {
+            let batches = stacked(upper, lower);
+            let shown = [[0, 1], [1, 0]].map(|order| {
+                let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+                scene.prepare(batches[0].info.min, batches[1].info.max);
+                for index in order {
+                    attach(&mut scene, &batches[index], Caps::default());
+                }
+                capture(&scene, &across())
+            });
+            let [red, _, blue, _] = middle(&shown[0], SIDE);
+            assert!(blue > 0, "{lower:?} is not behind {upper:?}");
+            assert!(red > blue, "{lower:?} covers {upper:?}: {red} {blue}");
+            assert!(shown[0] == shown[1], "{upper:?} over {lower:?}");
+        }
+    }
+
+    #[test]
+    fn leaving_water_still_blends_under_the_glass_in_front_of_it() {
+        use crate::world::terrain::tests::animated_frame;
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        for upper in [Surface::Glass, Surface::GlassCap] {
+            let batches = stacked(upper, Surface::Water);
+            let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+            scene.prepare(batches[0].info.min, batches[1].info.max);
+            for batch in &batches {
+                attach(&mut scene, batch, Caps::default());
+            }
+            let mut camera = across();
+            camera.resize(128.0, 128.0);
+            let frame = |scene: &mut LiveScene, dt| {
+                animated_frame(&gpu.device, &gpu.queue, scene, &camera, dt).into_rgba()
+            };
+            frame(&mut scene, 1.0);
+            let settled = frame(&mut scene, 0.0);
+            let permit = scene.upload_window(1).acquire(4, &|| Ok(())).unwrap();
+            scene
+                .update_terrain(None, &[(1, 0, 0)], &mut TerrainUpdate::default(), permit)
+                .unwrap();
+            let leaving = frame(&mut scene, 0.0);
+            let [red, _, blue, _] = middle(&leaving, 128);
+            assert!(blue > 0, "the leaving water is gone already");
+            assert!(red > blue, "water covers {upper:?}: {red} {blue}");
+            assert_eq!(middle(&leaving, 128), middle(&settled, 128));
         }
     }
 

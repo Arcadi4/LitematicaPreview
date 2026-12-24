@@ -27,6 +27,8 @@ pub(crate) const FINE_SPAN: i32 = 2;
 pub(crate) const RULER_ROWS: usize = 9;
 pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
 pub(crate) const RULER_HEIGHT: f32 = RULER_ROWS as f32 * RULER_ROW_HEIGHT + 16.0;
+/// Pointer travel that reaches the rail while a drag is precise.
+const PRECISE_SPEED: f32 = 0.125;
 
 /// Liquids a view leaves out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,13 +227,19 @@ impl Rail {
         Some(handle_top(marker?, self.bounds, rail_h) + CAP_HEIGHT * 0.5)
     }
 
+    /// The rail panel for the current state, if any. `editing` holds the readout open while a
+    /// layer is typed into it.
     pub(crate) fn overlay(
         self,
         section: Option<LayerRange>,
         hover: bool,
         drag: Option<Drag>,
+        editing: bool,
     ) -> Option<Overlay> {
         let range = section.unwrap_or_else(|| self.bounds.all());
+        if editing {
+            return Some(Overlay::Readout(range));
+        }
         if !self.is_ceiling() {
             return overlay(section, hover, drag);
         }
@@ -254,14 +262,17 @@ pub(crate) enum Edge {
     Low,
 }
 
-/// The pointer's held point relative to a layer's rail position. Preserving it
-/// keeps a grabbed edge or band under the pointer instead of snapping to the
-/// layer under the press point.
+/// The rail position a gesture holds. It moves with the pointer from where the press found it,
+/// so a grabbed edge or band never jumps to the press point.
 #[derive(Clone, Copy, Debug)]
 struct Grab {
     /// Layer under the pointer at the press.
     layer: i32,
-    offset: f32,
+    /// Rail position held while the pointer was at `origin`.
+    held: f32,
+    origin: f32,
+    pointer: f32,
+    precise: bool,
     rail_h: f32,
 }
 
@@ -269,13 +280,31 @@ impl Grab {
     fn new(y: f32, layer: i32, bounds: Bounds, rail_h: f32) -> Self {
         Self {
             layer,
-            offset: y - edge_y(layer, bounds, rail_h),
+            held: edge_y(layer, bounds, rail_h),
+            origin: y,
+            pointer: y,
+            precise: false,
             rail_h,
         }
     }
 
-    fn layer_at(self, y: f32, bounds: Bounds) -> i32 {
-        layer_at(y - self.offset, bounds, self.rail_h)
+    fn position(self) -> f32 {
+        let speed = if self.precise { PRECISE_SPEED } else { 1.0 };
+        self.held + (self.pointer - self.origin) * speed
+    }
+
+    fn hold(&mut self, position: f32) {
+        self.held = position;
+        self.origin = self.pointer;
+    }
+
+    fn follow(&mut self, y: f32, precise: bool, bounds: Bounds) -> i32 {
+        if precise != self.precise {
+            self.hold(self.position().clamp(0.0, self.rail_h));
+            self.precise = precise;
+        }
+        self.pointer = y;
+        layer_at(self.position(), bounds, self.rail_h)
     }
 }
 
@@ -372,8 +401,10 @@ impl Drag {
         }
     }
 
-    pub(crate) fn follow(&mut self, y: f32, bounds: Bounds) -> LayerRange {
-        let layer = self.grab.layer_at(y, bounds);
+    /// Moves the pointer to `y` and returns the section this gesture shows there. A `precise`
+    /// move covers [`PRECISE_SPEED`] of the distance.
+    pub(crate) fn follow(&mut self, y: f32, precise: bool, bounds: Bounds) -> LayerRange {
+        let layer = self.grab.follow(y, precise, bounds);
         match &mut self.axis {
             Axis::Edge {
                 edge: Edge::High,
@@ -397,7 +428,7 @@ impl Drag {
                 let mut high = layer;
                 if starts && let Some(marker) = *marker {
                     high = bounds.snap(marker);
-                    self.grab.offset = y - edge_y(high, bounds, self.grab.rail_h);
+                    self.grab.hold(edge_y(high, bounds, self.grab.rail_h));
                 }
                 LayerRange {
                     low: bounds.min,
@@ -472,6 +503,19 @@ fn overlay(section: Option<LayerRange>, hover: bool, drag: Option<Drag>) -> Opti
         })
     } else {
         Some(Overlay::Readout(range))
+    }
+}
+
+/// The layer typed as `text`, saturated to `i32`; the rail clamps it to its bounds.
+pub(crate) fn parse_layer(text: &str) -> Option<i32> {
+    use std::num::IntErrorKind;
+    match text.trim().parse::<i32>() {
+        Ok(layer) => Some(layer),
+        Err(error) => match error.kind() {
+            IntErrorKind::PosOverflow => Some(i32::MAX),
+            IntErrorKind::NegOverflow => Some(i32::MIN),
+            _ => None,
+        },
     }
 }
 
@@ -611,13 +655,13 @@ mod tests {
     fn a_full_band_drag_anchors_the_nearest_end() {
         let mut upper = Drag::start(None, HEIGHT * 0.25, BOUNDS, HEIGHT);
         assert_eq!(upper.edge(), Some(Edge::Low));
-        let low = upper.follow(HEIGHT * 0.4, BOUNDS);
+        let low = upper.follow(HEIGHT * 0.4, false, BOUNDS);
         assert_eq!(low.high, BOUNDS.max);
         assert!(low.low < BOUNDS.max);
 
         let mut lower = Drag::start(None, HEIGHT * 0.75, BOUNDS, HEIGHT);
         assert_eq!(lower.edge(), Some(Edge::High));
-        let high = lower.follow(HEIGHT * 0.6, BOUNDS);
+        let high = lower.follow(HEIGHT * 0.6, false, BOUNDS);
         assert_eq!(high.low, BOUNDS.min);
         assert!(high.high > BOUNDS.min);
     }
@@ -627,8 +671,8 @@ mod tests {
         let range = LayerRange::new(40, 60);
         let y = edge_y(60, BOUNDS, HEIGHT) + 3.0;
         let mut drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
-        assert_eq!(drag.follow(y, BOUNDS), range);
-        let moved = drag.follow(y + 40.0, BOUNDS);
+        assert_eq!(drag.follow(y, false, BOUNDS), range);
+        let moved = drag.follow(y + 40.0, false, BOUNDS);
         assert_eq!(moved.low, range.low);
         assert!(moved.high < range.high);
     }
@@ -638,10 +682,21 @@ mod tests {
         let range = LayerRange::new(40, 60);
         let y = edge_y(50, BOUNDS, HEIGHT);
         let mut drag = Drag::start(Some(range), y, BOUNDS, HEIGHT);
-        let moved = drag.follow(y + HEIGHT, BOUNDS);
+        let moved = drag.follow(y + HEIGHT, false, BOUNDS);
         assert_eq!(moved.span(), range.span());
         assert_eq!(moved.low, BOUNDS.min);
         assert_eq!(drag.from(), Some(range));
+    }
+
+    #[test]
+    fn a_precise_drag_covers_an_eighth_without_a_jump() {
+        let y = edge_y(90, BOUNDS, HEIGHT);
+        let mut drag = Drag::start(Some(LayerRange::new(13, 90)), y, BOUNDS, HEIGHT);
+        assert_eq!(drag.follow(y + 40.0, false, BOUNDS).high, 80);
+        assert_eq!(drag.follow(y + 40.0, true, BOUNDS).high, 80);
+        assert_eq!(drag.follow(y + 80.0, true, BOUNDS).high, 79);
+        assert_eq!(drag.follow(y + 80.0, false, BOUNDS).high, 79);
+        assert_eq!(drag.follow(y + 120.0, false, BOUNDS).high, 69);
     }
 
     const WORLD: Bounds = Bounds { min: -64, max: 319 };
@@ -656,11 +711,11 @@ mod tests {
     #[test]
     fn a_world_drag_starts_at_the_marker_and_passes_it_on_the_way_up() {
         let mut drag = world(Some(150)).drag(None, 5.0, HEIGHT);
-        assert_eq!(drag.follow(5.0, WORLD), WORLD.all());
-        assert_eq!(drag.follow(7.0, WORLD), LayerRange::new(-64, 150));
-        assert_eq!(drag.follow(20.0, WORLD).high, 135);
-        assert_eq!(drag.follow(-60.0, WORLD).high, 225);
-        assert_eq!(drag.follow(-HEIGHT, WORLD), WORLD.all());
+        assert_eq!(drag.follow(5.0, false, WORLD), WORLD.all());
+        assert_eq!(drag.follow(7.0, false, WORLD), LayerRange::new(-64, 150));
+        assert_eq!(drag.follow(20.0, false, WORLD).high, 135);
+        assert_eq!(drag.follow(-60.0, false, WORLD).high, 225);
+        assert_eq!(drag.follow(-HEIGHT, false, WORLD), WORLD.all());
     }
 
     #[test]
@@ -668,7 +723,7 @@ mod tests {
         let pressed = |section, y| {
             let mut drag = world(Some(150)).drag(section, y, HEIGHT);
             assert_eq!(drag.edge(), Some(Edge::High));
-            drag.follow(y, WORLD)
+            drag.follow(y, false, WORLD)
         };
         let above = edge_y(223, WORLD, HEIGHT);
         let below = edge_y(32, WORLD, HEIGHT);
@@ -693,6 +748,16 @@ mod tests {
         assert_eq!(step(Some(150), 318, 1), None);
         assert_eq!(step(Some(150), 319, 1), None);
         assert_eq!(step(Some(150), -64, -1), Some(-64));
+    }
+
+    #[test]
+    fn typed_layers_saturate_and_reject_anything_but_a_number() {
+        assert_eq!(parse_layer(" -12 "), Some(-12));
+        assert_eq!(parse_layer("99999999999"), Some(i32::MAX));
+        assert_eq!(parse_layer("-99999999999"), Some(i32::MIN));
+        for text in ["", "-", "1.5", "y64"] {
+            assert_eq!(parse_layer(text), None, "{text:?}");
+        }
     }
 
     #[test]

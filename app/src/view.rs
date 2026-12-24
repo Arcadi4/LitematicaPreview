@@ -639,18 +639,12 @@ fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
     row().grow(1.0).min_w(0.0).h_full().center_y().child(input)
 }
 
-fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, band: section::Band) -> El {
+fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) -> El {
     let entry = s.section_entry.as_ref();
     let cell = |edge: section::Edge, label: String| match entry {
         Some(entry) if entry.edge == edge => section_entry(kit, entry),
         _ => section_number(kit, edge, label),
     };
-    let centre = if rail.is_ceiling() {
-        section::CAP_HEIGHT
-    } else {
-        band.height
-    };
-    let top = (band.top + centre * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
     let border = match entry {
         Some(entry) if entry.invalid => kit.c.danger.fg,
         Some(_) => kit.c.border_focus,
@@ -660,7 +654,7 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, band: sect
         .key("section-readout")
         .absolute(0.0, top)
         .w(112.0)
-        .h(26.0)
+        .h(section::READOUT_HEIGHT)
         .center_y()
         .radius(6.0)
         .fill(kit.c.bg_base)
@@ -831,9 +825,23 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             interactive,
         }) => {
             rail = rail.child(section_picker(kit, bounds, centre, interactive));
+            if interactive {
+                let ruler = section::ruler_top(
+                    section::edge_y(centre, bounds, section::RAIL_HEIGHT),
+                    section::RAIL_HEIGHT,
+                );
+                let top = section::readout_beside(ruler, section::RAIL_HEIGHT);
+                rail = rail.child(section_readout(s, kit, model, range, top));
+            }
         }
         Some(Overlay::Readout(range)) => {
-            rail = rail.child(section_readout(s, kit, model, range, band));
+            let height = if ceiling {
+                section::CAP_HEIGHT
+            } else {
+                band.height
+            };
+            let top = section::readout_top(band.top + height * 0.5, section::RAIL_HEIGHT);
+            rail = rail.child(section_readout(s, kit, model, range, top));
         }
         None => {}
     }

@@ -56,6 +56,8 @@ impl HiddenLiquids {
         }
     }
 }
+pub(crate) const READOUT_HEIGHT: f32 = 26.0;
+const READOUT_GAP: f32 = 4.0;
 
 /// Every source block layer in the loaded schematic or world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,8 +229,8 @@ impl Rail {
         Some(handle_top(marker?, self.bounds, rail_h) + CAP_HEIGHT * 0.5)
     }
 
-    /// The rail panel for the current state, if any. `editing` holds the readout open while a
-    /// layer is typed into it.
+    /// The rail panel for the current state, if any. A thin range shows its neighbouring
+    /// layers. `editing` holds the panel open while a layer is typed.
     pub(crate) fn overlay(
         self,
         section: Option<LayerRange>,
@@ -236,14 +238,17 @@ impl Rail {
         drag: Option<Drag>,
         editing: bool,
     ) -> Option<Overlay> {
+        if !(hover || editing || drag.is_some()) {
+            return None;
+        }
         let range = section.unwrap_or_else(|| self.bounds.all());
-        if editing {
+        if self.is_ceiling() || section.is_none() || !range.is_thin() {
             return Some(Overlay::Readout(range));
         }
-        if !self.is_ceiling() {
-            return overlay(section, hover, drag);
-        }
-        (hover || drag.is_some()).then_some(Overlay::Readout(range))
+        Some(Overlay::Picker {
+            centre: drag.map_or(range.low, |drag| drag.picker_centre(range)),
+            interactive: drag.is_none(),
+        })
     }
 }
 
@@ -472,38 +477,15 @@ impl Drag {
     }
 }
 
-/// What the rail shows above its band besides the section readout.
+/// The panel left of the track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Overlay {
     Readout(LayerRange),
-    Picker { centre: i32, interactive: bool },
-}
-
-/// The rail panel of a range for the current hover and gesture, if any. A thin section
-/// shows its neighbouring layers; a tall one shows its range.
-fn overlay(section: Option<LayerRange>, hover: bool, drag: Option<Drag>) -> Option<Overlay> {
-    let range = section?;
-    if let Some(drag) = drag {
-        return Some(if range.is_thin() {
-            Overlay::Picker {
-                centre: drag.picker_centre(range),
-                interactive: false,
-            }
-        } else {
-            Overlay::Readout(range)
-        });
-    }
-    if !hover {
-        return None;
-    }
-    if range.is_thin() {
-        Some(Overlay::Picker {
-            centre: range.low,
-            interactive: true,
-        })
-    } else {
-        Some(Overlay::Readout(range))
-    }
+    /// Neighbouring layers to pick from, beside the readout while `interactive`.
+    Picker {
+        centre: i32,
+        interactive: bool,
+    },
 }
 
 /// The layer typed as `text`, saturated to `i32`; the rail clamps it to its bounds.
@@ -588,6 +570,21 @@ pub(crate) fn ruler_rows(centre: i32, bounds: Bounds) -> [Option<i32>; RULER_ROW
 /// Ruler panel top so its centre row sits at `centre_y`, clamped to the rail.
 pub(crate) fn ruler_top(centre_y: f32, rail_h: f32) -> f32 {
     (centre_y - RULER_HEIGHT * 0.5).clamp(0.0, (rail_h - RULER_HEIGHT).max(0.0))
+}
+
+/// Readout top so it sits level with `centre_y`, clamped to the rail.
+pub(crate) fn readout_top(centre_y: f32, rail_h: f32) -> f32 {
+    (centre_y - READOUT_HEIGHT * 0.5).clamp(0.0, rail_h - READOUT_HEIGHT)
+}
+
+/// Readout top so it sits just below the ruler, or above it at the rail's lower end.
+pub(crate) fn readout_beside(ruler_top: f32, rail_h: f32) -> f32 {
+    let below = ruler_top + RULER_HEIGHT + READOUT_GAP;
+    if below + READOUT_HEIGHT <= rail_h {
+        below
+    } else {
+        ruler_top - READOUT_GAP - READOUT_HEIGHT
+    }
 }
 
 /// Ruler panel left so it hugs the rail's left edge, with a gap before the handle.
@@ -782,27 +779,29 @@ mod tests {
 
     #[test]
     fn overlays_follow_hover_and_thinness() {
+        let rail = Rail {
+            bounds: BOUNDS,
+            mode: Mode::Range,
+        };
         let tall = LayerRange::new(30, 60);
         let thin = LayerRange::new(37, 37);
-        assert_eq!(overlay(Some(tall), false, None), None);
-        assert_eq!(
-            overlay(Some(tall), true, None),
-            Some(Overlay::Readout(tall))
-        );
-        assert_eq!(
-            overlay(Some(thin), true, None),
+        let picker = |interactive| {
             Some(Overlay::Picker {
                 centre: 37,
-                interactive: true
+                interactive,
             })
-        );
+        };
+        assert_eq!(rail.overlay(Some(tall), false, None, false), None);
+        for (hover, editing) in [(true, false), (false, true)] {
+            let shown = |section| rail.overlay(section, hover, None, editing);
+            assert_eq!(shown(None), Some(Overlay::Readout(BOUNDS.all())));
+            assert_eq!(shown(Some(tall)), Some(Overlay::Readout(tall)));
+            assert_eq!(shown(Some(thin)), picker(true));
+        }
         let drag = Drag::start(Some(thin), edge_y(37, BOUNDS, HEIGHT), BOUNDS, HEIGHT);
         assert_eq!(
-            overlay(Some(thin), false, Some(drag)),
-            Some(Overlay::Picker {
-                centre: 37,
-                interactive: false
-            })
+            rail.overlay(Some(thin), false, Some(drag), false),
+            picker(false)
         );
     }
 

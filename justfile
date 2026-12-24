@@ -38,14 +38,14 @@ fmt:
     cargo fmt --all
 
 lint:
-    cargo {{core_patch}} clippy --workspace --all-targets {{locked}} -- -D warnings
+    cargo clippy {{core_patch}} --workspace --all-targets {{locked}} -- -D warnings
 
 test:
     cargo {{core_patch}} test --workspace {{locked}}
 
 check:
     cargo fmt --all -- --check
-    cargo {{core_patch}} clippy --workspace --all-targets {{locked}} -- -D warnings
+    cargo clippy {{core_patch}} --workspace --all-targets {{locked}} -- -D warnings
     cargo {{core_patch}} test --workspace {{locked}}
 
 package-windows *args:

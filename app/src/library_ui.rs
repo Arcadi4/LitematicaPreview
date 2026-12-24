@@ -734,6 +734,20 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_someone_opens_is_shown_whatever_was_open_before() {
+        let files = Files::new(&["one/only.nbt", "two/a.nbt", "two/b.nbt", "hut.nbt"]);
+        for (folder, tabs) in [("one", ["hut", "only"].as_slice()), ("two", &["hut"])] {
+            let mut window = files.window();
+            window.open(&[&files.0.join("hut.nbt")]);
+            window.0.update(|s, _| s.sidebar.set_open(false));
+            window.open(&[&files.0.join(folder)]);
+            assert_eq!(window.tabs(), tabs);
+            assert_eq!(window.active().as_deref(), tabs.last().copied());
+            assert!(window.0.state.sidebar.is_open());
+        }
+    }
+
+    #[test]
     fn the_launch_folder_opens_without_a_tab() {
         let files = Files::new(&["library/one.nbt"]);
         let mut window = files.window();

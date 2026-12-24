@@ -445,6 +445,16 @@ impl Library {
         self.tree.reveal(&id, tx)
     }
 
+    /// Selects the row of `source`, unless the filter hides it.
+    pub(crate) fn select(&mut self, source: &Source) {
+        if let Some(id) = self.find(source).map(str::to_owned)
+            && self.tree.is_match(&id)
+        {
+            self.tree.expand_to(&id);
+            self.tree.select(&id);
+        }
+    }
+
     /// The item before or after `source` among those the filter keeps.
     pub(crate) fn step(&self, source: &Source, delta: isize) -> Option<&Item> {
         let mut at = self.position(source)?;

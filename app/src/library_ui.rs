@@ -652,16 +652,16 @@ mod tests {
         let mut window = files.window();
         window.open(&[&files.0]);
         assert_eq!(window.count(HEADING).as_deref(), Some("3"));
-        window.click("saves/Survival/region");
-        window.click("saves/Survival/DIM-1");
-        window.click("saves/Survival/region");
+        window.click("saves/Survival/:region");
+        window.click("saves/Survival/:DIM-1:region");
+        window.click("saves/Survival/:region");
         assert_eq!(window.tabs(), ["Survival", "Nether (Survival)"]);
 
         let far = files.0.join("saves/Survival/region/r.7.0.mca");
         window.open(&[&far]);
         assert_eq!(window.tabs(), ["Survival", "Nether (Survival)"]);
         assert_eq!(window.sources()[0], Source::File(far));
-        assert_eq!(window.highlighted(), Some("saves/Survival/region"));
+        assert_eq!(window.highlighted(), Some("saves/Survival/:region"));
     }
 
     #[test]

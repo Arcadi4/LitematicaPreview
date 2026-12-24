@@ -1,10 +1,14 @@
+<!-- Images use www.github.com so that GitHub serves them through its image proxy. Relative paths go to raw.githubusercontent.com, which fails on some networks. -->
 <div align="center">
-  <img src="assets/icon.png" alt="Litematica Preview 图标" width="200"/>
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/icon.png" alt="Litematica Preview 图标" width="96"/>
   <h1>Litematica Preview</h1>
-  <p><strong>适用于 Windows、macOS 和 Linux 的 Minecraft 投影与结构查看器</strong></p>
+  <p><strong>不用启动游戏，就能以 3D 方式查看 Minecraft 投影和存档。</strong></p>
 
-[![Rune](https://img.shields.io/badge/UI-Rune-5546eb?style=flat-square)](https://github.com/anomalyco/rune)
-[![Nucleation](https://img.shields.io/badge/Powered%20by-Nucleation-ff8c00?style=flat-square)](https://github.com/Schem-at/Nucleation)
+[![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?include_prereleases&style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
+
+**[下载 Windows、macOS 和 Linux 版](https://github.com/Arcadi4/LitematicaPreview/releases)**
+
+[功能](#功能) · [安装](#安装) · [操作](#操作) · [限制](#限制)
 
 </div>
 
@@ -14,52 +18,122 @@
 
 <!-- README-I18N:END -->
 
-Litematica Preview 是一款适用于 Windows、macOS 和 Linux 的原生桌面应用，支持在本地以 3D 方式预览 `.litematic`、`.schem`、`.schematic`、`.nbt`、`.snbt`、`.mcstructure`、`.mca` 和 `.nusn` 文件。
-
 <p align="center">
-  <img src="assets/screenshots/world.webp" alt="围绕镜头流式加载的 Minecraft 世界，可见森林、河流和阴影" width="100%"/>
-</p>
-<p align="center">
-  <img src="assets/screenshots/schematic.webp" alt="在标签页中打开四个投影，当前显示 Civic Dude 的 CMIS 仓储系统" width="49%"/>
-  <img src="assets/screenshots/sun.webp" alt="“World Previews”页面，可拖动浮空岛上方的太阳" width="49%"/>
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/shaders.webp" alt="应用窗口中的金色塔楼和绿色圆顶宫殿，由 Photon 光影包渲染，太阳低垂" width="100%"/>
 </p>
 
-## 亮点
+免费的桌面应用，可以离线使用，自带 Minecraft 原版材质。支持 `.litematic`、`.schem`、`.schematic`、`.nbt`、`.snbt`、`.mcstructure`、`.nusn` 文件，以及 Java 版世界（`.mca`）。
 
-- 在同一个窗口中用标签页打开多个投影。打开文件夹或单个文件时，可以通过已缓存的缩略图浏览同目录中的投影。
-- 支持旋转、平移，并以指针位置为中心缩放。可在偏好设置中并排比较正交和透视视角：世界的视角在 **World Previews** 中选择，投影的视角在 **Controls** 中选择。
-- 阴影让地形起伏一目了然。在偏好设置的 **World Previews** 中拖动浮空岛上方的太阳，即可调整时间。
-- 按 V 进入飞行，滚动滚轮调整速度，按 Escape 返回旋转视角。可在偏好设置中修改快捷键、视野和鼠标灵敏度。
-- 可将预览复制到剪贴板，或保存为 PNG、JPEG 图片。支持按优先级叠加 Minecraft Java 资源包，缺失纹理使用内置资源。
-- 大型投影可以边加载边预览，支持调整分块大小和工作线程数。
+*光影包、推荐包、切开世界、隐藏水和岩浆、天空、文件夹树将随下一个版本推出，v1.0.0-rc.4 尚不包含。*
+
+## 功能
+
+### 加载光影包
+
+用 Iris 或 OptiFine 光影包渲染你的建筑，时间可以随意选择。上图使用的是 Photon。
+
+可在应用内从 Modrinth 下载 Photon、Complementary、BSL 等推荐光影包，也可导入 ZIP 文件。光影在透视视角下生效。
+
+### 切开建筑和世界
+
+向下拖动层级滑轨，就能看到房间内部和地下洞穴。世界的切面是带轮廓线的深色平面，远近都不会和洞穴地面混淆。还可以隐藏水和岩浆，看清下面的样子。查看投影时，可以只显示一层，照着逐层搭建。
+
+<p align="center">
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/world-cut.webp" alt="切开的世界：平整的切面下露出一个垂着藤蔓的大洞穴，后面是长满树木的山丘，旁边是层级滑轨" width="100%"/>
+</p>
+
+### 在世界中漫游
+
+区块围绕镜头加载。按 <kbd>V</kbd> 开始飞行。拖动太阳，山丘和树木的影子会随之移动。还可以加上天空，或者让整片土地浮在云海之上。
+
+<p align="center">
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/world.webp" alt="应用窗口中的雪山山脊、森林和河流，地面下方是云层，天空被晚霞染成橙色" width="100%"/>
+</p>
+
+### 浏览文件夹
+
+打开一个文件夹，就能看到其中各级目录的投影和世界，投影带有缩略图。按 <kbd>Ctrl</kbd>+<kbd>F</kbd>（macOS 上为 <kbd>⌘</kbd>+<kbd>F</kbd>）可以按名称查找。切换标签页时，视角和显示的层都会保留。
+
+<p align="center">
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/library.webp" alt="带缩略图的文件夹树，以及标签页中打开的三个投影" width="100%"/>
+</p>
+
+### 其他功能
+
+- 大型投影分块加载，加载时就可以转动视角。
+- 下载推荐的材质包，或导入自己的资源包，拖动即可调整顺序。
+- 复制当前画面，或保存为 PNG、JPEG。
+- 切换透视和正交视角，或直接跳到等轴测、俯视角度。
 
 ## 安装
 
-从 [发布页面](https://github.com/Arcadi4/LitematicaPreview/releases) 下载最新版本：
+从[发布页面](https://github.com/Arcadi4/LitematicaPreview/releases)下载适合你系统的文件。应用的起始页提供了示例投影和一个小型世界，可以先试试。
 
-### Windows x64
+<details>
+<summary><strong>Windows x64</strong></summary>
 
-选择**安装包**（`LitematicaPreview-<version>-x86_64-setup.exe`）可自选安装目录，也可以注册支持的文件类型。使用**便携版 ZIP**（`LitematicaPreview-<version>-x86_64-portable.zip`）时，解压后运行 `LitematicaPreview.exe`。
+- **安装包：** 运行 `LitematicaPreview-<version>-x86_64-setup.exe`。
+- **便携版：** 解压 `LitematicaPreview-<version>-x86_64-portable.zip`，运行 `LitematicaPreview.exe`。
 
-### macOS
+</details>
 
-打开适用于 Apple 芯片（`aarch64`）或 Intel（`x86_64`）的 `.dmg`，将 Litematica Preview 拖入“应用程序”。也可运行 `brew install --cask Arcadi4/tap/litematica-preview`。如需在访达中使用“快速查看”，可安装 [LitematicaQL](https://github.com/Arcadi4/LitematicaQL)。
+<details>
+<summary><strong>macOS</strong></summary>
 
-### Linux x64
-
-通过 `sudo apt install ./LitematicaPreview-<version>-x86_64.deb` 安装 **Debian 包**（`LitematicaPreview-<version>-x86_64.deb`），或对 **AppImage**（`LitematicaPreview-<version>-x86_64.AppImage`）执行 `chmod +x` 后运行。
-
-Linux 需要兼容的 Vulkan 驱动。AppImage 通过内置的 [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate/issues) 更新。Debian 包不会在应用内更新；稳定版会安装签名的 apt 源，后续可用以下命令更新：
+打开适用于 Apple 芯片（`aarch64`）或 Intel（`x86_64`）的 `.dmg`，把应用拖进“应用程序”。从 1.0.0 正式版起，也可以用 Homebrew 安装：
 
 ```bash
-sudo apt update
-sudo apt install litematica-preview
+brew install --cask Arcadi4/tap/litematica-preview
 ```
 
-### 更新来源
+如需在访达中使用“快速查看”，见 [LitematicaQL](https://github.com/Arcadi4/LitematicaQL)。
 
-Windows 和 macOS（包括通过 Homebrew 安装的版本）可在偏好设置中检查更新。中国大陆用户建议选择 **Cloudflare**，其他地区可使用 **GitHub**。关闭应用内更新后，更新来源选项将隐藏。
+</details>
+
+<details>
+<summary><strong>Linux x64</strong></summary>
+
+两者都需要 Vulkan 驱动。
+
+- **Debian 包：** `sudo apt install ./LitematicaPreview-<version>-x86_64.deb`。安装正式版后，可以通过 apt 更新。
+- **AppImage：** 先执行 `chmod +x LitematicaPreview-<version>-x86_64.AppImage`，再打开。它通过 [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) 更新。
+
+</details>
+
+## 操作
+
+| 操作             | 方法                                                                                                                                           |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| 打开             | 把文件或文件夹拖进窗口                                                                                                                         |
+| 旋转、平移、缩放 | 左键拖动、右键拖动、滚轮                                                                                                                       |
+| 重置视角         | <kbd>F</kbd>                                                                                                                                   |
+| 飞行             | 按 <kbd>V</kbd>，用 <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> 移动，<kbd>Space</kbd> 上升，<kbd>Ctrl</kbd> 下降，<kbd>Esc</kbd> 退出 |
+
+按键可以在偏好设置中修改。
+
+## 限制
+
+- 不能编辑或转换投影，也没有材料列表。
+- 世界必须来自 Java 版。基岩版支持 `.mcstructure` 文件。
+- 推荐的光影包目前只在 macOS 上测试过。其他光影包的画面可能不正常。
+- 使用光影包时，远处的方块可能隐入雾中，也没有天气效果。彩色方块光需要在 macOS 上使用 Photon。
+
+## 从源代码构建
+
+需要安装 [Rust](https://rustup.rs)、[just](https://github.com/casey/just) 和 C++ 编译器。
+
+```bash
+just dev      # run the app
+just preview  # optimized build
+just check    # formatting, lints and tests
+```
 
 ## 致谢
 
-非常感谢 [@Nano112](https://github.com/Nano112) 的 [Nucleation](https://github.com/Schem-at/Nucleation) 项目为解析与网格生成管线提供支持。
+- [@Nano112](https://github.com/Nano112) 的 [Nucleation](https://github.com/Schem-at/Nucleation) 负责读取文件并生成模型，非常感谢！
+- [Rune](https://github.com/anomalyco/rune) 负责绘制界面。
+- 示例投影的作者见 [fixtures/README.md](./fixtures/README.md)。
+- 图片中的建筑来自 [NetherGames](https://github.com/NetherGamesMC)，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可，经修改并由基岩版转换而来。地形由 Apollo 的 [Tectonic](https://modrinth.com/datapack/tectonic) 生成。
+- 光影包：SixthSurge 的 [Photon](https://modrinth.com/shader/photon-shader) 和 EminGT 的 [Complementary Reimagined](https://modrinth.com/shader/complementary-reimagined)。
+
+本项目不是 Minecraft 官方产品，未经 Mojang 或 Microsoft 批准，也与其没有关联。

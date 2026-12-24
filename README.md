@@ -1,10 +1,14 @@
+<!-- Images use www.github.com so that GitHub serves them through its image proxy. Relative paths go to raw.githubusercontent.com, which fails on some networks. -->
 <div align="center">
-  <img src="assets/icon.png" alt="Litematica Preview icon" width="200"/>
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/icon.png" alt="Litematica Preview icon" width="96"/>
   <h1>Litematica Preview</h1>
-  <p><strong>Minecraft schematic viewer for Windows, macOS, and Linux</strong></p>
+  <p><strong>Open your Minecraft builds and worlds in 3D, without starting the game.</strong></p>
 
-[![Rune](https://img.shields.io/badge/UI-Rune-5546eb?style=flat-square)](https://github.com/anomalyco/rune)
-[![Nucleation](https://img.shields.io/badge/Powered%20by-Nucleation-ff8c00?style=flat-square)](https://github.com/Schem-at/Nucleation)
+[![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?include_prereleases&style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
+
+**[Download for Windows, macOS and Linux](https://github.com/Arcadi4/LitematicaPreview/releases)**
+
+[Features](#features) · [Install](#install) · [Controls](#controls) · [Limits](#limits)
 
 </div>
 
@@ -14,52 +18,122 @@
 
 <!-- README-I18N:END -->
 
-Litematica Preview is a native desktop viewer for Windows, macOS, and Linux. It previews `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure`, `.mca`, and `.nusn` files locally in 3D.
-
 <p align="center">
-  <img src="assets/screenshots/world.webp" alt="A Minecraft world streamed around the camera, with forests, rivers and shadows" width="100%"/>
-</p>
-<p align="center">
-  <img src="assets/screenshots/schematic.webp" alt="Four schematics open in tabs, showing the CMIS storage system by Civic Dude" width="49%"/>
-  <img src="assets/screenshots/sun.webp" alt="The World Previews page, with a sun to drag above a floating island" width="49%"/>
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/shaders.webp" alt="A palace with golden towers and green domes in the app window, lit by a low sun under the Photon shader pack" width="100%"/>
 </p>
 
-## Highlights
+A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
 
-- Open several schematics in one window with tabs. Open a folder or a single file to browse nearby schematics with cached thumbnails.
-- Orbit, pan and zoom toward the pointer. In Preferences, compare orthographic and perspective views side by side. Choose a view for worlds under **World Previews** and for schematics under **Controls**.
-- See the shape of the land by its shadows. Grab the sun above a floating island in Preferences → **World Previews** to change the time of day.
-- Press V to fly, scroll to change speed and press Escape to return to orbit. Adjust key bindings, field of view and mouse sensitivity in Preferences.
-- Copy the preview or save it as PNG or JPEG. Stack Minecraft Java resource packs in priority order, with bundled textures as the fallback.
-- Preview large schematics progressively with configurable chunk sizes and worker counts.
+*Coming in the next release, not in v1.0.0-rc.4: shader packs, recommended packs, world cuts, hidden water and lava, skies, and the folder tree.*
+
+## Features
+
+### Light it with a shader pack
+
+See your build in the light of an Iris or OptiFine shader pack, at any time of day. The picture above uses Photon.
+
+Download Photon, Complementary, BSL and other recommended packs from Modrinth inside the app, or import a ZIP. Packs work in the perspective view.
+
+### Cut builds and worlds open
+
+Drag the layer rail down to look into rooms and caves. In a world, cut ground is flat, dark and outlined, so you can tell it from a cave floor at any distance. Hide water and lava to see what is below them. In a schematic, you can show a single layer and build along.
+
+<p align="center">
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/world-cut.webp" alt="A world cut open: a large cave with hanging vines below the flat cut, a wooded hill behind it, and the layer rail at the side" width="100%"/>
+</p>
+
+### Walk through a world
+
+Land loads around the camera. Press <kbd>V</kbd> to fly. Move the sun, and the shadows of hills and trees move with it. Add a sky, or let the land float above the clouds.
+
+<p align="center">
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/world.webp" alt="A snowy ridge, forests and a river in the app window, with clouds below the land and an orange evening sky" width="100%"/>
+</p>
+
+### Browse your folders
+
+Open a folder to see every schematic and world below it, with thumbnails for schematics. Press <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS) to find one by name. Tabs remember their camera and layers.
+
+<p align="center">
+  <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/library.webp" alt="A folder tree with thumbnails, and three builds open in tabs" width="100%"/>
+</p>
+
+### And more
+
+- Turn the camera while a large build still loads, piece by piece.
+- Download recommended texture packs or import your own, and drag them into order.
+- Copy the view as a picture, or save it as PNG or JPEG.
+- Switch between perspective and orthographic, or jump to the isometric or top view.
 
 ## Install
 
-Download the latest release from the [release page](https://github.com/Arcadi4/LitematicaPreview/releases).
+Download the file for your system from the [release page](https://github.com/Arcadi4/LitematicaPreview/releases). The start page of the app has sample builds and a small world to try.
 
-### Windows x64
+<details>
+<summary><strong>Windows x64</strong></summary>
 
-Choose the **installer** (`LitematicaPreview-<version>-x86_64-setup.exe`) to select an install directory and optionally register file types. Or extract the **portable ZIP** (`LitematicaPreview-<version>-x86_64-portable.zip`) and run `LitematicaPreview.exe`.
+- **Installer:** run `LitematicaPreview-<version>-x86_64-setup.exe`.
+- **Portable:** extract `LitematicaPreview-<version>-x86_64-portable.zip` and run `LitematicaPreview.exe`.
 
-### macOS
+</details>
 
-Open the `.dmg` for Apple silicon (`aarch64`) or Intel (`x86_64`), then drag Litematica Preview to Applications. You can also install it with `brew install --cask Arcadi4/tap/litematica-preview`. For Finder Quick Look, see [LitematicaQL](https://github.com/Arcadi4/LitematicaQL).
+<details>
+<summary><strong>macOS</strong></summary>
 
-### Linux x64
-
-Install the **Debian package** (`LitematicaPreview-<version>-x86_64.deb`) with `sudo apt install ./LitematicaPreview-<version>-x86_64.deb`, or make the **AppImage** (`LitematicaPreview-<version>-x86_64.AppImage`) executable with `chmod +x` and run it.
-
-Linux requires a compatible Vulkan driver. AppImage updates use the bundled [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate/issues). Debian packages do not update from the app. Stable packages enroll a signed apt source for upgrades:
+Open the `.dmg` for Apple silicon (`aarch64`) or Intel (`x86_64`) and drag the app to Applications. From the stable 1.0.0 release on, Homebrew works too:
 
 ```bash
-sudo apt update
-sudo apt install litematica-preview
+brew install --cask Arcadi4/tap/litematica-preview
 ```
 
-### Update sources
+For Quick Look in Finder, see [LitematicaQL](https://github.com/Arcadi4/LitematicaQL).
 
-Windows and macOS, including Homebrew installations, can check for updates in Preferences. Choose **Cloudflare** if you are in mainland China, or **GitHub** otherwise. Turn off in-app updates to hide the source setting.
+</details>
 
-## Acknowledgements
+<details>
+<summary><strong>Linux x64</strong></summary>
 
-Great thanks to [@Nano112](https://github.com/Nano112)'s project [Nucleation](https://github.com/Schem-at/Nucleation) for powering the whole parsing and meshing pipeline.
+Both need a Vulkan driver.
+
+- **Debian package:** `sudo apt install ./LitematicaPreview-<version>-x86_64.deb`. Stable versions then update through apt.
+- **AppImage:** run `chmod +x LitematicaPreview-<version>-x86_64.AppImage`, then open it. It updates with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate).
+
+</details>
+
+## Controls
+
+| To               | Use                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Open             | Drop files or a folder on the window                                                                                                      |
+| Turn, move, zoom | Left drag, right drag, scroll                                                                                                             |
+| Reset the view   | <kbd>F</kbd>                                                                                                                              |
+| Fly              | <kbd>V</kbd>, then <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, <kbd>Space</kbd> up, <kbd>Ctrl</kbd> down, <kbd>Esc</kbd> to stop |
+
+You can change the keys in the preferences.
+
+## Limits
+
+- The app does not edit or convert builds, and it has no material list.
+- Worlds must be from Java Edition. From Bedrock Edition, `.mcstructure` files open.
+- The recommended shader packs were tested on macOS, not yet on Windows or Linux. Other packs may look wrong.
+- Under a shader pack, fog can hide distant blocks, and there is no weather. Colored block light needs Photon on macOS.
+
+## Build from source
+
+You need [Rust](https://rustup.rs), [just](https://github.com/casey/just) and a C++ compiler.
+
+```bash
+just dev      # run the app
+just preview  # optimized build
+just check    # formatting, lints and tests
+```
+
+## Credits
+
+- [Nucleation](https://github.com/Schem-at/Nucleation) by [@Nano112](https://github.com/Nano112) reads the files and builds the geometry. Thank you!
+- [Rune](https://github.com/anomalyco/rune) draws the interface.
+- Sample builds: see [fixtures/README.md](./fixtures/README.md).
+- Builds in the pictures: [NetherGames](https://github.com/NetherGamesMC), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), edited and converted from Bedrock Edition. Terrain: [Tectonic](https://modrinth.com/datapack/tectonic) by Apollo.
+- Shader packs: [Photon](https://modrinth.com/shader/photon-shader) by SixthSurge and [Complementary Reimagined](https://modrinth.com/shader/complementary-reimagined) by EminGT.
+
+Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.

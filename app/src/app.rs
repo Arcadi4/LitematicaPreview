@@ -27,6 +27,7 @@ use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
+pub(crate) const SECTION_ENTRY: &str = "section-entry";
 /// Rows above and below the ones on screen that get thumbnails too.
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
@@ -333,6 +334,13 @@ pub(crate) enum Capture {
     Save(PathBuf),
 }
 
+/// A layer being typed into the rail's readout.
+pub(crate) struct SectionEntry {
+    pub edge: Edge,
+    pub edit: TextEdit,
+    pub invalid: bool,
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) preferences_path: PathBuf,
@@ -384,6 +392,7 @@ pub(crate) struct App {
     pub(crate) grid: bool,
     pub(crate) section_drag: Option<section::Drag>,
     pub(crate) section_hover: bool,
+    pub(crate) section_entry: Option<SectionEntry>,
     /// The rail's drawn rect, read by drag handlers for a stable y mapping.
     pub(crate) section_rail: Live<[f32; 4]>,
     section_wheel_accum: f32,
@@ -504,6 +513,7 @@ impl App {
             grid: false,
             section_drag: None,
             section_hover: false,
+            section_entry: None,
             section_rail: Live::new([0.0; 4]),
             section_wheel_accum: 0.0,
             drag_previous: [0.0; 2],
@@ -1426,6 +1436,7 @@ impl App {
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
+        self.section_entry = None;
         self.view_menu = false;
     }
 
@@ -2231,6 +2242,37 @@ impl App {
         self.set_section(current.with_edge(edge, target(current, bounds), bounds));
     }
 
+    pub(crate) fn edit_section_edge(&mut self, edge: Edge, tx: &mut Tx) {
+        let Some(bounds) = self.section_bounds() else {
+            return;
+        };
+        let range = self.section().unwrap_or_else(|| bounds.all());
+        self.section_entry = Some(SectionEntry {
+            edge,
+            edit: TextEdit::new(range.edge(edge).to_string()),
+            invalid: false,
+        });
+        tx.focus_when_shown(SECTION_ENTRY, false);
+    }
+
+    pub(crate) fn submit_section_entry(&mut self, tx: &mut Tx) {
+        let Some(entry) = &mut self.section_entry else {
+            return;
+        };
+        let Some(layer) = section::parse_layer(&entry.edit.text) else {
+            entry.invalid = true;
+            return;
+        };
+        let edge = entry.edge;
+        self.set_section_edge(edge, layer);
+        self.close_section_entry(tx);
+    }
+
+    pub(crate) fn close_section_entry(&mut self, tx: &mut Tx) {
+        self.section_entry = None;
+        tx.focus(VIEWPORT, false);
+    }
+
     pub(crate) fn step_section(&mut self, delta: i32) {
         if delta == 0 {
             return;
@@ -2266,14 +2308,14 @@ impl App {
                         );
                     }
                     if rail.is_ceiling() {
-                        self.set_section(state.follow(y, rail.bounds));
+                        self.set_section(state.follow(y, false, rail.bounds));
                     }
                     self.section_drag = Some(state);
                 }
             }
             Phase::Move => {
                 if let Some(state) = &mut self.section_drag {
-                    let range = state.follow(y, rail.bounds);
+                    let range = state.follow(y, tx.mods().shift, rail.bounds);
                     self.set_section(range);
                 }
             }
@@ -2591,7 +2633,7 @@ impl App {
             self.clear_filter(tx);
             return true;
         }
-        if self.active.is_none() {
+        if self.active.is_none() || tx.text_focused() {
             return false;
         }
         let bound = |action| self.preferences.binding(action).matches(event, tx);
@@ -2685,7 +2727,7 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, Mods, PhysicalInput, Runtime};
 
     fn file(path: &str) -> Source {
         Source::File(path.into())
@@ -3699,6 +3741,87 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(90) });
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+    }
+
+    #[test]
+    fn holding_shift_slows_a_drag_without_a_jump() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(0, 60))));
+        rt.frame(0.0);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        let start = drag_to(&mut rt, x, y + 100.0).high;
+        rt.physical_input(PhysicalInput::Modifiers(Mods {
+            shift: true,
+            ..Mods::default()
+        }));
+        let slow = drag_to(&mut rt, x, y + 180.0).high;
+        assert!((1..=3).contains(&(start - slow)), "{start} to {slow}");
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        let end = drag_to(&mut rt, x, y + 234.0).high;
+        assert!((9..=11).contains(&(slow - end)), "{slow} to {end}");
+    }
+
+    fn typing(app: App) -> Runtime<App> {
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        rt.pointer_move(rail[0] + section::TRACK_X, rail[1] + rail[3] * 0.5);
+        draw(&mut rt);
+        rt
+    }
+
+    fn press(rt: &mut Runtime<App>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        draw(rt);
+    }
+
+    fn type_layer(rt: &mut Runtime<App>, number: &str, layer: &str) {
+        click(rt, number);
+        for letter in layer.chars() {
+            press(rt, Key::Text(letter.to_string()));
+        }
+        press(rt, Key::Enter);
+    }
+
+    #[test]
+    fn a_typed_layer_applies_clamps_or_is_rejected() {
+        let mut rt = typing(world_app(Some(150)));
+        type_layer(&mut rt, "section-high-number", "40");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
+        assert!(rt.state.section_entry.is_none());
+
+        type_layer(&mut rt, "section-high-number", "fv");
+        press(&mut rt, Key::PageDown);
+        let entry = rt.state.section_entry.as_ref().expect("still typing");
+        assert!(entry.invalid);
+        assert_eq!(entry.edit.text, "fv");
+        assert!(!rt.state.spectator, "shortcuts stay off while typing");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.section_entry.is_none());
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
+
+        type_layer(&mut rt, "section-high-number", "-9999");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, -64)));
+        type_layer(&mut rt, "section-high-number", "9999");
+        assert_eq!(rt.state.section(), None);
+    }
+
+    #[test]
+    fn each_number_of_a_range_types_its_own_edge() {
+        let mut rt = typing(ready_app(Some(LayerRange::new(10, 50))));
+        type_layer(&mut rt, "section-low-number", "20");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(20, 50)));
+        type_layer(&mut rt, "section-high-number", "99");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(20, 63)));
+        type_layer(&mut rt, "section-high-number", "5");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(20, 20)));
     }
 
     #[test]

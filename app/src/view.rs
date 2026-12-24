@@ -1,7 +1,7 @@
 use litematica_preview_core::Liquid;
 use rune::{
-    Cursor, Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
-    Transition, Tx, col, el, icon, row, text,
+    Cursor, Cx, Edge, Effect, El, Key, Phase, PointerButton, Spring, SpringPair, Stagger,
+    TextStyle, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{
     Page as ShellPage, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation, TabOverflow,
@@ -9,10 +9,10 @@ use rune_kit::shell::{
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    Placement, Spinner, Switch, Toast, ToastRegion,
+    Placement, Spinner, Switch, TextInput, Toast, ToastRegion,
 };
 
-use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP};
+use crate::app::{App, Capture, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
@@ -573,27 +573,26 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
     picker
 }
 
-fn section_readout(kit: &Kit, rail: Rail, range: LayerRange, band: section::Band) -> El {
-    let (centre, label) = if rail.is_ceiling() {
-        (section::CAP_HEIGHT, format!("Y {}", range.high))
-    } else {
-        (band.height, format!("{}–{}", range.low, range.high))
+fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
+    let (key, help) = match edge {
+        section::Edge::High => ("section-high-number", "Type the top visible layer"),
+        section::Edge::Low => ("section-low-number", "Type the bottom visible layer"),
     };
-    let top = (band.top + centre * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
-    col()
-        .key("section-readout")
-        .absolute(0.0, top)
-        .w(112.0)
-        .h(26.0)
+    row()
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .center()
-        .radius(6.0)
-        .fill(kit.c.bg_base)
-        .border(1.0, kit.c.border_base)
-        .inert()
+        .radius(5.0)
+        .hover(kit.alpha(kit.c.text_base, 0.1))
+        .cursor(Cursor::Text)
+        .role("button")
+        .label(help)
+        .help(help)
+        .on_press(move |s: &mut App, tx: &mut Tx| s.edit_section_edge(edge, tx))
         .child(
             text(label)
-                .w_full()
-                .align(rune::Align::Center)
                 .font(TextStyle {
                     line_height: 16.0,
                     ..kit.ty.small
@@ -601,6 +600,88 @@ fn section_readout(kit: &Kit, rail: Rail, range: LayerRange, band: section::Band
                 .color(kit.c.text_base)
                 .a11y_hidden(),
         )
+}
+
+fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
+    let label = match entry.edge {
+        section::Edge::High => "Top visible layer",
+        section::Edge::Low => "Bottom visible layer",
+    };
+    let input = TextInput::new(&entry.edit)
+        .label(label)
+        .plain()
+        .text_style(kit.ty.small)
+        .height(24.0)
+        .width(None)
+        .invalid(entry.invalid)
+        .select_all_on_focus(true)
+        .on_edit_opt(|s: &mut App| s.section_entry.as_mut().map(|entry| &mut entry.edit))
+        .on_change(|s: &mut App, _| {
+            if let Some(entry) = &mut s.section_entry {
+                entry.invalid = false;
+            }
+        })
+        .on_submit(App::submit_section_entry)
+        .on_key(|s: &mut App, event, tx| {
+            let cancels = matches!(event.key, Key::Escape);
+            if cancels {
+                s.close_section_entry(tx);
+            }
+            cancels
+        })
+        .on_focus_change(|s: &mut App, focused, _| {
+            if !focused {
+                s.section_entry = None;
+            }
+        })
+        .build(kit)
+        .key(SECTION_ENTRY);
+    row().grow(1.0).min_w(0.0).h_full().center_y().child(input)
+}
+
+fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, band: section::Band) -> El {
+    let entry = s.section_entry.as_ref();
+    let cell = |edge: section::Edge, label: String| match entry {
+        Some(entry) if entry.edge == edge => section_entry(kit, entry),
+        _ => section_number(kit, edge, label),
+    };
+    let centre = if rail.is_ceiling() {
+        section::CAP_HEIGHT
+    } else {
+        band.height
+    };
+    let top = (band.top + centre * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
+    let border = match entry {
+        Some(entry) if entry.invalid => kit.c.danger.fg,
+        Some(_) => kit.c.border_focus,
+        None => kit.c.border_base,
+    };
+    let mut readout = row()
+        .key("section-readout")
+        .absolute(0.0, top)
+        .w(112.0)
+        .h(26.0)
+        .center_y()
+        .radius(6.0)
+        .fill(kit.c.bg_base)
+        .border(1.0, border);
+    readout = if rail.is_ceiling() {
+        readout.child(cell(section::Edge::High, format!("Y {}", range.high)))
+    } else {
+        readout
+            .child(cell(section::Edge::Low, range.low.to_string()))
+            .child(
+                text("–")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(cell(section::Edge::High, range.high.to_string()))
+    };
+    if s.section_drag.is_some() {
+        readout = readout.inert();
+    }
+    readout
 }
 
 fn section_rail(s: &App, kit: &Kit) -> Option<El> {
@@ -624,9 +705,9 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .role("group")
         .label(if ceiling { "Layer cut" } else { "Layer section" })
         .help(if ceiling {
-            "Drag or click to hide everything above a layer. Scroll to step. The line marks the highest loaded layer. Double-click to show every layer."
+            "Drag or click to hide everything above a layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. The line marks the highest loaded layer. Double-click to show every layer."
         } else {
-            "Drag the top or bottom edge to show a layer range. Scroll to step. Double-click to show every layer."
+            "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
         })
         .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
         .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
@@ -743,7 +824,8 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    match model.overlay(section, s.section_hover, s.section_drag) {
+    let editing = s.section_entry.is_some();
+    match model.overlay(section, s.section_hover, s.section_drag, editing) {
         Some(Overlay::Picker {
             centre,
             interactive,
@@ -751,7 +833,7 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             rail = rail.child(section_picker(kit, bounds, centre, interactive));
         }
         Some(Overlay::Readout(range)) => {
-            rail = rail.child(section_readout(kit, model, range, band));
+            rail = rail.child(section_readout(s, kit, model, range, band));
         }
         None => {}
     }

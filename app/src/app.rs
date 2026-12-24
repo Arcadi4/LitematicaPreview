@@ -1018,9 +1018,12 @@ impl App {
             }
         };
         if self.library.update(found) {
-            if let Some(tab) = self.tabs.iter().find(|tab| Some(tab.id) == self.active) {
-                self.library.reveal(&tab.source, tx);
-            } else if open_single && let Some(item) = self.library.single().cloned() {
+            let active = self.tabs.iter().find(|tab| Some(tab.id) == self.active);
+            let listed = active.is_some_and(|tab| self.library.reveal(&tab.source, tx));
+            if !listed
+                && open_single
+                && let Some(item) = self.library.single().cloned()
+            {
                 self.open_item(&item, tx);
                 return;
             }

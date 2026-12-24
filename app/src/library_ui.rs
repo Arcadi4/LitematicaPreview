@@ -400,28 +400,23 @@ fn tree(s: &App, kit: &Kit) -> El {
                 Some(image) => view::thumbnail(image),
                 None => icon(Icon::Cube.glyph(), GLYPH).color(muted),
             };
-            built.child(
-                el().key("thumbnail")
-                    .pin(
-                        Some(padding + row.depth as f32 * indent),
-                        Some((ROW_HEIGHT - GLYPH) / 2.0),
-                        None,
-                        None,
-                    )
-                    .size(GLYPH, GLYPH)
-                    .a11y_hidden()
-                    .child(glyph),
-            )
+            let thumbnail = el()
+                .key("thumbnail")
+                .pin(
+                    Some(padding + row.depth as f32 * indent),
+                    Some((ROW_HEIGHT - GLYPH) / 2.0),
+                    None,
+                    None,
+                )
+                .size(GLYPH, GLYPH)
+                .a11y_hidden()
+                .child(glyph);
+            watched(built.child(thumbnail), row.id)
         }
         None => built,
     })
     .open_on_click(true)
     .on_open(App::open_row)
-    .on_toggle(|s: &mut App, id, open, _| {
-        if open {
-            s.queue_thumbnails(Some(id));
-        }
-    })
     .on_menu(|s: &mut App, id, point, _| s.row_menu = Some((id.to_owned(), point)))
     .build(s, kit)
 }
@@ -470,7 +465,16 @@ fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
         Some(image) => row.avatar(view::thumbnail(image)),
         None => row.icon(Icon::Cube.glyph()),
     };
-    row.build(kit).key(format!("demo-{}", demo.name))
+    watched(row.build(kit), demo.name).key(format!("demo-{}", demo.name))
+}
+
+/// Tells the app when the row `id` comes on screen or leaves, which decides what gets a
+/// thumbnail.
+fn watched(row: El, id: &str) -> El {
+    let (shown, gone) = (id.to_owned(), id.to_owned());
+    row.on_visible(move |s: &mut App, visible, tx| s.show_row(&shown, visible, tx))
+        // A row scrolled far away is removed without a last report.
+        .on_unmount(move |s: &mut App, tx| s.show_row(&gone, false, tx))
 }
 
 #[cfg(test)]
@@ -834,5 +838,35 @@ mod tests {
         std::fs::write(files.0.join("two.nbt"), []).unwrap();
         window.0.update(|s, _| s.rescan_library());
         window.wait(|s| s.library.count().total() == 2);
+    }
+
+    #[test]
+    fn thumbnails_follow_the_rows_on_screen() {
+        let names: Vec<String> = (0..200).map(|n| format!("{n:03}.nbt")).collect();
+        let files = Files::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        let wanted = |window: &mut Window| -> Vec<String> {
+            window.draw();
+            window.0.update(|s, tx| {
+                s.poll(0.0, tx);
+            });
+            let waiting = window.0.state.thumbnails.waiting();
+            waiting.iter().map(Source::title).collect()
+        };
+        let top = wanted(&mut window);
+        assert_eq!(top[..3], ["000", "001", "002"]);
+        assert!(top.len() < 60, "{top:?}");
+
+        window.0.wheel(100.0, 400.0, -100.0 * ROW_HEIGHT);
+        let middle = wanted(&mut window);
+        assert_eq!(middle[..2], ["100", "101"]);
+        assert!(middle.contains(&"099".into()) && !middle.contains(&"000".into()));
+
+        window.click("library-filter-toggle");
+        window.press(Key::Text("19".into()));
+        let filtered = wanted(&mut window);
+        assert_eq!(filtered.len(), 12);
+        assert_eq!(filtered[..3], ["019", "119", "190"]);
     }
 }

@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use litematica_preview::preview::{MAX_ATLAS_SIDE, PackCache, PreviewRequest, decode};
+use litematica_preview::preview::{
+    MAX_ATLAS_SIDE, PackCache, PreviewRequest, decode, decode_limits,
+};
 use litematica_preview::source::Source;
 use litematica_preview_core::{MeshBatch, PreviewOptions};
 
@@ -16,6 +18,7 @@ fn texture_atlas_grows_within_device_limit() {
                     source: &schematic,
                     layers: &[],
                     options: PreviewOptions::default(),
+                    limits: decode_limits(),
                     max_texture_side: limit,
                     solid: false,
                 },

@@ -88,11 +88,12 @@ pub struct PackLayer {
 
 /// A preview request always uses the embedded vanilla pack. Only the ordered
 /// user texture-pack layers and the schematic are supplied per load.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PreviewRequest<'a> {
     pub source: &'a Source,
     pub layers: &'a [PackLayer],
     pub options: PreviewOptions,
+    pub limits: DecodeLimits,
     pub max_texture_side: u32,
     /// Keep faces between blocks so a layer section shows solid cut surfaces.
     pub solid: bool,
@@ -238,6 +239,7 @@ pub fn decode(
         source,
         layers,
         options,
+        limits,
         max_texture_side,
         solid,
     } = request;
@@ -246,13 +248,9 @@ pub fn decode(
         progress("decode", 0, 0);
         let data = source.read(&current)?;
         let pack = packs.resolve(layers, &current)?;
-        let source = litematica_preview_core::decode_with_options(
-            &data,
-            &decode_limits(),
-            options,
-            &current,
-        )
-        .map_err(|error| error.to_string())?;
+        let source =
+            litematica_preview_core::decode_with_options(&data, &limits, options, &current)
+                .map_err(|error| error.to_string())?;
         drop(data);
         if source.block_count() == 0 {
             return Err("The schematic must contain at least one block.".into());
@@ -345,7 +343,7 @@ pub fn decode(
 }
 
 /// Foreground previews keep the historical representation limits.
-pub(crate) fn decode_limits() -> DecodeLimits {
+pub fn decode_limits() -> DecodeLimits {
     DecodeLimits {
         max_input_bytes: isize::MAX as usize,
         max_decompressed_bytes: isize::MAX as usize,
@@ -471,6 +469,7 @@ mod tests {
                     thread_count: Some(2),
                     ..PreviewOptions::default()
                 },
+                limits: decode_limits(),
                 max_texture_side: MAX_ATLAS_SIDE,
                 solid: false,
             },
@@ -502,6 +501,7 @@ mod tests {
                         thread_count: Some(2),
                         ..PreviewOptions::default()
                     },
+                    limits: decode_limits(),
                     max_texture_side: MAX_ATLAS_SIDE,
                     solid,
                 },

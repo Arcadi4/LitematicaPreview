@@ -19,6 +19,7 @@ mod library_ui;
 mod memory;
 mod preferences_ui;
 mod section;
+mod thumbnails;
 mod view;
 mod world;
 

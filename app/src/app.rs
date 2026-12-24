@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
 
-use crate::browse_thumbnail::{FileVersion, ThumbnailCache, ThumbnailSource};
+use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
@@ -16,19 +16,18 @@ use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
-use crate::render::context::{LiveScene, ThumbnailRenderer};
+use crate::render::context::LiveScene;
 use crate::resources::Demo;
 use crate::section::{self, Bounds, Edge, LayerRange};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
+use crate::thumbnails::Thumbnails;
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
-/// Rows whose thumbnails are rendered at a time, counted out from the selection.
-const THUMBNAIL_ROWS: usize = 9;
-/// Thumbnails kept resident before the ones away from the selection are dropped.
-const RESIDENT_THUMBNAILS: usize = 64;
+/// Rows above and below the ones on screen that get thumbnails too.
+const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
 const NOTICE_SECONDS: f64 = 5.0;
 /// Minimum interval between camera updates sent to the region worker.
@@ -361,17 +360,17 @@ pub(crate) struct App {
     drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) diorama: Diorama,
-    pub(crate) thumbnails: HashMap<Source, rune::Image>,
+    pub(crate) thumbnails: Thumbnails,
+    /// Ids of the schematic rows on screen.
+    rows_on_screen: HashSet<String>,
+    rows_moved: bool,
     pub(crate) gpu: Arc<Mutex<GpuResources>>,
-    /// Parsed texture packs shared by both loaders and every region stream.
+    /// Parsed texture packs shared by the loader, the thumbnails and every region stream.
     parsed_packs: preview::PackCache,
     loader: Loader,
     loader_job: Option<u64>,
     /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
     oversized: HashMap<Source, FileVersion>,
-    thumbnail_loader: Loader,
-    thumbnail_pending: Vec<Source>,
-    thumbnail_job: u64,
     images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
@@ -477,14 +476,13 @@ impl App {
             drag_previous: [0.0; 2],
             drag_height: 0.0,
             look_previous: None,
-            thumbnails: HashMap::new(),
+            thumbnails: Thumbnails::new(),
+            rows_on_screen: HashSet::new(),
+            rows_moved: false,
             gpu: Arc::new(Mutex::new(GpuResources::default())),
             loader: Loader::new(parsed_packs.clone()),
             loader_job: None,
             oversized: HashMap::new(),
-            thumbnail_loader: Loader::new(parsed_packs.clone()),
-            thumbnail_pending: Vec::new(),
-            thumbnail_job: 0,
             parsed_packs,
             images: None,
             logo: None,
@@ -512,10 +510,25 @@ impl App {
         let images = rune::ImageCache::new(wake.clone());
         self.logo = Some(images.load(resources::APP_ICON));
         self.images = Some(images);
-        self.dispatch = Some(Dispatch {
+        let dispatch = Dispatch {
             send: self.send.clone(),
             wake,
-        });
+        };
+        self.dispatch = Some(dispatch.clone());
+        let gpu = Arc::clone(&self.gpu);
+        self.thumbnails.start(
+            Box::new(move || gpu.lock().device_queue()),
+            self.parsed_packs.clone(),
+            self.cache_dir.clone(),
+            move |source, found| {
+                dispatch.update(move |s, _| {
+                    let Some(images) = &s.images else {
+                        return false;
+                    };
+                    s.thumbnails.finish(source, found, images)
+                });
+            },
+        );
     }
 
     pub(crate) fn request_frame(&self) {
@@ -619,6 +632,9 @@ impl App {
                 self.stream_view = Some(next);
             }
         }
+        if self.rows_moved {
+            self.queue_thumbnails();
+        }
         changed
     }
 
@@ -673,9 +689,12 @@ impl App {
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let factory = LiveScene::new(device, queue);
         self.gpu.lock().install(device, queue, factory);
+        self.thumbnails.gpu_changed();
         self.reap_loader();
         if self.active.is_some() {
             self.begin_preview();
+        } else {
+            self.queue_thumbnails();
         }
     }
 
@@ -1029,9 +1048,8 @@ impl App {
                 return;
             }
         }
-        if !matches!(self.preview, Preview::Loading(..)) {
-            self.queue_thumbnails(None);
-        }
+        self.thumbnails.recheck();
+        self.queue_thumbnails();
     }
 
     fn new_camera(&self) -> Camera {
@@ -1274,6 +1292,7 @@ impl App {
         self.stream_view = None;
         self.gpu.lock().set_scene(None);
         self.preview = Preview::Failed(message);
+        self.queue_thumbnails();
         self.request_frame();
     }
 
@@ -1379,15 +1398,15 @@ impl App {
         self.preview = Preview::None;
         self.gpu.lock().set_scene(None);
         let Some(tab) = self.active_tab_mut() else {
-            self.cancel_thumbnails();
+            self.queue_thumbnails();
             return;
         };
         tab.layers = None;
         tab.loaded = false;
         let source = tab.source.clone();
         if self.preferences.world.enabled && source.region().is_some() {
-            self.cancel_thumbnails();
             self.preview = Preview::Loading("Loading region", 0, 0);
+            self.queue_thumbnails();
             let load_id = self.load_id;
             let region = source.clone();
             self.background(
@@ -1422,7 +1441,7 @@ impl App {
         self.preview = Preview::Loading("Opening schematic", 0, 0);
         self.active_key = Some(CacheKey::File(source.clone()));
         self.submit_file(source, false);
-        self.queue_placeholder();
+        self.queue_thumbnails();
     }
 
     fn restore_preview(&mut self, entry: ParkedPreview) {
@@ -1469,9 +1488,9 @@ impl App {
             streamer.set_paused(false);
             self.focus_world();
         } else if matches!(self.preview, Preview::Ready(_)) {
-            self.queue_thumbnails(None);
             self.schedule_preload();
         }
+        self.queue_thumbnails();
         if !entry.loading {
             self.check_source();
         }
@@ -1502,6 +1521,7 @@ impl App {
     }
 
     pub(crate) fn reload_source(&mut self) {
+        self.thumbnails.recheck();
         self.begin_preview();
     }
 
@@ -1616,6 +1636,7 @@ impl App {
                 source: &source,
                 layers: &layers,
                 options,
+                limits: preview::decode_limits(),
                 max_texture_side,
                 solid: true,
             };
@@ -1713,7 +1734,7 @@ impl App {
                         tab.finish_file(&metadata);
                     }
                     self.preview = Preview::Ready(metadata);
-                    self.queue_thumbnails(None);
+                    self.queue_thumbnails();
                     self.schedule_preload();
                 }
                 Err(error) => self.fail_preview(error),
@@ -1929,7 +1950,7 @@ impl App {
                     self.load_cost = started.elapsed();
                     if settled {
                         self.load_started = None;
-                        self.queue_thumbnails(None);
+                        self.queue_thumbnails();
                     }
                 }
                 self.scene_visible |= info.part_count > 0;
@@ -1978,115 +1999,29 @@ impl App {
         }
     }
 
-    fn cancel_thumbnails(&mut self) {
-        self.thumbnail_loader.cancel();
-        self.thumbnail_job += 1;
-        self.thumbnail_pending.clear();
-    }
-
-    fn queue_placeholder(&mut self) {
-        let Some(tab) = self.active_tab() else {
-            return;
+    /// Notes that the row `id` came on screen or left it.
+    pub(crate) fn show_row(&mut self, id: &str, visible: bool, tx: &mut Tx) {
+        // The view does not read any of this, and `poll` asks for thumbnails once for all rows.
+        tx.live_only();
+        self.rows_moved |= match visible {
+            true => self.rows_on_screen.insert(id.to_owned()),
+            false => self.rows_on_screen.remove(id),
         };
-        if self.thumbnails.contains_key(&tab.source) {
-            self.cancel_thumbnails();
-        } else {
-            self.submit_thumbnails(vec![tab.source.clone()], None);
-        }
+        tx.request_poll();
     }
 
-    /// Renders the thumbnails around `row`, or around the active tab's row.
-    pub(crate) fn queue_thumbnails(&mut self, row: Option<&str>) {
-        let tab = self.active_tab().filter(|tab| tab.world.is_none());
-        let row = row.or_else(|| self.library.find(&self.active_tab()?.source));
-        let mut window = self.library.near(row, THUMBNAIL_ROWS);
-        if let Some(tab) = tab
-            && !window.contains(&tab.source)
-        {
-            window.insert(0, tab.source.clone());
-        }
-        if self.thumbnails.len() > RESIDENT_THUMBNAILS {
-            let tabs = &self.tabs;
-            self.thumbnails.retain(|source, _| {
-                window.contains(source) || tabs.iter().any(|tab| tab.source == *source)
-            });
-        }
-        window.retain(|source| !self.thumbnails.contains_key(source));
-        if window
-            .iter()
-            .all(|source| self.thumbnail_pending.contains(source))
-        {
-            return;
-        }
-        let handles = self.gpu.lock().device_queue();
-        if handles.is_some() {
-            self.submit_thumbnails(window, handles);
-        }
-    }
-
-    fn submit_thumbnails(
-        &mut self,
-        sources: Vec<Source>,
-        handles: Option<(wgpu::Device, wgpu::Queue)>,
-    ) {
-        let Some(dispatch) = self.dispatch.clone() else {
-            return;
-        };
-        let directory = self.cache_dir.clone();
-        self.thumbnail_job += 1;
-        let token = self.thumbnail_job;
-        self.thumbnail_pending.clone_from(&sources);
-        self.thumbnail_loader.submit(move |packs, current| {
-            let cache = ThumbnailCache::from_path(directory);
-            let lookup_only = handles.is_none();
-            let finish = || {
-                dispatch.update(move |s, _| {
-                    if s.thumbnail_job == token {
-                        s.thumbnail_pending.clear();
-                        if lookup_only
-                            && s.streamer.is_none()
-                            && matches!(s.preview, Preview::Ready(_))
-                        {
-                            s.queue_thumbnails(None);
-                        }
-                    }
-                    false
-                });
-            };
-            let Ok(cache) = cache else {
-                return finish();
-            };
-            let mut renderer = None;
-            for source in sources {
-                if current().is_err() {
-                    break;
-                }
-                let Ok(Some(content)) = ThumbnailSource::open_checked(source.clone(), current)
-                else {
-                    continue;
-                };
-                let png = cache.lookup(content.key()).or_else(|| {
-                    let (device, queue) = handles.as_ref()?;
-                    let renderer = renderer
-                        .get_or_insert_with(|| ThumbnailRenderer::from_device(device, queue));
-                    thumbnail(&content, &source, renderer, packs, &cache, current).ok()
-                });
-                if let Some(png) = png {
-                    dispatch.update(move |s, _| {
-                        if s.thumbnail_job == token {
-                            s.thumbnail_pending.retain(|pending| pending != &source);
-                        }
-                        let Some(images) = &s.images else {
-                            return false;
-                        };
-                        s.thumbnails
-                            .insert(source, images.load(Arc::<[u8]>::from(png)));
-                        true
-                    });
-                }
-            }
-            finish();
-        });
+    /// Asks for thumbnails of the open file, then of the rows on screen and just beyond, then
+    /// of the other tabs. While something loads, only saved ones are fetched.
+    fn queue_thumbnails(&mut self) {
+        self.rows_moved = false;
+        let streaming_in = self.streamer.is_some() && self.load_started.is_some();
+        let paused = streaming_in || matches!(self.preview, Preview::Loading(..));
+        let active = self.tabs.iter().find(|tab| Some(tab.id) == self.active);
+        let rows = (self.library).schematics_around(&self.rows_on_screen, THUMBNAIL_ROWS_BEYOND);
+        let sources = (active.into_iter().map(|tab| &tab.source))
+            .chain(rows)
+            .chain(self.tabs.iter().map(|tab| &tab.source));
+        self.thumbnails.want(sources, paused);
     }
 
     pub(crate) fn finish_capture(&mut self, capture: Capture, job: CaptureJob) {
@@ -2628,55 +2563,6 @@ impl App {
             .retain(|action| !self.preferences.binding(*action).matches_release(event));
         self.movement.len() != before
     }
-}
-
-fn thumbnail(
-    content: &ThumbnailSource,
-    source: &Source,
-    renderer: &mut ThumbnailRenderer,
-    packs: &preview::PackCache,
-    cache: &ThumbnailCache,
-    current: &dyn Fn() -> Result<(), String>,
-) -> Result<Vec<u8>, String> {
-    use crate::browse_thumbnail::THUMBNAIL_SIDE;
-    use std::cell::RefCell;
-    let check = || current();
-    let max_texture_side = renderer.max_texture_side();
-    renderer.reset();
-    let work = RefCell::new(renderer);
-    let request = PreviewRequest {
-        source,
-        layers: &[],
-        options: Default::default(),
-        max_texture_side,
-        solid: false,
-    };
-    let metadata = preview::decode(
-        request,
-        packs,
-        check,
-        |min, max| {
-            work.borrow_mut().prepare(min, max);
-            Ok(())
-        },
-        |batch| {
-            work.borrow_mut()
-                .attach_checked(&batch, check)
-                .map_err(|e| e.to_string())
-        },
-        |_, _, _| (),
-    )?;
-    let renderer = work.into_inner();
-    renderer.drain_checked(check).map_err(|e| e.to_string())?;
-    renderer.finish(&metadata.info());
-    let capture = renderer
-        .begin_capture_checked(THUMBNAIL_SIDE, check)
-        .map_err(|e| e.to_string())?;
-    let png = capture.finish().map_err(|e| e.to_string())?.png_bytes()?;
-    if !crate::browse_thumbnail::store_source_thumbnail_checked(cache, content, &png, check)? {
-        return Err("The schematic changed while building its thumbnail.".into());
-    }
-    Ok(png)
 }
 
 #[cfg(test)]

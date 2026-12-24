@@ -97,6 +97,7 @@ impl Sample {
                 source: &Source::Demo(Demo::MedievalCottage),
                 layers: &[],
                 options: PreviewOptions::default(),
+                limits: preview::decode_limits(),
                 max_texture_side: preview::MAX_ATLAS_SIDE,
                 solid: false,
             },

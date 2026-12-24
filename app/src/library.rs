@@ -1,6 +1,7 @@
 //! What the sidebar lists: a folder with everything below it, or the files around the active
 //! tab when no folder is open.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
@@ -403,10 +404,17 @@ impl Library {
         if let Some(item) = self.item(id) {
             return item.path().map(Path::to_owned);
         }
-        match &self.place {
-            Some(Place::Folder(folder) | Place::Files(Some(folder))) => Some(folder.join(id)),
-            _ => None,
+        let Some(Place::Folder(base) | Place::Files(Some(base))) = &self.place else {
+            return None;
+        };
+        let mut below = id;
+        while let Some(child) = self.tree.children(Some(below)).next() {
+            below = child;
         }
+        // An id can spell a folder differently than the disk does.
+        let mut folders = self.item(below)?.path()?.ancestors();
+        let folder = folders.find(|folder| self::id(Some(base), folder) == id)?;
+        Some(folder.to_owned())
     }
 
     fn position(&self, source: &Source) -> Option<usize> {
@@ -519,9 +527,9 @@ struct Row {
     item: Item,
 }
 
-/// Places every file below `base`. With `streaming`, two or more regions of a dimension become
-/// one world: a row in place of its save folder when nothing else is in there, or a row named
-/// after the dimension inside it.
+/// Places every file below `base`, at its path. With `streaming`, two or more regions of a
+/// dimension become one world: a row in place of its save folder when nothing else is in there,
+/// or a row named after the dimension inside it.
 fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
     let mut regions: HashMap<&Path, Vec<&PathBuf>> = HashMap::new();
     if streaming {
@@ -532,32 +540,30 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
         }
         regions.retain(|_, members| members.len() >= 2);
     }
-    // Other files beside the regions move up a level, so the world never shares its folder.
     let single = |path: &&PathBuf| region_folder(path).is_none_or(|at| !regions.contains_key(at));
-    let folder = |path: &'_ Path| -> PathBuf {
-        let parent = path.parent().unwrap_or(Path::new(""));
-        match regions.contains_key(parent) {
-            true => parent.parent().unwrap_or(parent).to_owned(),
-            false => parent.to_owned(),
-        }
-    };
-
     let worlds: Vec<(World, &Vec<&PathBuf>)> = regions
         .iter()
         .map(|(folder, members)| (World::Folder((*folder).to_owned()), members))
         .collect();
-    let mut saves: HashMap<&Path, usize> = HashMap::new();
-    for dimension in worlds.iter().filter_map(|(world, _)| world.dimension()) {
-        *saves.entry(dimension.save).or_default() += 1;
+    let dimensions = || worlds.iter().filter_map(|(world, _)| world.dimension());
+
+    let mut saves: HashMap<&Path, usize> = dimensions().map(|at| (at.save, 0)).collect();
+    let mut names: HashMap<(&Path, Cow<str>), usize> = HashMap::new();
+    let mut hold = |path: &Path| {
+        for ancestor in path.ancestors() {
+            if let Some(count) = saves.get_mut(ancestor) {
+                *count += 1;
+            }
+        }
+    };
+    for dimension in dimensions() {
+        hold(dimension.save);
+        *names.entry((dimension.save, dimension.name)).or_default() += 1;
     }
     let mut stems: HashMap<(&Path, &OsStr), usize> = HashMap::new();
     for path in files.iter().filter(single) {
-        if !saves.is_empty() {
-            for ancestor in path.ancestors().skip(1) {
-                if let Some(count) = saves.get_mut(ancestor) {
-                    *count += 1;
-                }
-            }
+        if !worlds.is_empty() {
+            hold(path);
         }
         if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
             *stems.entry((parent, stem)).or_default() += 1;
@@ -565,16 +571,8 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
     }
 
     let mut rows = Vec::with_capacity(files.len());
-    // Names that are not UTF-8 can look alike once they are text.
-    let mut lossy = HashSet::new();
     for path in files.iter().filter(single) {
         let name = path.file_name().unwrap_or(path.as_os_str());
-        let mut id = join(id(base, &folder(path)), name);
-        if name.to_str().is_none() {
-            while !lossy.insert(id.clone()) {
-                id.push(char::REPLACEMENT_CHARACTER);
-            }
-        }
         let source = Source::File(path.clone());
         let twins = (path.parent().zip(path.file_stem()))
             .and_then(|key| stems.get(&key))
@@ -585,7 +583,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
             source.title()
         };
         rows.push(Row {
-            id,
+            id: id(base, path),
             label,
             item: Item::Schematic(source),
         });
@@ -596,8 +594,14 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
         };
         let save = id(base, dimension.save);
         let alone = saves.get(dimension.save) == Some(&1);
+        let inside = id(None, dimension.region);
+        let twins = names.get(&(dimension.save, dimension.name.clone())) > Some(&1);
         let label = if alone {
             world.title()
+        } else if twins {
+            let place = (dimension.region.strip_prefix("dimensions")).unwrap_or(dimension.region);
+            let folder = place.parent().filter(|at| !at.as_os_str().is_empty());
+            id(None, folder.unwrap_or(place))
         } else {
             dimension.name.into_owned()
         };
@@ -605,7 +609,8 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
             id: if alone && !save.is_empty() {
                 save
             } else {
-                join(save, dimension.folder)
+                // The colons keep the row apart from the files and folders in the save.
+                join(save, OsStr::new(&format!(":{}", inside.replace('/', ":"))))
             },
             label,
             item: Item::World {
@@ -627,11 +632,12 @@ fn start<'a>(regions: &[&'a PathBuf]) -> Option<&'a PathBuf> {
     })
 }
 
-/// `folder` relative to `base`, or empty when it is not below it.
-fn id(base: Option<&Path>, folder: &Path) -> String {
+/// `path` relative to `base`, or empty when it is not below it. A byte that is not UTF-8 becomes
+/// a replacement character and its value, so that different paths never look the same.
+fn id(base: Option<&Path>, path: &Path) -> String {
     let below = match base {
-        Some(base) => folder.strip_prefix(base).unwrap_or(Path::new("")),
-        None => folder,
+        Some(base) => path.strip_prefix(base).unwrap_or(Path::new("")),
+        None => path,
     };
     below
         .components()
@@ -646,7 +652,13 @@ fn join(mut folder: String, name: &OsStr) -> String {
     if !folder.is_empty() {
         folder.push('/');
     }
-    folder.push_str(&name.to_string_lossy());
+    for part in name.as_encoded_bytes().utf8_chunks() {
+        folder.push_str(part.valid());
+        for byte in part.invalid() {
+            folder.push(char::REPLACEMENT_CHARACTER);
+            folder.push_str(&format!("{byte:02X}"));
+        }
+    }
     folder
 }
 
@@ -949,15 +961,15 @@ mod tests {
         );
         assert_eq!(library.count().to_string(), "1 schematic, 4 worlds");
         let start = |id: &str| library.item(id).unwrap().source().title();
-        assert_eq!(start("saves/Survival/region"), "r.-1.-1");
+        assert_eq!(start("saves/Survival/:region"), "r.-1.-1");
         let title = |id: &str| library.item(id).unwrap().world().unwrap().title();
         assert_eq!(title("saves/Skyblock"), "Skyblock");
-        assert_eq!(title("saves/Survival/DIM-1"), "Nether (Survival)");
+        assert_eq!(title("saves/Survival/:DIM-1:region"), "Nether (Survival)");
 
         let region = folder.0.join("saves/Survival/region/r.5.5.mca");
         assert_eq!(
             library.find(&Source::File(region)),
-            Some("saves/Survival/region")
+            Some("saves/Survival/:region")
         );
 
         library.set_streaming(false);
@@ -990,10 +1002,60 @@ mod tests {
                 "Survival",
                 "  generated/minecraft/structures",
                 "    hut",
-                "  loose",
+                "  region",
+                "    loose",
                 "  Overworld",
             ]
         );
+    }
+
+    #[test]
+    fn every_file_and_world_has_a_row() {
+        let both = |folder: &str| [0, 1].map(|x| format!("{folder}/region/r.{x}.0.mca"));
+        let cases: [(&[&str], &[&str], &[&str]); 6] = [
+            (
+                &["S/DIM-1"],
+                &["S/DIM-1/example.schem", "hut.nbt"],
+                &["S", "  DIM-1", "    example", "  Nether", "hut"],
+            ),
+            (
+                &["S/dimensions/a/moon", "S/dimensions/b/moon"],
+                &["S/moon/base.nbt"],
+                &["S", "  moon", "    base", "  a/moon", "  b/moon"],
+            ),
+            (
+                &["S/DIM-1", "S/dimensions/minecraft/the_nether"],
+                &[],
+                &["S", "  DIM-1", "  minecraft/the_nether"],
+            ),
+            (
+                &["S"],
+                &["S/region/extra.nbt", "S/region/old/r.nbt", "S/extra.nbt"],
+                &[
+                    "S",
+                    "  region",
+                    "    old",
+                    "      r",
+                    "    extra",
+                    "  extra",
+                    "  Overworld",
+                ],
+            ),
+            (&["S", "S/backup"], &[], &["S", "  backup", "  Overworld"]),
+            (&["S"], &["T/one.nbt"], &["T", "  one", "S"]),
+        ];
+        for (worlds, loose, expected) in cases {
+            let mut files: Vec<String> = worlds.iter().flat_map(|world| both(world)).collect();
+            files.extend(loose.iter().map(|file| file.to_string()));
+            let folder = TempFolder::new(&files.iter().map(String::as_str).collect::<Vec<_>>());
+            let library = folder.library();
+            assert_eq!(shown(&library), expected);
+            assert_eq!(library.count().total(), worlds.len() + loose.len());
+            for row in 0..library.tree.visible_len() {
+                let id = library.tree.visible_id(row).unwrap();
+                assert!(library.path(id).unwrap().exists(), "{id}");
+            }
+        }
     }
 
     #[test]
@@ -1125,6 +1187,26 @@ mod tests {
             .map(|path| path.strip_prefix(&folder.0).unwrap().to_owned())
             .collect();
         assert_eq!(names, [Path::new("b.nbt"), Path::new("real/a.nbt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_that_are_not_utf8_stay_apart_and_lead_back_to_the_disk() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = Path::new("/library");
+        let folders = [b"A\xfe", b"A\xff"].map(|name| root.join(OsStr::from_bytes(name)));
+        let mut library = Library::folder(root.to_owned(), true);
+        library.update(Scan {
+            files: folders.iter().map(|at| at.join("home.nbt")).collect(),
+            incomplete: false,
+        });
+        assert_eq!(library.count().total(), 2);
+        let rows: Vec<&str> = library.tree.children(None).collect();
+        assert_eq!(rows.len(), 2);
+        for (row, folder) in rows.into_iter().zip(folders) {
+            assert_eq!(library.path(row), Some(folder));
+        }
     }
 
     /// APFS rejects these names, so this covers Linux only.

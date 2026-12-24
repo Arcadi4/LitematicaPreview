@@ -137,14 +137,14 @@ impl World {
             return None;
         };
         let folder = regions.parent()?;
-        let id = folder.file_name();
         let in_save = |save, name| {
             Some(Dimension {
                 save,
                 name,
-                folder: id?,
+                region: regions.strip_prefix(save).ok()?,
             })
         };
+        let id = folder.file_name();
         let parent = folder.parent();
         match (parent, id.and_then(OsStr::to_str)) {
             (Some(save), Some("DIM-1")) => return in_save(save, "Nether".into()),
@@ -167,11 +167,7 @@ impl World {
                 },
             );
         }
-        Some(Dimension {
-            save: folder,
-            name: OVERWORLD.into(),
-            folder: regions.file_name()?,
-        })
+        in_save(folder, OVERWORLD.into())
     }
 
     pub(crate) fn location(&self) -> String {
@@ -207,8 +203,8 @@ pub(crate) struct Dimension<'a> {
     pub(crate) save: &'a Path,
     /// The name Minecraft shows, or the id of a dimension from a data pack.
     pub(crate) name: Cow<'a, str>,
-    /// A folder name that tells it from the save's other dimensions.
-    pub(crate) folder: &'a OsStr,
+    /// The region folder, relative to the save.
+    pub(crate) region: &'a Path,
 }
 
 /// The `region` folder that `path` is a region of.

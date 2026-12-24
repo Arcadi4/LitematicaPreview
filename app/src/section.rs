@@ -4,6 +4,8 @@
 //! that range onto a vertical track with a minimum-size band so a one-layer
 //! section stays as easy to grab as a tall one.
 
+use litematica_preview_core::Liquid;
+
 /// Visible track height in points.
 pub(crate) const RAIL_HEIGHT: f32 = 340.0;
 /// Container width: the fine ruler or readout sits left of the track, the end
@@ -24,6 +26,33 @@ pub(crate) const FINE_SPAN: i32 = 2;
 pub(crate) const RULER_ROWS: usize = 9;
 pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
 pub(crate) const RULER_HEIGHT: f32 = RULER_ROWS as f32 * RULER_ROW_HEIGHT + 16.0;
+
+/// Liquids a view leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HiddenLiquids {
+    pub water: bool,
+    pub lava: bool,
+}
+
+impl HiddenLiquids {
+    pub(crate) fn hides(self, liquid: Liquid) -> bool {
+        match liquid {
+            Liquid::Water => self.water,
+            Liquid::Lava => self.lava,
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self.water || self.lava
+    }
+
+    pub(crate) fn toggle(&mut self, liquid: Liquid) {
+        match liquid {
+            Liquid::Water => self.water ^= true,
+            Liquid::Lava => self.lava ^= true,
+        }
+    }
+}
 
 /// Every source block layer in the loaded schematic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

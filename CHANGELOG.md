@@ -3,6 +3,7 @@
 ## Features
 
 - Open a folder to browse every schematic and world below it as a tree. Find one by name with Ctrl+F (⌘F on macOS), and choose a folder to open at launch in Preferences → Library ([#77](https://github.com/Arcadi4/LitematicaPreview/issues/77)).
+- Hide water or lava in worlds and schematics with the new View options button.
 
 ## Improvements
 

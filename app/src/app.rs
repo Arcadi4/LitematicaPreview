@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use litematica_preview_core::Liquid;
 use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
 
@@ -18,7 +19,7 @@ use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{self, Bounds, Edge, LayerRange};
+use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
@@ -289,6 +290,13 @@ impl Tab {
         self.camera.set_section(bounds.section(section));
         self.apply_bounds(metadata.min, metadata.max);
     }
+
+    /// Starts over with `camera`, keeping what this tab hides.
+    fn replace_camera(&mut self, camera: Camera) {
+        let hidden = self.camera.hidden_liquids();
+        self.camera = camera;
+        self.camera.set_hidden_liquids(hidden);
+    }
 }
 
 #[derive(Default)]
@@ -321,6 +329,7 @@ pub(crate) struct App {
     pub(crate) library: Library,
     pub(crate) library_filter: Option<TextEdit>,
     pub(crate) library_menu: bool,
+    pub(crate) view_menu: bool,
     /// The tree row whose menu is open, and where.
     pub(crate) row_menu: Option<(String, PointerPress)>,
     browse_direction: isize,
@@ -460,6 +469,7 @@ impl App {
             library: Library::default(),
             library_filter: None,
             library_menu: false,
+            view_menu: false,
             row_menu: None,
             browse_direction: 1,
             capture: None,
@@ -719,8 +729,9 @@ impl App {
 
     fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
         let stream = self.streamer.as_ref()?;
-        let (origin, ray) = self.active_tab()?.camera.ray(point);
-        stream.pick(origin, ray)
+        let camera = &self.active_tab()?.camera;
+        let (origin, ray) = camera.ray(point);
+        stream.pick(origin, ray, camera.hidden_liquids())
     }
 
     pub(crate) fn start_drag(&mut self, point: [f32; 2], panning: bool) {
@@ -1091,7 +1102,7 @@ impl App {
             && tab.source != source
         {
             tab.source = source;
-            tab.camera = camera;
+            tab.replace_camera(camera);
             tab.interacted = false;
             tab.loaded = false;
             if self.active == Some(id) {
@@ -1387,6 +1398,7 @@ impl App {
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
+        self.view_menu = false;
     }
 
     fn start_preview(&mut self, cached: Option<ParkedPreview>) {
@@ -1788,8 +1800,10 @@ impl App {
     }
 
     fn resolve_home(&mut self, initial: bool) {
-        if let Some([x, _, z]) = self.active_tab().and_then(|tab| tab.camera.home())
-            && let Some(y) = self.streamer.as_ref().and_then(|s| s.surface_y(x, z))
+        if let Some(camera) = self.active_tab().map(|tab| &tab.camera)
+            && let Some([x, _, z]) = camera.home()
+            && let Some(streamer) = &self.streamer
+            && let Some(y) = streamer.surface_y(x, z, camera.hidden_liquids())
             && let Some(tab) = self.active_tab_mut()
         {
             tab.camera.set_home_height(y, initial);
@@ -2089,6 +2103,19 @@ impl App {
         }
     }
 
+    pub(crate) fn hidden_liquids(&self) -> HiddenLiquids {
+        self.active_tab()
+            .map_or_else(HiddenLiquids::default, |tab| tab.camera.hidden_liquids())
+    }
+
+    pub(crate) fn toggle_liquid(&mut self, liquid: Liquid) {
+        if let Some(tab) = self.active_tab_mut() {
+            let mut hidden = tab.camera.hidden_liquids();
+            hidden.toggle(liquid);
+            tab.camera.set_hidden_liquids(hidden);
+        }
+    }
+
     fn section_bounds(&self) -> Option<Bounds> {
         let (min, max) = self.active_tab()?.layers?;
         (min <= max).then_some(Bounds { min, max })
@@ -2234,6 +2261,7 @@ impl App {
             camera.enter_flight(fov);
             tx.set_pointer_mode(rune::PointerMode::locked());
             self.spectator = true;
+            self.view_menu = false;
             self.look_previous = None;
             tx.focus(VIEWPORT, false);
         }
@@ -2245,8 +2273,9 @@ impl App {
         }
         let streamer = self.streamer.as_ref();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
+            let hidden = tab.camera.hidden_liquids();
             tab.camera
-                .leave_flight(|eye, forward| streamer?.pick(eye, forward));
+                .leave_flight(|eye, forward| streamer?.pick(eye, forward, hidden));
         }
         self.spectator = false;
         self.movement.clear();
@@ -2258,6 +2287,7 @@ impl App {
         self.page = page;
         self.recording = None;
         self.reset_confirming = false;
+        self.view_menu = false;
     }
 
     fn apply_preview_preferences(&mut self) {
@@ -2308,7 +2338,7 @@ impl App {
             self.library.set_streaming(enabled);
             for tab in &mut self.tabs {
                 if tab.source.region().is_some() {
-                    tab.camera = camera.clone();
+                    tab.replace_camera(camera.clone());
                     tab.interacted = false;
                     tab.loaded = false;
                     tab.layers = None;
@@ -2726,6 +2756,43 @@ mod tests {
         assert_eq!(app.load_id, id);
         assert_eq!(app.next_load, next);
         assert_eq!(app.loader_job, None);
+    }
+
+    #[test]
+    fn hidden_liquids_belong_to_the_tab_and_outlive_its_camera() {
+        let water = HiddenLiquids {
+            water: true,
+            lava: false,
+        };
+        let lava = HiddenLiquids {
+            water: false,
+            lava: true,
+        };
+        let mut app = ready_app(None);
+        app.preferences.world.enabled = true;
+        app.world_enabled = true;
+        let world = World::Folder("world/region".into());
+        let id = app.add_tab(file("world/region/r.0.0.mca"), Some(world.clone()));
+        app.toggle_liquid(Liquid::Water);
+        app.switch_preview(id);
+        assert_eq!(app.hidden_liquids(), HiddenLiquids::default());
+        app.toggle_liquid(Liquid::Lava);
+        app.switch_preview(0);
+        assert_eq!(app.hidden_liquids(), water);
+
+        let tab = &mut app.tabs[1];
+        tab.camera.set_world([256.0, 64.0, 256.0], 384.0, true);
+        let moved = app.open_region_or_tab(file("world/region/r.1.0.mca"), Some(world));
+        assert_eq!(moved, id);
+        let tab = &mut app.tabs[1];
+        assert!(!tab.camera.is_world(), "the camera was replaced");
+        tab.camera.set_world([768.0, 64.0, 256.0], 384.0, true);
+        assert_eq!(tab.camera.hidden_liquids(), lava);
+
+        app.preferences.world.enabled = false;
+        app.apply_preview_preferences();
+        assert!(!app.tabs[1].camera.is_world());
+        assert_eq!(app.tabs[1].camera.hidden_liquids(), lava);
     }
 
     #[test]
@@ -3444,5 +3511,44 @@ mod tests {
         wheel.ticks = Some(1.0);
         assert!(app.section_wheel(&wheel));
         assert_eq!(app.section(), Some(LayerRange::new(10, 14)));
+    }
+
+    fn draw(rt: &mut Runtime<App>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn click(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is drawn"));
+        rt.pointer_move(x, y);
+        draw(rt);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        draw(rt);
+    }
+
+    #[test]
+    fn the_view_menu_stays_open_while_liquids_are_hidden() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        click(&mut rt, "hide-water");
+        click(&mut rt, "hide-lava");
+        assert!(rt.state.view_menu);
+        assert_eq!(
+            rt.state.hidden_liquids(),
+            HiddenLiquids {
+                water: true,
+                lava: true
+            }
+        );
+        click(&mut rt, "hide-water");
+        assert!(!rt.state.hidden_liquids().water);
+
+        rt.update(App::toggle_flying);
+        draw(&mut rt);
+        assert!(rt.find("view-options-trigger").is_none());
+        assert!(!rt.state.view_menu);
     }
 }

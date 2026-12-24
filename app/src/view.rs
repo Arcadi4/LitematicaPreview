@@ -1,3 +1,4 @@
+use litematica_preview_core::Liquid;
 use rune::{
     Cursor, Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
     Transition, Tx, col, el, icon, row, text,
@@ -7,8 +8,8 @@ use rune_kit::shell::{
     TabStrip, Toolbar,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner, Switch, Toast,
-    ToastRegion,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Placement, Spinner, Switch, Toast, ToastRegion,
 };
 
 use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP};
@@ -116,7 +117,7 @@ fn drop_overlay(kit: &Kit) -> El {
 }
 
 fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let main = viewer(s, kit);
+    let main = viewer(s, kit, layers);
     let mut toolbar = Toolbar::new();
     if !s.tabs.is_empty() {
         let mut strip = tabs(s, cx, kit);
@@ -199,11 +200,11 @@ fn home_button(kit: &Kit) -> El {
         )
 }
 
-fn viewer(s: &App, kit: &Kit) -> El {
+fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let content = if s.active.is_none() {
         welcome(s, kit)
     } else {
-        stage(s, kit)
+        stage(s, kit, layers)
     };
     let mut viewer = col()
         .key("viewer")
@@ -388,7 +389,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
         )
 }
 
-fn stage(s: &App, kit: &Kit) -> El {
+fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let model = rune::effect(SCENE_EFFECT)
         .key(VIEWPORT)
         .label("Schematic viewport")
@@ -453,7 +454,7 @@ fn stage(s: &App, kit: &Kit) -> El {
             .pin(Some(8.0), None, Some(12.0), Some(8.0))
             .gap(12.0)
             .center_y()
-            .child(viewport_overlay(kit).child(view_controls(s, kit))),
+            .child(viewport_overlay(kit).child(view_controls(s, kit, layers))),
     );
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
@@ -805,7 +806,39 @@ fn viewport_overlay(kit: &Kit) -> El {
         .fill(kit.alpha(kit.c.bg_base, 0.9))
 }
 
-fn view_controls(s: &App, kit: &Kit) -> El {
+/// The menu stays open while options are picked, so several can change at once.
+fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let hidden = s.hidden_liquids();
+    let trigger = IconButton::new(Icon::Eye.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("View options")
+        .help("Choose what the preview hides")
+        .state(if s.view_menu || hidden.any() {
+            rune_kit::State::Pressed
+        } else {
+            rune_kit::State::Rest
+        })
+        .on_press(|s: &mut App| s.view_menu = !s.view_menu)
+        .build(kit);
+    let item = |key: &str, label: &str, liquid| {
+        MenuItem::new(label)
+            .key(key)
+            .checked(hidden.hides(liquid))
+            .on_select(move |s: &mut App| s.toggle_liquid(liquid))
+    };
+    Menu::new("view-options")
+        .label("View options")
+        .placement(Placement::TopStart)
+        .trigger(trigger)
+        .open(s.view_menu)
+        .on_close(|s: &mut App| s.view_menu = false)
+        .item(item("hide-water", "Hide Water", Liquid::Water))
+        .item(item("hide-lava", "Hide Lava", Liquid::Lava))
+        .build(kit, layers)
+}
+
+fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
     let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
@@ -921,6 +954,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .build(kit)
                 .key("toggle-grid")
         }))
+        .child(view_options(s, kit, layers))
         .child(
             IconButton::new(Icon::Person.glyph())
                 .variant(IconButtonVariant::GhostMuted)

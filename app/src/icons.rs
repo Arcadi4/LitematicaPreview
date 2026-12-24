@@ -39,6 +39,7 @@ fluent_icons! {
     ArrowDownload => "arrow_download",
     BoxMultiple => "box_multiple",
     Globe => "globe",
+    Eye => "eye",
     ZoomIn => "zoom_in",
     ZoomOut => "zoom_out",
     Grid => "grid",

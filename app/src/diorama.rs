@@ -9,6 +9,7 @@ use crate::render::camera::Camera;
 use crate::render::daylight::{DaylightFrame, DaylightView};
 use crate::render::math::{Vec3, add3, mul3};
 use crate::render::sun;
+use crate::section::HiddenLiquids;
 use crate::world::demo::Sample;
 
 /// Blocks from the island's centre to the sun.
@@ -154,7 +155,7 @@ impl Diorama {
             |to: [f64; 3]| -> f64 { (0..3).map(|i| (to[i] - eye[i]) * f64::from(ray[i])).sum() };
         let sun = depth(self.position(self.minute).map(f64::from));
         self.island
-            .and_then(|island| island.pick(eye, ray))
+            .and_then(|island| island.pick(eye, ray, HiddenLiquids::default()))
             .is_none_or(|terrain| depth(terrain) > sun)
     }
 

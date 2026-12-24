@@ -1,29 +1,34 @@
-//! One upper surface per block for camera anchoring. The stream owns the
-//! tiles; cursor rays never read GPU data or keep mesh batches alive.
-
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::ops::Range;
 
-use litematica_preview_core::{MeshBatch, VERTEX_STRIDE};
+use litematica_preview_core::{Liquid, MeshBatch, VERTEX_STRIDE};
 
 use super::{Column, Coord, WIDTH, WORLD_LAYERS};
+use crate::section::HiddenLiquids;
 
 const SIDE: usize = WIDTH as usize;
-// The streamed -64..319 layer band fits in i16 at 1/64 block resolution.
-// Rounding also removes the small UNORM16 error at full block faces.
+// Quantising to 1/64 block removes UNORM16 error at layer boundaries.
 const SCALE: f32 = 64.0;
-const EMPTY: i16 = i16::MIN;
 
-pub(super) struct Tile([i16; SIDE * SIDE]);
+struct Surface {
+    cell: u8,
+    height: i16,
+    liquid: Option<Liquid>,
+}
+
+#[derive(Default)]
+pub(super) struct Tile {
+    surfaces: Vec<Surface>,
+}
 
 impl Tile {
     pub(super) fn extract((cx, _, cz): Coord, batch: &MeshBatch) -> Option<Box<Self>> {
-        // RegionSession packs compact, independent block quads. A greedy
-        // face may cover many cells; vertices alone miss its interior.
         debug_assert_eq!(batch.vertex_stride as usize, VERTEX_STRIDE);
         let scale = batch.extent.map(|v| v / f32::from(u16::MAX));
         let x0 = batch.origin[0] - cx as f32 * WIDTH as f32;
         let z0 = batch.origin[2] - cz as f32 * WIDTH as f32;
-        let mut tile = None;
+        let mut tile = Self::default();
         for part in &batch.parts {
             if !part.vertex_count.is_multiple_of(4) || part.index_count != part.vertex_count / 4 * 6
             {
@@ -31,7 +36,6 @@ impl Tile {
             }
             let vertices = &batch.geometry[part.vertex_offset..part.index_offset];
             for quad in vertices.as_chunks::<{ 4 * VERTEX_STRIDE }>().0 {
-                // Signed Y normal. Ignore walls, undersides and crossed plants.
                 if quad[17] as i8 <= 0 {
                     continue;
                 }
@@ -55,29 +59,57 @@ impl Tile {
                     continue;
                 }
                 let height = ((batch.origin[1] + f32::from(y) * scale[1]) * SCALE).round() as i16;
-                let cells = tile.get_or_insert_with(|| Box::new(Self([EMPTY; SIDE * SIDE])));
-                for z in zs {
-                    for cell in &mut cells.0[z * SIDE + xs.start..z * SIDE + xs.end] {
-                        *cell = (*cell).max(height);
-                    }
-                }
+                tile.add(xs, zs, height, part.liquid);
             }
         }
-        tile
+        tile.finish()
+    }
+
+    fn add(&mut self, xs: Range<usize>, zs: Range<usize>, height: i16, liquid: Option<Liquid>) {
+        for z in zs {
+            self.surfaces.extend(xs.clone().map(|x| Surface {
+                cell: (z * SIDE + x) as u8,
+                height,
+                liquid,
+            }));
+        }
+    }
+
+    fn finish(mut self) -> Option<Box<Self>> {
+        if self.surfaces.is_empty() {
+            return None;
+        }
+        self.surfaces
+            .sort_unstable_by_key(|s| (s.cell, Reverse(s.height)));
+        self.surfaces.shrink_to_fit();
+        Some(Box::new(self))
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.surfaces.capacity() * size_of::<Surface>()
+    }
+
+    fn height(&self, x: usize, z: usize, hidden: HiddenLiquids) -> Option<f64> {
+        let cell = (z * SIDE + x) as u8;
+        let first = self.surfaces.partition_point(|s| s.cell < cell);
+        self.surfaces[first..]
+            .iter()
+            .take_while(|s| s.cell == cell)
+            .find(|s| !s.liquid.is_some_and(|liquid| hidden.hides(liquid)))
+            .map(|s| f64::from(s.height) / f64::from(SCALE))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Heightfield {
     tiles: HashMap<Column, Box<Tile>>,
+    retained: usize,
     bounds: [[f64; 2]; 3],
 }
 
 impl Heightfield {
     pub(super) fn set_bounds(&mut self, [x, _, z]: [f64; 3], radius: f32) {
-        // Include the full width of columns that straddle the radius. A ray
-        // from a distant orbit or orthographic near plane can skip straight
-        // to this box, regardless of how much old terrain remains cached.
+        // Columns that straddle the radius still contribute their full width.
         let reach = f64::from(radius) + f64::from(WIDTH) + 0.5;
         self.bounds = [
             [x - reach, x + reach],
@@ -90,43 +122,52 @@ impl Heightfield {
     }
 
     pub(super) fn insert(&mut self, (x, _, z): Coord, tile: Box<Tile>) {
-        self.tiles.insert((x, z), tile);
+        self.retained += tile.bytes();
+        if let Some(old) = self.tiles.insert((x, z), tile) {
+            self.retained -= old.bytes();
+        }
     }
 
     pub(super) fn remove(&mut self, victims: &[Coord]) {
         for &(x, _, z) in victims {
-            self.tiles.remove(&(x, z));
+            if let Some(tile) = self.tiles.remove(&(x, z)) {
+                self.retained -= tile.bytes();
+            }
         }
     }
 
     pub(super) fn tile_bytes(&self, (x, _, z): Coord) -> usize {
-        usize::from(self.tiles.contains_key(&(x, z))) * size_of::<Tile>()
+        self.tiles.get(&(x, z)).map_or(0, |tile| tile.bytes())
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.tiles.len() * size_of::<Tile>()
-            + self.tiles.capacity() * size_of::<(Column, Box<Tile>)>()
+        self.retained + self.tiles.capacity() * size_of::<(Column, Box<Tile>)>()
     }
 
-    pub(super) fn surface_y(&self, x: f64, z: f64) -> Option<f64> {
+    pub(super) fn surface_y(&self, x: f64, z: f64, hidden: HiddenLiquids) -> Option<f64> {
         if !x.is_finite() || !z.is_finite() {
             return None;
         }
-        self.height((x + 0.5).floor() as i64, (z + 0.5).floor() as i64)
+        self.height((x + 0.5).floor() as i64, (z + 0.5).floor() as i64, hidden)
     }
 
-    fn height(&self, x: i64, z: i64) -> Option<f64> {
+    fn height(&self, x: i64, z: i64, hidden: HiddenLiquids) -> Option<f64> {
         let width = i64::from(WIDTH);
         let column = (x.div_euclid(width) as i32, z.div_euclid(width) as i32);
         let tile = self.tiles.get(&column)?;
-        let index = (z.rem_euclid(width) * width + x.rem_euclid(width)) as usize;
-        let height = tile.0[index];
-        (height != EMPTY).then(|| f64::from(height) / f64::from(SCALE))
+        tile.height(
+            x.rem_euclid(width) as usize,
+            z.rem_euclid(width) as usize,
+            hidden,
+        )
     }
 
-    /// Amanatides–Woo traversal of the heightfield in XZ. Test the flat top
-    /// over each ray interval, and the vertical step when entering a cliff.
-    pub(super) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
+    pub(super) fn pick(
+        &self,
+        origin: [f64; 3],
+        dir: [f32; 3],
+        hidden: HiddenLiquids,
+    ) -> Option<[f64; 3]> {
         if self.tiles.is_empty() {
             return None;
         }
@@ -160,7 +201,9 @@ impl Heightfield {
         let mut previous = None;
         loop {
             let end = x.next.min(z.next).min(exit);
-            let height = self.height(x.cell, z.cell).unwrap_or(f64::NEG_INFINITY);
+            let height = self
+                .height(x.cell, z.cell, hidden)
+                .unwrap_or(f64::NEG_INFINITY);
             if height.is_finite() {
                 let y = origin[1] + enter * dir[1];
                 if y <= height && previous.is_some_and(|last| last < y) {
@@ -229,6 +272,15 @@ mod tests {
     use super::*;
     use litematica_preview_core::{PreviewOptions, load_chunks};
 
+    const VISIBLE: HiddenLiquids = HiddenLiquids {
+        water: false,
+        lava: false,
+    };
+
+    fn add(tile: &mut Tile, x: usize, z: usize, y: f32, liquid: Option<Liquid>) {
+        tile.add(x..x + 1, z..z + 1, (y * SCALE) as i16, liquid);
+    }
+
     fn field() -> Heightfield {
         let mut field = Heightfield::default();
         field.set_bounds([0.0; 3], 64.0);
@@ -253,44 +305,76 @@ mod tests {
             |_, _| Ok(()),
             || Ok(()),
         ).unwrap();
-        assert_eq!(field.surface_y(-8.0, 8.0), Some(-1.5));
-        assert_eq!(field.surface_y(-0.51, 15.49), Some(-1.5));
-        assert_eq!(field.surface_y(-0.5, 15.49), None);
+        assert_eq!(field.surface_y(-8.0, 8.0, VISIBLE), Some(-1.5));
+        assert_eq!(field.surface_y(-0.51, 15.49, VISIBLE), Some(-1.5));
+        assert_eq!(field.surface_y(-0.5, 15.49, VISIBLE), None);
         let origin = [-8.0, 1000.0, 8.0];
         let down = [0.0, -1.0, 0.0];
-        assert_eq!(field.pick(origin, down), Some([-8.0, -1.5, 8.0]));
+        assert_eq!(field.pick(origin, down, VISIBLE), Some([-8.0, -1.5, 8.0]));
         let bytes = field.bytes();
         let reclaimed = field.tile_bytes(coord);
         field.remove(&[coord]);
         assert_eq!(field.bytes() + reclaimed, bytes);
-        assert_eq!(field.surface_y(-8.0, 8.0), None);
-        assert!(field.pick(origin, down).is_none());
+        assert_eq!(field.tile_bytes(coord), 0);
+        assert_eq!(field.surface_y(-8.0, 8.0, VISIBLE), None);
+        assert!(field.pick(origin, down, VISIBLE).is_none());
+    }
+
+    #[test]
+    fn hiding_a_liquid_exposes_its_bed_without_hiding_the_other_liquid() {
+        let mut field = field();
+        let mut tile = Tile::default();
+        for (x, liquid) in [Liquid::Water, Liquid::Lava].into_iter().enumerate() {
+            add(&mut tile, x, 0, 0.5, None);
+            add(&mut tile, x, 0, 2.25, Some(liquid));
+        }
+        field.insert((0, 0, 0), tile.finish().unwrap());
+        let no_water = HiddenLiquids {
+            water: true,
+            lava: false,
+        };
+        let no_lava = HiddenLiquids {
+            water: false,
+            lava: true,
+        };
+        assert_eq!(field.surface_y(0.0, 0.0, no_water), Some(0.5));
+        assert_eq!(field.surface_y(1.0, 0.0, no_water), Some(2.25));
+        assert_eq!(field.surface_y(0.0, 0.0, no_lava), Some(2.25));
+        assert_eq!(field.surface_y(1.0, 0.0, no_lava), Some(0.5));
     }
 
     #[test]
     fn diagonal_ray_skips_empty_cells_and_does_not_hit_a_corner_neighbour() {
         let mut field = field();
-        let mut tile = Box::new(Tile([EMPTY; SIDE * SIDE]));
-        tile.0[SIDE] = 10 * SCALE as i16;
-        tile.0[3 * SIDE + 3] = 2 * SCALE as i16;
-        field.insert((0, 0, 0), tile);
+        let mut tile = Tile::default();
+        add(&mut tile, 0, 1, 10.0, None);
+        add(&mut tile, 3, 3, 2.0, None);
+        field.insert((0, 0, 0), tile.finish().unwrap());
         assert_eq!(
-            field.pick([0.0, 5.0, 0.0], [1.0, -1.0, 1.0]),
+            field.pick([0.0, 5.0, 0.0], [1.0, -1.0, 1.0], VISIBLE),
             Some([3.0, 2.0, 3.0])
         );
-        assert!(field.pick([2.0, 10.0, 2.0], [0.0, -1.0, 0.0]).is_none());
-        assert!(field.pick([3.0, 10.0, 3.0], [0.0, 1.0, 0.0]).is_none());
-        assert!(field.pick([3.0, 10.0, 3.0], [0.0; 3]).is_none());
+        assert!(
+            field
+                .pick([2.0, 10.0, 2.0], [0.0, -1.0, 0.0], VISIBLE)
+                .is_none()
+        );
+        assert!(
+            field
+                .pick([3.0, 10.0, 3.0], [0.0, 1.0, 0.0], VISIBLE)
+                .is_none()
+        );
+        assert!(field.pick([3.0, 10.0, 3.0], [0.0; 3], VISIBLE).is_none());
     }
 
     #[test]
     fn oblique_orthographic_ray_can_start_far_beyond_the_render_radius() {
         let mut field = field();
-        let mut tile = Box::new(Tile([EMPTY; SIDE * SIDE]));
-        tile.0[4 * SIDE + 4] = 2 * SCALE as i16;
-        field.insert((0, 0, 0), tile);
+        let mut tile = Tile::default();
+        add(&mut tile, 4, 4, 2.0, None);
+        field.insert((0, 0, 0), tile.finish().unwrap());
         assert_eq!(
-            field.pick([2004.0, 2002.0, 2004.0], [-1.0; 3]),
+            field.pick([2004.0, 2002.0, 2004.0], [-1.0; 3], VISIBLE),
             Some([4.0, 2.0, 4.0])
         );
     }
@@ -298,14 +382,24 @@ mod tests {
     #[test]
     fn horizontal_ray_from_a_distant_eye_hits_the_first_exposed_step() {
         let mut field = field();
-        let mut tile = Box::new(Tile([0; SIDE * SIDE]));
-        tile.0[2] = 6 * SCALE as i16;
-        tile.0[3] = 3 * SCALE as i16;
-        field.insert((0, 0, 0), tile);
+        let mut tile = Tile::default();
+        tile.add(0..SIDE, 0..SIDE, 0, None);
+        add(&mut tile, 2, 0, 6.0, None);
+        add(&mut tile, 3, 0, 3.0, None);
+        add(&mut tile, 4, 0, 5.0, Some(Liquid::Water));
+        field.insert((0, 0, 0), tile.finish().unwrap());
+        let hidden = HiddenLiquids {
+            water: true,
+            lava: false,
+        };
         assert_eq!(
-            field.pick([10_000.0, 4.0, 0.0], [-1.0, 0.0, 0.0]),
+            field.pick([10_000.0, 4.0, 0.0], [-1.0, 0.0, 0.0], hidden),
             Some([2.5, 4.0, 0.0])
         );
-        assert!(field.pick([10_000.0, 7.0, 0.0], [-1.0, 0.0, 0.0]).is_none());
+        assert!(
+            field
+                .pick([10_000.0, 7.0, 0.0], [-1.0, 0.0, 0.0], VISIBLE)
+                .is_none()
+        );
     }
 }

@@ -8,8 +8,9 @@ use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
+use crate::section::HiddenLiquids;
 use crate::world::terrain::{CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, tile};
-use litematica_preview_core::{CutSide, MeshBatch, PreviewInfo, Texture};
+use litematica_preview_core::{CutSide, Liquid, MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 pub use transition::ColumnTransition;
 use transition::Transitions;
@@ -22,6 +23,7 @@ const TERRAIN_INSTANCE_STRIDE: usize = 24;
 /// One mesh part.
 struct Part {
     alpha_mode: u32,
+    liquid: Option<Liquid>,
     texture_index: u32,
     vertex_offset: u64,
     vertex_length: u64,
@@ -178,6 +180,7 @@ impl Scene {
                 });
                 parts.push(Part {
                     alpha_mode: part.alpha_mode,
+                    liquid: part.liquid,
                     texture_index: part.texture_index,
                     vertex_offset: part.vertex_offset as u64,
                     vertex_length: part.vertex_count as u64 * batch.vertex_stride as u64,
@@ -582,6 +585,7 @@ impl Scene {
         let mut draw = Draw {
             pipelines,
             frustum: camera.frustum(),
+            hidden: camera.hidden_liquids(),
             shadow: false,
             animating: transitions.is_some(),
             interior: transition.shows_interior(),
@@ -615,6 +619,7 @@ impl Scene {
         let mut draw = Draw {
             pipelines,
             frustum,
+            hidden: camera.hidden_liquids(),
             shadow: true,
             animating: transitions.is_some(),
             interior: false,
@@ -749,7 +754,10 @@ impl Scene {
         }
         let mut bound = false;
         for part in &batch.parts {
-            if part.index_count == 0 || (part.alpha_mode == 2) != blended {
+            if part.index_count == 0
+                || (part.alpha_mode == 2) != blended
+                || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
+            {
                 continue;
             }
             if !bound {
@@ -808,6 +816,7 @@ enum Bound {
 struct Draw<'a> {
     pipelines: &'a Pipelines,
     frustum: Frustum,
+    hidden: HiddenLiquids,
     /// Depth only, from the sun.
     shadow: bool,
     animating: bool,
@@ -843,6 +852,7 @@ mod tests {
     fn part(indices: Vec<u8>) -> Part {
         Part {
             alpha_mode: 2,
+            liquid: None,
             texture_index: 0,
             vertex_offset: 0,
             vertex_length: 0,

@@ -744,17 +744,17 @@ pub(crate) fn scan(root: &Path, cancelled: &AtomicBool) -> Result<Scan, String> 
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            let is_folder = if kind.is_symlink() {
+            let kind = if kind.is_symlink() {
                 match std::fs::metadata(&path) {
-                    Ok(target) => target.is_dir(),
+                    Ok(target) => target.file_type(),
                     Err(_) => continue,
                 }
             } else {
-                kind.is_dir()
+                kind
             };
-            if is_folder {
+            if kind.is_dir() {
                 folders.push(path);
-            } else if formats::is_supported_path(&path) {
+            } else if kind.is_file() && formats::is_supported_path(&path) {
                 scan.files.push(path);
             }
         }
@@ -1171,6 +1171,17 @@ mod tests {
         );
         assert_eq!(resolve(vec![at("sub")]), Ok(Request::Folder(at("sub"))));
         assert!(resolve(vec![at("notes.txt"), at("missing.nbt")]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_listed() {
+        let folder = TempFolder::new(&["hut.nbt"]);
+        let pipe = folder.0.join("pipe.nbt");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        std::os::unix::fs::symlink(&pipe, folder.0.join("link.nbt")).unwrap();
+        assert_eq!(folder.scan().files, [folder.0.join("hut.nbt")]);
     }
 
     #[cfg(unix)]

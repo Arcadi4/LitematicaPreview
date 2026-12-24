@@ -378,49 +378,28 @@ const HATCH_LIT: f32 = 0.25;
 const HATCH_SHADED: f32 = 0.25;
 // Keeps the lit stripe visible on near-black blocks.
 const HATCH_LIFT: f32 = 0.015;
-// Pixels between stripes, give or take half an octave. Up close they are a block apart instead.
-const HATCH_SPACING: f32 = 16.0;
-// Periods run 2:1 across blocks, so they stay diagonal from above and in the isometric view.
+// Even shade that replaces the stripes on small blocks.
+const HATCH_FLAT: f32 = 0.12;
+// Pixels from one stripe to the next where the stripes start to show, and where they are full.
+const HATCH_FADE = vec2<f32>(14.0, 36.0);
+// Stripes run 2:1 across blocks, so they stay diagonal from above and in the isometric view.
 const HATCH_SLOPE = vec2<f32>(2.0, -1.0);
 
-// How much of a pixel `width` periods wide falls on stripes covering the first quarter of
-// every period.
-fn stripe(phase: f32, width: f32) -> f32 {
-    let ends = phase + vec2<f32>(-0.5, 0.5) * width;
-    let covered = floor(ends) * 0.25 + min(fract(ends), vec2<f32>(0.25));
-    return (covered.y - covered.x) / width;
-}
-
-// A period spans 16 cells of `1 << octave` texels. Cells come from integer world texels, so
-// stripes line up between columns at any distance from the origin. One pixel spans `rate`
-// texels along `HATCH_SLOPE` and `footprint` along its longest side.
-fn hatch_octave(world: vec2<i32>, inset: vec2<f32>, octave: u32, rate: f32, footprint: f32) -> vec2<f32> {
-    let size = 1i << octave;
-    let cell = world >> vec2<u32>(octave);
-    let within = (vec2<f32>(world & vec2<i32>(size - 1)) + inset) / f32(size);
-    // Cells too small to see would only roughen the edges, so there the phase runs smoothly.
-    let offset = mix(0.5, dot(within, HATCH_SLOPE), smoothstep(0.25, 0.75, footprint / f32(size)));
-    let phase = (f32((2 * cell.x - cell.y) & 15) + offset) / 16.0;
-    let width = max(rate / (16.0 * f32(size)), 0.001);
-    return vec2<f32>(stripe(phase, width), stripe(phase - 0.25, width));
-}
-
-// Grooves on cut rock, a lit stripe against a shaded one, spaced evenly on screen at any zoom.
-// `across` and `down` are the texels one pixel spans along each screen axis.
+// Grooves on cut rock, a lit stripe against a shaded one, repeating every 16 texels along
+// `HATCH_SLOPE`. Integer world texels line them up between columns at any distance from the
+// origin. `across` and `down` are the texels one pixel spans along each screen axis.
 fn hatch(color: vec3<f32>, chunk: vec2<i32>, local_xz: vec2<f32>, across: vec2<f32>, down: vec2<f32>) -> vec3<f32> {
-    let texel = (local_xz + 0.5) * 16.0;
-    let world = chunk * 256 + vec2<i32>(floor(texel));
-    let inset = fract(texel);
+    let texel = chunk * 256 + vec2<i32>(floor((local_xz + 0.5) * 16.0));
+    let stripe = ((2 * texel.x - texel.y) & 15) / 4;
     let rate = length(vec2<f32>(dot(across, HATCH_SLOPE), dot(down, HATCH_SLOPE)));
-    let footprint = max(length(across), length(down));
-    let level = log2(clamp(rate * HATCH_SPACING / 16.0, 1.0, 4096.0));
-    let octave = u32(level);
-    let stripes = mix(
-        hatch_octave(world, inset, octave, rate, footprint),
-        hatch_octave(world, inset, octave + 1u, rate, footprint),
-        smoothstep(0.25, 0.75, fract(level)),
-    );
-    return color * (1.0 + HATCH_LIT * stripes.x - HATCH_SHADED * stripes.y) + HATCH_LIFT * stripes.x;
+    let grooves = smoothstep(HATCH_FADE.x, HATCH_FADE.y, 16.0 / max(rate, 0.001));
+    var grooved = color;
+    if stripe == 0 {
+        grooved = color * (1.0 + HATCH_LIT) + HATCH_LIFT;
+    } else if stripe == 1 {
+        grooved = color * (1.0 - HATCH_SHADED);
+    }
+    return mix(color * (1.0 - HATCH_FLAT), grooved, grooves);
 }
 
 // Depth-only pass from the sun.

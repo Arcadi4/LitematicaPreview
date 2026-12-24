@@ -471,21 +471,30 @@ impl Library {
         }
     }
 
-    /// Up to `limit` schematics in the rows nearest to `id`, or to the top, nearest first.
-    pub(crate) fn near(&self, id: Option<&str>, limit: usize) -> Vec<Source> {
-        let at = id.and_then(|id| self.tree.visible_row(id)).unwrap_or(0);
-        (0..self.tree.visible_len())
-            .flat_map(|away| [at.checked_sub(away), (away > 0).then_some(at + away)])
-            .flatten()
+    /// The schematics in the rows between the first and the last of `shown`, top to bottom,
+    /// then the ones up to `beyond` rows below and above, nearest first.
+    pub(crate) fn schematics_around<'a>(
+        &'a self,
+        shown: &HashSet<String>,
+        beyond: usize,
+    ) -> impl Iterator<Item = &'a Source> + use<'a> {
+        let rows = shown.iter().filter_map(|id| self.tree.visible_row(id));
+        let ends = rows.fold(None, |ends: Option<(usize, usize)>, row| {
+            Some(ends.map_or((row, row), |(top, end)| (top.min(row), end.max(row))))
+        });
+        ends.into_iter()
+            .flat_map(move |(top, end)| {
+                let below = end + 1..(end + 1 + beyond).min(self.tree.visible_len());
+                let above = top.saturating_sub(beyond)..top;
+                (top..=end).chain(below).chain(above.rev())
+            })
             .filter_map(|row| match &self.tree.row(row)?.0.data {
                 Some(Entry::Item {
                     item: Item::Schematic(source),
                     ..
-                }) => Some(source.clone()),
+                }) => Some(source),
                 _ => None,
             })
-            .take(limit)
-            .collect()
     }
 
     pub(crate) fn query(&self) -> &str {
@@ -1164,18 +1173,24 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_start_with_the_rows_nearest_to_the_selection() {
-        let folder = TempFolder::new(&["a.nbt", "b.nbt", "c.nbt", "d.nbt", "e.nbt"]);
-        let library = folder.library();
-        let titles = |id, limit| -> Vec<String> {
+    fn schematics_on_screen_come_before_the_ones_just_beyond() {
+        let folder = TempFolder::new(&["a.nbt", "b.nbt", "c.nbt", "d.nbt", "e.nbt", "f.nbt"]);
+        let mut library = folder.library();
+        let titles = |library: &Library, shown: &[&str], beyond| -> Vec<String> {
+            let shown = shown.iter().map(|id| format!("{id}.nbt")).collect();
             library
-                .near(id, limit)
-                .iter()
+                .schematics_around(&shown, beyond)
                 .map(|source| source.title())
                 .collect()
         };
-        assert_eq!(titles(Some("d.nbt"), 3), ["d", "c", "e"]);
-        assert_eq!(titles(None, 2), ["a", "b"]);
+        assert_eq!(
+            titles(&library, &["d", "c"], 2),
+            ["c", "d", "e", "f", "b", "a"]
+        );
+        assert_eq!(titles(&library, &["a", "gone"], 1), ["a", "b"]);
+        assert!(titles(&library, &[], 2).is_empty());
+        library.filter("d");
+        assert_eq!(titles(&library, &["c", "d"], 2), ["d"]);
     }
 
     #[test]

@@ -108,6 +108,7 @@ fn measure(fixture: &Path, options: PreviewOptions, packs: &PackCache) -> Result
             source: &source,
             layers: &[],
             options,
+            limits: preview::decode_limits(),
             max_texture_side: MAX_ATLAS_SIDE,
             solid: false,
         },

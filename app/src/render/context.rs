@@ -1183,7 +1183,7 @@ const _: () = {
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{LiveScene, backing_size, padded_stride};
     use crate::render::camera::{Camera, Preset};
     use crate::section::{HiddenLiquids, LayerRange};
@@ -1193,11 +1193,11 @@ mod tests {
     };
     use rune::wgpu;
 
-    const SIDE: u32 = 256;
+    pub(crate) const SIDE: u32 = 256;
 
     /// A grey column with one part per `([low, high], layer)`: a square between those block
     /// edges on both axes, facing up from the top of a layer in `0..=4`.
-    fn column((x, z): (i32, i32), squares: &[([f32; 2], i32)]) -> MeshBatch {
+    pub(crate) fn column((x, z): (i32, i32), squares: &[([f32; 2], i32)]) -> MeshBatch {
         let origin = [x as f32 * 16.0 - 0.5, 0.5, z as f32 * 16.0 - 0.5];
         let extent = [16.0, 4.0, 16.0];
         let max = std::array::from_fn(|axis| origin[axis] + extent[axis]);
@@ -1271,7 +1271,7 @@ mod tests {
         camera
     }
 
-    fn load(gpu: &rune::Gpu, batch: &MeshBatch, caps: Caps) -> LiveScene {
+    pub(crate) fn load(gpu: &rune::Gpu, batch: &MeshBatch, caps: Caps) -> LiveScene {
         let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
         scene.prepare(batch.info.min, batch.info.max);
         attach(&mut scene, batch, caps);
@@ -1293,7 +1293,7 @@ mod tests {
             .expect("the batch is well formed");
     }
 
-    fn capture(scene: &LiveScene, camera: &Camera) -> Vec<u8> {
+    pub(crate) fn capture(scene: &LiveScene, camera: &Camera) -> Vec<u8> {
         let job = scene.capture((SIDE, SIDE), camera).unwrap();
         job.finish().unwrap().into_rgba()
     }

@@ -643,11 +643,17 @@ impl App {
             }
             tx.wake_after(std::time::Duration::from_millis(16));
         }
+        let mut arrived = false;
         if let Some(camera) = self.active_tab_mut().map(|tab| &mut tab.camera) {
+            arrived = camera.is_animating();
             changed |= camera.advance(now);
             if camera.is_animating() {
+                arrived = false;
                 tx.wake_after(std::time::Duration::from_millis(16));
             }
+        }
+        if arrived {
+            self.reground();
         }
         if self.streamer.is_some()
             && let Some(tab) = self.active_tab()
@@ -831,6 +837,23 @@ impl App {
         if let Some(camera) = self.camera_mut() {
             camera.ground_pivot(hit, height);
         }
+    }
+
+    /// Moves the pivot along the view to the terrain that a cut or hidden liquid leaves in
+    /// sight, because loading, shadows and orbiting centre on it. The picture stays the same.
+    /// A moving camera catches up once it arrives, and a flying one when it lands.
+    fn reground(&mut self) {
+        let spectator = self.spectator;
+        let Some(tab) = self.active_tab_mut().filter(|tab| tab.camera.is_world()) else {
+            return;
+        };
+        tab.interacted = true;
+        if spectator || tab.camera.is_animating() {
+            return;
+        }
+        let height = tab.camera.focus()[1];
+        let height = ceiling(&tab.camera).map_or(height, |top| height.min(f64::from(top) + 0.5));
+        self.ground_pivot(height);
     }
 
     pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
@@ -2164,6 +2187,7 @@ impl App {
             hidden.toggle(liquid);
             tab.camera.set_hidden_liquids(hidden);
         }
+        self.reground();
     }
 
     pub(crate) fn rail(&self) -> Option<Rail> {
@@ -2194,6 +2218,7 @@ impl App {
         if let Some(tab) = self.active_tab_mut() {
             tab.camera.set_section(section);
         }
+        self.reground();
     }
 
     pub(crate) fn set_section(&mut self, range: LayerRange) {
@@ -3819,6 +3844,32 @@ mod tests {
         assert_eq!(rt.state.section(), Some(LayerRange::new(20, 20)));
     }
 
+    /// Where fixed points of the world land on screen.
+    fn picture(app: &App) -> [[f32; 2]; 3] {
+        let frame = app.tabs[0].camera.frame_camera(false);
+        [[8.0, 64.0, 8.0], [20.0, -50.0, 3.0], [-5.0, 10.0, 30.0]].map(|point: [f32; 3]| {
+            let at: [f32; 3] = std::array::from_fn(|i| point[i] + frame.offset[i]);
+            let row = |row: usize| {
+                let m = &frame.view_projection;
+                m[row] * at[0] + m[4 + row] * at[1] + m[8 + row] * at[2] + m[12 + row]
+            };
+            [row(0) / row(3), row(1) / row(3)]
+        })
+    }
+
+    fn assert_same_picture(before: [[f32; 2]; 3], app: &App) {
+        let after = picture(app);
+        let moved = |(a, b): (&f32, &f32)| (a - b).abs() > 1e-3;
+        assert!(
+            !before
+                .as_flattened()
+                .iter()
+                .zip(after.as_flattened())
+                .any(moved),
+            "{before:?} became {after:?}"
+        );
+    }
+
     fn info(blocks: i64, parts: u32, bounded: bool) -> Event {
         Event::Info {
             info: litematica_preview_core::PreviewInfo {
@@ -3832,6 +3883,86 @@ mod tests {
             bounded,
             settled: false,
         }
+    }
+
+    #[test]
+    fn a_first_cut_keeps_the_picture_when_more_terrain_loads() {
+        for ortho in [true, false] {
+            let mut app = world_app(Some(200));
+            app.tabs[0].camera.set_orthographic(ortho);
+            app.streamer = Some(world::Streamer::idle(7, &[(64.5, false), (-49.5, true)]));
+            app.tabs[0].interacted = false;
+            app.stream_event(7, info(1, 1, true));
+            assert_eq!(app.tabs[0].camera.focus()[1], 64.5);
+            let before = picture(&app);
+            app.set_section(LayerRange::new(-64, -50));
+            assert_same_picture(before, &app);
+            app.stream_event(7, info(1, 1, true));
+            assert_same_picture(before, &app);
+            // The view leaves the only loaded column on its way down, so nothing is hit.
+            assert!((app.tabs[0].camera.focus()[1] + 49.5).abs() < 1e-3);
+            app.reset_section();
+            assert_same_picture(before, &app);
+        }
+    }
+
+    #[test]
+    fn the_pivot_follows_cuts_except_in_motion_or_flight() {
+        let mut app = world_app(Some(200));
+        app.streamer = Some(world::Streamer::idle(7, &[(64.5, false), (-49.5, true)]));
+        let height = |app: &App| app.tabs[0].camera.focus()[1];
+        app.tabs[0]
+            .camera
+            .preset(crate::render::camera::Preset::Top);
+        app.set_section(LayerRange::new(-64, -50));
+        assert!((height(&app) + 49.5).abs() < 1e-3, "hit under the cut");
+        app.reset_section();
+        assert!((height(&app) - 64.5).abs() < 1e-3, "hit back on the ground");
+
+        app.tabs[0].camera.zoom(0.5);
+        app.tabs[0].camera.animate_fit(0.0);
+        assert!(app.tabs[0].camera.is_animating());
+        app.set_section(LayerRange::new(-64, -50));
+        assert!(
+            app.tabs[0].camera.is_animating(),
+            "the cut stops the motion"
+        );
+        app.poll(10.0, &mut Tx::default());
+        assert!(!app.tabs[0].camera.is_animating());
+        assert!((height(&app) + 49.5).abs() < 1e-3, "caught up after moving");
+
+        app.reset_section();
+        app.toggle_flying(&mut Tx::default());
+        let eye = app.tabs[0].camera.eye64();
+        app.set_section(LayerRange::new(-64, -50));
+        assert_eq!(app.tabs[0].camera.eye64(), eye);
+        assert!(app.spectator);
+    }
+
+    #[test]
+    fn a_deep_cut_in_a_zoomed_view_keeps_the_shadows_below_it() {
+        use crate::render::context::tests::{SIDE, capture, column, load};
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0), ([6.0, 10.0], 4)]);
+        let mut scene = load(&gpu, &batch, Default::default());
+        scene.set_world_sun(Some(600.0));
+        let mut app = world_app(Some(254));
+        let camera = &mut app.tabs[0].camera;
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([7.5, 254.0, 7.5], 384.0, true);
+        camera.preset(crate::render::camera::Preset::Top);
+        camera.zoom_at(8.0 / camera.span(), camera.viewport_center(), None);
+        app.set_section(LayerRange::new(-64, 5));
+        let image = capture(&scene, &app.tabs[0].camera);
+        let floor = |block: u32| {
+            let pixel = (block - 4) * 32;
+            image[((pixel * SIDE + pixel) * 4) as usize]
+        };
+        let (shaded, open) = (floor(5), floor(11));
+        assert!(shaded + 20 < open, "no shadow: {shaded} {open}");
     }
 
     #[test]

@@ -29,6 +29,8 @@ pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
 pub(crate) const RULER_HEIGHT: f32 = RULER_ROWS as f32 * RULER_ROW_HEIGHT + 16.0;
 /// Pointer travel that reaches the rail while a drag is precise.
 const PRECISE_SPEED: f32 = 0.125;
+/// Rail points either side of the marker where a dragged cut sticks to it.
+const SNAP_DISTANCE: f32 = 6.0;
 
 /// Liquids a view leaves out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,7 +96,7 @@ impl Bounds {
         })
     }
 
-    /// Where a cut from no cut lands: `marker`, or one below it when it is the top layer.
+    /// The cut nearest to `marker`: one below it when it is the top layer, which cuts nothing.
     fn snap(self, marker: i32) -> i32 {
         marker.min(self.max - 1).max(self.min)
     }
@@ -177,7 +179,7 @@ pub(crate) enum Mode {
     /// Both edges of a schematic's layer range.
     Range,
     /// Only the top edge, hiding everything above it in a world. `marker` is the highest loaded
-    /// layer, where the first move down from no cut lands.
+    /// layer, where drags stick and the first step down from no cut lands.
     Ceiling { marker: Option<i32> },
 }
 
@@ -313,6 +315,46 @@ impl Grab {
     }
 }
 
+/// Pulls a dragged world cut to the marker while the handle is close to it.
+#[derive(Clone, Copy, Debug)]
+struct Magnet {
+    /// Fixed at the press, because streaming moves it.
+    marker: Option<i32>,
+    /// The side of the marker, as a sign, where the cut was placed on purpose. The magnet stays
+    /// off until the handle leaves that side or gets out of reach.
+    placed: i32,
+    stuck: bool,
+}
+
+impl Magnet {
+    fn new(marker: Option<i32>) -> Self {
+        Self {
+            marker,
+            placed: 0,
+            stuck: false,
+        }
+    }
+
+    /// The layer to cut at for a handle at `position`. A `precise` move never sticks.
+    fn pull(&mut self, position: f32, precise: bool, bounds: Bounds, rail_h: f32) -> i32 {
+        let layer = layer_at(position, bounds, rail_h);
+        let Some(marker) = self.marker else {
+            return layer;
+        };
+        let target = bounds.snap(marker);
+        let side = (layer - target).signum();
+        let near = layer < bounds.max
+            && (position - edge_y(target, bounds, rail_h)).abs() <= SNAP_DISTANCE;
+        self.placed = if near && (precise || side == self.placed) {
+            side
+        } else {
+            0
+        };
+        self.stuck = near && !precise && self.placed == 0;
+        if self.stuck { target } else { layer }
+    }
+}
+
 /// What a rail gesture changes as the pointer moves.
 #[derive(Clone, Copy, Debug)]
 enum Axis {
@@ -324,12 +366,8 @@ enum Axis {
         start_low: i32,
         span: i32,
     },
-    /// The top edge of a world cut. `marker` is fixed at the press because streaming moves it;
-    /// `open` while nothing is cut.
-    Ceiling {
-        marker: Option<i32>,
-        open: bool,
-    },
+    /// The top edge of a world cut.
+    Ceiling(Magnet),
 }
 
 /// One rail gesture, from press to release. In a range a press alone changes nothing; only a
@@ -375,7 +413,7 @@ impl Drag {
     }
 
     /// The gesture a press at `y` starts on a world cut. Off the handle, the press itself moves
-    /// the cut there, but from no cut never above the marker.
+    /// the cut there.
     fn ceiling(
         section: Option<LayerRange>,
         y: f32,
@@ -385,22 +423,15 @@ impl Drag {
     ) -> Self {
         let high = section.map_or(bounds.max, |cut| cut.high);
         let top = handle_top(high, bounds, rail_h);
-        let pressed = layer_at(y, bounds, rail_h);
+        let mut magnet = Magnet::new(marker);
         let layer = if (top..=top + CAP_HEIGHT).contains(&y) {
+            magnet.pull(edge_y(high, bounds, rail_h), true, bounds, rail_h);
             high
-        } else if let Some(marker) = marker
-            && section.is_none()
-            && pressed < bounds.max
-        {
-            pressed.min(bounds.snap(marker))
         } else {
-            pressed
+            layer_at(y, bounds, rail_h)
         };
         Self {
-            axis: Axis::Ceiling {
-                marker,
-                open: layer == bounds.max,
-            },
+            axis: Axis::Ceiling(magnet),
             grab: Grab::new(y, layer, bounds, rail_h),
             from: section,
         }
@@ -409,6 +440,16 @@ impl Drag {
     /// Moves the pointer to `y` and returns the section this gesture shows there. A `precise`
     /// move covers [`PRECISE_SPEED`] of the distance.
     pub(crate) fn follow(&mut self, y: f32, precise: bool, bounds: Bounds) -> LayerRange {
+        if let Axis::Ceiling(Magnet {
+            marker: Some(marker),
+            stuck: true,
+            ..
+        }) = self.axis
+            && precise
+        {
+            let shown = edge_y(bounds.snap(marker), bounds, self.grab.rail_h);
+            self.grab.hold(shown);
+        }
         let layer = self.grab.follow(y, precise, bounds);
         match &mut self.axis {
             Axis::Edge {
@@ -427,19 +468,10 @@ impl Drag {
                     high: low + *span,
                 }
             }
-            Axis::Ceiling { marker, open } => {
-                let starts = *open && layer < bounds.max;
-                *open = layer == bounds.max;
-                let mut high = layer;
-                if starts && let Some(marker) = *marker {
-                    high = bounds.snap(marker);
-                    self.grab.hold(edge_y(high, bounds, self.grab.rail_h));
-                }
-                LayerRange {
-                    low: bounds.min,
-                    high,
-                }
-            }
+            Axis::Ceiling(magnet) => LayerRange {
+                low: bounds.min,
+                high: magnet.pull(self.grab.position(), precise, bounds, self.grab.rail_h),
+            },
         }
     }
 
@@ -447,7 +479,7 @@ impl Drag {
     pub(crate) fn edge(self) -> Option<Edge> {
         match self.axis {
             Axis::Edge { edge, .. } => Some(edge),
-            Axis::Ceiling { .. } => Some(Edge::High),
+            Axis::Ceiling(_) => Some(Edge::High),
             Axis::Body { .. } => None,
         }
     }
@@ -460,7 +492,7 @@ impl Drag {
     /// The marker as it was at the press.
     pub(crate) fn marker(self) -> Option<i32> {
         match self.axis {
-            Axis::Ceiling { marker, .. } => marker,
+            Axis::Ceiling(magnet) => magnet.marker,
             Axis::Edge { .. } | Axis::Body { .. } => None,
         }
     }
@@ -471,7 +503,7 @@ impl Drag {
             Axis::Edge {
                 edge: Edge::High, ..
             }
-            | Axis::Ceiling { .. } => current.high,
+            | Axis::Ceiling(_) => current.high,
             Axis::Edge { .. } | Axis::Body { .. } => current.low,
         }
     }
@@ -708,14 +740,90 @@ mod tests {
         }
     }
 
+    /// Drags a world handle along `path` in half-point moves and returns the cut at each one.
+    fn trace(drag: &mut Drag, path: &[f32]) -> Vec<(f32, i32)> {
+        let mut cuts = Vec::new();
+        for ends in path.windows(2) {
+            let moves = ((ends[1] - ends[0]).abs() * 2.0).ceil() as i32;
+            for step in 1..=moves {
+                let y = ends[0] + (ends[1] - ends[0]) * step as f32 / moves as f32;
+                cuts.push((y, drag.follow(y, false, WORLD).high));
+            }
+        }
+        cuts
+    }
+
     #[test]
-    fn a_world_drag_starts_at_the_marker_and_passes_it_on_the_way_up() {
+    fn a_world_drag_follows_the_pointer_and_sticks_to_the_marker_on_every_pass() {
+        let grab = 5.0;
+        let mut drag = world(Some(150)).drag(None, grab, HEIGHT);
+        assert_eq!(drag.follow(grab, false, WORLD), WORLD.all());
+        let marker = edge_y(150, WORLD, HEIGHT);
+        let passes = [grab, HEIGHT, grab, marker + 20.0, marker - 20.0, HEIGHT];
+        for (y, high) in trace(&mut drag, &passes) {
+            let handle = y - grab;
+            if (handle - marker).abs() <= SNAP_DISTANCE {
+                assert_eq!(high, 150, "at {handle}");
+            } else {
+                assert_eq!(high, layer_at(handle, WORLD, HEIGHT), "at {handle}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fast_world_drag_past_the_marker_lands_under_the_pointer() {
         let mut drag = world(Some(150)).drag(None, 5.0, HEIGHT);
-        assert_eq!(drag.follow(5.0, false, WORLD), WORLD.all());
-        assert_eq!(drag.follow(7.0, false, WORLD), LayerRange::new(-64, 150));
-        assert_eq!(drag.follow(20.0, false, WORLD).high, 135);
-        assert_eq!(drag.follow(-60.0, false, WORLD).high, 225);
+        let y = |layer| edge_y(layer, WORLD, HEIGHT) + 5.0;
+        assert_eq!(drag.follow(y(40), false, WORLD).high, 40);
+        assert_eq!(drag.follow(y(250), false, WORLD).high, 250);
         assert_eq!(drag.follow(-HEIGHT, false, WORLD), WORLD.all());
+    }
+
+    #[test]
+    fn a_handle_placed_beside_the_marker_stays_until_it_is_dragged_there() {
+        for (start, toward) in [(148, -0.5), (152, 0.5)] {
+            let y = edge_y(start, WORLD, HEIGHT) + 5.0;
+            let mut drag = world(Some(150)).drag(WORLD.ceiling(start), y, HEIGHT);
+            assert_eq!(drag.follow(y, false, WORLD).high, start);
+            assert_eq!(drag.follow(y - toward, false, WORLD).high, {
+                layer_at(y - 5.0 - toward, WORLD, HEIGHT)
+            });
+            for step in 4..=12 {
+                let high = drag.follow(y + toward * step as f32, false, WORLD).high;
+                assert_eq!(high, 150, "from {start} after {step} moves");
+            }
+        }
+    }
+
+    #[test]
+    fn a_precise_world_drag_reaches_the_layers_beside_the_marker() {
+        let marker = edge_y(150, WORLD, HEIGHT) + 5.0;
+        for (off, direction, beside) in [(4.0, 1.0, 149), (-4.0, -1.0, 151)] {
+            let mut drag = world(Some(150)).drag(None, 5.0, HEIGHT);
+            let mut y = marker + off;
+            assert_eq!(drag.follow(y, false, WORLD).high, 150);
+            assert_eq!(drag.follow(y, true, WORLD).high, 150, "Shift moved the cut");
+            y += direction * 7.0;
+            assert_eq!(drag.follow(y, true, WORLD).high, beside);
+            assert_eq!(drag.follow(y, false, WORLD).high, beside);
+            assert_eq!(
+                drag.follow(y + direction * 0.2, false, WORLD).high,
+                beside,
+                "letting go of Shift pulled the cut back"
+            );
+            assert_eq!(drag.follow(y - direction * 2.0, false, WORLD).high, 150);
+        }
+    }
+
+    #[test]
+    fn a_marker_at_the_top_still_lets_a_drag_clear_the_cut() {
+        for marker in [316, 319] {
+            let target = marker.min(318);
+            let mut drag = world(Some(marker)).drag(None, 5.0, HEIGHT);
+            assert_eq!(drag.follow(5.0, false, WORLD), WORLD.all());
+            assert_eq!(drag.follow(9.0, false, WORLD).high, target);
+            assert_eq!(drag.follow(5.0, false, WORLD), WORLD.all());
+        }
     }
 
     #[test]
@@ -727,10 +835,13 @@ mod tests {
         };
         let above = edge_y(223, WORLD, HEIGHT);
         let below = edge_y(32, WORLD, HEIGHT);
-        assert_eq!(pressed(None, above), LayerRange::new(-64, 150));
-        assert_eq!(pressed(None, below), LayerRange::new(-64, 32));
         let cut = WORLD.ceiling(0);
-        assert_eq!(pressed(cut, above), LayerRange::new(-64, 223));
+        for section in [None, cut] {
+            assert_eq!(pressed(section, above), LayerRange::new(-64, 223));
+            assert_eq!(pressed(section, below), LayerRange::new(-64, 32));
+            let beside = edge_y(153, WORLD, HEIGHT);
+            assert_eq!(pressed(section, beside), LayerRange::new(-64, 150));
+        }
         assert_eq!(pressed(cut, HEIGHT), LayerRange::new(-64, -64));
     }
 

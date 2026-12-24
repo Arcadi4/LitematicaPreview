@@ -2328,7 +2328,8 @@ impl App {
                         );
                     }
                     if rail.is_ceiling() {
-                        self.set_section(state.follow(y, false, rail.bounds));
+                        let precise = tx.mods().shift;
+                        self.set_section(state.follow(y, precise, rail.bounds));
                     }
                     self.section_drag = Some(state);
                 }
@@ -3752,15 +3753,80 @@ mod tests {
             "a press on the handle cuts nothing"
         );
         rt.update(|s, _| s.tabs[0].highest = Some(250));
-        assert_eq!(drag_to(&mut rt, x, y + 6.0).high, 150);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let stuck = rail[1] + rt.state.rail().unwrap().marker_y(rail[3]).unwrap() + 2.0;
+        assert_eq!(drag_to(&mut rt, x, stuck).high, 150);
         rt.update(|s, _| s.tabs[0].highest = Some(90));
         rt.frame(0.0);
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
         assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(150) });
-        rt.pointer_up(x, y + 6.0);
+        rt.pointer_up(x, stuck);
         rt.frame(0.0);
         assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(90) });
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+    }
+
+    #[test]
+    fn a_dragged_world_handle_stays_under_the_pointer_except_at_the_marker() {
+        let mut rt = runtime(world_app(Some(150)));
+        draw(&mut rt);
+        let (x, top) = rt.find("section-high").expect("the top handle is drawn");
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let marker = rail[1] + rt.state.rail().unwrap().marker_y(rail[3]).unwrap();
+        rt.pointer_move(x, top);
+        rt.pointer_down(x, top);
+        let (below, above) = (marker + 40.0, marker - 40.0);
+        let mut y = top;
+        for end in [below, above, below, above] {
+            let step = (end - y).signum();
+            let mut held = 0;
+            while (end - y) * step > 0.0 {
+                y += step;
+                let high = drag_to(&mut rt, x, y).high;
+                rt.settle_all();
+                rt.frame(0.0);
+                let (_, handle) = rt.find("section-high").expect("the top handle is drawn");
+                if high == 150 {
+                    held += 1;
+                    assert!((handle - marker).abs() < 0.5, "{handle} off {marker}");
+                } else {
+                    assert!((handle - y).abs() < 1.0, "{handle} is not under {y}");
+                }
+            }
+            assert!((11..=13).contains(&held), "held for {held} pt toward {end}");
+        }
+        rt.pointer_up(x, y);
+    }
+
+    #[test]
+    fn layers_beside_the_marker_stay_reachable() {
+        let mut rt = typing(world_app(Some(150)));
+        for beside in [149, 151] {
+            type_layer(&mut rt, "section-high-number", &beside.to_string());
+            assert_eq!(rt.state.section(), Some(LayerRange::new(-64, beside)));
+            rt.update(|s, _| s.step_section(150 - beside));
+            assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+            rt.update(|s, _| s.step_section(beside - 150));
+            assert_eq!(rt.state.section(), Some(LayerRange::new(-64, beside)));
+        }
+
+        rt.update(|s, _| s.set_section(LayerRange::new(-64, 150)));
+        draw(&mut rt);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        assert_eq!(drag_to(&mut rt, x, y + 4.0).high, 150);
+        rt.physical_input(PhysicalInput::Modifiers(Mods {
+            shift: true,
+            ..Mods::default()
+        }));
+        assert_eq!(drag_to(&mut rt, x, y + 5.0).high, 150);
+        assert_eq!(drag_to(&mut rt, x, y + 11.0).high, 149);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        assert_eq!(drag_to(&mut rt, x, y + 11.2).high, 149);
+        rt.pointer_up(x, y + 11.2);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 149)));
     }
 
     #[test]

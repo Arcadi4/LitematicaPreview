@@ -253,6 +253,15 @@ impl PackCache {
     }
 }
 
+/// Bytes of the PBR atlases a shader pack samples.
+pub(crate) fn material_bytes(maps: &MaterialMaps) -> usize {
+    [&maps.normal, &maps.specular]
+        .into_iter()
+        .flatten()
+        .map(|texture| texture.pixels.len())
+        .sum()
+}
+
 /// Decodes and streams one preview. `consume` receives each upload-ready
 /// batch by value, so geometry and first-use atlas pixels are never copied.
 /// `current` is polled throughout so a superseded load stops promptly.
@@ -340,9 +349,7 @@ pub fn decode(
         };
         if rules.is_some() {
             let maps = stream.material_maps();
-            for texture in [&maps.normal, &maps.specular].into_iter().flatten() {
-                metadata.byte_length += texture.pixels.len();
-            }
+            metadata.byte_length += material_bytes(&maps);
             pack_textures(Arc::clone(&pack), &maps)?;
         }
         let mut completed = 0;

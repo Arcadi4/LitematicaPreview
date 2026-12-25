@@ -1763,8 +1763,19 @@ impl App {
                 rules: rules.clone(),
             };
             let mut first_visible = true;
-            let mut total = 0_usize;
-            let mut oversized = None;
+            let total = Cell::new(0_usize);
+            let oversized = Cell::new(None);
+            // Stops a preload that would not fit the cache, before the bytes are uploaded.
+            let admit = |bytes: usize| -> Result<(), String> {
+                total.set(total.get().saturating_add(bytes));
+                if total.get() > crate::memory::parked_budget()
+                    && gpu.lock().discard_loading(load_id)
+                {
+                    oversized.set(Some(version));
+                    return Err("The preview does not fit the cache.".into());
+                }
+                Ok(())
+            };
             let result = preview::decode(
                 request,
                 packs,
@@ -1783,6 +1794,7 @@ impl App {
                     Ok(())
                 },
                 |pack, maps| {
+                    admit(preview::material_bytes(maps))?;
                     let scene = scene()?;
                     let mut scene = scene.lock();
                     scene.set_resource_pack(pack);
@@ -1797,12 +1809,7 @@ impl App {
                         .fold(batch.geometry.len(), |size, texture| {
                             size.saturating_add(texture.pixels.len())
                         });
-                    total = total.saturating_add(bytes);
-                    if total > crate::memory::parked_budget() && gpu.lock().discard_loading(load_id)
-                    {
-                        oversized = Some(version);
-                        return Err("The preview does not fit the cache.".into());
-                    }
+                    admit(bytes)?;
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
                     scene()?
@@ -1831,7 +1838,7 @@ impl App {
                     });
                 },
             );
-            if let Some(version) = oversized {
+            if let Some(version) = oversized.get() {
                 let source = source.clone();
                 dispatch.update(move |s, _| {
                     s.oversized.insert(source, version);

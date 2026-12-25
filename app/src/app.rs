@@ -520,12 +520,12 @@ impl App {
             Box::new(move || gpu.lock().device_queue()),
             self.parsed_packs.clone(),
             self.cache_dir.clone(),
-            move |source, found| {
+            move |answer| {
                 dispatch.update(move |s, _| {
                     let Some(images) = &s.images else {
                         return false;
                     };
-                    s.thumbnails.finish(source, found, images)
+                    s.thumbnails.finish(answer, images)
                 });
             },
         );
@@ -999,12 +999,14 @@ impl App {
         self.follow_tab(tx);
     }
 
-    /// Picks up files that were added or removed outside the app.
+    /// Picks up files that were added, removed or edited outside the app.
     pub(crate) fn rescan_library(&mut self) {
         self.scan_library(false);
     }
 
     fn scan_library(&mut self, open_single: bool) {
+        self.thumbnails.recheck();
+        self.queue_thumbnails();
         let Some((root, token)) = self.library.begin_scan() else {
             return;
         };
@@ -1047,7 +1049,6 @@ impl App {
                 return;
             }
         }
-        self.thumbnails.recheck();
         self.queue_thumbnails();
     }
 

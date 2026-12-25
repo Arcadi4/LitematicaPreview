@@ -8,7 +8,8 @@ struct Daylight {
     up: vec4<f32>,
     // View direction, pointer glow.
     forward: vec4<f32>,
-    // Eye, orbit radius. A radius of zero marks the sky of a streamed world.
+    // Eye, orbit radius. A radius of zero marks the sky of a streamed world, which has no eye:
+    // `x` is 1 with clouds underfoot and 0 with open haze there.
     eye: vec4<f32>,
     // Orbit centre relative to the render origin, sun angle.
     centre: vec4<f32>,
@@ -76,7 +77,8 @@ fn vertex_screen(@builtin(vertex_index) i: u32) -> Screen {
     return Screen(vec4<f32>(ndc, 0.0, 1.0), ndc);
 }
 
-fn sky(d: vec3<f32>) -> vec3<f32> {
+// Below the horizon the colour deepens until `d.y` reaches `-depth`.
+fn sky(d: vec3<f32>, depth: f32) -> vec3<f32> {
     let bright = height_of_day();
     let sun = toward(day.centre.w);
     let zenith = mix(vec3<f32>(0.055, 0.07, 0.24), vec3<f32>(0.045, 0.17, 0.55), bright);
@@ -86,7 +88,7 @@ fn sky(d: vec3<f32>) -> vec3<f32> {
     let dusk = mix(vec3<f32>(0.24, 0.17, 0.36), vec3<f32>(0.98, 0.36, 0.13), side * side);
     let horizon = mix(dusk, vec3<f32>(0.27, 0.53, 0.84), bright);
     let above = pow(clamp(d.y * 1.7, 0.0, 1.0), 0.62);
-    let below = smoothstep(0.0, 0.55, -d.y);
+    let below = smoothstep(0.0, depth, -d.y);
     return mix(mix(horizon, zenith, above), deep, below);
 }
 
@@ -162,8 +164,8 @@ fn clouds(d: vec3<f32>, behind: vec3<f32>) -> vec3<f32> {
     return mix(behind, cloud_color(cloud, island), 0.94 * exp(-cloud.t / 430.0));
 }
 
-// A world has one cloud layer overhead and another underfoot, both at a fixed distance
-// from the eye. They hold still as the camera travels.
+// A world has a cloud layer overhead and, as floating islands, another underfoot. Both are at
+// a fixed distance from the eye and hold still as the camera travels.
 const WORLD_CLOUD_NEAR: f32 = 100.0;
 const WORLD_CLOUD_FAR: f32 = 104.0;
 
@@ -196,17 +198,26 @@ fn world_sky(d: vec3<f32>) -> vec3<f32> {
     let uv = local.xz / (max(local.y, 1e-3) * WORLD_SUN);
     // Distance from the sun in squares: 1 at its edge.
     let square = max(abs(uv.x), abs(uv.y));
-    let edge = max(fwidth(square), 1e-4);
+    // How far outside the sun's edge the ray is. Unlike `square`, it stays small and smooth
+    // across the plane beside the eye, where a derivative of `square` would smear the disc.
+    let outside = max(abs(local.x), abs(local.z)) - WORLD_SUN * local.y;
+    let edge = max(fwidth(outside), 1e-6);
     let facing = step(0.0, local.y);
 
-    let haze = exp(-14.0 * abs(d.y)) * mix(0.35, 1.0, bright);
+    // With no clouds underfoot, the horizon's haze thins out all the way down to the nadir.
+    let open = d.y < 0.0 && day.eye.x == 0.0;
+    let haze = exp(-select(14.0, 3.5, open) * abs(d.y)) * mix(0.35, 1.0, bright);
     let away = acos(clamp(local.y, -1.0, 1.0));
     let steps = facing * (0.05 * step(square, 2.6) + 0.07 * step(square, 1.7));
     let glow = sun_color() * (mix(0.42, 0.20, bright) * exp(-6.0 * away) + steps);
-    let air = sky(d) + haze * vec3<f32>(0.22, 0.18, 0.08) + glow;
+    let air = sky(d, select(0.55, 1.0, open)) + haze * vec3<f32>(0.22, 0.18, 0.08) + glow;
 
-    let disc = facing * clamp((1.0 - square) / edge + 0.5, 0.0, 1.0);
-    return world_clouds(d, mix(air, sun_face(uv * 0.5 + 0.5), disc), glow);
+    let disc = clamp(0.5 - outside / edge, 0.0, 1.0);
+    let color = mix(air, sun_face(uv * 0.5 + 0.5), disc);
+    if open {
+        return color;
+    }
+    return world_clouds(d, color, glow);
 }
 
 @fragment
@@ -220,7 +231,7 @@ fn fragment_sky(input: Screen) -> @location(0) vec4<f32> {
     let away = acos(clamp(dot(d, sun), -1.0, 1.0));
     let across = d - sun;
     let angle = atan2(dot(across, normalize(day.up.xyz)), dot(across, normalize(day.right.xyz)) + 1e-5);
-    var color = clouds(d, sky(d));
+    var color = clouds(d, sky(d, 0.55));
     let warmth = mix(0.62, 0.17, height_of_day());
     color += sun_color() * warmth * (exp(-5.5 * away) + 0.45 * shafts(angle) * exp(-4.2 * away));
     color += dither;

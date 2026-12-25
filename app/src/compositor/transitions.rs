@@ -91,7 +91,7 @@ impl PreviewStage {
             let (orthographic, transition) = match choice {
                 PreviewChoice::Schematic(ortho) | PreviewChoice::World(ortho) => (ortho, None),
                 PreviewChoice::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
-                PreviewChoice::Sky(_) => (false, None),
+                PreviewChoice::Background(_) => (false, None),
             };
             if self.previews[index].is_none() {
                 let sample = match choice {
@@ -126,9 +126,10 @@ impl PreviewStage {
             } else {
                 0.0
             };
-            // The backgrounds look lower, so the horizon shows above the terrain.
+            // The backgrounds look lower and tilt less, so the horizon and the clouds overhead
+            // stay above the terrain wherever the pointer is.
             let (pitch, tilt) = match choice {
-                PreviewChoice::Sky(_) => (0.28, 0.08),
+                PreviewChoice::Background(_) => (0.24, 0.06),
                 _ => (0.52, 0.16),
             };
             let orientation = [
@@ -140,10 +141,13 @@ impl PreviewStage {
                 preview
                     .advance(self.clock, dt, reduced_motion)
                     .and_then(|()| match choice {
-                        PreviewChoice::Sky(sky) => {
-                            let minute = rt.state.preferences.world.sun_minute as f32;
-                            preview.encode_background(frame.encoder, minute, sky, size, orientation)
-                        }
+                        PreviewChoice::Background(background) => preview.encode_background(
+                            frame.encoder,
+                            rt.state.preferences.world.sun_minute as f32,
+                            background,
+                            size,
+                            orientation,
+                        ),
                         _ => preview.encode(frame.encoder, orthographic, size, orientation),
                     });
             match result {

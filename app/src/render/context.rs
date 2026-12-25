@@ -13,6 +13,7 @@
 //! only consumes it. Scene state lives in [`crate::render::scene::Scene`];
 //! camera math lives in [`crate::render::camera::Camera`].
 
+use crate::preferences::WorldBackground;
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
 use crate::render::daylight::{Daylight, DaylightFrame};
@@ -107,9 +108,9 @@ pub struct LiveScene {
     sun: Option<f32>,
     /// Whether cut ground stands out from the rest.
     highlight_cut: bool,
-    /// Minute of the day of the sky behind the built-in render. Not part of the shadow map's
-    /// content.
-    sky: Option<f32>,
+    /// Minute of the day of the sky behind the built-in render, and whether it has clouds
+    /// underfoot. Not part of the shadow map's content.
+    sky: Option<(f32, bool)>,
     /// Sky and orbit around a live diorama, in place of `sky`. Not part of the shadow map's
     /// content.
     diorama: Option<DaylightFrame>,
@@ -430,10 +431,16 @@ impl LiveScene {
         }
     }
 
-    /// Draws the sky at `minute` of the day behind the built-in render, in captures too. `None`
-    /// leaves the background transparent. Shader packs draw their own sky.
-    pub(crate) fn set_world_sky(&mut self, minute: Option<f32>) {
-        self.sky = minute;
+    /// Draws `background` at `minute` of the day behind the built-in render, in captures too.
+    /// [`WorldBackground::Original`] or no minute leaves the background transparent. Shader
+    /// packs draw their own sky.
+    pub(crate) fn set_world_sky(&mut self, minute: Option<f32>, background: WorldBackground) {
+        let floating_islands = match background {
+            WorldBackground::Original => None,
+            WorldBackground::Sky => Some(false),
+            WorldBackground::FloatingIslands => Some(true),
+        };
+        self.sky = minute.zip(floating_islands);
     }
 
     /// Surrounds the live view with a sky and an orbiting sun. Captures leave them out.
@@ -442,7 +449,9 @@ impl LiveScene {
     }
 
     fn world_sky(&self, camera: &Camera) -> Option<DaylightFrame> {
-        self.sky.map(|minute| DaylightFrame::world(camera, minute))
+        self.sky.map(|(minute, floating_islands)| {
+            DaylightFrame::world(camera, minute, floating_islands)
+        })
     }
 
     fn daylight(&self) -> &Daylight {
@@ -1361,6 +1370,7 @@ const _: () = {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{LiveScene, backing_size, padded_stride};
+    use crate::preferences::WorldBackground;
     use crate::render::camera::{Camera, Preset};
     use crate::section::{HiddenLiquids, LayerRange};
     use crate::world::surface::Cells;
@@ -1698,25 +1708,80 @@ pub(crate) mod tests {
             assert_eq!(clear[..4], [0; 4], "the background is not transparent");
             assert_eq!(middle(&clear, SIDE)[3], 255, "no terrain in view");
 
-            scene.set_world_sky(Some(evening));
-            let toward_sun = capture(&mut scene, &camera);
-            let mut alphas = toward_sun.iter().skip(3).step_by(4);
-            assert!(alphas.all(|alpha| *alpha == 255), "the sky has holes");
-            assert_eq!(middle(&toward_sun, SIDE), middle(&clear, SIDE));
-            camera.set_orientation(-west, 0.0);
-            let away = capture(&mut scene, &camera);
-            assert!(
-                toward_sun[0] > away[0].saturating_add(8),
-                "the sky ignores the view: {} {}",
-                toward_sun[0],
-                away[0]
-            );
+            for background in [WorldBackground::Sky, WorldBackground::FloatingIslands] {
+                camera.set_orientation(west, 0.0);
+                scene.set_world_sky(Some(evening), background);
+                let toward_sun = capture(&mut scene, &camera);
+                let mut alphas = toward_sun.iter().skip(3).step_by(4);
+                assert!(alphas.all(|alpha| *alpha == 255), "the sky has holes");
+                assert_eq!(middle(&toward_sun, SIDE), middle(&clear, SIDE));
+                camera.set_orientation(-west, 0.0);
+                let away = capture(&mut scene, &camera);
+                assert!(
+                    toward_sun[0] > away[0].saturating_add(8),
+                    "the sky ignores the view: {} {}",
+                    toward_sun[0],
+                    away[0]
+                );
+            }
 
             camera.set_orientation(west, 0.0);
-            scene.set_world_sky(None);
+            scene.set_world_sky(Some(evening), WorldBackground::Original);
             assert!(
                 capture(&mut scene, &camera) == clear,
                 "the sky left a trace"
+            );
+        }
+    }
+
+    #[test]
+    fn only_floating_islands_have_clouds_underfoot() {
+        use std::f32::consts::FRAC_PI_4;
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        let mut scene = load(&gpu, &batch, Caps::default());
+        // Far from the terrain, which captures need but these views must not show.
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([2000.0, 0.5, 2000.0], 32.0, false);
+        camera.enter_flight(70.0);
+        // The largest step between neighbours in a row: the edge of a cloud, or just dither.
+        let sharpest = |image: &[u8]| {
+            image
+                .as_chunks::<{ SIDE as usize * 4 }>()
+                .0
+                .iter()
+                .flat_map(|row| row.iter().zip(&row[4..]))
+                .map(|(left, right)| left.abs_diff(*right))
+                .max()
+                .unwrap()
+        };
+        let brightness = |row: &[u8]| row.iter().map(|value| u32::from(*value)).sum::<u32>();
+        for minute in [870.0, 1020.0] {
+            let mut views = |pitch| {
+                camera.set_orientation(0.0, pitch);
+                [WorldBackground::Sky, WorldBackground::FloatingIslands].map(|background| {
+                    scene.set_world_sky(Some(minute), background);
+                    capture(&mut scene, &camera)
+                })
+            };
+            // Both views stop 10 degrees short of the horizon.
+            let [sky, islands] = views(-FRAC_PI_4);
+            assert!(sky == islands, "the upper hemispheres differ at {minute}");
+            assert!(sharpest(&sky) > 24, "no clouds overhead at {minute}");
+
+            let [sky, islands] = views(FRAC_PI_4);
+            let (haze, clouds) = (sharpest(&sky), sharpest(&islands));
+            assert!(haze <= 8, "the haze has edges at {minute}: {haze}");
+            assert!(clouds > 24, "no clouds underfoot at {minute}: {clouds}");
+            let row = SIDE as usize * 4;
+            let (top, bottom) = (&sky[..row], &sky[sky.len() - row..]);
+            assert!(
+                brightness(top) > brightness(bottom),
+                "the haze does not fade toward the nadir at {minute}"
             );
         }
     }
@@ -1734,14 +1799,23 @@ pub(crate) mod tests {
         camera.resize(SIDE as f32, SIDE as f32);
         camera.set_world([0.0; 3], 32.0, false);
         encode_once(&gpu.device, &mut world, &camera);
-        for sky in [Some(600.0), Some(1020.0), None] {
-            world.set_world_sky(sky);
-            assert!(encode_once(&gpu.device, &mut world, &camera).1, "{sky:?}");
-            world.set_world_sky(sky);
-            assert!(!encode_once(&gpu.device, &mut world, &camera).1, "{sky:?}");
+        // Each step changes only the minute or only the background.
+        for (minute, background) in [
+            (Some(600.0), WorldBackground::Sky),
+            (Some(600.0), WorldBackground::FloatingIslands),
+            (Some(1020.0), WorldBackground::FloatingIslands),
+            (Some(1020.0), WorldBackground::Original),
+            (Some(1020.0), WorldBackground::Sky),
+            (None, WorldBackground::Sky),
+        ] {
+            for changed in [true, false] {
+                world.set_world_sky(minute, background);
+                let encoded = encode_once(&gpu.device, &mut world, &camera).1;
+                assert_eq!(encoded, changed, "{minute:?} {background:?}");
+            }
         }
 
-        world.set_world_sky(Some(600.0));
+        world.set_world_sky(Some(600.0), WorldBackground::Sky);
         let frame = |scene: &mut LiveScene| {
             animated_frame(&gpu.device, &gpu.queue, scene, &camera, 0.0).into_rgba()
         };

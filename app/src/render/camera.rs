@@ -495,6 +495,16 @@ impl Camera {
         self.section = section;
     }
 
+    /// The layers to draw. A cut through a world only has a top, because the rail can start
+    /// above blocks that a data pack put lower.
+    pub(crate) fn drawn_layers(&self) -> Option<LayerRange> {
+        let mut layers = self.section?;
+        if self.is_world() {
+            layers.low = i32::MIN;
+        }
+        Some(layers)
+    }
+
     pub(crate) fn hidden_liquids(&self) -> HiddenLiquids {
         self.hidden_liquids
     }
@@ -504,7 +514,7 @@ impl Camera {
     }
 
     fn section_uniform(&self) -> [f32; 4] {
-        self.section.map_or([0.0; 4], |range| {
+        self.drawn_layers().map_or([0.0; 4], |range| {
             [range.low as f32, range.high as f32, 1.0, 0.0]
         })
     }

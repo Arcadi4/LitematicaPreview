@@ -641,6 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn a_region_listed_without_its_siblings_still_belongs_to_its_world() {
+        let files = Files::new(&["Survival/region/r.0.0.mca", "hut.nbt", "mill.nbt"]);
+        let at = |name: &str| files.0.join(name);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        std::fs::write(at("Survival/region/r.7.0.mca"), []).unwrap();
+        window.open(&[&at("Survival/region/r.7.0.mca")]);
+        window.click("Survival/region/r.0.0.mca");
+        assert_eq!(window.tabs(), ["Survival"]);
+        let near = Source::File(at("Survival/region/r.0.0.mca"));
+        assert_eq!(window.sources(), [near]);
+
+        let far = at("Survival/region/r.7.0.mca");
+        window.open(&[&far, &at("hut.nbt")]);
+        assert_eq!(window.tabs(), ["Survival", "hut"]);
+        assert_eq!(window.sources()[0], Source::File(far));
+    }
+
+    #[test]
     fn a_world_keeps_one_tab_and_a_region_file_moves_it() {
         let files = Files::new(&[
             "saves/Survival/region/r.0.0.mca",

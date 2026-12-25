@@ -949,13 +949,12 @@ impl App {
     }
 
     fn open_files(&mut self, open: Vec<PathBuf>, list: Vec<PathBuf>, tx: &mut Tx) {
-        let library = Library::files(list, self.preferences.world.enabled);
+        let streaming = self.preferences.world.enabled;
+        let library = Library::files(list, streaming);
         let mut first = None;
         let mut worlds = HashSet::new();
         for source in open.into_iter().map(Source::File) {
-            let world = library
-                .find(&source)
-                .and_then(|id| library.item(id)?.world().cloned());
+            let world = (streaming.then(|| library.world_of(&source))).flatten();
             // Its other regions would only move the tab again.
             if world
                 .as_ref()
@@ -1102,7 +1101,15 @@ impl App {
     }
 
     pub(crate) fn open_item(&mut self, item: &Item, tx: &mut Tx) {
-        let id = self.add_tab(item.source().clone(), item.world().cloned());
+        let source = item.source().clone();
+        let id = match item {
+            Item::World { world, .. } => self.add_tab(source, Some(world.clone())),
+            Item::Schematic(_) => {
+                let streaming = self.preferences.world.enabled;
+                let world = (streaming.then(|| self.library.world_of(&source))).flatten();
+                self.open_region_or_tab(source, world)
+            }
+        };
         self.activate(id, tx);
     }
 
@@ -2301,11 +2308,8 @@ impl App {
                     tab.interacted = false;
                     tab.loaded = false;
                     tab.layers = None;
-                    tab.world = match self.library.find(&tab.source) {
-                        _ if !enabled => None,
-                        Some(id) => self.library.item(id).and_then(Item::world).cloned(),
-                        None => world::world_of(&tab.source),
-                    };
+                    let world = enabled.then(|| self.library.world_of(&tab.source));
+                    tab.world = world.flatten();
                 }
             }
             let active = self.active_tab().map(|tab| tab.source.clone());

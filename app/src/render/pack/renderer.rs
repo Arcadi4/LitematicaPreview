@@ -20,6 +20,7 @@ use litematica_shaderpack::expr::{self, CustomUniforms, Inputs};
 use litematica_shaderpack::options::render_stage;
 use litematica_shaderpack::pack::{FullProgram, Pack, SceneSlot};
 use litematica_shaderpack::properties::{BackFaces, BufferObject};
+use litematica_shaderpack::source::World;
 use litematica_shaderpack::translate;
 use litematica_shaderpack::types::{
     Blend, ComputeModule, DrawModules, Factor, Layout, ProgramSettings, Scalar, Target,
@@ -2617,6 +2618,8 @@ impl Settling {
 #[derive(Default)]
 pub(crate) struct ScenePack {
     pack: Option<Arc<Pack>>,
+    /// The dimension the scene shows.
+    world: Option<World>,
     minute: f32,
     /// Why the pack cannot draw. It is not tried again.
     error: Option<String>,
@@ -2627,18 +2630,20 @@ pub(crate) struct ScenePack {
 
 impl ScenePack {
     /// Returns whether the picture changes. Another pack gets a new chance after an error.
-    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, minute: f32) -> bool {
+    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, world: World, minute: f32) -> bool {
         let is_same = match (&self.pack, &pack) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
         };
-        if is_same && (self.minute == minute || pack.is_none()) {
+        let is_lit_alike = self.world == Some(world) && self.minute == minute;
+        if is_same && (is_lit_alike || pack.is_none()) {
             return false;
         }
         if !is_same {
             self.error = None;
         }
         self.pack = pack;
+        self.world = Some(world);
         self.minute = minute;
         true
     }
@@ -2651,12 +2656,14 @@ impl ScenePack {
         self.seconds = seconds;
     }
 
-    /// The pack that draws `scene`, unless the built-in lighting has to.
+    /// The pack that draws `scene`, unless the built-in lighting has to. While the pack loads for
+    /// another dimension, the old one stays set but only draws its own.
     pub(crate) fn drawing(&self, camera: &Camera, scene: Option<&Scene>) -> Option<Arc<Pack>> {
         let is_ready = self.error.is_none()
             && !camera.is_orthographic()
             && scene.is_some_and(|scene| scene.has_visible_batch() && scene.pack_ready());
-        self.pack.clone().filter(|_| is_ready)
+        let pack = self.pack.as_ref()?;
+        (is_ready && self.world == Some(pack.world)).then(|| Arc::clone(pack))
     }
 
     /// Whether to draw a frame, given whether [`Self::drawing`] found a pack and whether anything
@@ -3026,6 +3033,37 @@ void main() {
         }
     }
 
+    /// A scene of one [`block`] and a camera in front of it.
+    fn stage_block(gpu: &rune::Gpu, batch: &MeshBatch) -> (LiveScene, Camera) {
+        let (min, max) = ([-0.5; 3], [1.5, 1.5, 0.5]);
+        let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+        scene.prepare(min, max);
+        let window = scene.upload_window(1);
+        let permit = window
+            .acquire(batch.geometry.len() + 4, &|| Ok(()))
+            .unwrap();
+        scene.attach(batch, permit).unwrap();
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_model_bounds(min, max);
+        camera.set_orientation(0.0, 0.0);
+        (scene, camera)
+    }
+
+    /// Draws a frame of the live view. Returns whether it changed.
+    fn draw_live(gpu: &rune::Gpu, scene: &mut LiveScene, camera: &Camera) -> bool {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let (_, is_drawn) = scene.encode(&mut encoder, (SIDE, SIDE), camera).unwrap();
+        gpu.queue.submit(Some(encoder.finish()));
+        assert_eq!(scene.pack_error(), None);
+        is_drawn
+    }
+
+    fn export(scene: &mut LiveScene, camera: &Camera) -> Vec<u8> {
+        let job = scene.capture((SIDE, SIDE), camera).unwrap();
+        job.finish().unwrap().into_rgba()
+    }
+
     #[test]
     fn a_pack_draws_a_block_where_it_stands_and_then_holds_the_picture() {
         let Some(gpu) = rune::Gpu::test_headless() else {
@@ -3065,22 +3103,11 @@ void main() {
         let id = pack.blocks.block("minecraft:stone", &[]).unwrap();
         let batch = block(id);
 
-        let (min, max) = ([-0.5; 3], [1.5, 1.5, 0.5]);
-        let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
-        scene.prepare(min, max);
-        let window = scene.upload_window(1);
-        let permit = window
-            .acquire(batch.geometry.len() + 4, &|| Ok(()))
-            .unwrap();
-        scene.attach(&batch, permit).unwrap();
-        scene.set_shader_pack(Some(Arc::new(pack)), 720.0);
-        let mut camera = Camera::new();
-        camera.resize(SIDE as f32, SIDE as f32);
-        camera.set_model_bounds(min, max);
-        camera.set_orientation(0.0, 0.0);
+        let (mut scene, mut camera) = stage_block(&gpu, &batch);
+        let pack = Arc::new(pack);
+        scene.set_shader_pack(Some(Arc::clone(&pack)), World::Overworld, 720.0);
 
-        let job = scene.capture((SIDE, SIDE), &camera).unwrap();
-        let image = job.finish().unwrap().into_rgba();
+        let image = export(&mut scene, &camera);
         let pixel = |x: u32, y: u32| -> [u8; 4] {
             let at = ((y * SIDE + x) * 4) as usize;
             image[at..at + 4].try_into().unwrap()
@@ -3102,10 +3129,7 @@ void main() {
         }
 
         let mut draw = |camera: &Camera| {
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            let (_, is_drawn) = scene.encode(&mut encoder, (SIDE, SIDE), camera).unwrap();
-            gpu.queue.submit(Some(encoder.finish()));
-            assert_eq!(scene.pack_error(), None);
+            let is_drawn = draw_live(&gpu, &mut scene, camera);
             (is_drawn, scene.pack_settling())
         };
         for _ in 0..60 {
@@ -3115,5 +3139,20 @@ void main() {
         assert_eq!(draw(&camera), (false, false));
         camera.orbit(10.0, 0.0);
         assert_eq!(draw(&camera), (true, true));
+
+        // A tab of another dimension keeps the compiled pack for the way back, but neither the
+        // view nor an export may use it.
+        let holders = Arc::strong_count(&pack);
+        let lit = export(&mut scene, &camera);
+        scene.set_shader_pack(Some(Arc::clone(&pack)), World::Nether, 720.0);
+        draw_live(&gpu, &mut scene, &camera);
+        assert!(!scene.pack_settling());
+        let elsewhere = export(&mut scene, &camera);
+        assert_eq!(Arc::strong_count(&pack), holders);
+        scene.set_shader_pack(Some(Arc::clone(&pack)), World::Overworld, 720.0);
+        assert_eq!(export(&mut scene, &camera), lit);
+        scene.set_shader_pack(None, World::Nether, 720.0);
+        assert_eq!(export(&mut scene, &camera), elsewhere);
+        assert_ne!(lit, elsewhere);
     }
 }

@@ -209,7 +209,7 @@ impl App {
     }
 
     /// The dimension of the active tab.
-    fn shader_world(&self) -> World {
+    pub(crate) fn shader_world(&self) -> World {
         self.active_tab()
             .map_or(World::Overworld, |tab| tab.source.shader_world())
     }

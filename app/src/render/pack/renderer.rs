@@ -3035,17 +3035,22 @@ void main() {
             return;
         };
         // Red is the block's ID and green says that the face in view is the front one. Blue would
-        // be an entity's ID.
+        // be an entity's ID. What the stages share is read in another order than it is written,
+        // and a texture in a loop whose length varies: Direct3D checks both.
         let pack = load(
             &[
                 (
                     "gbuffers_terrain",
-                    "varying vec3 color;\nvoid main() { gl_FragData[0] = vec4(color, 1.0); }\n",
+                    "varying vec3 color;\nvoid main() {\n\
+                     bool is_seen = gl_FrontFacing && gl_FragCoord.x > 0.0 && uv.x == 0.0;\n\
+                     gl_FragData[0] = is_seen ? vec4(color, 1.0) : vec4(1.0);\n}\n",
                 ),
                 (
                     "final",
                     "uniform sampler2D colortex0;\nvoid main() {\n\
-                     vec3 color = texture2D(colortex0, uv).rgb;\n\
+                     vec3 color = vec3(0.0);\n\
+                     for (float at = 0.0; at < gl_FragCoord.x; at += 1.0) {\n\
+                     color = max(color, texture2D(colortex0, uv).rgb);\n}\n\
                      gl_FragColor = vec4(color * vec3(0.5, 1.0, 1.0), 1.0);\n}\n",
                 ),
             ],

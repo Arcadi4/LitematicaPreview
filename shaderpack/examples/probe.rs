@@ -332,6 +332,7 @@ impl Configured<'_> {
                     formats,
                     alpha_test: settings.alpha_test.unwrap_or(default_test),
                     hardware_shadows: merged.shadow.hardware_filtering,
+                    mipmaps: fragment.directives.mipmaps,
                 }
             }
             Code::Compute(shader) => Job::Compute {
@@ -367,6 +368,7 @@ enum Job {
         formats: Vec<Format>,
         alpha_test: Option<AlphaTest>,
         hardware_shadows: [bool; 2],
+        mipmaps: Vec<Target>,
     },
     Compute {
         source: String,
@@ -423,6 +425,7 @@ impl Jobs {
                 formats,
                 alpha_test,
                 hardware_shadows,
+                mipmaps,
             }) => {
                 let source = DrawSource {
                     name,
@@ -436,6 +439,9 @@ impl Jobs {
                     macros: &self.macros,
                     images: &self.images,
                     clamps: &|_| false,
+                    mipmapped: &|sampler| {
+                        Target::from_name(sampler).is_some_and(|target| mipmaps.contains(&target))
+                    },
                 };
                 translate::draw_traced(&source, backend, &mut trace).map(drop)
             }

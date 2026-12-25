@@ -9,10 +9,10 @@ use std::{iter, panic, thread};
 
 use crate::conditional::{self, Macros};
 use crate::directives::{self, Directives};
-use crate::expr::{CustomUniforms, Definition};
+use crate::expr::{CustomUniforms, Definition, Value};
 use crate::glsl;
 use crate::ids::IdMap;
-use crate::options::{Host, Options, Values, standard_macros};
+use crate::options::{Host, OptionKind, Options, Values, standard_macros};
 use crate::properties::{
     BufferObject, CustomDefinition, CustomImage, Flags, Properties, Stage, TextureSource,
 };
@@ -79,12 +79,14 @@ pub struct Pack {
     /// Programs that failed and settings that were ignored.
     pub errors: Vec<PackError>,
     custom: Vec<CustomDefinition>,
+    /// The options custom uniforms may use.
+    numbers: Vec<(String, Value)>,
 }
 
 impl Pack {
     /// The pack's custom uniforms, before their first update.
     pub fn custom_uniforms(&self) -> CustomUniforms {
-        compile_uniforms(&self.custom).0
+        compile_uniforms(&self.custom, &self.numbers).0
     }
 
     /// What `program` samples through `slot` in place of the buffer or game
@@ -309,7 +311,8 @@ pub fn load_source(
     let text = properties_text(source, SHADERS_PROPERTIES, &macros)?;
     let (properties, mut errors) = Properties::parse_with(&text, &macros);
     require_features(source, &properties, request.host)?;
-    errors.extend(compile_uniforms(&properties.custom).1);
+    let numbers = numbers(&options, request.values);
+    errors.extend(compile_uniforms(&properties.custom, &numbers).1);
 
     let mut ids = |path: &str| {
         let (map, problems) = match properties_text(source, path, &macros) {
@@ -516,6 +519,7 @@ pub fn load_source(
         errors,
         flags: properties.flags,
         custom: properties.custom,
+        numbers,
     })
 }
 
@@ -557,13 +561,35 @@ fn require_features(
     ))
 }
 
-fn compile_uniforms(definitions: &[CustomDefinition]) -> (CustomUniforms, Vec<PackError>) {
-    CustomUniforms::compile(definitions.iter().map(|definition| Definition {
+/// The options whose value is a number.
+fn numbers(options: &Options, values: &Values) -> Vec<(String, Value)> {
+    let number = |text: &str| {
+        if let Ok(value) = text.parse() {
+            return Some(Value::Int(value));
+        }
+        let value: f32 = text.trim_end_matches(['f', 'F']).parse().ok()?;
+        value.is_finite().then_some(Value::Float(value))
+    };
+    options
+        .entries()
+        .iter()
+        .filter(|entry| matches!(entry.kind, OptionKind::Value { .. }))
+        .filter_map(|entry| Some((entry.name.clone(), number(entry.value(values))?)))
+        .collect()
+}
+
+fn compile_uniforms(
+    definitions: &[CustomDefinition],
+    numbers: &[(String, Value)],
+) -> (CustomUniforms, Vec<PackError>) {
+    let definitions = definitions.iter().map(|definition| Definition {
         uniform: definition.uniform,
         ty: &definition.ty,
         name: &definition.name,
         expression: &definition.expression,
-    }))
+    });
+    let numbers = numbers.iter().map(|(name, value)| (name.as_str(), *value));
+    CustomUniforms::compile(definitions, numbers)
 }
 
 /// The programs that the current profile turns off in the requested world.
@@ -1356,6 +1382,7 @@ impl<'a> TextureLoader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expr::Inputs;
     use crate::options::Os;
 
     const VERTEX: &str = "\
@@ -1476,6 +1503,43 @@ void main() {
         assert!(Arc::ptr_eq(solid, &pack.scene[&SceneSlot::TerrainCutout]));
         let test = solid.settings.alpha_test.unwrap().unwrap();
         assert_eq!(test.reference, 0.5);
+    }
+
+    #[test]
+    fn custom_uniforms_use_the_chosen_options() {
+        struct Nothing;
+        impl Inputs for Nothing {
+            fn get(&self, _: &str) -> Option<Value> {
+                None
+            }
+            fn matrix(&self, _: &str) -> Option<[f32; 16]> {
+                None
+            }
+        }
+
+        let source = pack(
+            &[("gbuffers_terrain", "texture")],
+            &[
+                (
+                    "final.fsh",
+                    "#version 120\n#define WAVE_SPEED 0.5 // [0.5 3.0f]\n#define WAVES 2 // [2 8]\n\
+                     void main() {\n    gl_FragColor = vec4(WAVE_SPEED * WAVES);\n}\n",
+                ),
+                ("final.vsh", VERTEX),
+                (
+                    "shaders.properties",
+                    "uniform.float.speed=WAVE_SPEED * WAVES\n",
+                ),
+            ],
+        );
+        let speed = |values: &[(&str, &str)]| {
+            let mut uniforms = load_with(&source, values).unwrap().custom_uniforms();
+            uniforms.update(&Nothing, 0.0);
+            uniforms.get("speed")
+        };
+        assert_eq!(speed(&[]), Some(Value::Float(1.0)));
+        let chosen = [("WAVE_SPEED", "3.0f"), ("WAVES", "8")];
+        assert_eq!(speed(&chosen), Some(Value::Float(24.0)));
     }
 
     #[test]

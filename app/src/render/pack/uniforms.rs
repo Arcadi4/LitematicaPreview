@@ -883,7 +883,7 @@ mod tests {
     fn blocks_follow_std140() {
         let camera = camera(LOW, HIGH);
         let uniforms = uniforms(&camera, &ShadowSettings::default(), 720.0);
-        let (custom, errors) = CustomUniforms::compile(std::iter::empty());
+        let (custom, errors) = CustomUniforms::compile([], []);
         assert!(errors.is_empty());
         let layout = [
             ("near", UniformType::Vector(Scalar::Float, 1), 0),

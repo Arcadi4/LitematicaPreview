@@ -297,13 +297,20 @@ fn scene_place(pack: &Pack, places: &[Place], slot: SceneSlot) -> Option<usize> 
     )
 }
 
-/// The slots whose geometry blends unless the pack says otherwise.
-const TRANSLUCENT_SLOTS: [SceneSlot; 4] = [
-    SceneSlot::Water,
-    SceneSlot::BlockTranslucent,
-    SceneSlot::EntitiesTranslucent,
-    SceneSlot::ShadowWater,
-];
+/// How the geometry of a slot blends unless the pack says otherwise.
+fn alpha_modes(slot: SceneSlot) -> &'static [AlphaMode] {
+    use AlphaMode::{Additive, Blended, Opaque};
+    match slot {
+        SceneSlot::SkyBasic => &[Opaque, Blended, Additive],
+        SceneSlot::SkyTextured => &[Additive],
+        SceneSlot::Water
+        | SceneSlot::BlockTranslucent
+        | SceneSlot::EntitiesTranslucent
+        | SceneSlot::ShadowWater => &[Blended],
+        SceneSlot::ShadowBlock | SceneSlot::ShadowEntities => &[Opaque, Blended],
+        _ => &[Opaque],
+    }
+}
 
 /// What the pack's programs touch, and whether any samples `watershadow`.
 fn demand(pack: &Pack, steps: &[Step], places: &[Place]) -> (Demand, bool) {
@@ -317,9 +324,10 @@ fn demand(pack: &Pack, steps: &[Step], places: &[Place]) -> (Demand, bool) {
     }
     for (index, place) in places.iter().enumerate() {
         if let Place::Scene(_) = place {
-            let blends = TRANSLUCENT_SLOTS
-                .iter()
-                .any(|&slot| scene_place(pack, places, slot) == Some(index));
+            let blends = SceneSlot::ALL.iter().any(|&slot| {
+                scene_place(pack, places, slot) == Some(index)
+                    && alpha_modes(slot) != [AlphaMode::Opaque]
+            });
             demand.program(place.role(pack), place.settings(pack), blends);
         }
         let (name, layout) = place.layout(pack);
@@ -458,7 +466,6 @@ struct PipelineKey {
     alpha_mode: AlphaMode,
     culls: bool,
     writes_depth: bool,
-    index_format: wgpu::IndexFormat,
 }
 
 impl PipelineKey {
@@ -468,7 +475,6 @@ impl PipelineKey {
         slot: SceneSlot,
         alpha_mode: AlphaMode,
         back_faces: BackFaces,
-        index_format: wgpu::IndexFormat,
     ) -> Self {
         Self {
             unit,
@@ -483,7 +489,6 @@ impl PipelineKey {
                 _ => false,
             },
             writes_depth: !matches!(slot, SceneSlot::SkyBasic | SceneSlot::SkyTextured),
-            index_format,
         }
     }
 }
@@ -1007,12 +1012,7 @@ impl Kit {
     }
 
     /// `None` when the pack has no program for the slot.
-    fn key(
-        &self,
-        slot: SceneSlot,
-        alpha_mode: AlphaMode,
-        index_format: wgpu::IndexFormat,
-    ) -> Option<PipelineKey> {
+    fn key(&self, slot: SceneSlot, alpha_mode: AlphaMode) -> Option<PipelineKey> {
         let unit = self.unit_of(slot)?;
         let outputs = &self.units[unit].outputs;
         let formats =
@@ -1023,23 +1023,15 @@ impl Kit {
             slot,
             alpha_mode,
             self.pack.flags.back_faces,
-            index_format,
         ))
     }
 
     /// The pipelines nearly every scene needs. Others are made when they are first used.
     fn usual_keys(&self) -> Vec<PipelineKey> {
-        use AlphaMode::{Additive, Blended, Opaque};
         let mut keys = Vec::new();
         for slot in SceneSlot::ALL {
-            let alpha_modes: &[AlphaMode] = match slot {
-                SceneSlot::SkyBasic => &[Opaque, Blended, Additive],
-                SceneSlot::SkyTextured => &[Additive],
-                slot if TRANSLUCENT_SLOTS.contains(&slot) => &[Blended],
-                _ => &[Opaque],
-            };
-            for &alpha_mode in alpha_modes {
-                if let Some(key) = self.key(slot, alpha_mode, wgpu::IndexFormat::Uint16)
+            for &alpha_mode in alpha_modes(slot) {
+                if let Some(key) = self.key(slot, alpha_mode)
                     && !keys.contains(&key)
                 {
                     keys.push(key);
@@ -1161,6 +1153,7 @@ struct Draw {
     index_buffer: wgpu::Buffer,
     indices: Range<u64>,
     index_count: u32,
+    index_format: wgpu::IndexFormat,
 }
 
 /// The geometry of one frame. Its memory is reused by the next.
@@ -1273,7 +1266,7 @@ impl Draws {
         } else {
             AlphaMode::Opaque
         };
-        let Some(key) = kit.key(slot, alpha_mode, part.index_format) else {
+        let Some(key) = kit.key(slot, alpha_mode) else {
             return;
         };
         let atlas = scene.pack_texture(part.texture).map_or([1; 2], |view| {
@@ -1299,6 +1292,7 @@ impl Draws {
             index_buffer: part.index_buffer.clone(),
             indices: part.indices.clone(),
             index_count: part.index_count,
+            index_format: part.index_format,
         });
     }
 
@@ -1326,7 +1320,7 @@ impl Draws {
             } else {
                 SceneSlot::SkyBasic
             };
-            let Some(key) = kit.key(slot, alpha_mode, wgpu::IndexFormat::Uint16) else {
+            let Some(key) = kit.key(slot, alpha_mode) else {
                 continue;
             };
             let block = self.block(&HostDraw {
@@ -1340,7 +1334,8 @@ impl Draws {
                 height: None,
             });
             let indices = draw.indices();
-            let bytes = u64::from(wgpu::IndexFormat::Uint16.byte_size());
+            let index_format = wgpu::IndexFormat::Uint16;
+            let bytes = u64::from(index_format.byte_size());
             self.sky.push(Draw {
                 key,
                 skin,
@@ -1350,6 +1345,7 @@ impl Draws {
                 index_buffer: view.sky.indices.clone(),
                 indices: u64::from(indices.start) * bytes..u64::from(indices.end) * bytes,
                 index_count: indices.end - indices.start,
+                index_format,
             });
         }
     }
@@ -1951,12 +1947,12 @@ impl View {
         let has_own_depth = self.custom.get(CENTER_DEPTH).is_some();
         for unit in &kit.units {
             let (_, layout) = unit.place.layout(&kit.pack);
-            // Without a test nothing may be discarded.
-            let test = unit.place.settings(&kit.pack).alpha_test;
-            let alpha_reference = test.map(|test| test.map_or(0.0, |test| test.reference));
             if layout.uniform_size == 0 {
                 continue;
             }
+            // Without a test nothing may be discarded.
+            let test = unit.place.settings(&kit.pack).alpha_test;
+            let alpha_reference = test.map(|test| test.map_or(0.0, |test| test.reference));
             uniforms::encode(
                 &layout.uniforms,
                 layout.uniform_size,
@@ -2300,7 +2296,7 @@ impl View {
                 pass.set_bind_group(1, &self.draw_group, &[draw.block]);
                 pass.set_vertex_buffer(0, draw.geometry.slice(draw.vertices.clone()));
                 let indices = draw.index_buffer.slice(draw.indices.clone());
-                pass.set_index_buffer(indices, draw.key.index_format);
+                pass.set_index_buffer(indices, draw.index_format);
                 pass.draw_indexed(0..draw.index_count, 0, 0..1);
             }
         }
@@ -2878,23 +2874,20 @@ void main() {
 
     #[test]
     fn pipelines_are_shared_exactly_when_their_state_is_equal() {
-        use wgpu::IndexFormat::{Uint16, Uint32};
         let mut formats = [None; MAX_OUTPUTS];
         formats[0] = Some(wgpu::TextureFormat::Rgba8Unorm);
         let culled = BackFaces::default();
-        let key = |unit, slot, alpha_mode, index_format| {
-            PipelineKey::new(unit, formats, slot, alpha_mode, culled, index_format)
-        };
-        let solid = key(0, SceneSlot::TerrainSolid, AlphaMode::Opaque, Uint16);
+        let key =
+            |unit, slot, alpha_mode| PipelineKey::new(unit, formats, slot, alpha_mode, culled);
+        let solid = key(0, SceneSlot::TerrainSolid, AlphaMode::Opaque);
 
-        let cutout = key(0, SceneSlot::TerrainCutout, AlphaMode::Opaque, Uint16);
+        let cutout = key(0, SceneSlot::TerrainCutout, AlphaMode::Opaque);
         assert_eq!(solid, cutout);
         for other in [
-            key(1, SceneSlot::TerrainSolid, AlphaMode::Opaque, Uint16),
-            key(0, SceneSlot::Water, AlphaMode::Blended, Uint16),
-            key(0, SceneSlot::Block, AlphaMode::Opaque, Uint16),
-            key(0, SceneSlot::SkyBasic, AlphaMode::Opaque, Uint16),
-            key(0, SceneSlot::TerrainSolid, AlphaMode::Opaque, Uint32),
+            key(1, SceneSlot::TerrainSolid, AlphaMode::Opaque),
+            key(0, SceneSlot::Water, AlphaMode::Blended),
+            key(0, SceneSlot::Block, AlphaMode::Opaque),
+            key(0, SceneSlot::SkyBasic, AlphaMode::Opaque),
         ] {
             assert_ne!(solid, other);
         }
@@ -2903,10 +2896,10 @@ void main() {
             ..culled
         };
         let slot = SceneSlot::TerrainSolid;
-        let open = PipelineKey::new(0, formats, slot, AlphaMode::Opaque, both_sides, Uint16);
+        let open = PipelineKey::new(0, formats, slot, AlphaMode::Opaque, both_sides);
         assert_ne!(solid, open);
         formats[0] = Some(wgpu::TextureFormat::Rgba16Float);
-        let precise = PipelineKey::new(0, formats, slot, AlphaMode::Opaque, culled, Uint16);
+        let precise = PipelineKey::new(0, formats, slot, AlphaMode::Opaque, culled);
         assert_ne!(solid, precise);
     }
 

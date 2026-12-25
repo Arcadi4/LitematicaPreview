@@ -156,7 +156,7 @@ mod macos {
 
     use sha2::{Digest, Sha256};
 
-    use crate::update::{DOWNLOAD_TIMEOUT, Release, current_version};
+    use crate::update::{DOWNLOAD_TIMEOUT, Release};
 
     const CODESIGN: &str = "/usr/bin/codesign";
     const DITTO: &str = "/usr/bin/ditto";
@@ -199,10 +199,7 @@ mod macos {
         self_update::Download::from_url(release.url.as_str())
             .request_header("Accept", "application/octet-stream")
             .request_header("Cache-Control", "no-cache")
-            .request_header(
-                "User-Agent",
-                format!("LitematicaPreview/{}", current_version()),
-            )
+            .request_header("User-Agent", crate::download::USER_AGENT)
             .timeout(DOWNLOAD_TIMEOUT)
             .max_download_size(MAX_DMG_BYTES)
             .download_to(&mut file)

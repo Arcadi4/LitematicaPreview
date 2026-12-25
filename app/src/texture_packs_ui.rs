@@ -78,7 +78,8 @@ impl App {
     }
 }
 
-pub(crate) fn view(s: &App, kit: &Kit) -> El {
+/// The Recommended menu goes to `layers`.
+pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let intro = if s.packs.is_empty() {
         "Texture packs replace the textures that come with the app."
     } else {
@@ -89,7 +90,7 @@ pub(crate) fn view(s: &App, kit: &Kit) -> El {
         .max_w(640.0)
         .gap(12.0)
         .child(packs_ui::intro(kit, intro))
-        .child(packs_ui::toolbar(s, kit, PackKind::Texture));
+        .child(packs_ui::toolbar(s, kit, PackKind::Texture, layers));
     let content = if s.packs.is_empty() {
         content.child(packs_ui::empty(
             kit,

@@ -14,6 +14,9 @@ use crate::preview::PackLayer;
 pub struct TexturePack {
     pub id: String,
     pub name: String,
+    /// The Modrinth project the app downloaded the pack from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(default)]
     pub enabled: bool,
 }
@@ -48,6 +51,8 @@ struct PersistedPack {
     id: String,
     name: String,
     #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
     enabled: Option<bool>,
 }
 
@@ -72,13 +77,26 @@ impl TexturePackLibrary {
         self.layers_for(&state)
     }
 
-    /// Stores an archive after `validate` accepts its bytes. The pack joins the
-    /// stack at the lowest priority and enabled, so it overrides vanilla only.
-    /// A rejected or unsaved archive leaves no entry behind.
+    /// [`Self::add`]s a pack from a file at the lowest priority, so it overrides
+    /// vanilla only.
     pub fn import(
         &self,
         name: &str,
         bytes: &[u8],
+        validate: impl FnOnce(&[u8]) -> Result<(), String>,
+    ) -> Result<TexturePack, String> {
+        self.add(name, None, bytes, <[_]>::len, validate)
+    }
+
+    /// Stores an archive after `validate` accepts its bytes. The pack joins the
+    /// stack enabled, at the index `place` picks from the packs already there.
+    /// A rejected or unsaved archive leaves no entry behind.
+    pub fn add(
+        &self,
+        name: &str,
+        project: Option<&str>,
+        bytes: &[u8],
+        place: impl FnOnce(&[TexturePack]) -> usize,
         validate: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<TexturePack, String> {
         validate(bytes)?;
@@ -106,9 +124,10 @@ impl TexturePackLibrary {
         let pack = TexturePack {
             id,
             name,
+            project: project.map(str::to_owned),
             enabled: true,
         };
-        state.packs.push(pack.clone());
+        state.packs.insert(place(&state.packs), pack.clone());
         if let Err(error) = self.save(&state) {
             let _ = fs::remove_file(&archive);
             return Err(error);
@@ -249,6 +268,7 @@ impl TexturePackLibrary {
                 Some(TexturePack {
                     id: pack.id,
                     name: pack.name,
+                    project: pack.project,
                     enabled,
                 })
             })

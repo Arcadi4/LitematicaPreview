@@ -12,6 +12,9 @@ use uuid::Uuid;
 pub struct ShaderPack {
     pub id: String,
     pub name: String,
+    /// The Modrinth project the app downloaded the pack from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,9 +71,10 @@ impl ShaderPackLibrary {
 
     /// Stores an archive after `validate` accepts its bytes, without activating it.
     /// A rejected or unsaved archive leaves no entry behind.
-    pub fn import(
+    pub fn add(
         &self,
         name: &str,
+        project: Option<&str>,
         bytes: &[u8],
         validate: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<ShaderPack, String> {
@@ -96,7 +100,11 @@ impl ShaderPackLibrary {
             }
         };
         let name = unique_name(&state.packs, name);
-        let pack = ShaderPack { id, name };
+        let pack = ShaderPack {
+            id,
+            name,
+            project: project.map(str::to_owned),
+        };
         state.packs.push(pack.clone());
         if let Err(error) = self.save(&state) {
             let _ = fs::remove_file(&archive);
@@ -286,8 +294,8 @@ mod tests {
     fn activation_and_options_survive_a_reload() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("Dusk", b"first", |_| Ok(())).unwrap();
-        let second = library.import("Dusk", b"second", |_| Ok(())).unwrap();
+        let first = library.add("Dusk", None, b"first", |_| Ok(())).unwrap();
+        let second = library.add("Dusk", None, b"second", |_| Ok(())).unwrap();
         assert_eq!(second.name, "Dusk (2)");
         assert_eq!(fs::read(library.path(&first.id)).unwrap(), b"first");
         assert_eq!(library.state().unwrap().active, None);
@@ -323,8 +331,8 @@ mod tests {
     fn applying_a_profile_replaces_only_that_packs_options() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("First", b"one", |_| Ok(())).unwrap();
-        let second = library.import("Second", b"two", |_| Ok(())).unwrap();
+        let first = library.add("First", None, b"one", |_| Ok(())).unwrap();
+        let second = library.add("Second", None, b"two", |_| Ok(())).unwrap();
         library.set_option(&first.id, "BLOOM", Some("2")).unwrap();
         library.set_option(&second.id, "BLOOM", Some("3")).unwrap();
 
@@ -341,7 +349,7 @@ mod tests {
     fn unknown_packs_cannot_be_activated_or_configured() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let pack = library.import("Dusk", b"data", |_| Ok(())).unwrap();
+        let pack = library.add("Dusk", None, b"data", |_| Ok(())).unwrap();
         let before = library.set_active(Some(&pack.id)).unwrap();
 
         assert!(library.set_active(Some("missing")).is_err());
@@ -358,8 +366,8 @@ mod tests {
     fn removing_the_active_pack_clears_it_and_its_options() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("First", b"one", |_| Ok(())).unwrap();
-        let second = library.import("Second", b"two", |_| Ok(())).unwrap();
+        let first = library.add("First", None, b"one", |_| Ok(())).unwrap();
+        let second = library.add("Second", None, b"two", |_| Ok(())).unwrap();
         library.set_active(Some(&first.id)).unwrap();
         library.set_option(&first.id, "BLOOM", Some("2")).unwrap();
         library.set_option(&second.id, "BLOOM", Some("3")).unwrap();
@@ -377,8 +385,8 @@ mod tests {
     fn removing_an_inactive_pack_keeps_the_active_one() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("First", b"one", |_| Ok(())).unwrap();
-        let second = library.import("Second", b"two", |_| Ok(())).unwrap();
+        let first = library.add("First", None, b"one", |_| Ok(())).unwrap();
+        let second = library.add("Second", None, b"two", |_| Ok(())).unwrap();
         library.set_active(Some(&first.id)).unwrap();
 
         let state = library.remove(&second.id).unwrap();
@@ -391,7 +399,7 @@ mod tests {
         let library = fixture.library();
         assert_eq!(
             library
-                .import("Broken", b"broken", |_| Err("Invalid pack".into()))
+                .add("Broken", None, b"broken", |_| Err("Invalid pack".into()))
                 .unwrap_err(),
             "Invalid pack"
         );
@@ -418,7 +426,7 @@ mod tests {
     fn a_missing_archive_keeps_the_pack_active() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let pack = library.import("Dusk", b"data", |_| Ok(())).unwrap();
+        let pack = library.add("Dusk", None, b"data", |_| Ok(())).unwrap();
         let saved = library.set_active(Some(&pack.id)).unwrap();
         fs::remove_file(library.path(&pack.id)).unwrap();
 
@@ -429,7 +437,7 @@ mod tests {
     fn recovers_from_an_unreadable_index_without_deleting_archives() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let pack = library.import("Dusk", b"data", |_| Ok(())).unwrap();
+        let pack = library.add("Dusk", None, b"data", |_| Ok(())).unwrap();
         fixture.write_index("not json");
 
         assert_eq!(library.state().unwrap(), ShaderPackState::default());

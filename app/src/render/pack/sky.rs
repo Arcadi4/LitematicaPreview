@@ -210,7 +210,7 @@ impl SkyMesh {
         let mut vertex = [0; STRIDE];
         vertex[16..20].copy_from_slice(&snorm8x4(normal, 0.0));
         vertex[24..28].copy_from_slice(&[0, 255, 255, 0]);
-        vertex[28..32].copy_from_slice(&snorm8x4(normalize3(along_u), 1.0));
+        vertex[28..32].copy_from_slice(&snorm8x4(normalize3(along_u), -1.0));
         vertex[32..34].copy_from_slice(&unorm16((u0 + u1) * 0.5));
         vertex[34..36].copy_from_slice(&unorm16((v0 + v1) * 0.5));
         vertex[40..44].copy_from_slice(&(-1i32).to_le_bytes());
@@ -600,7 +600,7 @@ mod tests {
             let normal = snorm(&mesh, first, 16);
             let tangent = snorm(&mesh, first, 28);
             let handedness = f32::from(vertex(&mesh, first)[31] as i8) / 127.0;
-            let bitangent = mul3(cross3(normal, tangent), handedness);
+            let bitangent = mul3(cross3(tangent, normal), handedness);
             for index in draw.vertices.clone().skip(1) {
                 let edge = sub3(position(&mesh, draw, index), position(&mesh, draw, first));
                 let [u, v] = uv(&mesh, index);

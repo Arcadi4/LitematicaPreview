@@ -174,7 +174,9 @@ impl Library {
     }
 
     pub(crate) fn files(files: Vec<PathBuf>, streaming: bool) -> Self {
-        Self::new(Place::Files(shared_folder(&files)), files, streaming)
+        // A file system root says nothing about the files in it.
+        let folder = common_folder(&files).filter(|folder| folder.file_name().is_some());
+        Self::new(Place::Files(folder.map(Path::to_owned)), files, streaming)
     }
 
     pub(crate) fn demos() -> Self {
@@ -301,7 +303,7 @@ impl Library {
         let rows = match &self.place {
             None => Vec::new(),
             Some(Place::Folder(root)) => rows(Some(root), &self.files, self.streaming),
-            Some(Place::Files(folder)) => rows(folder.as_deref(), &self.files, self.streaming),
+            Some(Place::Files(_)) => rows(common_folder(&self.files), &self.files, self.streaming),
             Some(Place::Demos) => demo_rows(),
             Some(Place::Woodlands) => woodlands_rows(self.streaming),
         };
@@ -673,8 +675,9 @@ fn start<'a>(regions: &[&'a PathBuf]) -> Option<&'a PathBuf> {
     })
 }
 
-/// `path` relative to `base`, or empty when it is not below it. A byte that is not UTF-8 becomes
-/// a replacement character and its value, so that different paths never look the same.
+/// `path` relative to `base`, or empty when it is not below it. Different paths never look the
+/// same: a byte that is not UTF-8 becomes a replacement character and its value, and a
+/// replacement character in the name is doubled.
 fn id(base: Option<&Path>, path: &Path) -> String {
     let below = match base {
         Some(base) => path.strip_prefix(base).unwrap_or(Path::new("")),
@@ -684,6 +687,7 @@ fn id(base: Option<&Path>, path: &Path) -> String {
         .components()
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name),
+            Component::Prefix(drive) => Some(drive.as_os_str()),
             _ => None,
         })
         .fold(String::new(), join)
@@ -694,7 +698,12 @@ fn join(mut folder: String, name: &OsStr) -> String {
         folder.push('/');
     }
     for part in name.as_encoded_bytes().utf8_chunks() {
-        folder.push_str(part.valid());
+        for (index, text) in part.valid().split(char::REPLACEMENT_CHARACTER).enumerate() {
+            if index > 0 {
+                folder.extend([char::REPLACEMENT_CHARACTER; 2]);
+            }
+            folder.push_str(text);
+        }
         for byte in part.invalid() {
             folder.push(char::REPLACEMENT_CHARACTER);
             folder.push_str(&format!("{byte:02X}"));
@@ -740,16 +749,15 @@ fn woodlands_rows(streaming: bool) -> Vec<Row> {
         .collect()
 }
 
-fn shared_folder(files: &[PathBuf]) -> Option<PathBuf> {
-    let mut shared = files.first()?.parent()?;
+/// The deepest folder that holds all of `files`. None when they are on different drives.
+fn common_folder(files: &[PathBuf]) -> Option<&Path> {
+    let mut common = files.first()?.parent()?;
     for path in files {
-        while !path.starts_with(shared) {
-            shared = shared.parent()?;
+        while !path.starts_with(common) {
+            common = common.parent()?;
         }
     }
-    // Everything shares a file system root, which says nothing about the files.
-    shared.file_name()?;
-    Some(shared.to_owned())
+    Some(common)
 }
 
 /// Supported files below a folder.
@@ -1267,6 +1275,27 @@ mod tests {
         for (row, folder) in rows.into_iter().zip(folders) {
             assert_eq!(library.path(row), Some(folder));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_spells_out_a_byte_is_not_that_byte() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let names: [&[u8]; 3] = [b"\xff.nbt", "\u{FFFD}FF.nbt".as_bytes(), b"FF.nbt"];
+        let files = names.map(|name| Path::new("/builds").join(OsStr::from_bytes(name)));
+        assert_eq!(Library::files(files.into(), true).count().total(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn files_on_different_drives_stay_apart() {
+        let library = |files: [&str; 2]| Library::files(files.map(PathBuf::from).into(), true);
+        let apart = library([r"C:\builds\hut.nbt", r"D:\builds\hut.nbt"]);
+        assert_eq!(apart.count().total(), 2);
+        assert_eq!(shown(&apart), ["C:/builds", "  hut", "D:/builds", "  hut"]);
+        let together = library([r"C:\hut.nbt", r"C:\old\mill.nbt"]);
+        assert_eq!(shown(&together), ["old", "  mill", "hut"]);
     }
 
     /// APFS rejects these names, so this covers Linux only.

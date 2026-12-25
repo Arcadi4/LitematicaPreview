@@ -5,7 +5,7 @@
 //! Asking again reorders what is left without stopping the picture being drawn.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,7 +23,8 @@ use crate::preview::{self, PackCache, PreviewRequest};
 use crate::render::context::{RenderError, ThumbnailRenderer};
 use crate::source::Source;
 
-/// Answers kept before the ones out of sight the longest are dropped.
+/// Sources asked for at once, and answers kept before the ones out of sight the longest are
+/// dropped.
 const KEPT: usize = 256;
 /// Files whose fingerprints the worker remembers before it starts over.
 const KNOWN: usize = 4096;
@@ -39,8 +40,10 @@ type GpuSlot = Box<dyn Fn() -> Option<(wgpu::Device, wgpu::Queue)> + Send>;
 
 pub(crate) struct Thumbnails {
     kept: HashMap<Source, Thumbnail>,
-    /// Counts calls to [`Self::want`], which dates each thumbnail's last use.
-    turn: u64,
+    /// Counts uses of thumbnails, so that no two were last seen at the same time.
+    clock: u64,
+    /// Counts calls to [`Self::recheck`].
+    checks: u64,
     queue: Arc<Queue>,
 }
 
@@ -48,13 +51,19 @@ struct Thumbnail {
     /// None for a source that has no picture.
     image: Option<rune::Image>,
     version: Option<FileVersion>,
-    /// Whether the file may have changed since.
-    stale: bool,
+    /// The [`Thumbnails::checks`] it was compared with the file in.
+    check: u64,
     seen: u64,
 }
 
-/// The worker's answer for one source.
-pub(crate) enum Found {
+/// What the worker found out about one source.
+pub(crate) struct Answer {
+    source: Source,
+    check: u64,
+    found: Found,
+}
+
+enum Found {
     /// The file is still the version the viewer has.
     Same,
     Picture(FileVersion, Vec<u8>),
@@ -66,7 +75,8 @@ impl Thumbnails {
     pub(crate) fn new() -> Self {
         Self {
             kept: HashMap::new(),
-            turn: 0,
+            clock: 0,
+            checks: 0,
             queue: Arc::default(),
         }
     }
@@ -78,7 +88,7 @@ impl Thumbnails {
         gpu: GpuSlot,
         packs: PackCache,
         cache_dir: PathBuf,
-        deliver: impl Fn(Source, Found) + Send + 'static,
+        deliver: impl Fn(Answer) + Send + 'static,
     ) {
         let queue = Arc::clone(&self.queue);
         std::thread::Builder::new()
@@ -111,29 +121,28 @@ impl Thumbnails {
         self.kept.get(source)?.image.as_ref()
     }
 
-    /// Asks for pictures of `sources` in place of what was asked for before. While `paused`,
-    /// only pictures already on disk arrive.
+    /// Asks for pictures of the first [`KEPT`] of `sources` in place of what was asked for
+    /// before. While `paused`, only pictures already on disk arrive.
     pub(crate) fn want<'a>(&mut self, sources: impl Iterator<Item = &'a Source>, paused: bool) {
-        self.turn += 1;
-        let mut wanted: Vec<Wanted> = Vec::new();
-        for source in sources.filter(|source| has_picture(source)) {
-            let held = match self.kept.get_mut(source) {
-                Some(kept) => {
-                    kept.seen = self.turn;
-                    if !kept.stale {
-                        continue;
-                    }
-                    kept.version
+        let mut asked = HashSet::new();
+        let mut wanted = Vec::new();
+        let sources = sources.filter(|source| has_picture(source) && asked.insert(*source));
+        for source in sources.take(KEPT) {
+            let mut held = None;
+            if let Some(kept) = self.kept.get_mut(source) {
+                self.clock += 1;
+                kept.seen = self.clock;
+                if kept.check == self.checks {
+                    continue;
                 }
-                None => None,
-            };
-            if !wanted.iter().any(|other| other.source == *source) {
-                wanted.push(Wanted {
-                    source: source.clone(),
-                    held,
-                    missed: false,
-                });
+                held = kept.version;
             }
+            wanted.push(Wanted {
+                source: source.clone(),
+                check: self.checks,
+                held,
+                missed: false,
+            });
         }
         if self.kept.len() > KEPT {
             let mut seen: Vec<u64> = self.kept.values().map(|kept| kept.seen).collect();
@@ -146,22 +155,20 @@ impl Thumbnails {
 
     /// Compares every file with its picture the next time it is wanted.
     pub(crate) fn recheck(&mut self) {
-        for kept in self.kept.values_mut() {
-            kept.stale = true;
-        }
+        self.checks += 1;
     }
 
     /// Takes an answer from the worker. True when it changes what is drawn.
-    pub(crate) fn finish(
-        &mut self,
-        source: Source,
-        found: Found,
-        images: &rune::ImageCache,
-    ) -> bool {
+    pub(crate) fn finish(&mut self, answer: Answer, images: &rune::ImageCache) -> bool {
+        let Answer {
+            source,
+            check,
+            found,
+        } = answer;
         let (image, version) = match found {
             Found::Same => {
                 if let Some(kept) = self.kept.get_mut(&source) {
-                    kept.stale = false;
+                    kept.check = check;
                 }
                 return false;
             }
@@ -171,13 +178,14 @@ impl Thumbnails {
             Found::Nothing(version) => (None, version),
         };
         let has_image = image.is_some();
+        self.clock += 1;
         let before = self.kept.insert(
             source,
             Thumbnail {
                 image,
                 version,
-                stale: false,
-                seen: self.turn,
+                check,
+                seen: self.clock,
             },
         );
         has_image || before.is_some_and(|before| before.image.is_some())
@@ -192,6 +200,11 @@ impl Thumbnails {
             .iter()
             .map(|next| next.source.clone())
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_answer(&self, source: &Source) -> bool {
+        self.kept.contains_key(source)
     }
 }
 
@@ -232,22 +245,35 @@ struct State {
 #[derive(Clone)]
 struct Wanted {
     source: Source,
+    /// The [`Thumbnails::checks`] it was asked in. An answer from an earlier one may be about
+    /// an older file.
+    check: u64,
     /// The version the viewer has an answer for.
     held: Option<FileVersion>,
     /// Whether it has to be drawn, because no picture is on disk.
     missed: bool,
 }
 
+impl Wanted {
+    fn request(&self) -> (&Source, u64) {
+        (&self.source, self.check)
+    }
+}
+
 enum Task {
     Look(Wanted),
-    Draw(Source),
+    Draw(Wanted),
 }
 
 impl Queue {
     fn replace(&self, mut wanted: Vec<Wanted>, paused: bool) {
         let mut state = self.state.lock();
+        let old = std::mem::take(&mut state.wanted);
+        let missed: HashSet<_> = (old.iter().filter(|old| old.missed))
+            .map(Wanted::request)
+            .collect();
         for next in &mut wanted {
-            next.missed = (state.wanted.iter()).any(|old| old.missed && old.source == next.source);
+            next.missed = missed.contains(&next.request());
         }
         state.wanted = wanted;
         self.paused.store(paused, Ordering::Release);
@@ -270,7 +296,7 @@ impl Queue {
                 && !self.paused.load(Ordering::Acquire)
                 && let Some(next) = state.wanted.first()
             {
-                return Some(Task::Draw(next.source.clone()));
+                return Some(Task::Draw(next.clone()));
             }
             if !wait {
                 return None;
@@ -279,18 +305,20 @@ impl Queue {
         }
     }
 
-    fn mark(&self, source: &Source, missed: bool) {
+    fn mark(&self, wanted: &Wanted, missed: bool) {
         let mut state = self.state.lock();
-        if let Some(next) = state.wanted.iter_mut().find(|next| next.source == *source) {
+        if let Some(next) =
+            (state.wanted.iter_mut()).find(|next| next.request() == wanted.request())
+        {
             next.missed = missed;
         }
     }
 
-    fn done(&self, source: &Source) {
+    fn done(&self, wanted: &Wanted) {
         self.state
             .lock()
             .wanted
-            .retain(|next| next.source != *source);
+            .retain(|next| next.request() != wanted.request());
     }
 
     /// Stops a drawing that is in the way of a file being opened.
@@ -319,7 +347,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, deliver: impl Fn(Source, Found)) {
+    fn run(mut self, deliver: impl Fn(Answer)) {
         loop {
             let ready = self.queue.next(false).or_else(|| {
                 self.renderer = None;
@@ -328,22 +356,26 @@ impl Worker {
             let Some(task) = ready else {
                 return;
             };
-            let (source, found) = match task {
+            let (wanted, found) = match task {
                 Task::Look(wanted) => {
                     let found = self.look(&wanted);
                     if found.is_none() {
-                        self.queue.mark(&wanted.source, true);
+                        self.queue.mark(&wanted, true);
                     }
-                    (wanted.source, found)
+                    (wanted, found)
                 }
-                Task::Draw(source) => {
-                    let found = self.draw(&source);
-                    (source, found)
+                Task::Draw(wanted) => {
+                    let found = self.draw(&wanted);
+                    (wanted, found)
                 }
             };
             if let Some(found) = found {
-                self.queue.done(&source);
-                deliver(source, found);
+                self.queue.done(&wanted);
+                deliver(Answer {
+                    source: wanted.source,
+                    check: wanted.check,
+                    found,
+                });
             }
         }
     }
@@ -390,7 +422,8 @@ impl Worker {
     }
 
     /// None when it was interrupted, has no device, or the file has to be looked at again.
-    fn draw(&mut self, source: &Source) -> Option<Found> {
+    fn draw(&mut self, wanted: &Wanted) -> Option<Found> {
+        let source = &wanted.source;
         let Some((device, queue)) = (self.gpu)() else {
             self.renderer = None;
             let mut state = self.queue.state.lock();
@@ -403,7 +436,7 @@ impl Worker {
             let content = known.content.clone()?;
             Some((known, content))
         }) else {
-            self.queue.mark(source, false);
+            self.queue.mark(wanted, false);
             return None;
         };
         if (self.renderer.as_ref()).is_none_or(|(drawn_on, _)| *drawn_on != device) {
@@ -424,7 +457,10 @@ impl Worker {
         renderer.reset();
         match png {
             Ok(png) => match store_source_thumbnail_checked(&self.cache, &content, &png, check) {
-                Ok(false) => Some(Found::Nothing(None)),
+                Ok(false) => {
+                    self.queue.mark(wanted, false);
+                    None
+                }
                 // A picture that cannot be saved can still be shown.
                 Ok(true) | Err(_) => Some(Found::Picture(known.version, png)),
             },
@@ -507,7 +543,7 @@ mod tests {
     struct Bench {
         thumbnails: Thumbnails,
         gpu: Arc<Mutex<Option<(wgpu::Device, wgpu::Queue)>>>,
-        answers: Receiver<(Source, Found)>,
+        answers: Receiver<Answer>,
         images: rune::ImageCache,
         root: PathBuf,
     }
@@ -528,8 +564,8 @@ mod tests {
                 Box::new(move || slot.lock().clone()),
                 PackCache::new(),
                 root.join("cache"),
-                move |source, found| {
-                    let _ = send.send((source, found));
+                move |answer| {
+                    let _ = send.send(answer);
                 },
             );
             Self {
@@ -555,12 +591,12 @@ mod tests {
 
         /// The next answer, by name and whether it is a picture.
         fn answer(&mut self) -> (String, bool) {
-            let (source, found) = (self.answers)
+            let answer = (self.answers)
                 .recv_timeout(Duration::from_secs(60))
                 .expect("the worker answers");
-            let title = source.title();
-            self.thumbnails.finish(source.clone(), found, &self.images);
-            (title, self.thumbnails.get(&source).is_some())
+            let source = answer.source.clone();
+            self.thumbnails.finish(answer, &self.images);
+            (source.title(), self.thumbnails.get(&source).is_some())
         }
 
         fn is_idle(&self) -> bool {
@@ -573,6 +609,14 @@ mod tests {
     impl Drop for Bench {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn answer(source: &Source, check: u64) -> Answer {
+        Answer {
+            source: source.clone(),
+            check,
+            found: Found::Nothing(None),
         }
     }
 
@@ -682,6 +726,57 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_from_before_a_recheck_does_not_settle_it() {
+        let mut thumbnails = Thumbnails::new();
+        let images = rune::ImageCache::new(Arc::new(|| ()));
+        let source = Source::from(PathBuf::from("build.nbt"));
+        thumbnails.want([&source].into_iter(), false);
+        let Some(Task::Look(early)) = thumbnails.queue.next(false) else {
+            panic!("the worker has something to look at");
+        };
+        thumbnails.queue.mark(&early, true);
+
+        thumbnails.recheck();
+        thumbnails.want([&source].into_iter(), false);
+        thumbnails.queue.done(&early);
+        thumbnails.finish(answer(&source, early.check), &images);
+        assert!(thumbnails.waiting().contains(&source));
+        let Some(Task::Look(late)) = thumbnails.queue.next(false) else {
+            panic!("the file is looked at again before anything is drawn");
+        };
+
+        thumbnails.queue.done(&late);
+        thumbnails.finish(answer(&source, late.check), &images);
+        thumbnails.want([&source].into_iter(), false);
+        assert!(thumbnails.waiting().is_empty());
+    }
+
+    #[test]
+    fn more_tabs_than_fit_leave_room_for_what_is_on_screen() {
+        let mut thumbnails = Thumbnails::new();
+        let images = rune::ImageCache::new(Arc::new(|| ()));
+        let sources: Vec<Source> = (0..KEPT * 3)
+            .map(|n| PathBuf::from(format!("{n}.nbt")).into())
+            .collect();
+        let (rows, tabs) = sources.split_at(20);
+        for rows in [&rows[..10], &rows[10..]] {
+            let wanted = || rows.iter().chain(tabs);
+            thumbnails.want(wanted(), false);
+            assert_eq!(thumbnails.waiting()[..rows.len()], *rows);
+            for source in thumbnails.waiting() {
+                thumbnails.finish(answer(&source, 0), &images);
+            }
+            thumbnails.want(wanted(), false);
+            assert!(
+                thumbnails.waiting().is_empty(),
+                "nothing is dropped and redone"
+            );
+            assert_eq!(thumbnails.kept.len(), KEPT);
+            assert!(rows.iter().all(|row| thumbnails.kept.contains_key(row)));
+        }
+    }
+
+    #[test]
     fn the_answers_out_of_sight_the_longest_are_dropped() {
         let mut thumbnails = Thumbnails::new();
         let images = rune::ImageCache::new(Arc::new(|| ()));
@@ -693,13 +788,13 @@ mod tests {
             let screen = || sources[..1].iter().chain(screen);
             thumbnails.want(screen(), false);
             for source in screen() {
-                thumbnails.finish(source.clone(), Found::Nothing(None), &images);
+                thumbnails.finish(answer(source, 0), &images);
             }
         }
         thumbnails.want([].into_iter(), false);
         assert!(thumbnails.kept.contains_key(&sources[0]));
         assert!(!thumbnails.kept.contains_key(&sources[1]));
         assert!(thumbnails.kept.contains_key(sources.last().unwrap()));
-        assert!(thumbnails.kept.len() <= KEPT + 20);
+        assert_eq!(thumbnails.kept.len(), KEPT);
     }
 }

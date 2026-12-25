@@ -860,6 +860,26 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_without_a_folder_notices_an_edited_sibling() {
+        let files = Files::new(&["hut.nbt", "mill.nbt"]);
+        let mill = files.0.join("mill.nbt");
+        // Too big for a picture, so it is answered without a GPU.
+        let big = std::fs::File::create(&mill).unwrap();
+        big.set_len(64 * 1024 * 1024).unwrap();
+        let mut window = files.window();
+        window.open(&[&files.0.join("hut.nbt")]);
+        window.draw();
+        assert!(window.0.state.library.root().is_none());
+        let waits = |s: &App| s.thumbnails.waiting().contains(&Source::File(mill.clone()));
+        window.wait(|s| s.thumbnails.has_answer(&Source::File(mill.clone())));
+        assert!(!waits(&window.0.state));
+
+        big.set_len(0).unwrap();
+        window.0.update(|s, _| s.rescan_library());
+        window.wait(waits);
+    }
+
+    #[test]
     fn thumbnails_follow_the_rows_on_screen() {
         let names: Vec<String> = (0..200).map(|n| format!("{n:03}.nbt")).collect();
         let files = Files::new(&names.iter().map(String::as_str).collect::<Vec<_>>());

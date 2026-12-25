@@ -459,18 +459,11 @@ impl App {
         }
     }
 
-    /// The preference changes too, or fitting the view would bring the old one back.
+    /// Lasts until Fit or Home, like the view presets.
     fn use_perspective(&mut self) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        tab.camera.set_orthographic(false);
-        if tab.camera.is_world() {
-            self.preferences.world_orthographic = false;
-        } else {
-            self.preferences.schematic_orthographic = false;
+        if let Some(camera) = self.camera_mut() {
+            camera.set_orthographic(false);
         }
-        self.save_preferences();
     }
 }
 
@@ -1316,6 +1309,20 @@ mod tests {
         assert!(matches!(app.preview, Preview::Ready(_)));
         app.choose_shader_pack(None);
         assert!(!matches!(app.preview, Preview::Ready(_)));
+    }
+
+    #[test]
+    fn use_perspective_lasts_until_the_view_is_fitted() {
+        let mut fixture = Fixture::new();
+        let app = &mut fixture.app;
+        app.preferences.schematic_orthographic = true;
+        app.tabs.push(tab(0, "/tmp/shader-test.schematic"));
+        app.active = Some(0);
+        app.tabs[0].camera.set_orthographic(true);
+        app.use_perspective();
+        assert!(!app.tabs[0].camera.is_orthographic());
+        app.fit_camera(&mut Tx::default());
+        assert!(app.tabs[0].camera.is_orthographic());
     }
 
     #[test]

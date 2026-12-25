@@ -401,6 +401,7 @@ pub fn load_source(
         image_formats,
         targets: &merged.targets,
         clamps: &clamps,
+        shadow: &merged.shadow,
     };
     let outcomes = compiler.run(cancelled).ok_or_else(stopped)?;
 
@@ -977,6 +978,7 @@ struct Compiler<'a> {
     targets: &'a BTreeMap<Target, TargetSettings>,
     /// Whether the volume a program samples under a name clamps to its edges.
     clamps: &'a (dyn Fn(&str, &str) -> bool + Sync),
+    shadow: &'a ShadowSettings,
 }
 
 impl Compiler<'_> {
@@ -1101,6 +1103,13 @@ impl Compiler<'_> {
                         .map(|&index| target_format(self.targets, kind(index)))
                         .collect()
                 });
+                let mipmapped = |sampler: &str| match Target::from_name(sampler) {
+                    Some(Target::Shadow(index)) => {
+                        self.shadow.color_mipmaps.get(usize::from(index)) == Some(&true)
+                    }
+                    Some(target) => settings.mipmaps.contains(&target),
+                    None => sampler.contains("shadow") && self.shadow.depth_mipmaps.contains(&true),
+                };
                 let source = DrawSource {
                     name,
                     vertex: &vertex.text,
@@ -1113,6 +1122,7 @@ impl Compiler<'_> {
                     macros,
                     images: &self.image_formats,
                     clamps: &clamps,
+                    mipmapped: &mipmapped,
                 };
                 let modules = translate::draw(&source, backend)?;
                 let mut program = DrawProgram {

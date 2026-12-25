@@ -50,6 +50,30 @@ const MAX_COPIES: usize = 512;
 const BUILTIN_ELEMENTS: u8 = 8;
 /// A constant that the host can raise per frame, so it becomes a uniform.
 const SHADOW_DISTANCE: &str = "shadowDistance";
+/// Functions that Rune's HLSL calls under names that are free in GLSL. A variable
+/// of such a name would hide the function.
+const HLSL_FUNCTIONS: [&str; 20] = [
+    "asfloat",
+    "asint",
+    "asuint",
+    "countbits",
+    "ddx",
+    "ddx_coarse",
+    "ddx_fine",
+    "ddy",
+    "ddy_coarse",
+    "ddy_fine",
+    "f16tof32",
+    "f32tof16",
+    "firstbithigh",
+    "firstbitlow",
+    "frac",
+    "lerp",
+    "mad",
+    "mul",
+    "reversebits",
+    "rsqrt",
+];
 
 static COMPONENTS: [&str; 4] = ["x", "y", "z", "w"];
 
@@ -106,6 +130,9 @@ pub struct DrawSource<'a> {
     /// Whether the 3D texture bound to a sampler clamps to its edges. Asked only
     /// for samplers that become [`Dimension::Slices`].
     pub clamps: &'a dyn Fn(&str) -> bool,
+    /// Whether the texture bound to a sampler has mipmaps that are in use. Asked
+    /// only for Direct3D, where the other textures are read at level 0.
+    pub mipmapped: &'a dyn Fn(&str) -> bool,
 }
 
 pub struct ComputeSource<'a> {
@@ -295,6 +322,7 @@ fn translate_draw(
         &vertex,
         &vertex_samplers,
         backend,
+        source.mipmapped,
         &mut trace,
     );
     let fragment = compile(
@@ -303,6 +331,7 @@ fn translate_draw(
         &fragment,
         &fragment_samplers,
         backend,
+        source.mipmapped,
         &mut trace,
     );
     Ok(DrawModules {
@@ -350,21 +379,29 @@ fn translate_compute(
     reject_volumes(name, &layout, backend)?;
     Ok(ComputeModule {
         name: name.to_owned(),
-        source: compile(name, stage, &text, &samplers, backend, &mut trace)?,
+        source: compile(
+            name,
+            stage,
+            &text,
+            &samplers,
+            backend,
+            &|_| false,
+            &mut trace,
+        )?,
         layout,
         local_size,
         groups: source.groups,
     })
 }
 
-/// Rune cannot emit 3D textures for Vulkan, and writes cannot go to slices.
+/// Rune writes to 3D textures only for Metal, and slices cannot stand in for them.
 fn reject_volumes(name: &str, layout: &Layout, backend: Backend) -> Result<(), PackError> {
     let mut images = layout.images.iter();
     match images.find(|image| image.dimension == Dimension::D3) {
-        Some(image) if backend == Backend::Spirv => Err(PackError::new(
+        Some(image) if backend != Backend::Msl => Err(PackError::new(
             name,
             format!(
-                "rewrite: the 3D image `{}` is not supported on Linux",
+                "rewrite: the 3D image `{}` is only supported on macOS",
                 image.name
             ),
         )),
@@ -3554,6 +3591,7 @@ fn compile(
     text: &Writer,
     samplers: &[(String, u32)],
     backend: Backend,
+    mipmapped: &dyn Fn(&str) -> bool,
     trace: &mut Option<Trace<'_>>,
 ) -> Result<String, PackError> {
     let fail = |(step, message): Failure| failure(name, stage, step, &message);
@@ -3561,7 +3599,12 @@ fn compile(
         spirv(stage, &text.text).map_err(|log| glslang_message(&log, text))
     })
     .map_err(fail)?;
-    let wgsl = wgsl(&words, samplers).map_err(fail)?;
+    let adapt = |module: &mut naga::Module| {
+        if backend == Backend::Hlsl {
+            suit_direct3d(module, mipmapped);
+        }
+    };
+    let wgsl = wgsl(&words, samplers, adapt).map_err(fail)?;
     if let Some(trace) = trace {
         trace(stage, Artifact::Wgsl, &wgsl);
     }
@@ -3675,7 +3718,11 @@ fn glslang_message(log: &str, text: &Writer) -> String {
     }
 }
 
-fn wgsl(words: &[u32], samplers: &[(String, u32)]) -> Result<String, Failure> {
+fn wgsl(
+    words: &[u32],
+    samplers: &[(String, u32)],
+    adapt: impl FnOnce(&mut naga::Module),
+) -> Result<String, Failure> {
     let words = guard("split", || {
         let mut corrections = spirv_webgpu_transform::CorrectionMap::default();
         spirv_webgpu_transform::combimgsampsplitter(words, &mut corrections)
@@ -3693,6 +3740,7 @@ fn wgsl(words: &[u32], samplers: &[(String, u32)]) -> Result<String, Failure> {
     })?;
     guard("split", || bind_samplers(&mut module, samplers))?;
     fill_layer_counts(&mut module);
+    adapt(&mut module);
     guard("naga-validate", || validate(&module))?;
     guard("wgsl-out", || {
         naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
@@ -3717,6 +3765,167 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, String> {
             }
             text
         })
+}
+
+/// Avoids what Direct3D rejects although WGSL allows it.
+fn suit_direct3d(module: &mut naga::Module, mipmapped: &dyn Fn(&str) -> bool) {
+    use naga::{Binding, BuiltIn, Expression, SampleLevel};
+
+    let rename = |name: &mut Option<String>| {
+        if let Some(name) = name
+            && HLSL_FUNCTIONS.contains(&name.as_str())
+        {
+            name.insert_str(0, "lp_");
+        }
+    };
+    for (_, variable) in module.global_variables.iter_mut() {
+        rename(&mut variable.name);
+        // Rune calls a constructor for the initial value, but declares none for structs with
+        // arrays. The vertex stage sets the position anyway.
+        if module.types[variable.ty].name.as_deref() == Some("gl_PerVertex") {
+            variable.init = None;
+        }
+    }
+
+    // Finding the level takes neighbouring pixels, so a loop that does it must be unrolled, which
+    // fails for most. Without mipmaps the level is always 0.
+    let globals = &module.global_variables;
+    let has_level_0_only = |image: &Expression| match image {
+        Expression::GlobalVariable(variable) => globals[*variable]
+            .name
+            .as_deref()
+            .and_then(|name| name.strip_prefix("lp_t_"))
+            .is_some_and(|sampler| !mipmapped(sampler)),
+        _ => false,
+    };
+    let entries = module.entry_points.iter_mut();
+    let functions = module.functions.iter_mut().map(|(_, function)| function);
+    for function in functions.chain(entries.map(|entry| &mut entry.function)) {
+        for argument in &mut function.arguments {
+            rename(&mut argument.name);
+        }
+        for (_, variable) in function.local_variables.iter_mut() {
+            rename(&mut variable.name);
+        }
+        let flat: Vec<_> = function
+            .expressions
+            .iter()
+            .filter(|(_, expression)| match expression {
+                Expression::ImageSample {
+                    image,
+                    level: SampleLevel::Auto | SampleLevel::Bias(_),
+                    ..
+                } => has_level_0_only(&function.expressions[*image]),
+                _ => false,
+            })
+            .map(|(handle, _)| handle)
+            .collect();
+        for handle in flat {
+            if let Expression::ImageSample { level, .. } = &mut function.expressions[handle] {
+                *level = SampleLevel::Zero;
+            }
+        }
+        simplify_loops(&mut function.body);
+    }
+
+    // The stages are linked by the order of their variables. The vertex stage has the locations
+    // first and then the position. What the rasterizer adds must come last.
+    for entry in &mut module.entry_points {
+        if entry.stage != naga::ShaderStage::Fragment {
+            continue;
+        }
+        let function = &mut entry.function;
+        let mut arguments: Vec<_> = std::mem::take(&mut function.arguments)
+            .into_iter()
+            .enumerate()
+            .collect();
+        arguments.sort_by_key(|(_, argument)| match argument.binding {
+            Some(Binding::Location { location, .. }) => (0, location),
+            Some(Binding::BuiltIn(BuiltIn::Position { .. })) => (1, 0),
+            _ => (2, 0),
+        });
+        let mut places = vec![0; arguments.len()];
+        for (place, (old, _)) in (0..).zip(&arguments) {
+            places[*old] = place;
+        }
+        for (_, expression) in function.expressions.iter_mut() {
+            if let Expression::FunctionArgument(index) = expression {
+                *index = places[*index as usize];
+            }
+        }
+        function.arguments = arguments
+            .into_iter()
+            .map(|(_, argument)| argument)
+            .collect();
+    }
+}
+
+/// Moves what a loop does between its rounds to the end of its body, unless the body skips there
+/// from elsewhere. Rune emulates the separate part with a nested loop, which can make fxc take
+/// minutes to unroll the outer one.
+fn simplify_loops(block: &mut naga::Block) {
+    use naga::{Block, Span, Statement};
+
+    /// Removes each `continue` that nothing follows.
+    fn trim(block: &mut Block) {
+        while matches!(block.last(), Some(Statement::Continue)) {
+            block.cull(block.len() - 1..);
+        }
+        match block.last_mut() {
+            Some(Statement::Block(inner)) => trim(inner),
+            Some(Statement::If { accept, reject, .. }) => {
+                trim(accept);
+                trim(reject);
+            }
+            _ => {}
+        }
+    }
+
+    fn continues(block: &Block) -> bool {
+        block.iter().any(|statement| match statement {
+            Statement::Continue => true,
+            Statement::Block(inner) => continues(inner),
+            Statement::If { accept, reject, .. } => continues(accept) || continues(reject),
+            Statement::Switch { cases, .. } => cases.iter().any(|case| continues(&case.body)),
+            _ => false,
+        })
+    }
+
+    for statement in block.iter_mut() {
+        match statement {
+            Statement::Block(inner) => simplify_loops(inner),
+            Statement::If { accept, reject, .. } => {
+                simplify_loops(accept);
+                simplify_loops(reject);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    simplify_loops(&mut case.body);
+                }
+            }
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                simplify_loops(body);
+                trim(body);
+                if continues(body) {
+                    continue;
+                }
+                body.append(continuing);
+                if let Some(condition) = break_if.take() {
+                    let exit = Statement::If {
+                        condition,
+                        accept: vec![Statement::Break].into(),
+                        reject: Block::new(),
+                    };
+                    body.push(exit, Span::UNDEFINED);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Gives the functions that start with [`LAYERS`] their bodies. naga reads the
@@ -3805,6 +4014,7 @@ mod tests {
         formats: &'a [Format],
         alpha_test: Option<AlphaTest>,
         clamps: bool,
+        mipmapped: bool,
     }
 
     impl Default for Program<'_> {
@@ -3818,6 +4028,7 @@ mod tests {
                 formats: &[],
                 alpha_test: None,
                 clamps: false,
+                mipmapped: false,
             }
         }
     }
@@ -3838,6 +4049,7 @@ mod tests {
                 macros: &macros,
                 images: &images,
                 clamps: &|_| self.clamps,
+                mipmapped: &|_| self.mipmapped,
             };
             draw(&source, backend)
         }
@@ -4363,6 +4575,166 @@ mod tests {
         };
         assert!(fragment(false).contains("fract("));
         assert!(!fragment(true).contains("fract("));
+    }
+
+    fn hlsl(wgsl: &str) -> String {
+        rune_wgsl::compile_to_hlsl(wgsl, &Default::default())
+            .unwrap()
+            .source
+    }
+
+    #[test]
+    fn direct3d_stages_declare_what_they_share_in_the_same_order() {
+        let modules = Program {
+            vertex: "#version 130
+                out vec2 uv;
+                flat out int id;
+                out vec4 tint;
+                void main() {
+                    gl_Position = ftransform();
+                    uv = gl_MultiTexCoord0.xy;
+                    id = 3;
+                    tint = gl_Color;
+                }",
+            fragment: "#version 130
+                in vec2 uv;
+                flat in int id;
+                in vec4 tint;
+                void main() {
+                    float side = gl_FrontFacing ? gl_FragCoord.x : 0.0;
+                    gl_FragData[0] = vec4(side, float(id), uv) * tint;
+                }",
+            ..Program::default()
+        }
+        .translate_for(Backend::Hlsl)
+        .unwrap_or_else(|error| panic!("{error}"));
+        let semantics = |text: &str| -> Vec<String> {
+            text.split(" : ")
+                .skip(1)
+                .map(|rest| rest.split([',', ';', ')']).next().unwrap().to_owned())
+                .filter(|semantic| !semantic.starts_with("SV_Target"))
+                .collect()
+        };
+        let (vertex, fragment) = (hlsl(&modules.vertex), hlsl(&modules.fragment));
+        let structs = vertex.split("struct ");
+        let output = structs
+            .filter_map(|text| text.split("};").next())
+            .find(|text| text.contains("TEXCOORD"))
+            .unwrap();
+        let input = fragment
+            .lines()
+            .find(|line| line.contains(" main("))
+            .unwrap();
+        let mut shared = semantics(output);
+        assert_eq!(shared.len(), 4, "{output}");
+        shared.push("SV_IsFrontFace".to_owned());
+        assert_eq!(semantics(input), shared);
+    }
+
+    #[test]
+    fn direct3d_shaders_declare_the_constructors_they_call() {
+        let vertex = hlsl(
+            &Program::default()
+                .translate_for(Backend::Hlsl)
+                .unwrap()
+                .vertex,
+        );
+        for call in vertex.split("_ctor_").skip(1) {
+            let name = call.split('(').next().unwrap();
+            let declaration = format!("{name} _ctor_{name}(");
+            assert!(vertex.contains(&declaration), "{name} in {vertex}");
+        }
+    }
+
+    #[test]
+    fn direct3d_looks_for_a_level_only_in_textures_with_mipmaps() {
+        let implicit = |mipmapped: bool, backend: Backend| {
+            let modules = Program {
+                fragment: "#version 130
+                    uniform sampler2D colortex0;
+                    in vec2 uv;
+                    void main() {
+                        gl_FragData[0] = texture(colortex0, uv) + texture(colortex0, uv, 1.0);
+                    }",
+                mipmapped,
+                ..Program::default()
+            }
+            .translate_for(backend)
+            .unwrap_or_else(|error| panic!("{error}"));
+            let calls = ["textureSample(", "textureSampleBias("];
+            calls.map(|call| modules.fragment.contains(call))
+        };
+        assert_eq!(implicit(false, Backend::Hlsl), [false; 2]);
+        assert_eq!(implicit(true, Backend::Hlsl), [true; 2]);
+        assert_eq!(implicit(false, Backend::Msl), [true; 2]);
+    }
+
+    #[test]
+    fn direct3d_loops_are_plain_unless_they_skip_rounds() {
+        let has_nested_loop = |skip: &str| {
+            let fragment = format!(
+                "#version 130
+                in vec2 uv;
+                void main() {{
+                    float sum = 0.0;
+                    for (int i = 0; i < 4; ++i) {{
+                        {skip}
+                        sum += uv.x * float(i);
+                    }}
+                    int j = 0;
+                    do {{ sum += uv.y; }} while (++j < 4);
+                    gl_FragData[0] = vec4(sum);
+                }}"
+            );
+            let program = Program {
+                fragment: &fragment,
+                ..Program::default()
+            };
+            let modules = program.translate_for(Backend::Hlsl);
+            let fragment = modules.unwrap_or_else(|error| panic!("{error}")).fragment;
+            assert_eq!(fragment.matches("loop {").count(), 2, "{fragment}");
+            hlsl(&fragment).contains("while (false)")
+        };
+        assert!(!has_nested_loop(""));
+        assert!(has_nested_loop("if (uv.x > float(i)) continue;"));
+    }
+
+    #[test]
+    fn direct3d_functions_are_not_hidden_by_variables() {
+        let modules = Program {
+            fragment: "#version 130
+                in vec2 uv;
+                float lerp = 0.5;
+                float shade(float frac) { return mix(fract(frac), 1.0, lerp); }
+                void main() {
+                    vec2 frac = fract(uv);
+                    gl_FragData[0] = vec4(frac, shade(frac.x), 1.0);
+                }",
+            ..Program::default()
+        }
+        .translate_for(Backend::Hlsl)
+        .unwrap_or_else(|error| panic!("{error}"));
+        let fragment = hlsl(&modules.fragment);
+        for function in ["frac", "lerp"] {
+            assert!(fragment.contains(&format!("{function}(")), "{fragment}");
+            for end in [" =", ";", ",", ")"] {
+                let variable = format!(" {function}{end}");
+                assert!(!fragment.contains(&variable), "{variable} in {fragment}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_metal_writes_to_volumes() {
+        let source = "#version 430
+            layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+            layout(rgba16f) writeonly uniform image3D voxels;
+            void main() { imageStore(voxels, ivec3(gl_GlobalInvocationID), vec4(1.0)); }";
+        assert!(compute_for(source, &[], Backend::Msl).is_ok());
+        for backend in [Backend::Hlsl, Backend::Spirv] {
+            let error = compute_for(source, &[], backend).unwrap_err();
+            assert!(error.message.contains("`voxels`"), "{error}");
+        }
     }
 
     #[test]

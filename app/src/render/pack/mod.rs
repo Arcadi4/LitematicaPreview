@@ -9,9 +9,8 @@ pub(crate) mod uniforms;
 
 use litematica_shaderpack::options::{Host, Os};
 
-/// The Iris feature flags that the renderer implements.
-const FEATURES: [&str; 10] = [
-    "CUSTOM_IMAGES",
+/// The Iris feature flags that the renderer implements everywhere.
+const FEATURES: [&str; 9] = [
     "SSBO",
     "COMPUTE_SHADERS",
     "ENTITY_TRANSLUCENT",
@@ -37,6 +36,11 @@ pub(crate) fn shader_host() -> Host {
             Os::Other
         },
         iris: true,
-        features: FEATURES.map(str::to_owned).to_vec(),
+        features: FEATURES
+            .into_iter()
+            // Packs use these for voxels, and only Metal can write to 3D images.
+            .chain(cfg!(target_os = "macos").then_some("CUSTOM_IMAGES"))
+            .map(str::to_owned)
+            .collect(),
     }
 }

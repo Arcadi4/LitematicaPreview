@@ -753,6 +753,7 @@ fn is_word(byte: u8) -> bool {
 #[derive(Default)]
 struct Compiler<'a> {
     names: FxHashMap<&'a str, usize>,
+    constants: FxHashMap<&'a str, Value>,
     /// Zeros of the declared types, one per definition.
     values: Vec<Value>,
     code: Vec<Op>,
@@ -1003,6 +1004,10 @@ impl<'a> Compiler<'a> {
             self.push(Op::Load(slot as u32));
             return Ok(Some(self.values[slot].lanes().0));
         }
+        if let Some(&value) = self.constants.get(name) {
+            self.push(Op::Push(value));
+            return Ok(Some(1));
+        }
         let number = if let Some(biome) = name.strip_prefix("BIOME_") {
             Some(biome_id(biome).unwrap_or(UNKNOWN_BIOME))
         } else if let Some(category) = name.strip_prefix("CAT_") {
@@ -1135,14 +1140,20 @@ impl CustomUniforms {
     ///
     /// Each problem is reported with the definition's name. A broken definition evaluates to
     /// zero, as a float if its type is unknown. Repeated names keep the first definition.
+    ///
+    /// `constants` are further names that stand for a number.
     pub fn compile<'a>(
         definitions: impl IntoIterator<Item = Definition<'a>>,
+        constants: impl IntoIterator<Item = (&'a str, Value)>,
     ) -> (Self, Vec<PackError>) {
         let mut errors = Vec::new();
         let mut report = |name: &str, message: &str| {
             errors.push(PackError::new(ORIGIN, format!("{name}: {message}")));
         };
-        let mut compiler = Compiler::default();
+        let mut compiler = Compiler {
+            constants: constants.into_iter().collect(),
+            ..Compiler::default()
+        };
         let mut accepted = Vec::new();
         for definition in definitions {
             match compiler.names.entry(definition.name) {
@@ -1291,7 +1302,7 @@ mod tests {
     }
 
     fn compile(definitions: &[Definition<'_>]) -> CustomUniforms {
-        let (uniforms, errors) = CustomUniforms::compile(definitions.iter().copied());
+        let (uniforms, errors) = CustomUniforms::compile(definitions.iter().copied(), []);
         assert_eq!(errors, []);
         uniforms
     }
@@ -1323,7 +1334,7 @@ mod tests {
     }
 
     fn error(definitions: &[Definition<'_>]) -> String {
-        let (_, errors) = CustomUniforms::compile(definitions.iter().copied());
+        let (_, errors) = CustomUniforms::compile(definitions.iter().copied(), []);
         assert_eq!(errors.len(), 1, "{errors:?}");
         errors[0].to_string()
     }
@@ -1445,7 +1456,7 @@ mod tests {
             message.contains("early: ") && message.contains("`late`"),
             "{message}"
         );
-        let (mut uniforms, _) = CustomUniforms::compile(definitions);
+        let (mut uniforms, _) = CustomUniforms::compile(definitions, []);
         uniforms.update(&Host::default(), 0.0);
         assert_eq!(uniforms.get("early"), Some(Value::Float(0.0)));
         assert_eq!(uniforms.get("late"), Some(Value::Float(2.0)));

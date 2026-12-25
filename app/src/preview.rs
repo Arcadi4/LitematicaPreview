@@ -100,8 +100,8 @@ pub struct PreviewRequest<'a> {
     pub options: PreviewOptions,
     pub limits: DecodeLimits,
     pub max_texture_side: u32,
-    /// Keep faces between blocks so a layer section shows solid cut surfaces. Ignored with
-    /// `rules`: that layout leaves a cut open, as it does in worlds.
+    /// Keep faces between blocks so a layer section shows solid cut surfaces. Batches with
+    /// `rules` always carry these faces as [`MeshBatch::shaded_caps`].
     pub solid: bool,
     /// Mesh for a shader pack, in the layout its programs read.
     pub rules: Option<Arc<PackRules>>,
@@ -253,6 +253,14 @@ impl PackCache {
     }
 }
 
+/// Bytes a batch keeps for the faces of cuts through it.
+pub(crate) fn cap_bytes(batch: &MeshBatch) -> usize {
+    batch
+        .shaded_caps
+        .as_ref()
+        .map_or(0, |caps| caps.byte_length())
+}
+
 /// Bytes of the PBR atlases a shader pack samples.
 pub(crate) fn material_bytes(maps: &MaterialMaps) -> usize {
     [&maps.normal, &maps.specular]
@@ -363,6 +371,7 @@ pub fn decode(
             metadata.texture_count = batch.info.texture_count;
             metadata.geometry_byte_length += batch.geometry.len();
             metadata.byte_length += batch.geometry.len()
+                + cap_bytes(&batch)
                 + batch
                     .textures
                     .iter()

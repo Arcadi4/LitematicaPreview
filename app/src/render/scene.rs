@@ -18,7 +18,8 @@ use crate::world::terrain::{
     Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, at_layer, tile,
 };
 use litematica_preview_core::{
-    CapRange, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
+    CapRange, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo,
+    SHADER_VERTEX_STRIDE, ShadedCaps, Texture,
 };
 use nucleation::meshing::ResourcePackSource;
 use rune::wgpu;
@@ -40,6 +41,9 @@ const SORT_DISTANCE: f32 = 128.0;
 const SORT_STEP: f32 = 0.5;
 /// Batches [`Scene::sort_blended`] sorts per frame.
 const SORT_BATCHES: usize = 4;
+
+/// Bytes of exposed caps that share a buffer.
+const CAP_BUFFER: usize = 32 << 20;
 
 /// One mesh part.
 struct Part {
@@ -83,14 +87,23 @@ impl Part {
             None
         };
         Self {
+            cut_indices,
+            sorter,
+            ..Self::stored(part, batch.vertex_stride, 0)
+        }
+    }
+
+    /// A part drawn as Core wrote it, from `start` on in its buffer.
+    fn stored(part: &MeshPart, stride: u32, start: usize) -> Self {
+        Self {
             alpha_mode: part.alpha_mode,
             class: part.class,
             liquid: part.liquid,
             bounds: (part.min, part.max),
             texture_index: part.texture_index,
-            vertex_offset: part.vertex_offset as u64,
-            vertex_length: part.vertex_count as u64 * batch.vertex_stride as u64,
-            index_offset: part.index_offset as u64,
+            vertex_offset: (start + part.vertex_offset) as u64,
+            vertex_length: part.vertex_count as u64 * stride as u64,
+            index_offset: (start + part.index_offset) as u64,
             index_count: part.index_count,
             index_size: part.index_size,
             index_format: if part.index_size == 2 {
@@ -98,8 +111,8 @@ impl Part {
             } else {
                 wgpu::IndexFormat::Uint32
             },
-            cut_indices,
-            sorter,
+            cut_indices: None,
+            sorter: None,
             own_indices: None,
         }
     }
@@ -217,8 +230,29 @@ struct IndexedBatch {
     parts: Vec<Part>,
     ordinary: usize,
     caps: Vec<CapRange>,
+    /// What stands in for `caps` in a batch with shader attributes.
+    shaded_caps: Option<Arc<ShadedCaps>>,
+    exposed: Exposed,
     /// The eye the blended quads were last sorted for.
     sorted_from: Option<[f32; 3]>,
+}
+
+/// The part of [`IndexedBatch::shaded_caps`] that a cut shows. See [`Scene::expose`].
+#[derive(Default)]
+struct Exposed {
+    section: Option<LayerRange>,
+    parts: Vec<Part>,
+    /// Shared with other batches. `None` without parts.
+    geometry: Option<wgpu::Buffer>,
+}
+
+impl Exposed {
+    fn draws(&self, section: Option<LayerRange>) -> impl Iterator<Item = (&wgpu::Buffer, &Part)> {
+        let geometry = self.geometry.as_ref().filter(|_| self.section == section);
+        geometry
+            .into_iter()
+            .flat_map(|geometry| self.parts.iter().map(move |part| (geometry, part)))
+    }
 }
 
 /// Blended parts write no depth and are unsorted, so each blended phase draws across every
@@ -248,22 +282,27 @@ impl Phase {
 }
 
 impl IndexedBatch {
+    /// The parts of a phase, each with its buffer, its indices and the instance to draw.
     fn draws(
         &self,
         section: Option<LayerRange>,
         phase: Phase,
-    ) -> impl Iterator<Item = (&Part, Range<u32>, u32)> {
+    ) -> impl Iterator<Item = (&wgpu::Buffer, &Part, Range<u32>, u32)> {
         let caps = section.map_or(&[][..], |section| {
             at_layer(&self.caps, section.high, |range| range.layer)
         });
+        let caps = caps.iter().map(move |range| {
+            let part = &self.parts[range.part];
+            let indices = range.first_index..range.first_index + range.index_count;
+            (&self.geometry, part, indices, 0)
+        });
+        let exposed = self
+            .exposed
+            .draws(section)
+            .map(move |(geometry, part)| (geometry, part, 0..part.index_count, 0));
         let caps = caps
-            .iter()
-            .map(|range| (&self.parts[range.part], range))
-            .filter(move |(part, _)| Phase::of(part, true) == phase)
-            .map(|(part, range)| {
-                let indices = range.first_index..range.first_index + range.index_count;
-                (part, indices, 0)
-            });
+            .chain(exposed)
+            .filter(move |(_, part, ..)| Phase::of(part, true) == phase);
         let shaded = self.layout == MeshLayout::Shaded;
         let ordinary = self.parts[..self.ordinary]
             .iter()
@@ -274,7 +313,7 @@ impl IndexedBatch {
                 } else {
                     0
                 };
-                (part, 0..part.index_count, instance)
+                (&self.geometry, part, 0..part.index_count, instance)
             });
         caps.chain(ordinary)
     }
@@ -436,14 +475,15 @@ impl Scene {
             self.write_texture(pipelines, texture);
         }
 
-        if batch.parts.is_empty() && caps.instances.is_empty() {
+        let has_indexed = !batch.parts.is_empty() || batch.shaded_caps.is_some();
+        if !has_indexed && caps.instances.is_empty() {
             return;
         }
         let caps = (!caps.instances.is_empty()).then(|| Caps {
             instances: upload_instances(&self.device, &self.queue, &caps.instances),
             draws: caps.draws,
         });
-        let indexed = (!batch.parts.is_empty()).then(|| {
+        let indexed = has_indexed.then(|| {
             let geometry = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh batch geometry"),
                 size: batch.geometry.len() as u64,
@@ -489,7 +529,8 @@ impl Scene {
                 origin: batch.origin,
                 extent: batch.extent,
                 transform: pipelines.bind_part(&self.device, &uniform),
-                has_blend: batch.parts.iter().any(|part| part.alpha_mode == 2),
+                has_blend: batch.parts.iter().any(|part| part.alpha_mode == 2)
+                    || batch.shaded_caps.is_some(),
                 parts: batch
                     .parts
                     .iter()
@@ -497,6 +538,8 @@ impl Scene {
                     .collect(),
                 ordinary: batch.parts.partition_point(|part| !part.cap),
                 caps,
+                shaded_caps: batch.shaded_caps.clone(),
+                exposed: Exposed::default(),
                 sorted_from: None,
             }
         });
@@ -938,7 +981,7 @@ impl Scene {
     ///
     /// Opaque and cutout parts come first. Blended ones follow, back to front by batch as seen
     /// from the eye of the last [`Self::sort_blended`]. Parts across the edge of `section` are
-    /// included whole.
+    /// included whole. Caps come from the last [`Self::expose`].
     pub(crate) fn pack_draws<'a>(
         &'a self,
         frustum: &Frustum,
@@ -977,19 +1020,20 @@ impl Scene {
                 leaving,
                 ..
             } = placed;
-            batch
-                .parts
-                .iter()
-                .filter(move |part| {
+            let parts = batch.parts.iter().map(|part| (&batch.geometry, part));
+            // Everything else lies behind the plane of the cut.
+            parts
+                .chain(batch.exposed.draws(section))
+                .filter(move |(_, part)| {
                     (part.alpha_mode == 2) == blended
                         && part.index_count != 0
                         && !part.liquid.is_some_and(|liquid| hidden.hides(liquid))
                         && in_view(part.bounds, displaced)
                 })
-                .map(move |part| {
-                    let (index_buffer, indices) = part.indices(&batch.geometry);
+                .map(move |(geometry, part)| {
+                    let (index_buffer, indices) = part.indices(geometry);
                     PackDraw {
-                        geometry: &batch.geometry,
+                        geometry,
                         vertices: part.vertices(),
                         index_buffer,
                         indices,
@@ -1031,6 +1075,61 @@ impl Scene {
                 return;
             };
             batch.sort(&self.device, &self.queue, eye);
+        }
+    }
+
+    /// Writes out the caps of batches with shader attributes for a cut to `section`. Call before
+    /// drawing it.
+    ///
+    /// They sample the atlas and cannot merge, so only those of the current cut are kept.
+    pub(crate) fn expose(&mut self, section: Option<LayerRange>) {
+        let mut stale = self
+            .batches
+            .iter_mut()
+            .filter_map(|batch| batch.indexed.as_mut())
+            .filter(|batch| batch.exposed.section != section)
+            .peekable();
+        while stale.peek().is_some() {
+            let mut bytes = Vec::new();
+            let mut written = Vec::new();
+            while bytes.len() < CAP_BUFFER
+                && let Some(batch) = stale.next()
+            {
+                batch.exposed = Exposed {
+                    section,
+                    ..Exposed::default()
+                };
+                let (Some(caps), Some(section)) = (&batch.shaded_caps, section) else {
+                    continue;
+                };
+                let caps = caps.expose(section.low, section.high);
+                if caps.parts.is_empty() {
+                    continue;
+                }
+                let stride = SHADER_VERTEX_STRIDE as u32;
+                let parts = caps.parts.iter();
+                batch.exposed.parts = parts
+                    .map(|part| Part::stored(part, stride, bytes.len()))
+                    .collect();
+                bytes.extend_from_slice(&caps.geometry);
+                written.push(batch);
+            }
+            // Too large a layer for the device stays open.
+            if bytes.is_empty() || bytes.len() as u64 > self.device.limits().max_buffer_size {
+                continue;
+            }
+            let geometry = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("exposed caps"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::INDEX
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&geometry, 0, &bytes);
+            for batch in written {
+                batch.exposed.geometry = Some(geometry.clone());
+            }
         }
     }
 
@@ -1338,7 +1437,7 @@ impl Scene {
         // Opaque terrain is ordinary geometry here, and the cutout pipeline draws both sides.
         let both_sides = draw.interior && draw.in_flight && batch.layout == MeshLayout::Shaded;
         let mut bound = false;
-        for (part, indices, instance) in batch.draws(draw.section, phase) {
+        for (geometry, part, indices, instance) in batch.draws(draw.section, phase) {
             if part.index_count == 0 || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
             {
                 continue;
@@ -1365,8 +1464,8 @@ impl Scene {
                 draw.pipeline = Some(key);
             }
             draw.bind_texture(pass, &self.textures, part.texture_index);
-            pass.set_vertex_buffer(0, batch.geometry.slice(part.vertices()));
-            let (buffer, bytes) = part.indices(&batch.geometry);
+            pass.set_vertex_buffer(0, geometry.slice(part.vertices()));
+            let (buffer, bytes) = part.indices(geometry);
             pass.set_index_buffer(buffer.slice(bytes), part.index_format);
             pass.draw_indexed(indices, 0, instance..instance + 1);
         }

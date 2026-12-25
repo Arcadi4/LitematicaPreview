@@ -567,6 +567,9 @@ impl LiveScene {
         if !self.pack.is_set() {
             targets.pack = None;
         }
+        if let Some(scene) = &mut self.scene {
+            scene.expose(camera.drawn_layers());
+        }
         if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
             scene.sort_blended(camera.eye_position());
             let target = targets
@@ -683,9 +686,12 @@ impl LiveScene {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
+        // The live view may not have drawn from here yet.
+        if let Some(scene) = &mut self.scene {
+            scene.expose(camera.drawn_layers());
+        }
         let pack = self.pack.drawing(camera, self.scene.as_ref());
         if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
-            // The live view may not have drawn from here yet.
             scene.sort_blended(camera.eye_position());
             let frame = self
                 .pack
@@ -1401,6 +1407,7 @@ pub(crate) mod tests {
             source_max: max,
             chunk_coord: Some((x, 0, z)),
             caps: Vec::new(),
+            shaded_caps: None,
             info: PreviewInfo {
                 min: origin,
                 max,

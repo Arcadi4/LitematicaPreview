@@ -420,6 +420,7 @@ fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
             max: info.max,
         }],
         caps: Vec::new(),
+        shaded_caps: None,
         textures: vec![Texture {
             index: 0,
             pixels: vec![255; 4],
@@ -509,6 +510,7 @@ pub(crate) fn cut_cells(coord: Coord, group: CutGroup, heights: &[f32]) -> MeshB
             max: info.max,
         }],
         caps: Vec::new(),
+        shaded_caps: None,
         textures: vec![Texture {
             index: 0,
             pixels: vec![255; 4],

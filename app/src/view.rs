@@ -690,6 +690,22 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) 
     readout
 }
 
+/// Backed like the toolbars, because a scene may be as light as the text.
+fn section_end_label(kit: &Kit, key: &'static str, top: f32, layer: i32) -> El {
+    text(layer.to_string())
+        .key(key)
+        .absolute(section::TRACK_X + 13.0, top)
+        .px(3.0)
+        .radius(3.0)
+        .fill(kit.alpha(kit.c.bg_base, 0.9))
+        .font(TextStyle {
+            line_height: 14.0,
+            ..kit.ty.small
+        })
+        .color(kit.c.text_muted)
+        .a11y_hidden()
+}
+
 fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     if !matches!(s.preview, Preview::Ready(_)) {
         return None;
@@ -830,30 +846,13 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     }
     rail = rail
         .child(press)
-        .child(
-            text(format!("{max}"))
-                .key("section-max-label")
-                .absolute(section::TRACK_X + 16.0, 0.0)
-                .font(TextStyle {
-                    line_height: 14.0,
-                    ..kit.ty.small
-                })
-                .color(kit.c.text_faint)
-                .group_opacity(0.6, 1.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(format!("{min}"))
-                .key("section-min-label")
-                .absolute(section::TRACK_X + 16.0, section::RAIL_HEIGHT - 14.0)
-                .font(TextStyle {
-                    line_height: 14.0,
-                    ..kit.ty.small
-                })
-                .color(kit.c.text_faint)
-                .group_opacity(0.6, 1.0)
-                .a11y_hidden(),
-        );
+        .child(section_end_label(kit, "section-max-label", 0.0, max))
+        .child(section_end_label(
+            kit,
+            "section-min-label",
+            section::RAIL_HEIGHT - 14.0,
+            min,
+        ));
 
     let editing = s.section_entry.is_some();
     match model.overlay(section, s.section_hover, s.section_drag, editing) {

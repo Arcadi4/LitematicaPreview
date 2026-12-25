@@ -78,7 +78,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
         Page::TexturePacks => {
-            let body = texture_packs_ui::view(s, &kit);
+            let body = texture_packs_ui::view(s, &kit, &mut layers);
             page_shell(cx, &kit, "Texture Packs", body)
         }
         Page::ShaderPacks => {

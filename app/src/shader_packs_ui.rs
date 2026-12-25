@@ -444,7 +444,7 @@ pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             kit,
             "The selected pack lights the preview. Its options are saved for each pack.",
         ))
-        .child(packs_ui::toolbar(s, kit, PackKind::Shader))
+        .child(packs_ui::toolbar(s, kit, PackKind::Shader, layers))
         .child(library(s, kit));
     if s.shader_packs.active.is_some() {
         content = content
@@ -1009,7 +1009,7 @@ mod tests {
             let pack = self
                 .app
                 .shader_library
-                .import(name, &bytes, |bytes| validate(name, bytes))
+                .add(name, None, &bytes, |bytes| validate(name, bytes))
                 .unwrap();
             assert!(self.app.update_shader_library(ShaderPackLibrary::state));
             pack.id

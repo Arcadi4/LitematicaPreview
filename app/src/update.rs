@@ -11,9 +11,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use self_update::{Checksum, Download};
+use self_update::Checksum;
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
+
+use crate::download::{MAX_METADATA_BYTES, fetch};
 
 mod platform;
 #[cfg(windows)]
@@ -311,7 +313,13 @@ struct CloudflareManifest {
 }
 
 fn check_cloudflare() -> Result<Option<Release>, String> {
-    let bytes = download_bytes(CLOUDFLARE_LATEST, "application/json", CHECK_TIMEOUT)?;
+    let bytes = fetch(
+        CLOUDFLARE_LATEST,
+        "application/json",
+        CHECK_TIMEOUT,
+        MAX_METADATA_BYTES,
+    )
+    .map_err(|error| format!("Could not download {CLOUDFLARE_LATEST}: {error}"))?;
     let manifest: CloudflareManifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("The Cloudflare update manifest is invalid: {error}"))?;
     let version = normalize_version(&manifest.version)?;
@@ -370,11 +378,13 @@ fn resolve_github_sha256(
             )
         })?;
     validate_github_asset_url(sums.download_url())?;
-    let bytes = download_bytes(
+    let bytes = fetch(
         sums.download_url(),
         "application/octet-stream",
         SUMS_TIMEOUT,
-    )?;
+        MAX_METADATA_BYTES,
+    )
+    .map_err(|error| format!("Could not download {}: {error}", sums.download_url()))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         format!(
             "The SHA256SUMS asset in Litematica Preview {} is not valid UTF-8.",
@@ -507,21 +517,6 @@ fn validate_release(release: &Release) -> Result<String, String> {
     }?;
 
     Ok(version)
-}
-
-fn download_bytes(url: &str, accept: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    Download::from_url(url)
-        .request_header("Accept", accept)
-        .request_header("Cache-Control", "no-cache")
-        .request_header(
-            "User-Agent",
-            format!("LitematicaPreview/{}", current_version()),
-        )
-        .timeout(timeout)
-        .download_to(&mut bytes)
-        .map_err(|error| format!("Could not download {url}: {error}"))?;
-    Ok(bytes)
 }
 
 fn validate_github_asset_url(url: &str) -> Result<(), String> {

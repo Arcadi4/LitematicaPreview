@@ -2484,6 +2484,7 @@ impl App {
         self.recording = None;
         self.reset_confirming = false;
         self.view_menu = false;
+        self.close_pack_menus();
     }
 
     fn apply_preview_preferences(&mut self) {
@@ -2664,7 +2665,9 @@ impl App {
         }
         if self.page != Page::Viewer {
             if matches!(event.key, Key::Escape) {
-                self.open_page(Page::Viewer);
+                if !self.close_pack_menus() {
+                    self.open_page(Page::Viewer);
+                }
                 return true;
             }
             return false;

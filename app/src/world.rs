@@ -397,6 +397,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         },
         limits: preview::stream_decode_limits(),
         caps: true,
+        rules: None,
     };
     let regions = state.layout.regions.iter().cloned();
     let core =

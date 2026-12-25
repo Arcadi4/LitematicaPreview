@@ -1815,24 +1815,27 @@ impl App {
             streamer.set_view(view);
         }
         if let Some((id, source, centre)) = unframed {
+            let region = source.clone();
             self.background(
-                move || Ok(world::start_focus(&source)),
+                move || Ok(world::start_focus(&region)),
                 move |s, focus, _| {
                     if let Ok(Some(focus)) = focus
                         && focus != centre
                     {
-                        s.reframe_region(id, focus);
+                        s.reframe_region(id, &source, focus);
                     }
                 },
             );
         }
     }
 
-    /// Moves a region tab nobody has touched yet to terrain that exists.
-    fn reframe_region(&mut self, id: u64, focus: [f32; 3]) {
+    /// Moves a tab that still shows `region`, and that nobody has touched yet, to terrain that
+    /// exists.
+    fn reframe_region(&mut self, id: u64, region: &Source, focus: [f32; 3]) {
         let radius = self.preferences.world.block_radius();
         let ortho = self.preferences.world_orthographic;
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+        let shows = |tab: &&mut Tab| tab.id == id && tab.source == *region;
+        let Some(tab) = self.tabs.iter_mut().find(shows) else {
             return;
         };
         if tab.interacted || !tab.camera.is_world() {
@@ -2817,6 +2820,23 @@ mod tests {
         assert_eq!(ids, [2]);
         app.tabs[1].finish_file(&metadata(0));
         assert_eq!(app.tabs[1].camera.look_target(), [7.5; 3]);
+    }
+
+    #[test]
+    fn a_late_look_at_one_region_does_not_move_the_next() {
+        let mut app = ready_app(None);
+        let world = Some(World::Folder("world/region".into()));
+        let [near, far] = ["world/region/r.0.0.mca", "world/region/r.9.0.mca"].map(file);
+        let id = app.open_region_or_tab(near.clone(), world.clone());
+        assert_eq!(app.open_region_or_tab(far.clone(), world), id);
+        let there = world::region_focus((9, 0));
+        app.tabs[1].camera.set_world(there, 64.0, false);
+        let before = app.tabs[1].camera.look_target();
+
+        app.reframe_region(id, &near, [8.0, 64.0, 8.0]);
+        assert_eq!(app.tabs[1].camera.look_target(), before);
+        app.reframe_region(id, &far, [4700.0, 64.0, 8.0]);
+        assert_ne!(app.tabs[1].camera.look_target(), before);
     }
 
     #[test]

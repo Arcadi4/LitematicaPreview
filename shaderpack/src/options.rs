@@ -312,7 +312,10 @@ impl Options {
     }
 
     /// The profile whose options all have the values it sets. The one setting
-    /// the most options wins.
+    /// the most options wins, then the first defined.
+    ///
+    /// OptiFine documents this detection by value. So profiles that set the
+    /// same values cannot be told apart, and one that sets none is never found.
     pub fn current_profile(&self, values: &Values) -> Option<&str> {
         self.matching_profile(values)
             .map(|profile| profile.name.as_str())
@@ -331,6 +334,7 @@ impl Options {
         self.profiles
             .iter()
             .rev()
+            .filter(|profile| !profile.values.is_empty())
             .filter(|profile| {
                 profile.values.iter().all(|(name, wanted)| {
                     self.entry(name)
@@ -1205,6 +1209,9 @@ mod tests {
                 .apply(PROFILE_SOURCE, &chosen)
                 .contains("shadowMapResolution = 4096;")
         );
+        let bare = self::options(PROFILE_SOURCE, "profile.BARE = !program.composite1\n");
+        assert_eq!(bare.current_profile(&Values::new()), None);
+        assert_eq!(bare.disabled_programs(&Values::new()).count(), 0);
     }
 
     #[test]

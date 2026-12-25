@@ -64,14 +64,18 @@ impl DaylightFrame {
     /// A sky infinitely far from the camera, for [`Daylight::draw_behind`] alone. It depends
     /// on where the camera looks but not where it stands. Parallel views borrow the
     /// perspective lens, since their rays would all meet the sky at one point.
-    pub(crate) fn world(camera: &Camera, minute: f32) -> Self {
+    ///
+    /// Clouds always pass overhead. `floating_islands` adds a layer underfoot, in place of
+    /// haze that fades toward the nadir.
+    pub(crate) fn world(camera: &Camera, minute: f32, floating_islands: bool) -> Self {
         let [right, up] = camera.lens();
         let rows = [
             (right, 0.0),
             (up, 0.0),
             (camera.forward(), 0.0),
-            // An orbit of zero selects the world sky in the shader.
-            ([0.0; 3], 0.0),
+            // An orbit of zero selects the world sky in the shader, which reads the layer
+            // underfoot from the unused eye.
+            ([f32::from(floating_islands), 0.0, 0.0], 0.0),
             ([0.0; 3], sun::angle(minute)),
             (sun::direction(sun::NOON), 0.0),
             ([0.0; 3], 0.0),

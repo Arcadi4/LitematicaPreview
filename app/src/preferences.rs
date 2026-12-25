@@ -530,6 +530,23 @@ impl Default for PreviewSettings {
     }
 }
 
+/// What streamed worlds are drawn against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorldBackground {
+    /// The app's own surface, transparent in exported images.
+    #[default]
+    Original,
+    /// Clouds overhead and haze below the horizon.
+    Sky,
+    /// A sky all around, with clouds above and below the terrain.
+    FloatingIslands,
+}
+
+impl WorldBackground {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Sky, Self::FloatingIslands];
+}
+
 /// Streaming of a Minecraft world's region directory around the camera.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -538,8 +555,7 @@ pub struct WorldSettings {
     /// Render radius in 16-block columns around the camera focus.
     pub render_distance: u32,
     pub fog: bool,
-    /// Draws a sky behind the terrain in place of the app's own background.
-    pub sky_sphere: bool,
+    pub background: WorldBackground,
     /// Minute of the day that places the sun.
     pub sun_minute: u32,
     /// Whether ground that a cut goes through gets an even tone and an outline.
@@ -555,7 +571,7 @@ impl Default for WorldSettings {
             enabled: true,
             render_distance: 24,
             fog: true,
-            sky_sphere: false,
+            background: WorldBackground::default(),
             sun_minute: 14 * 60 + 30,
             highlight_cut: true,
             memory_mb: 256,

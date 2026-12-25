@@ -3,6 +3,7 @@
 Windows, macOS, and Linux desktop app for offline Minecraft schematic viewing.
 
 - **Architecture**: `app/` uses Rune Kit for the UI and Rune for the native window and GPU device. The preview compositor draws into a texture on the same device and samples it at the Rune viewport slot. Only export, clipboard, and thumbnails read pixels back.
+- **Shader Packs**: `shaderpack/` loads Iris and OptiFine packs and translates their GLSL through glslang and naga to the WGSL that Rune compiles. It does not know the app. `app/src/render/pack/` draws with the result, and Core only supplies geometry. Write pack support from the public specifications, never from Iris source, which is LGPL. Do not commit files of third-party packs. `cargo run --release -p litematica-shaderpack --example probe -- <pack> --all-options` lists programs that fail to translate.
 - **Shared Core**: `litematica-preview-core` owns geometry decoding and meshing. Use `LP_CORE_PATH` with the `just` developer recipes to test a local Core checkout. Resolve with the crates.io dependency before committing `Cargo.lock`.
 - **Formats**: Source of truth is `app/src/formats.rs`. Vanilla textures and demos are embedded from `assets/pack.zip` and `fixtures/demos/`.
 

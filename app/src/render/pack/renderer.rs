@@ -3195,6 +3195,118 @@ void main() {
         assert_eq!(first, export(&mut scene, &camera));
     }
 
+    /// These are the translator's own versions, and only a run shows that they are right.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bit_and_packing_functions_return_what_glsl_defines() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let checks = [
+            "bitfieldExtract(0x12345678u + o, 8, 12) == 0x456u",
+            "bitfieldExtract(0xffffffffu - o, 5, 0) == 0u",
+            "bitfieldExtract(0xffffffffu - o, 32, 0) == 0u",
+            "bitfieldExtract(0x92345678u + o, 0, 32) == 0x92345678u",
+            "bitfieldExtract(0x92345678u + o, 31, 1) == 1u",
+            "bitfieldExtract(int(0x00000f00u + o), 8, 4) == -1",
+            "bitfieldExtract(int(0x80000000u + o), 0, 32) == int(0x80000000u)",
+            "bitfieldExtract(int(0x00000700u + o), 8, 4) == 7",
+            "bitfieldExtract(uvec3(0xabcu, 0x1230u, 0u) + o, 4, 8) == uvec3(0xabu, 0x23u, 0u)",
+            "bitfieldInsert(0xffffffffu - o, 0u, 8, 8) == 0xffff00ffu",
+            "bitfieldInsert(0x12345678u + o, 0xffffffffu, 7, 0) == 0x12345678u",
+            "bitfieldInsert(0x12345678u + o, 0xffffffffu, 32, 0) == 0x12345678u",
+            "bitfieldInsert(0x12345678u + o, 0x9abcdef0u, 0, 32) == 0x9abcdef0u",
+            "bitfieldInsert(ivec2(o), ivec2(-1, 5), 30, 2) == ivec2(0xc0000000u, 0x40000000u)",
+            "bitCount(uvec4(0u, 1u, 0xffffffffu, 0xf0f01234u) + o) == ivec4(0, 1, 32, 13)",
+            "bitCount(int(o) - 1) == 32",
+            "bitfieldReverse(0x12345678u + o) == 0x1e6a2c48u",
+            "bitfieldReverse(int(1u + o)) == int(0x80000000u)",
+            "findLSB(uvec4(0u, 1u, 0x80000000u, 0x50u) + o) == ivec4(-1, 0, 31, 4)",
+            "findMSB(uvec4(0u, 1u, 0x80000000u, 0x50u) + o) == ivec4(-1, 0, 31, 6)",
+            "findMSB(ivec4(0, -1, -2, 0x50) + int(o)) == ivec4(-1, -1, 0, 6)",
+            "findMSB(int(0x80000000u + o)) == 30",
+            // Just below and above the middle between two steps, then beyond the range.
+            "packUnorm4x8(vec4(100.49, 100.51, 0.0, 255.0) / 255.0 + z) == 0xff006564u",
+            "packUnorm4x8(vec4(-1.0, 2.0, 0.49 / 255.0, 0.51 / 255.0) + z) == 0x0100ff00u",
+            "packSnorm4x8(vec4(-100.49, -100.51, 1.0, -127.0) / 127.0 + z) == 0x81019b9cu",
+            "packSnorm4x8(vec4(-2.0, 2.0, 0.0, 1.0) + z) == 0x7f007f81u",
+            "packUnorm2x16(vec2(1000.45, 1000.55) / 65535.0 + z) == 0x03e903e8u",
+            "packUnorm2x16(vec2(-1.0, 2.0) + z) == 0xffff0000u",
+            "packSnorm2x16(vec2(-1000.45, -1000.55) / 32767.0 + z) == 0xfc17fc18u",
+            "packSnorm2x16(vec2(-2.0, 2.0) + z) == 0x7fff8001u",
+            "near(unpackUnorm4x8(0xff008001u + o), vec4(1.0, 128.0, 0.0, 255.0) / 255.0)",
+            "near(unpackSnorm4x8(0x7f8081ffu + o), vec4(-1.0 / 127.0, -1.0, -1.0, 1.0))",
+            "near(unpackUnorm2x16(0xffff8000u + o).xyxy, vec2(32768.0 / 65535.0, 1.0).xyxy)",
+            "near(unpackSnorm2x16(0x80007fffu + o).xyxy, vec2(1.0, -1.0).xyxy)",
+            "packHalf2x16(vec2(1.0, -2.0) + z) == 0xc0003c00u",
+            "packHalf2x16(vec2(65504.0, 1.0 / 3.0) + z) == 0x35557bffu",
+            // Halfway goes to the even neighbour.
+            "packHalf2x16(vec2(2049.0, 2051.0) + z) == 0x68026800u",
+            "packHalf2x16(vec2(1.0, 3.0) * exp2(-25.0) + z) == 0x00020000u",
+            "packHalf2x16(vec2(exp2(-24.0), exp2(-14.0)) + z) == 0x04000001u",
+            "packHalf2x16(vec2(65519.0, 65521.0) + z) == 0x7c007bffu",
+            "unpackHalf2x16(0xc0003c00u + o) == vec2(1.0, -2.0)",
+            "unpackHalf2x16(0x04000001u + o) == vec2(exp2(-24.0), exp2(-14.0))",
+            "faceforward(vec3(1.0, 2.0, 3.0), vec3(0.0, 0.0, 1.0), vec3(z, z, -1.0)).y == 2.0",
+            "faceforward(vec3(1.0, 2.0, 3.0), vec3(0.0, 0.0, 1.0), vec3(z, z, 1.0)).y == -2.0",
+            "faceforward(2.0, 1.0, z + 1.0) == -2.0",
+            "length(z - 2.0) == 2.0 && length(vec2(3.0, 4.0) + z) == 5.0",
+            "distance(z + 1.0, 3.5) == 2.5 && distance(vec3(z), vec3(0.0, 3.0, 4.0)) == 5.0",
+        ];
+        let mut code = String::from(
+            "#version 450\nin vec2 uv;\nuniform int entityId;\n\
+             bool near(vec4 a, vec4 b) { return all(lessThan(abs(a - b), vec4(1e-6))); }\n\
+             void main() {\n\
+             // Zeros that no compiler knows.\n\
+             uint o = uint(entityId);\nfloat z = float(entityId);\n\
+             int pixel = int(gl_FragCoord.y) * 64 + int(gl_FragCoord.x);\nbool passes = true;\n",
+        );
+        for (index, check) in checks.iter().enumerate() {
+            use std::fmt::Write;
+            let _ = writeln!(code, "if (pixel == {index}) passes = {check};");
+        }
+        // The other pixels take every 16-bit float that is a number there and back.
+        let first = checks.len();
+        code.push_str(&format!(
+            "if (pixel >= {first}) for (int i = 0; i < 17; i++) {{\n\
+             uint bits = uint((pixel - {first}) * 17 + i) & 0xffffu;\n\
+             if ((bits & 0x7fffu) < 0x7c00u)\n\
+             passes = passes && packHalf2x16(unpackHalf2x16(bits | (bits << 16)))\n\
+             == (bits | (bits << 16));\n}}\n\
+             gl_FragData[0] = vec4(passes ? 0.0 : 1.0, passes ? 1.0 : 0.0, 0.0, 1.0);\n}}\n"
+        ));
+        assert!((SIDE * SIDE) as usize - first >= 0x10000_usize.div_ceil(17));
+
+        let pack = load(
+            &[(
+                "gbuffers_terrain",
+                "void main() { gl_FragData[0] = vec4(1.0); }\n",
+            )],
+            &[("final.vsh", VERTEX), ("final.fsh", &code)],
+        );
+        let (mut scene, camera) = stage_block(&gpu, &block(0));
+        scene.set_shader_pack(Some(Arc::new(pack)), World::Overworld, 720.0);
+        let image = export(&mut scene, &camera);
+        assert_eq!(scene.pack_error(), None);
+        let failed: Vec<_> = image
+            .chunks(4)
+            .enumerate()
+            .filter(|(_, color)| color[1] < 250)
+            .map(|(pixel, _)| {
+                // GLSL counts rows from the bottom.
+                let (row, column) = (
+                    SIDE as usize - 1 - pixel / SIDE as usize,
+                    pixel % SIDE as usize,
+                );
+                let index = row * SIDE as usize + column;
+                checks
+                    .get(index)
+                    .map_or_else(|| format!("floats at {index}"), |it| (*it).into())
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     /// Layers of 3x3 bricks around a glass core, in the layout of shader packs.
     fn layers(range: std::ops::RangeInclusive<i32>) -> MeshBatch {
         let cells = range.flat_map(|y| (0..9).map(move |cell| [cell % 3, y, cell / 3]));

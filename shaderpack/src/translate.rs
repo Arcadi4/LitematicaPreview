@@ -218,6 +218,7 @@ pub(crate) fn declared_outputs(
         light_view: false,
         separate_ao: false,
         slices: false,
+        metal: false,
         images: &images,
         clamps: &|_| false,
     };
@@ -272,6 +273,7 @@ fn translate_draw(
         light_view: name.starts_with("shadow"),
         separate_ao: source.macros.contains_key("LP_SEPARATE_AO"),
         slices: backend == Backend::Spirv,
+        metal: backend == Backend::Msl,
         images: source.images,
         clamps: source.clamps,
     };
@@ -355,6 +357,7 @@ fn translate_compute(
         light_view: false,
         separate_ao: false,
         slices: backend == Backend::Spirv,
+        metal: backend == Backend::Msl,
         images: source.images,
         clamps: source.clamps,
     };
@@ -983,6 +986,131 @@ float lod = 0.5 * log2(max(dot(dx, dx), dot(dy, dy)));
 return vec2(max(lod, 0.0), lod);
 }";
 
+/// `bitfieldExtract` and `bitfieldInsert` limit the range to the 32 bits, as WGSL does.
+macro_rules! bit_functions {
+    ($($int:literal $uint:literal),+) => {
+        concat!($(
+            $int, " lp_bitCount(", $uint, " x) {
+x -= (x >> 1) & 0x55555555u;
+x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+x = (x + (x >> 4)) & 0x0f0f0f0fu;
+return ", $int, "((x * 0x01010101u) >> 24);
+}
+", $int, " lp_bitCount(", $int, " x) { return lp_bitCount(", $uint, "(x)); }
+", $uint, " lp_bitfieldReverse(", $uint, " x) {
+x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1);
+x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2);
+x = ((x >> 4) & 0x0f0f0f0fu) | ((x & 0x0f0f0f0fu) << 4);
+x = ((x >> 8) & 0x00ff00ffu) | ((x & 0x00ff00ffu) << 8);
+return (x >> 16) | (x << 16);
+}
+", $int, " lp_bitfieldReverse(", $int, " x) { return ", $int, "(lp_bitfieldReverse(", $uint, "(x))); }
+", $int, " lp_findMSB(", $uint, " x) {
+x |= x >> 1;
+x |= x >> 2;
+x |= x >> 4;
+x |= x >> 8;
+x |= x >> 16;
+return lp_bitCount(x) - 1;
+}
+", $int, " lp_findMSB(", $int, " x) { return lp_findMSB(", $uint, "(x ^ (x >> 31))); }
+", $int, " lp_findLSB(", $uint, " x) { return lp_findMSB(x & (~x + 1u)); }
+", $int, " lp_findLSB(", $int, " x) { return lp_findLSB(", $uint, "(x)); }
+", $uint, " lp_bitfieldExtract(", $uint, " x, int offset, int bits) {
+int start = clamp(offset, 0, 32), count = clamp(bits, 0, 32 - start);
+if (count == 0) return ", $uint, "(0u);
+return (x << (32 - start - count)) >> (32 - count);
+}
+", $int, " lp_bitfieldExtract(", $int, " x, int offset, int bits) {
+int start = clamp(offset, 0, 32), count = clamp(bits, 0, 32 - start);
+if (count == 0) return ", $int, "(0);
+return (x << (32 - start - count)) >> (32 - count);
+}
+", $uint, " lp_bitfieldInsert(", $uint, " x, ", $uint, " insert, int offset, int bits) {
+int start = clamp(offset, 0, 32), count = clamp(bits, 0, 32 - start);
+if (count == 0) return x;
+uint mask = (0xffffffffu >> (32 - count)) << start;
+return (x & ~mask) | ((insert << start) & mask);
+}
+", $int, " lp_bitfieldInsert(", $int, " x, ", $int, " insert, int offset, int bits) {
+return ", $int, "(lp_bitfieldInsert(", $uint, "(x), ", $uint, "(insert), offset, bits));
+}
+"),+)
+    };
+}
+
+const BITS: &str = bit_functions!("int" "uint", "ivec2" "uvec2", "ivec3" "uvec3", "ivec4" "uvec4");
+
+/// Rounds as WGSL defines it.
+const PACK: &str = "uint lp_packUnorm2x16(vec2 v) {
+uvec2 n = uvec2(floor(clamp(v, 0.0, 1.0) * 65535.0 + 0.5));
+return n.x | (n.y << 16);
+}
+uint lp_packSnorm2x16(vec2 v) {
+uvec2 n = uvec2(ivec2(floor(clamp(v, -1.0, 1.0) * 32767.0 + 0.5))) & 0xffffu;
+return n.x | (n.y << 16);
+}
+uint lp_packUnorm4x8(vec4 v) {
+uvec4 n = uvec4(floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
+return n.x | (n.y << 8) | (n.z << 16) | (n.w << 24);
+}
+uint lp_packSnorm4x8(vec4 v) {
+uvec4 n = uvec4(ivec4(floor(clamp(v, -1.0, 1.0) * 127.0 + 0.5))) & 0xffu;
+return n.x | (n.y << 8) | (n.z << 16) | (n.w << 24);
+}
+vec2 lp_unpackUnorm2x16(uint x) { return vec2(x & 0xffffu, x >> 16) / 65535.0; }
+vec2 lp_unpackSnorm2x16(uint x) { return max(vec2(ivec2(x << 16, x) >> 16) / 32767.0, -1.0); }
+vec4 lp_unpackUnorm4x8(uint x) {
+return vec4(uvec4(x, x >> 8, x >> 16, x >> 24) & 0xffu) / 255.0;
+}
+vec4 lp_unpackSnorm4x8(uint x) {
+return max(vec4(ivec4(x << 24, x << 16, x << 8, x) >> 24) / 127.0, -1.0);
+}";
+
+/// Rounds to the nearest 16-bit float, and to the even one between two. That takes integers
+/// because Rune's `round` for Metal goes away from zero between two.
+const PACK_FLOAT: &str = "uint lp_to_f16(float value) {
+uint bits = floatBitsToUint(value);
+uint sign = (bits >> 16) & 0x8000u, size = bits & 0x7fffffffu;
+if (size > 0x7f800000u) return sign | 0x7e00u;
+if (size >= 0x47800000u) return sign | 0x7c00u;
+if (size < 0x33000000u) return sign;
+uint drop = 13u;
+if (size < 0x38800000u) {
+drop = 126u - (size >> 23);
+size = (size & 0x7fffffu) | 0x800000u;
+} else {
+size -= 0x38000000u;
+}
+return sign | ((size + (1u << (drop - 1u)) - 1u + ((size >> drop) & 1u)) >> drop);
+}
+float lp_from_f16(uint bits) {
+uint sign = (bits & 0x8000u) << 16, exponent = (bits >> 10) & 31u, fraction = bits & 0x3ffu;
+if (exponent == 0u) {
+return uintBitsToFloat(sign | floatBitsToUint(float(fraction) / 16777216.0));
+}
+exponent = exponent == 31u ? 255u : exponent + 112u;
+return uintBitsToFloat(sign | (exponent << 23) | (fraction << 13));
+}
+uint lp_packHalf2x16(vec2 v) { return lp_to_f16(v.x) | (lp_to_f16(v.y) << 16); }
+vec2 lp_unpackHalf2x16(uint x) { return vec2(lp_from_f16(x & 0xffffu), lp_from_f16(x >> 16)); }";
+
+const FACE_FORWARD: &str =
+    "float lp_faceforward(float n, float i, float r) { return r * i < 0.0 ? n : -n; }
+vec2 lp_faceforward(vec2 n, vec2 i, vec2 r) { return dot(r, i) < 0.0 ? n : -n; }
+vec3 lp_faceforward(vec3 n, vec3 i, vec3 r) { return dot(r, i) < 0.0 ? n : -n; }
+vec4 lp_faceforward(vec4 n, vec4 i, vec4 r) { return dot(r, i) < 0.0 ? n : -n; }";
+
+/// Metal has these only for vectors.
+const LENGTH: &str = "float lp_length(float x) { return abs(x); }
+float lp_length(vec2 x) { return length(x); }
+float lp_length(vec3 x) { return length(x); }
+float lp_length(vec4 x) { return length(x); }
+float lp_distance(float x, float y) { return abs(x - y); }
+float lp_distance(vec2 x, vec2 y) { return distance(x, y); }
+float lp_distance(vec3 x, vec3 y) { return distance(x, y); }
+float lp_distance(vec4 x, vec4 y) { return distance(x, y); }";
+
 /// Stores like a normalized format, where NaN becomes 0. The test reads bits
 /// because Metal's fast math drops comparisons of a value with itself.
 const QUANTIZE: &str = "vec4 lp_quantize(vec4 value, float lowest, float steps) {
@@ -1083,6 +1211,37 @@ const REPLACED: [(&str, &str, &str); 7] = [
     ("usubBorrow", "lp_usubBorrow", CARRY),
     ("umulExtended", "lp_umulExtended", CARRY),
     ("imulExtended", "lp_imulExtended", CARRY),
+];
+
+/// Functions that Rune writes into Metal code as WGSL names them, where Metal lacks the name or
+/// an overload. Apple's compiler is the first to notice. Without a helper, the replacement is
+/// built in.
+const REPLACED_FOR_METAL: [(&str, &str, &str); 25] = [
+    ("length", "lp_length", LENGTH),
+    ("distance", "lp_distance", LENGTH),
+    ("bitCount", "lp_bitCount", BITS),
+    ("bitfieldExtract", "lp_bitfieldExtract", BITS),
+    ("bitfieldInsert", "lp_bitfieldInsert", BITS),
+    ("bitfieldReverse", "lp_bitfieldReverse", BITS),
+    ("findLSB", "lp_findLSB", BITS),
+    ("findMSB", "lp_findMSB", BITS),
+    ("packUnorm2x16", "lp_packUnorm2x16", PACK),
+    ("packSnorm2x16", "lp_packSnorm2x16", PACK),
+    ("packUnorm4x8", "lp_packUnorm4x8", PACK),
+    ("packSnorm4x8", "lp_packSnorm4x8", PACK),
+    ("unpackUnorm2x16", "lp_unpackUnorm2x16", PACK),
+    ("unpackSnorm2x16", "lp_unpackSnorm2x16", PACK),
+    ("unpackUnorm4x8", "lp_unpackUnorm4x8", PACK),
+    ("unpackSnorm4x8", "lp_unpackSnorm4x8", PACK),
+    ("packHalf2x16", "lp_packHalf2x16", PACK_FLOAT),
+    ("unpackHalf2x16", "lp_unpackHalf2x16", PACK_FLOAT),
+    ("faceforward", "lp_faceforward", FACE_FORWARD),
+    ("dFdxFine", "dFdx", ""),
+    ("dFdyFine", "dFdy", ""),
+    ("fwidthFine", "fwidth", ""),
+    ("dFdxCoarse", "dFdx", ""),
+    ("dFdyCoarse", "dFdy", ""),
+    ("fwidthCoarse", "fwidth", ""),
 ];
 
 /// Names that Iris declares in scene programs, with their types.
@@ -1411,6 +1570,8 @@ struct Host<'h> {
     separate_ao: bool,
     /// Volumes are bound as arrays with one layer per slice.
     slices: bool,
+    /// Functions of [`REPLACED_FOR_METAL`] are replaced.
+    metal: bool,
     images: &'h BTreeMap<String, Format>,
     clamps: &'h dyn Fn(&str) -> bool,
 }
@@ -2578,9 +2739,18 @@ impl<'u, 'a> Rewriter<'u, 'a> {
         {
             return Err(format!("line {line}: `{name}` has no WGSL equivalent"));
         }
-        let replaced = REPLACED.iter().copied().find(|(old, _, _)| *old == name);
-        if let Some((_, replacement, helper)) = replaced {
-            self.helpers.insert(helper);
+        // Constants may only call functions that glslang evaluates, and those never reach Metal.
+        let is_constant = folds(name) && self.foldable(&(at + 2..unit.closing(at + 1)?));
+        let for_metal: &[_] = if self.host.metal && !is_constant {
+            &REPLACED_FOR_METAL
+        } else {
+            &[]
+        };
+        let mut replaced = REPLACED.iter().chain(for_metal);
+        if let Some(&(_, replacement, helper)) = replaced.find(|(old, _, _)| *old == name) {
+            if !helper.is_empty() {
+                self.helpers.insert(helper);
+            }
             out.push(replacement, line);
             return Ok(at + 1);
         }
@@ -4764,6 +4934,103 @@ mod tests {
             let error = compute_for(source, &[], backend).unwrap_err();
             assert!(error.message.contains("`voxels`"), "{error}");
         }
+    }
+
+    #[test]
+    fn only_metal_gets_replacements_for_functions_it_lacks() {
+        let source = "#version 450
+            layout(local_size_x = 1) in;
+            layout(rgba16f) writeonly uniform image2D target;
+            void main() {
+                uvec2 id = gl_GlobalInvocationID.xy;
+                ivec3 bits = bitCount(ivec3(id, 1)) + findLSB(ivec3(id, 1)) + findMSB(ivec3(id, 1));
+                uint packed = packUnorm4x8(vec4(id, id)) ^ packHalf2x16(vec2(id))
+                    ^ bitfieldExtract(bitfieldReverse(id.x), 4, 8) ^ packSnorm2x16(vec2(id));
+                bits.x = bitfieldInsert(bits.x, bits.y, 3, 5);
+                vec2 pair = unpackHalf2x16(packed) + unpackUnorm2x16(packed);
+                vec3 side = faceforward(vec3(pair, 1.0), vec3(bits), unpackSnorm4x8(packed).xyz);
+                imageStore(target, ivec2(id), vec4(side, 1.0));
+            }";
+        let missing = [
+            "countOneBits(",
+            "firstTrailingBit(",
+            "firstLeadingBit(",
+            "pack4x8unorm(",
+            "pack2x16float(",
+            "extractBits(",
+            "reverseBits(",
+            "pack2x16snorm(",
+            "insertBits(",
+            "unpack2x16float(",
+            "unpack2x16unorm(",
+            "faceForward(",
+            "unpack4x8snorm(",
+        ];
+        for backend in BACKENDS {
+            let module =
+                compute_for(source, &[], backend).unwrap_or_else(|error| panic!("{error}"));
+            for function in missing {
+                assert_eq!(
+                    module.source.contains(function),
+                    backend != Backend::Msl,
+                    "{function} for {backend:?} in {}",
+                    module.source
+                );
+            }
+        }
+
+        let derivatives = Program {
+            fragment: "#version 450
+                in vec2 uv;
+                void main() { gl_FragData[0] = vec4(dFdxFine(uv), fwidthCoarse(uv)); }",
+            ..Program::default()
+        };
+        let drawn = |backend| derivatives.translate_for(backend).unwrap().fragment;
+        assert!(drawn(Backend::Spirv).contains("dpdxFine("));
+        let metal = drawn(Backend::Msl);
+        assert!(
+            metal.contains("dpdx(") && metal.contains("fwidth("),
+            "{metal}"
+        );
+    }
+
+    #[test]
+    fn metal_keeps_functions_that_constants_call() {
+        let program = Program {
+            fragment: "#version 330
+                const float size = length(vec2(3.0, 4.0));
+                const int count = int(distance(size, 2.0));
+                in vec2 uv;
+                float weights[count];
+                void main() {
+                    float inner[int(length(size))];
+                    weights[2] = length(uv.x) + distance(uv, vec2(size));
+                    inner[4] = distance(uv.x, size);
+                    gl_FragData[0] = vec4(weights[2] + inner[4]);
+                }",
+            ..Program::default()
+        };
+        let drawn = program.translate().fragment;
+        assert!(drawn.contains("array<f32, 3>") && drawn.contains("array<f32, 5>"));
+        let metal = program.translate_for(Backend::Msl).unwrap().fragment;
+        assert!(
+            metal.contains("lp_length") && metal.contains("lp_distance"),
+            "{metal}"
+        );
+    }
+
+    #[test]
+    fn a_function_the_pack_defines_is_not_replaced() {
+        // Built in since GLSL 400.
+        let program = Program {
+            fragment: "#version 330
+                in vec2 uv;
+                float packUnorm4x8(vec4 v) { return v.x * 77.0; }
+                void main() { gl_FragData[0] = vec4(packUnorm4x8(uv.xyxy)); }",
+            ..Program::default()
+        };
+        let metal = program.translate_for(Backend::Msl).unwrap().fragment;
+        assert!(metal.contains("77") && !metal.contains("255"), "{metal}");
     }
 
     #[test]

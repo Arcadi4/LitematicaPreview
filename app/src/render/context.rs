@@ -25,6 +25,7 @@ use crate::section::{HiddenLiquids, LayerRange};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MaterialMaps, MeshBatch, PreviewInfo, Texture};
 use litematica_shaderpack::pack::Pack;
+use litematica_shaderpack::source::World;
 use nucleation::meshing::ResourcePackSource;
 use parking_lot::Mutex;
 use rune::wgpu;
@@ -440,9 +441,10 @@ impl LiveScene {
     }
 
     /// Draws perspective views with `pack`, lit at `minute` of the day. It takes over once all
-    /// geometry has the vertex layout packs read.
-    pub(crate) fn set_shader_pack(&mut self, pack: Option<Arc<Pack>>, minute: f32) {
-        if self.pack.set(pack, minute) {
+    /// geometry has the vertex layout packs read, and only if it was loaded for `world`, the
+    /// dimension of this scene.
+    pub(crate) fn set_shader_pack(&mut self, pack: Option<Arc<Pack>>, world: World, minute: f32) {
+        if self.pack.set(pack, world, minute) {
             self.revision = self.revision.wrapping_add(1);
         }
     }

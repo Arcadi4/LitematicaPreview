@@ -15,6 +15,7 @@ use rune_kit::{FileNode, FileTree, TreeModel, natural_cmp};
 use crate::formats;
 use crate::resources::{self, Demo};
 use crate::source::{Source, World, region_coord, region_folder};
+use crate::world;
 
 /// Directory entries one scan reads before it stops, so that opening a whole drive ends.
 /// Folders are read level by level, so only the deepest ones go missing.
@@ -439,6 +440,14 @@ impl Library {
     /// The id of the row that opens `source`: its own, or its world's.
     pub(crate) fn find(&self, source: &Source) -> Option<&str> {
         self.position(source).map(|at| self.order[at].as_str())
+    }
+
+    /// The world that `source` streams as. Its row does not tell when its siblings are not
+    /// listed.
+    pub(crate) fn world_of(&self, source: &Source) -> Option<World> {
+        source.region()?;
+        let row = self.find(source).and_then(|id| self.item(id));
+        (row.and_then(Item::world).cloned()).or_else(|| world::world_of(source))
     }
 
     /// Selects the row of `source` and unfolds the tree down to it. False when it has none.

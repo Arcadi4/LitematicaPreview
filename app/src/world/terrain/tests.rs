@@ -159,6 +159,7 @@ fn append_caps(batch: &mut MeshBatch, texture: u32, layers: &[i32]) {
         cut_group: CutGroup::None,
         liquid: None,
         cap: true,
+        class: litematica_preview_core::PartClass::Terrain,
         min: batch.info.min,
         max: batch.info.max,
     });
@@ -391,6 +392,7 @@ fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
             cut_group: group,
             liquid: (group == CutGroup::Water).then_some(Liquid::Water),
             cap: false,
+            class: litematica_preview_core::PartClass::Terrain,
             min: info.min,
             max: info.max,
         }],
@@ -477,6 +479,7 @@ fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -
             cut_group: group,
             liquid: (group == CutGroup::Water).then_some(Liquid::Water),
             cap: false,
+            class: litematica_preview_core::PartClass::Terrain,
             min: info.min,
             max: info.max,
         }],

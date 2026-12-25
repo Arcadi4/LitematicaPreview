@@ -55,7 +55,7 @@ image = { version = "0.25", default-features = false, features = [
 pollster = "1"
 parking_lot = "0.13"
 uuid = { version = "1", features = ["v4"] }
-litematica-preview-core = "=0.4"
+litematica-preview-core = "=0.5"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 nucleation = { version = "0.22", features = ["meshing"] }
 directories = "6"

@@ -142,6 +142,7 @@ impl Sample {
             },
             limits: preview::stream_decode_limits(),
             caps: false,
+            rules: None,
         };
         let mut session = RegionSession::open_columns([source], &pack, atlas, options, &|| Ok(()))
             .map_err(|error| error.to_string())?;

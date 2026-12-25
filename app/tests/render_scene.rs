@@ -86,6 +86,7 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             max: info.max,
             liquid: None,
             cap: false,
+            class: litematica_preview_core::PartClass::Terrain,
         }],
         textures: vec![Texture {
             index: 7,
@@ -559,6 +560,7 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
             max: info.max,
             liquid: None,
             cap: false,
+            class: litematica_preview_core::PartClass::Terrain,
         }],
         textures: vec![Texture {
             index: 0,
@@ -735,6 +737,7 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
             max: info.max,
             liquid: None,
             cap: false,
+            class: litematica_preview_core::PartClass::Terrain,
         }],
         textures: vec![Texture {
             index: 0,

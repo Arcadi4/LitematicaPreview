@@ -1271,6 +1271,7 @@ pub(crate) mod tests {
                 max,
                 liquid: None,
                 cap: false,
+                class: litematica_preview_core::PartClass::Terrain,
             });
         }
         MeshBatch {

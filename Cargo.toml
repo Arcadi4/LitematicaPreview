@@ -23,3 +23,7 @@ codegen-units = 1
 panic = "unwind"
 strip = "symbols"
 
+
+# Until 0.5.0 is on crates.io: https://github.com/Arcadi4/litematica-preview-core/pull/14
+[patch.crates-io]
+litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", rev = "0f8dfdb9ce01c8fc5d8ccc13c2a50c29f4d26831" }

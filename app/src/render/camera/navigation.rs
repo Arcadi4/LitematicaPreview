@@ -151,6 +151,24 @@ impl Camera {
         Some(((half * self.aspect).hypot(depth) + RELIEF).min(radius))
     }
 
+    /// Distance from `point` to the farthest model corner, or in worlds to the edge of the
+    /// terrain in view. At least 1, even before any bounds are set.
+    pub(crate) fn reach_from(&self, point: Point) -> f32 {
+        let reach = if let Some(radius) = self.ground_reach() {
+            let focus = self.focus();
+            let away: Vec3 = std::array::from_fn(|i| (focus[i] - point[i]) as f32);
+            dot3(away, away).sqrt() + radius
+        } else {
+            let point = relative(point, self.centre);
+            let corner: Vec3 = std::array::from_fn(|i| {
+                let low = (point[i] - self.minimum[i]).abs();
+                low.max((point[i] - self.maximum[i]).abs())
+            });
+            dot3(corner, corner).sqrt()
+        };
+        reach.max(1.0)
+    }
+
     pub(crate) fn aspect(&self) -> f32 {
         self.aspect
     }

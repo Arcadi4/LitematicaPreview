@@ -20,11 +20,20 @@ pub(crate) struct ViewerCompositor {
     previews: Option<transitions::PreviewStage>,
     gpu: Option<Arc<Mutex<GpuResources>>>,
     terrain_moving: bool,
+    pack_settling: bool,
 }
 
 impl Compositor<App> for ViewerCompositor {
+    fn features(&self) -> wgpu::Features {
+        // Shader packs use these when the adapter has them and fall back otherwise.
+        wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+    }
+
     fn render(&mut self, frame: &mut Frame<'_, App>) {
         self.terrain_moving = false;
+        self.pack_settling = false;
         if self
             .gpu
             .as_ref()
@@ -88,6 +97,8 @@ impl Compositor<App> for ViewerCompositor {
         let sun = s.world_sun();
         let transition = s.preferences.world.transition;
         let highlight_cut = s.preferences.world.highlight_cut;
+        let pack = s.shader_pack.clone();
+        let pack_minute = sun.unwrap_or(s.preferences.shader_time as f32);
         let Some(tab) = s.active_tab_mut() else {
             frame.draw_ui();
             return;
@@ -100,6 +111,7 @@ impl Compositor<App> for ViewerCompositor {
         scene.set_world_sun(sun);
         scene.set_column_transition(transition);
         scene.set_highlight_cut(highlight_cut);
+        scene.set_shader_pack(pack, pack_minute);
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
         // Time spent idle or decoding a column must not skip its entrance.
         self.terrain_moving = scene.advance_terrain((frame.dt as f32).min(0.05), reduced_motion);
@@ -115,9 +127,15 @@ impl Compositor<App> for ViewerCompositor {
                 return;
             }
         };
+        self.pack_settling = scene.pack_settling();
+        let pack_error = scene.pack_error().map(str::to_owned);
         let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
         blit.bind(frame.device, 0, &texture);
         drop(scene);
+        if let Some(error) = pack_error {
+            s.fail_shader_pack(error);
+            s.request_frame();
+        }
         if let Some((capture, result)) = captured {
             match result {
                 Ok(job) => s.finish_capture(capture, job),
@@ -143,6 +161,7 @@ impl Compositor<App> for ViewerCompositor {
 
     fn release_gpu(&mut self) {
         self.terrain_moving = false;
+        self.pack_settling = false;
         self.device = None;
         self.blit = None;
         self.sky = None;
@@ -154,6 +173,7 @@ impl Compositor<App> for ViewerCompositor {
 
     fn animating(&self) -> bool {
         self.terrain_moving
+            || self.pack_settling
             || self
                 .previews
                 .as_ref()

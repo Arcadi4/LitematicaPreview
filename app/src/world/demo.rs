@@ -107,9 +107,11 @@ impl Sample {
                 limits: preview::decode_limits(),
                 max_texture_side: preview::MAX_ATLAS_SIDE,
                 solid: false,
+                rules: None,
             },
             &preview::PackCache::new(),
             || Ok(()),
+            |_, _| Ok(()),
             |_, _| Ok(()),
             |batch| {
                 batches.push(batch);

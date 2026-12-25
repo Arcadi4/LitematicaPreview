@@ -495,6 +495,7 @@ fn picture(
         },
         max_texture_side: renderer.max_texture_side(),
         solid: false,
+        rules: None,
     };
     let failed = |error: RenderError| {
         gpu_failed.set(true);
@@ -511,6 +512,7 @@ fn picture(
             renderer.borrow_mut().prepare(min, max);
             Ok(())
         },
+        |_, _| Ok(()),
         |batch| {
             geometry += batch.geometry.len();
             if geometry > MAX_GEOMETRY_BYTES {

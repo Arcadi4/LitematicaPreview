@@ -1,5 +1,12 @@
 //! Draws a scene with a shader pack instead of the built-in lighting.
 
+mod bindings;
+pub(crate) mod renderer;
+pub(crate) mod sky;
+pub(crate) mod sort;
+pub(crate) mod targets;
+pub(crate) mod uniforms;
+
 use litematica_shaderpack::options::{Host, Os};
 
 /// The Iris feature flags that the renderer implements.

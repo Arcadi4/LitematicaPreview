@@ -8,14 +8,19 @@ use std::sync::Arc;
 
 use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
-use crate::render::pipelines::{GROUND_COLUMNS, PART_UNIFORM_BYTES, Pipelines};
+use crate::render::math::dot3;
+use crate::render::pack::sort::QuadSorter;
+use crate::render::pipelines::{GROUND_COLUMNS, MeshLayout, PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
 use crate::section::{HiddenLiquids, LayerRange};
 use crate::world::surface::Cells;
 use crate::world::terrain::{
     Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, at_layer, tile,
 };
-use litematica_preview_core::{CapRange, CutSide, Liquid, MeshBatch, PreviewInfo, Texture};
+use litematica_preview_core::{
+    CapRange, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
+};
+use nucleation::meshing::ResourcePackSource;
 use rune::wgpu;
 pub use transition::ColumnTransition;
 use transition::Transitions;
@@ -25,10 +30,23 @@ type Coord = (i32, i32, i32);
 /// Chunk XZ, local XZ and layer, sizes, normal and tint. See `Patch::pack`.
 const TERRAIN_INSTANCE_STRIDE: usize = 24;
 
+/// `INSTANCE_SHADED_LIQUID` in `model.wgsl`.
+const SHADED_LIQUID: u32 = 1;
+
+/// Blocks from the eye within which blended quads are kept in order. Farther layers cover too
+/// few pixels for their order to show.
+const SORT_DISTANCE: f32 = 128.0;
+/// Blocks the eye moves before a batch is due for sorting again.
+const SORT_STEP: f32 = 0.5;
+/// Batches [`Scene::sort_blended`] sorts per frame.
+const SORT_BATCHES: usize = 4;
+
 /// One mesh part.
 struct Part {
     alpha_mode: u32,
+    class: PartClass,
     liquid: Option<Liquid>,
+    bounds: ([f32; 3], [f32; 3]),
     texture_index: u32,
     vertex_offset: u64,
     vertex_length: u64,
@@ -37,11 +55,120 @@ struct Part {
     /// Index width in bytes, used to slice the packed geometry buffer.
     index_size: u32,
     index_format: wgpu::IndexFormat,
-    /// Current packed index bytes of a tagged cut part.
+    /// Current packed index bytes of a tagged cut part, in emission order.
     cut_indices: Option<Vec<u8>>,
-    /// Replaces the batch's own indices once the cut changed. Each change gets a new buffer,
-    /// because a frame recorded earlier may still be waiting to draw the old one.
-    cut_buffer: Option<wgpu::Buffer>,
+    /// Orders the quads of a blended part with shader attributes.
+    sorter: Option<QuadSorter>,
+    /// Replaces the batch's own indices once the cut or the order changed. Each change gets a
+    /// new buffer, because a frame recorded earlier may still be waiting to draw the old one.
+    own_indices: Option<wgpu::Buffer>,
+}
+
+impl Part {
+    fn new(batch: &MeshBatch, part: &MeshPart, layout: MeshLayout) -> Self {
+        let cut_indices = (!part.cap && part.cut_side != CutSide::None).then(|| {
+            let start = part.index_offset;
+            let end = start + (part.index_count * part.index_size) as usize;
+            batch.geometry[start..end].to_vec()
+        });
+        let sorter = if layout == MeshLayout::Shaded && part.alpha_mode == 2 {
+            QuadSorter::new(
+                &batch.geometry,
+                part,
+                batch.vertex_stride as usize,
+                batch.origin,
+                batch.extent,
+            )
+        } else {
+            None
+        };
+        Self {
+            alpha_mode: part.alpha_mode,
+            class: part.class,
+            liquid: part.liquid,
+            bounds: (part.min, part.max),
+            texture_index: part.texture_index,
+            vertex_offset: part.vertex_offset as u64,
+            vertex_length: part.vertex_count as u64 * batch.vertex_stride as u64,
+            index_offset: part.index_offset as u64,
+            index_count: part.index_count,
+            index_size: part.index_size,
+            index_format: if part.index_size == 2 {
+                wgpu::IndexFormat::Uint16
+            } else {
+                wgpu::IndexFormat::Uint32
+            },
+            cut_indices,
+            sorter,
+            own_indices: None,
+        }
+    }
+
+    fn vertices(&self) -> Range<u64> {
+        self.vertex_offset..self.vertex_offset + self.vertex_length
+    }
+
+    /// The buffer and the bytes in it that hold the indices to draw.
+    fn indices<'a>(&'a self, geometry: &'a wgpu::Buffer) -> (&'a wgpu::Buffer, Range<u64>) {
+        let (buffer, start) = self
+            .own_indices
+            .as_ref()
+            .map_or((geometry, self.index_offset), |buffer| (buffer, 0));
+        let length = self.index_count as u64 * self.index_size as u64;
+        (buffer, start..start + length)
+    }
+
+    /// Adopts the cells `update` leaves visible and returns the index bytes to draw, which keep
+    /// the current order of a sorted part.
+    fn recut(&mut self, update: &CutPartUpdate) -> &[u8] {
+        self.index_count = update.index_count;
+        self.cut_indices = Some(update.indices.clone());
+        if let Some(sorter) = &mut self.sorter {
+            let visible = quads(&update.indices, self.index_size as usize);
+            sorter.retain(|quad| visible.binary_search(&quad).is_ok());
+            return sorter.indices();
+        }
+        self.cut_indices.as_deref().unwrap_or_default()
+    }
+}
+
+/// The original numbers of the independent quads that `indices` draws, ascending like the
+/// indices of a [`CutPartUpdate`].
+fn quads(indices: &[u8], index_size: usize) -> Vec<usize> {
+    indices
+        .chunks_exact(6 * index_size)
+        .map(|quad| {
+            let vertex = quad[..index_size]
+                .iter()
+                .rev()
+                .fold(0usize, |index, byte| index << 8 | usize::from(*byte));
+            vertex / 4
+        })
+        .collect()
+}
+
+/// Uploads packed indices, or nothing when none are left to draw.
+fn upload_indices(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bytes: &[u8],
+) -> Option<wgpu::Buffer> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("part indices"),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytes);
+    Some(buffer)
+}
+
+fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let offset = std::array::from_fn(|axis| a[axis] - b[axis]);
+    dot3(offset, offset)
 }
 
 /// One Core batch's retained GPU geometry.
@@ -52,6 +179,9 @@ struct GeometryBatch {
     coord: Option<Coord>,
     /// Source-space geometry bounds for frustum culling.
     bounds: ([f32; 3], [f32; 3]),
+    /// Middle of the batch's cell in the source chunk grid. Cells are equally large, so their
+    /// distances from the eye order them back to front.
+    centre: [f32; 3],
 }
 
 impl GeometryBatch {
@@ -59,16 +189,36 @@ impl GeometryBatch {
         self.indexed.as_ref().map_or(0, |b| b.geometry.size())
             + self.caps.as_ref().map_or(0, |c| c.instances.size())
     }
+
+    /// The squared distance from `eye`, if the batch has blended quads to sort for it.
+    fn sort_due(&self, eye: [f32; 3]) -> Option<f32> {
+        let batch = self.indexed.as_ref()?;
+        let moved = batch
+            .sorted_from
+            .is_none_or(|last| distance_squared(last, eye) > SORT_STEP * SORT_STEP);
+        if !moved || batch.parts.iter().all(|part| part.sorter.is_none()) {
+            return None;
+        }
+        let (min, max) = self.bounds;
+        let nearest = std::array::from_fn(|axis| eye[axis].max(min[axis]).min(max[axis]));
+        let distance = distance_squared(nearest, eye);
+        (distance <= SORT_DISTANCE * SORT_DISTANCE).then_some(distance)
+    }
 }
 
 struct IndexedBatch {
     geometry: wgpu::Buffer,
-    compact: bool,
+    layout: MeshLayout,
+    /// Source-space quantization frame; see [`MeshBatch`].
+    origin: [f32; 3],
+    extent: [f32; 3],
     transform: wgpu::BindGroup,
     has_blend: bool,
     parts: Vec<Part>,
     ordinary: usize,
     caps: Vec<CapRange>,
+    /// The eye the blended quads were last sorted for.
+    sorted_from: Option<[f32; 3]>,
 }
 
 /// Blended parts write no depth and are unsorted, so each blended phase draws across every
@@ -102,7 +252,7 @@ impl IndexedBatch {
         &self,
         section: Option<LayerRange>,
         phase: Phase,
-    ) -> impl Iterator<Item = (&Part, Range<u32>)> {
+    ) -> impl Iterator<Item = (&Part, Range<u32>, u32)> {
         let caps = section.map_or(&[][..], |section| {
             at_layer(&self.caps, section.high, |range| range.layer)
         });
@@ -112,14 +262,77 @@ impl IndexedBatch {
             .filter(move |(part, _)| Phase::of(part, true) == phase)
             .map(|(part, range)| {
                 let indices = range.first_index..range.first_index + range.index_count;
-                (part, indices)
+                (part, indices, 0)
             });
+        let shaded = self.layout == MeshLayout::Shaded;
         let ordinary = self.parts[..self.ordinary]
             .iter()
             .filter(move |part| Phase::of(part, false) == phase)
-            .map(|part| (part, 0..part.index_count));
+            .map(move |part| {
+                let instance = if shaded && part.liquid.is_some() {
+                    SHADED_LIQUID
+                } else {
+                    0
+                };
+                (part, 0..part.index_count, instance)
+            });
         caps.chain(ordinary)
     }
+
+    fn sort(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, eye: [f32; 3]) {
+        self.sorted_from = Some(eye);
+        for part in &mut self.parts {
+            if let Some(sorter) = &mut part.sorter
+                && sorter.sort(eye)
+            {
+                part.own_indices = upload_indices(device, queue, sorter.indices());
+            }
+        }
+    }
+}
+
+/// One part as a shader pack draws it. Vertices have the
+/// [`SHADER_VERTEX_STRIDE`](litematica_preview_core::SHADER_VERTEX_STRIDE) layout.
+pub(crate) struct PackDraw<'a> {
+    pub geometry: &'a wgpu::Buffer,
+    pub vertices: Range<u64>,
+    pub index_buffer: &'a wgpu::Buffer,
+    pub indices: Range<u64>,
+    pub index_format: wgpu::IndexFormat,
+    pub index_count: u32,
+    pub class: PartClass,
+    pub alpha_mode: u32,
+    pub liquid: Option<Liquid>,
+    /// For [`Scene::pack_texture`].
+    pub texture: u32,
+    /// Core position of the batch origin, before `drop`.
+    pub origin: [f32; 3],
+    pub extent: [f32; 3],
+    /// Blocks the column is displaced downward while it enters or leaves.
+    pub drop: f32,
+    /// Reaches 0 for a column that has yet to appear.
+    pub opacity: f32,
+    /// Belongs to a column on its way out, which a picture of the settled scene omits.
+    pub leaving: bool,
+}
+
+/// A batch in view of [`Scene::pack_draws`].
+#[derive(Clone, Copy)]
+struct Placed<'a> {
+    batch: &'a IndexedBatch,
+    /// Squared, from the eye to [`GeometryBatch::centre`].
+    distance: f32,
+    /// See [`Transitions::displacement`].
+    displaced: f32,
+    leaving: bool,
+}
+
+/// One uploaded texture in both of its readings.
+struct BlockTexture {
+    /// Decodes sRGB, for the built-in lighting.
+    binding: wgpu::BindGroup,
+    /// The stored values, which shader packs decode themselves.
+    stored: wgpu::TextureView,
 }
 
 /// One instanced terrain patch: a buffer of merged quads plus the texture
@@ -163,17 +376,24 @@ pub struct Scene {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Stream-global texture slots; a slot fills with its first-use pixels.
-    textures: Vec<Option<wgpu::BindGroup>>,
+    textures: Vec<Option<BlockTexture>>,
+    /// Normals and specular that line up with texture 0.
+    materials: [Option<wgpu::TextureView>; 2],
+    resource_pack: Option<Arc<ResourcePackSource>>,
     batches: Vec<GeometryBatch>,
     batch_by_coord: HashMap<Coord, usize>,
     /// Streamed merged-quad patches, independent of standard batch identities.
     patches: HashMap<Coord, TerrainPatch>,
     transitions: Transitions,
+    /// How the columns in `transitions` move.
+    transition: ColumnTransition,
     pending_cuts: HashMap<(Coord, usize), CutPartUpdate>,
     ground: HashMap<Coord, Arc<Cells>>,
     /// Bumped when `ground` changes.
     ground_revision: u64,
     grid: Option<Grid>,
+    /// The eye of the last [`Self::sort_blended`].
+    eye: [f32; 3],
 }
 
 impl Scene {
@@ -182,14 +402,18 @@ impl Scene {
             device,
             queue,
             textures: Vec::new(),
+            materials: [None, None],
+            resource_pack: None,
             batches: Vec::new(),
             batch_by_coord: HashMap::new(),
             patches: HashMap::new(),
             transitions: Transitions::default(),
+            transition: ColumnTransition::default(),
             pending_cuts: HashMap::new(),
             ground: HashMap::new(),
             ground_revision: 0,
             grid: None,
+            eye: [0.0; 3],
         }
     }
 
@@ -229,11 +453,13 @@ impl Scene {
                 mapped_at_creation: false,
             });
             self.queue.write_buffer(&geometry, 0, &batch.geometry);
-            let compact = batch.vertex_stride == 24;
-            let (mut origin, extent) = if compact {
-                (batch.origin, batch.extent)
-            } else {
+            let layout = MeshLayout::of_stride(batch.vertex_stride)
+                .expect("validation admits only known strides");
+            pipelines.prepare(&self.device, layout);
+            let (mut origin, extent) = if layout == MeshLayout::Float {
                 ([0.0; 3], [1.0; 3])
+            } else {
+                (batch.origin, batch.extent)
             };
             let mut uniform_bytes = [0u8; PART_UNIFORM_BYTES as usize];
             if let Some((x, _, z)) = batch.chunk_coord {
@@ -255,43 +481,23 @@ impl Scene {
                 mapped_at_creation: false,
             });
             self.queue.write_buffer(&uniform, 0, &uniform_bytes);
-            let mut has_blend = false;
-            let mut parts = Vec::with_capacity(batch.parts.len());
-            for part in &batch.parts {
-                has_blend |= part.alpha_mode == 2;
-                let cut_indices = (!part.cap && part.cut_side != CutSide::None).then(|| {
-                    let start = part.index_offset;
-                    let end = start + (part.index_count * part.index_size) as usize;
-                    batch.geometry[start..end].to_vec()
-                });
-                parts.push(Part {
-                    alpha_mode: part.alpha_mode,
-                    liquid: part.liquid,
-                    texture_index: part.texture_index,
-                    vertex_offset: part.vertex_offset as u64,
-                    vertex_length: part.vertex_count as u64 * batch.vertex_stride as u64,
-                    index_offset: part.index_offset as u64,
-                    index_count: part.index_count,
-                    index_size: part.index_size,
-                    index_format: if part.index_size == 2 {
-                        wgpu::IndexFormat::Uint16
-                    } else {
-                        wgpu::IndexFormat::Uint32
-                    },
-                    cut_indices,
-                    cut_buffer: None,
-                });
-            }
             let mut caps = batch.caps.clone();
             caps.sort_unstable_by_key(|r| (r.layer, r.part));
             IndexedBatch {
                 geometry,
-                compact,
+                layout,
+                origin: batch.origin,
+                extent: batch.extent,
                 transform: pipelines.bind_part(&self.device, &uniform),
-                has_blend,
-                parts,
+                has_blend: batch.parts.iter().any(|part| part.alpha_mode == 2),
+                parts: batch
+                    .parts
+                    .iter()
+                    .map(|part| Part::new(batch, part, layout))
+                    .collect(),
                 ordinary: batch.parts.partition_point(|part| !part.cap),
                 caps,
+                sorted_from: None,
             }
         });
         if let Some(coord) = batch.chunk_coord {
@@ -302,6 +508,9 @@ impl Scene {
             caps,
             coord: batch.chunk_coord,
             bounds: (batch.info.min, batch.info.max),
+            centre: std::array::from_fn(|axis| {
+                batch.source_min[axis].midpoint(batch.source_max[axis])
+            }),
         });
     }
 
@@ -339,8 +548,31 @@ impl Scene {
         if self.textures[slot].is_some() {
             return;
         }
+        let gpu = self.create_texture(
+            "block texture",
+            texture,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &[wgpu::TextureFormat::Rgba8Unorm],
+        );
+        let view = gpu.create_view(&wgpu::TextureViewDescriptor::default());
+        self.textures[slot] = Some(BlockTexture {
+            binding: pipelines.bind_texture(&self.device, &view, texture.repeat),
+            stored: gpu.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                ..Default::default()
+            }),
+        });
+    }
+
+    fn create_texture(
+        &self,
+        label: &str,
+        texture: &Texture,
+        format: wgpu::TextureFormat,
+        view_formats: &[wgpu::TextureFormat],
+    ) -> wgpu::Texture {
         let gpu = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("block texture"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: texture.width,
                 height: texture.height,
@@ -349,9 +581,9 @@ impl Scene {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            view_formats,
         });
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -368,15 +600,49 @@ impl Scene {
             },
             gpu.size(),
         );
-        let view = gpu.create_view(&wgpu::TextureViewDescriptor::default());
-        self.textures[slot] = Some(pipelines.bind_texture(&self.device, &view, texture.repeat));
+        gpu
+    }
+
+    /// Replaces the PBR atlases that line up with texture 0.
+    pub(crate) fn upload_materials(&mut self, maps: &MaterialMaps) -> Result<(), RenderError> {
+        let maps = [&maps.normal, &maps.specular];
+        for texture in maps.into_iter().flatten() {
+            self.validate_texture(texture)?;
+        }
+        self.materials = maps.map(|texture| {
+            let texture = self.create_texture(
+                "material atlas",
+                texture.as_ref()?,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &[],
+            );
+            Some(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+        });
+        Ok(())
+    }
+
+    /// Normals and specular with the UVs of texture 0, each absent when the resource pack has
+    /// no map of that kind.
+    pub(crate) fn pack_materials(&self) -> [Option<&wgpu::TextureView>; 2] {
+        self.materials.each_ref().map(Option::as_ref)
+    }
+
+    pub(crate) fn set_resource_pack(&mut self, pack: Arc<ResourcePackSource>) {
+        self.resource_pack = Some(pack);
+    }
+
+    /// The pack the geometry was meshed with, known only while a shader pack is active.
+    pub(crate) fn resource_pack(&self) -> Option<&Arc<ResourcePackSource>> {
+        self.resource_pack.as_ref()
     }
 
     fn validate_batch(&self, batch: &MeshBatch) -> Result<(), RenderError> {
         for texture in &batch.textures {
             self.validate_texture(texture)?;
         }
-        if !matches!(batch.vertex_stride, 24 | 28) || !batch.geometry.len().is_multiple_of(4) {
+        if MeshLayout::of_stride(batch.vertex_stride).is_none()
+            || !batch.geometry.len().is_multiple_of(4)
+        {
             return Err(RenderError::malformed_batch(
                 "the batch geometry layout is invalid",
             ));
@@ -623,18 +889,8 @@ impl Scene {
         let Some(part) = batch.parts.get_mut(update.part_index) else {
             return;
         };
-        part.index_count = update.index_count;
-        part.cut_indices = Some(update.indices.clone());
-        part.cut_buffer = (!update.indices.is_empty()).then(|| {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cut indices"),
-                size: update.indices.len() as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(&buffer, 0, &update.indices);
-            buffer
-        });
+        let indices = upload_indices(&self.device, &self.queue, part.recut(update));
+        part.own_indices = indices;
     }
 
     fn rebuild_batch_index(&mut self) {
@@ -646,10 +902,136 @@ impl Scene {
         }
     }
 
-    pub(super) fn advance(&mut self, dt: f32, reduced_motion: bool) -> bool {
+    pub(super) fn advance(
+        &mut self,
+        dt: f32,
+        reduced_motion: bool,
+        transition: ColumnTransition,
+    ) -> bool {
+        self.transition = transition;
         let moved = self.transitions.advance(&self.queue, dt, reduced_motion);
         let flushed = self.flush_settled_cuts();
         moved || flushed
+    }
+
+    /// Attached batches, then those of columns on their way out, each with whether it leaves.
+    fn all_batches(&self) -> impl Iterator<Item = (&GeometryBatch, bool)> {
+        let leaving = self.transitions.batches().map(|(batch, _)| (batch, true));
+        self.batches
+            .iter()
+            .map(|batch| (batch, false))
+            .chain(leaving)
+    }
+
+    /// Whether everything in the scene has the vertex layout shader packs read.
+    pub(crate) fn pack_ready(&self) -> bool {
+        self.patches.is_empty()
+            && self.all_batches().all(|(batch, _)| {
+                batch
+                    .indexed
+                    .as_ref()
+                    .is_some_and(|batch| batch.layout == MeshLayout::Shaded)
+            })
+    }
+
+    /// The parts to draw with a shader pack, for a scene that is [`Self::pack_ready`].
+    ///
+    /// Opaque and cutout parts come first. Blended ones follow, back to front by batch as seen
+    /// from the eye of the last [`Self::sort_blended`]. Parts across the edge of `section` are
+    /// included whole.
+    pub(crate) fn pack_draws<'a>(
+        &'a self,
+        frustum: &Frustum,
+        section: Option<LayerRange>,
+        hidden: HiddenLiquids,
+    ) -> impl Iterator<Item = PackDraw<'a>> + use<'a> {
+        let frustum = *frustum;
+        let [_, travel] = self.transition.uniform();
+        let in_view = move |bounds, displaced: f32| {
+            in_section(section, bounds) && transition::in_view(&frustum, bounds, displaced > 0.0)
+        };
+        let mut far_to_near: Vec<Placed<'a>> = self
+            .all_batches()
+            .filter_map(|(batch, leaving)| {
+                let displaced = batch
+                    .coord
+                    .map_or(0.0, |coord| self.transitions.displacement(coord));
+                if !in_view(batch.bounds, displaced) {
+                    return None;
+                }
+                Some(Placed {
+                    batch: batch.indexed.as_ref()?,
+                    distance: distance_squared(batch.centre, self.eye),
+                    displaced,
+                    leaving,
+                })
+            })
+            .collect();
+        far_to_near.sort_unstable_by(|a, b| b.distance.total_cmp(&a.distance));
+        let solid = far_to_near.clone().into_iter().rev().map(|b| (b, false));
+        let blended = far_to_near.into_iter().map(|b| (b, true));
+        solid.chain(blended).flat_map(move |(placed, blended)| {
+            let Placed {
+                batch,
+                displaced,
+                leaving,
+                ..
+            } = placed;
+            batch
+                .parts
+                .iter()
+                .filter(move |part| {
+                    (part.alpha_mode == 2) == blended
+                        && part.index_count != 0
+                        && !part.liquid.is_some_and(|liquid| hidden.hides(liquid))
+                        && in_view(part.bounds, displaced)
+                })
+                .map(move |part| {
+                    let (index_buffer, indices) = part.indices(&batch.geometry);
+                    PackDraw {
+                        geometry: &batch.geometry,
+                        vertices: part.vertices(),
+                        index_buffer,
+                        indices,
+                        index_format: part.index_format,
+                        index_count: part.index_count,
+                        class: part.class,
+                        alpha_mode: part.alpha_mode,
+                        liquid: part.liquid,
+                        texture: part.texture_index,
+                        origin: batch.origin,
+                        extent: batch.extent,
+                        drop: displaced * travel,
+                        opacity: 1.0 - displaced,
+                        leaving,
+                    }
+                })
+        })
+    }
+
+    /// The texture's stored values without sRGB decoding, as shader packs expect them.
+    pub(crate) fn pack_texture(&self, index: u32) -> Option<&wgpu::TextureView> {
+        self.textures
+            .get(index as usize)?
+            .as_ref()
+            .map(|texture| &texture.stored)
+    }
+
+    /// Brings the quads of blended parts near `eye` into back-to-front order, a few batches per
+    /// call and the nearest first. Call before every [`Self::pack_draws`] from a new eye.
+    pub(crate) fn sort_blended(&mut self, eye: [f32; 3]) {
+        self.eye = eye;
+        for _ in 0..SORT_BATCHES {
+            let nearest = self
+                .batches
+                .iter_mut()
+                .filter_map(|batch| Some((batch.sort_due(eye)?, batch)))
+                .min_by(|(a, _), (b, _)| a.total_cmp(b));
+            let Some(batch) = nearest.and_then(|(_, batch)| batch.indexed.as_mut()) else {
+                return;
+            };
+            batch.sort(&self.device, &self.queue, eye);
+        }
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -747,6 +1129,7 @@ impl Scene {
             shadow: false,
             animating: transitions.is_some(),
             interior: transition.shows_interior(),
+            in_flight: false,
             pipeline: None,
             texture: None,
         };
@@ -784,6 +1167,7 @@ impl Scene {
             shadow: true,
             animating: transitions.is_some(),
             interior: false,
+            in_flight: false,
             pipeline: None,
             texture: None,
         };
@@ -817,6 +1201,7 @@ impl Scene {
             self.draw_batch(draw, pass, batch, tile_motion(batch.coord), Phase::Solid);
         }
         if let Some(transitions) = transitions {
+            draw.in_flight = true;
             for flight in self.flights(transitions, camera) {
                 if let Some(patch) = flight.terrain {
                     self.draw_patch(draw, pass, patch, Role::Column, Some(flight.motion));
@@ -825,6 +1210,7 @@ impl Scene {
                     self.draw_batch(draw, pass, batch, Some(flight.motion), Phase::Solid);
                 }
             }
+            draw.in_flight = false;
         }
     }
 
@@ -949,8 +1335,10 @@ impl Scene {
         let Some(batch) = &batch.indexed else {
             return;
         };
+        // Opaque terrain is ordinary geometry here, and the cutout pipeline draws both sides.
+        let both_sides = draw.interior && draw.in_flight && batch.layout == MeshLayout::Shaded;
         let mut bound = false;
-        for (part, indices) in batch.draws(draw.section, phase) {
+        for (part, indices, instance) in batch.draws(draw.section, phase) {
             if part.index_count == 0 || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
             {
                 continue;
@@ -962,31 +1350,25 @@ impl Scene {
                 }
                 bound = true;
             }
-            let key = Bound::Scene(batch.compact, part.alpha_mode);
+            let alpha_mode = if both_sides {
+                part.alpha_mode.max(1)
+            } else {
+                part.alpha_mode
+            };
+            let key = Bound::Scene(batch.layout, alpha_mode);
             if draw.pipeline != Some(key) {
                 pass.set_pipeline(if draw.shadow {
-                    draw.pipelines
-                        .shadow_pipeline(batch.compact, part.alpha_mode)
+                    draw.pipelines.shadow_pipeline(batch.layout, alpha_mode)
                 } else {
-                    draw.pipelines
-                        .scene_pipeline(batch.compact, part.alpha_mode)
+                    draw.pipelines.scene_pipeline(batch.layout, alpha_mode)
                 });
                 draw.pipeline = Some(key);
             }
             draw.bind_texture(pass, &self.textures, part.texture_index);
-            pass.set_vertex_buffer(
-                0,
-                batch
-                    .geometry
-                    .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
-            );
-            let (buffer, start) = part
-                .cut_buffer
-                .as_ref()
-                .map_or((&batch.geometry, part.index_offset), |buffer| (buffer, 0));
-            let end = start + part.index_count as u64 * part.index_size as u64;
-            pass.set_index_buffer(buffer.slice(start..end), part.index_format);
-            pass.draw_indexed(indices, 0, 0..1);
+            pass.set_vertex_buffer(0, batch.geometry.slice(part.vertices()));
+            let (buffer, bytes) = part.indices(&batch.geometry);
+            pass.set_index_buffer(buffer.slice(bytes), part.index_format);
+            pass.draw_indexed(indices, 0, instance..instance + 1);
         }
     }
 }
@@ -1004,7 +1386,7 @@ struct Flight<'a> {
 enum Bound {
     /// Whether the terrain pipeline draws back faces.
     Terrain(bool),
-    Scene(bool, u32),
+    Scene(MeshLayout, u32),
 }
 
 /// Render pass state carried across one frame's draws.
@@ -1018,28 +1400,35 @@ struct Draw<'a> {
     animating: bool,
     /// In-flight columns draw back faces; see [`ColumnTransition::shows_interior`].
     interior: bool,
+    /// Drawing the columns of [`Scene::flights`].
+    in_flight: bool,
     pipeline: Option<Bound>,
     texture: Option<u32>,
 }
 
 impl Draw<'_> {
     fn in_view(&self, bounds: ([f32; 3], [f32; 3]), moving: bool) -> bool {
-        self.section.is_none_or(|range| {
-            bounds.0[1] <= range.high as f32 + 0.5 && bounds.1[1] >= range.low as f32 - 0.5
-        }) && transition::in_view(&self.frustum, bounds, moving)
+        in_section(self.section, bounds) && transition::in_view(&self.frustum, bounds, moving)
     }
 
     fn bind_texture(
         &mut self,
         pass: &mut wgpu::RenderPass,
-        textures: &[Option<wgpu::BindGroup>],
+        textures: &[Option<BlockTexture>],
         index: u32,
     ) {
         if self.texture != Some(index) {
-            pass.set_bind_group(2, textures[index as usize].as_ref(), &[]);
+            let texture = textures[index as usize].as_ref();
+            pass.set_bind_group(2, texture.map(|texture| &texture.binding), &[]);
             self.texture = Some(index);
         }
     }
+}
+
+/// Whether any of the box can belong to a layer of `section`.
+fn in_section(section: Option<LayerRange>, (min, max): ([f32; 3], [f32; 3])) -> bool {
+    section
+        .is_none_or(|range| min[1] <= range.high as f32 + 0.5 && max[1] >= range.low as f32 - 0.5)
 }
 
 fn cut_matches(part: &Part, update: &CutPartUpdate) -> bool {
@@ -1050,11 +1439,17 @@ fn cut_matches(part: &Part, update: &CutPartUpdate) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::context::TARGET_FORMAT;
+    use crate::render::context::tests::{SIDE, capture, column, load};
+    use crate::world::terrain::tests::{cut_cells, shaded};
+    use litematica_preview_core::CutGroup;
 
     fn part(indices: Vec<u8>) -> Part {
         Part {
             alpha_mode: 2,
+            class: PartClass::Terrain,
             liquid: None,
+            bounds: ([0.0; 3], [0.0; 3]),
             texture_index: 0,
             vertex_offset: 0,
             vertex_length: 0,
@@ -1063,8 +1458,170 @@ mod tests {
             index_size: 2,
             index_format: wgpu::IndexFormat::Uint16,
             cut_indices: Some(indices),
-            cut_buffer: None,
+            sorter: None,
+            own_indices: None,
         }
+    }
+
+    /// A scene holding `batches`, without the upload window.
+    fn scene(gpu: &rune::Gpu, batches: &[MeshBatch]) -> (Scene, Pipelines) {
+        let pipelines = Pipelines::new(
+            &gpu.device,
+            &gpu.queue,
+            1,
+            TARGET_FORMAT,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
+        for batch in batches {
+            scene.validate_batch(batch).expect("a well formed batch");
+            scene.write_batch(&pipelines, batch, Caps::default());
+        }
+        (scene, pipelines)
+    }
+
+    /// Contains every position the tests use.
+    fn everywhere() -> Frustum {
+        let scale = 1.0 / 1024.0;
+        let mut matrix = [0.0; 16];
+        for axis in 0..3 {
+            matrix[axis * 5] = scale;
+        }
+        (matrix[14], matrix[15]) = (0.5, 1.0);
+        Frustum::from_view_projection(&matrix, [0.0; 3])
+    }
+
+    /// A floor in layer 0, water in layer 1 and glass in layer 3 over the whole column.
+    fn pool(x: i32) -> MeshBatch {
+        let all = [0.0, 16.0];
+        let mut batch = shaded(column((x, 0), &[(all, 0), (all, 1), (all, 3)]));
+        let layers = [
+            (0, None, 0.5),
+            (2, Some(Liquid::Water), 1.5),
+            (2, None, 3.5),
+        ];
+        for (part, (alpha_mode, liquid, y)) in batch.parts.iter_mut().zip(layers) {
+            part.alpha_mode = alpha_mode;
+            part.liquid = liquid;
+            (part.min[1], part.max[1]) = (y, y);
+        }
+        batch
+    }
+
+    #[test]
+    fn a_shader_batch_validates_until_it_is_truncated() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let (scene, _) = scene(&gpu, &[]);
+        let mut batch = pool(0);
+        scene.validate_batch(&batch).expect("a complete batch");
+        batch.geometry.truncate(batch.geometry.len() - 4);
+        assert!(scene.validate_batch(&batch).is_err());
+    }
+
+    #[test]
+    fn blended_pack_draws_run_back_to_front_without_hidden_liquids_or_cut_layers() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let (mut scene, _) = scene(&gpu, &[pool(1), pool(0), pool(2)]);
+        let water = Some(Liquid::Water);
+        let draws = |scene: &Scene, section, hidden| {
+            let draws = scene.pack_draws(&everywhere(), section, hidden);
+            let (blended, solid): (Vec<_>, Vec<_>) = draws.partition(|draw| draw.alpha_mode == 2);
+            let blended: Vec<_> = blended
+                .iter()
+                .map(|draw| ((draw.origin[0] + 0.5) as i32 / 16, draw.liquid))
+                .collect();
+            (blended, solid.len())
+        };
+        let shown = HiddenLiquids::default();
+
+        scene.sort_blended([-20.0, 10.0, 8.0]);
+        let (blended, solid) = draws(&scene, None, shown);
+        let expected = [2, 1, 0].map(|x| [(x, water), (x, None)]).concat();
+        assert_eq!((blended, solid), (expected, 3));
+        scene.sort_blended([80.0, 10.0, 8.0]);
+        let (blended, _) = draws(&scene, None, shown);
+        assert_eq!(blended, [0, 1, 2].map(|x| [(x, water), (x, None)]).concat());
+
+        let dry = [(0, None), (1, None), (2, None)];
+        let hidden = HiddenLiquids {
+            water: true,
+            lava: false,
+        };
+        assert_eq!(draws(&scene, None, hidden), (dry.to_vec(), 3));
+        let glass = Some(LayerRange::new(3, 4));
+        assert_eq!(draws(&scene, glass, shown), (dry.to_vec(), 0));
+    }
+
+    #[test]
+    fn one_default_batch_keeps_the_scene_from_a_shader_pack() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let (mut scene, pipelines) = scene(&gpu, &[pool(0), pool(1)]);
+        assert!(scene.pack_ready());
+        let default = column((2, 0), &[([0.0, 16.0], 0)]);
+        scene.write_batch(&pipelines, &default, Caps::default());
+        assert!(!scene.pack_ready());
+    }
+
+    #[test]
+    fn hiding_a_cell_of_a_sorted_part_leaves_the_others_in_order() {
+        let batch = shaded(cut_cells((0, 0, 0), CutGroup::Water, &[1.0; 3]));
+        let mut part = Part::new(&batch, &batch.parts[0], MeshLayout::Shaded);
+        let all = part.cut_indices.clone().expect("a cut part");
+        let cells = all.as_chunks::<12>().0;
+        let sort = |part: &mut Part, z| {
+            let sorter = part.sorter.as_mut().expect("a sorted part");
+            sorter.sort([15.5, 0.0, z]);
+            quads(sorter.indices(), 2)
+        };
+        assert_eq!(sort(&mut part, -50.0), [2, 1, 0]);
+
+        let update = CutPartUpdate {
+            part_index: 0,
+            index_count: 12,
+            indices: [cells[0], cells[2]].concat(),
+        };
+        assert_eq!(quads(part.recut(&update), 2), [2, 0]);
+        assert_eq!(part.index_count, 12);
+        assert_eq!(sort(&mut part, 50.0), [0, 2]);
+
+        let restored = CutPartUpdate {
+            part_index: 0,
+            index_count: 18,
+            indices: all.clone(),
+        };
+        assert_eq!(part.recut(&restored), all);
+    }
+
+    #[test]
+    fn built_in_lighting_draws_a_shader_batch_like_its_default_twin() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([7.5, 0.5, 7.5], 24.0, true);
+        let render = |batch: &MeshBatch| capture(&load(&gpu, batch, Caps::default()), &camera);
+        let default = || column((0, 0), &[([0.0, 16.0], 0), ([6.0, 10.0], 4)]);
+        let mut batch = shaded(default());
+        let expected = render(&default());
+        assert!(expected.iter().any(|&value| value != 0));
+        assert!(render(&batch) == expected);
+
+        let part = batch.parts[0];
+        for vertex in batch.geometry[part.vertex_offset..part.index_offset]
+            .as_chunks_mut::<{ litematica_preview_core::SHADER_VERTEX_STRIDE }>()
+            .0
+        {
+            vertex[26] = 64;
+        }
+        let brightness = |image: &[u8]| image.iter().map(|&value| u64::from(value)).sum::<u64>();
+        assert!(brightness(&render(&batch)) < brightness(&expected));
     }
 
     #[test]

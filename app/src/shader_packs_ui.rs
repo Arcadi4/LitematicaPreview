@@ -330,6 +330,14 @@ impl App {
         }
     }
 
+    /// Turns off a pack that compiled but could not draw. It stays selected.
+    pub(crate) fn fail_shader_pack(&mut self, error: String) {
+        if self.shader_pack.is_some() {
+            self.shader_status = ShaderStatus::Failed(error);
+            self.show_shader_pack(None);
+        }
+    }
+
     /// Geometry carries the pack's IDs, so it is rebuilt unless the same pack still assigns
     /// the same ones.
     fn show_shader_pack(&mut self, pack: Option<Arc<Pack>>) {

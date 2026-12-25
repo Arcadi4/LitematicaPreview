@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use litematica_preview_core::{Liquid, MeshBatch, VERTEX_STRIDE};
+use litematica_preview_core::{Liquid, MeshBatch, SHADER_VERTEX_STRIDE, VERTEX_STRIDE};
 
 use super::{Column, Coord, WIDTH, WORLD_LAYERS};
 use crate::section::HiddenLiquids;
@@ -105,7 +105,8 @@ pub(super) struct Tile {
 
 impl Tile {
     pub(super) fn extract((cx, _, cz): Coord, batch: &MeshBatch) -> Option<Box<Self>> {
-        debug_assert_eq!(batch.vertex_stride as usize, VERTEX_STRIDE);
+        let stride = batch.vertex_stride as usize;
+        debug_assert!(matches!(stride, VERTEX_STRIDE | SHADER_VERTEX_STRIDE));
         let scale = batch.extent.map(|v| v / f32::from(u16::MAX));
         let x0 = batch.origin[0] - cx as f32 * WIDTH as f32;
         let z0 = batch.origin[2] - cz as f32 * WIDTH as f32;
@@ -116,14 +117,14 @@ impl Tile {
                 continue;
             }
             let vertices = &batch.geometry[part.vertex_offset..part.index_offset];
-            for quad in vertices.as_chunks::<{ 4 * VERTEX_STRIDE }>().0 {
+            for quad in vertices.chunks_exact(4 * stride) {
                 if quad[17] as i8 <= 0 {
                     continue;
                 }
                 let mut lo = [u16::MAX; 2];
                 let mut hi = [0; 2];
                 let mut y = 0;
-                for vertex in quad.as_chunks::<VERTEX_STRIDE>().0 {
+                for vertex in quad.chunks_exact(stride) {
                     let value = |i: usize| u16::from_le_bytes([vertex[i], vertex[i + 1]]);
                     let x = value(0);
                     let z = value(4);
@@ -447,7 +448,10 @@ impl Axis {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use litematica_preview_core::{PreviewOptions, load_chunks};
+    use litematica_preview_core::{
+        BlockRule, MeshStream, PreviewOptions, ShaderRules, decode_with_options, load_chunks,
+        mesh_config,
+    };
 
     const VISIBLE: HiddenLiquids = HiddenLiquids {
         water: false,
@@ -499,6 +503,89 @@ mod tests {
         assert_eq!(field.tile_bytes(coord), 0);
         assert_eq!(field.surface_y(-8.0, 8.0, None, VISIBLE), None);
         assert!(field.pick(origin, down, None, VISIBLE).is_none());
+    }
+
+    /// Maps nothing, which still selects the shader layout.
+    struct Unmapped;
+
+    impl ShaderRules for Unmapped {
+        fn block(&self, _: &str, _: &[(&str, &str)]) -> BlockRule {
+            BlockRule::default()
+        }
+
+        fn entity(&self, _: &str) -> i32 {
+            -1
+        }
+    }
+
+    #[test]
+    fn the_shader_layout_gives_the_same_heights_as_the_default_one() {
+        let blocks = [
+            (
+                "stone",
+                vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [0, 0, 1]],
+            ),
+            ("white_carpet", vec![[0, 1, 0]]),
+            ("enchanting_table", vec![[1, 1, 0]]),
+            ("water", vec![[2, 1, 0], [2, 2, 0]]),
+            ("oak_planks", vec![[3, 3, 0]]),
+        ];
+        let palette: Vec<_> = blocks
+            .iter()
+            .map(|(name, _)| format!("\"minecraft:{name}\""))
+            .collect();
+        let data: Vec<_> = blocks
+            .iter()
+            .flat_map(|(name, cells)| {
+                cells.iter().map(move |[x, y, z]| {
+                    format!("{{pos:[{x},{y},{z}],state:\"minecraft:{name}\"}}")
+                })
+            })
+            .collect();
+        let schematic = format!(
+            "{{DataVersion:3953,size:[4,4,2],palette:[{}],data:[{}],entities:[]}}",
+            palette.join(","),
+            data.join(",")
+        );
+        let current = || Ok(());
+        let options = PreviewOptions {
+            chunk_size: Some(16),
+            ..PreviewOptions::default()
+        };
+        let limits = crate::preview::decode_limits();
+        let source = decode_with_options(schematic.as_bytes(), &limits, options, current).unwrap();
+        let pack = crate::preview::vanilla_pack().unwrap();
+        let config = mesh_config();
+        let heights = |rules: Option<&dyn ShaderRules>| {
+            let mut stream = match rules {
+                Some(rules) => MeshStream::with_rules(&source, &pack, &config, rules, 1, &current),
+                None => MeshStream::new(&source, &pack, &config, 1, &current),
+            }
+            .unwrap();
+            let batch = stream.next(&current).unwrap().unwrap();
+            assert_eq!(batch.vertex_stride == 44, rules.is_some());
+            let mut field = field();
+            let coord = batch.chunk_coord.unwrap();
+            field.insert(coord, Tile::extract(coord, &batch).unwrap());
+            let dry = HiddenLiquids {
+                water: true,
+                lava: false,
+            };
+            let mut heights = Vec::new();
+            for ceiling in [None, Some(0), Some(1), Some(2), Some(3)] {
+                for (x, z) in (0..5).flat_map(|x| [(x, 0), (x, 1)]) {
+                    for hidden in [VISIBLE, dry] {
+                        let (x, z) = (f64::from(x), f64::from(z));
+                        heights.push(field.surface_y(x, z, ceiling, hidden));
+                    }
+                }
+            }
+            assert_eq!(field.surface_y(3.0, 0.0, None, VISIBLE), Some(3.5));
+            assert_eq!(field.surface_y(3.0, 0.0, Some(2), VISIBLE), Some(0.5));
+            assert_eq!(field.surface_y(0.0, 0.0, None, VISIBLE), Some(0.5625));
+            heights
+        };
+        assert_eq!(heights(Some(&Unmapped)), heights(None));
     }
 
     #[test]

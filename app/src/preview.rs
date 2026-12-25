@@ -5,7 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use litematica_preview_core::{MeshBatch, MeshStream, PreviewInfo, PreviewOptions};
+use litematica_preview_core::{
+    BlockRule, MaterialMaps, MeshBatch, MeshStream, PreviewInfo, PreviewOptions, RenderLayer,
+    ShaderRules,
+};
+use litematica_shaderpack::ids::Layer;
+use litematica_shaderpack::pack::Pack;
 use nucleation::formats::limits::DecodeLimits;
 use nucleation::meshing::ResourcePackSource;
 use serde::{Deserialize, Serialize};
@@ -95,8 +100,32 @@ pub struct PreviewRequest<'a> {
     pub options: PreviewOptions,
     pub limits: DecodeLimits,
     pub max_texture_side: u32,
-    /// Keep faces between blocks so a layer section shows solid cut surfaces.
+    /// Keep faces between blocks so a layer section shows solid cut surfaces. Ignored with
+    /// `rules`: that layout leaves a cut open, as it does in worlds.
     pub solid: bool,
+    /// Mesh for a shader pack, in the layout its programs read.
+    pub rules: Option<Arc<PackRules>>,
+}
+
+/// The IDs and layers a shader pack gives to blocks and entities.
+pub struct PackRules(pub Arc<Pack>);
+
+impl ShaderRules for PackRules {
+    fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule {
+        let blocks = &self.0.blocks;
+        BlockRule {
+            id: blocks.block(name, properties).unwrap_or(-1),
+            layer: blocks.layer(name, properties).map(|layer| match layer {
+                Layer::Solid => RenderLayer::Solid,
+                Layer::Cutout => RenderLayer::Cutout,
+                Layer::Translucent => RenderLayer::Translucent,
+            }),
+        }
+    }
+
+    fn entity(&self, name: &str) -> i32 {
+        self.0.entities.entity(name).unwrap_or(-1)
+    }
 }
 
 /// Parses the vanilla pack embedded in the executable. No adjacent asset is
@@ -227,11 +256,16 @@ impl PackCache {
 /// Decodes and streams one preview. `consume` receives each upload-ready
 /// batch by value, so geometry and first-use atlas pixels are never copied.
 /// `current` is polled throughout so a superseded load stops promptly.
+///
+/// With [`PreviewRequest::rules`], `pack_textures` receives what a shader pack
+/// samples besides the block atlas, once and before the first batch: the
+/// resolved resource pack and the PBR atlases that line up with the block atlas.
 pub fn decode(
     request: PreviewRequest<'_>,
     packs: &PackCache,
     current: impl Fn() -> Result<(), String>,
     prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
+    pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
     mut consume: impl FnMut(MeshBatch) -> Result<(), String>,
     mut progress: impl FnMut(&'static str, u64, u64),
 ) -> Result<Metadata, String> {
@@ -242,6 +276,7 @@ pub fn decode(
         limits,
         max_texture_side,
         solid,
+        rules,
     } = request;
     let result = catch_unwind(AssertUnwindSafe(|| {
         options.validate()?;
@@ -270,16 +305,16 @@ pub fn decode(
         prepared(min, max)?;
         let atlas_side = max_texture_side.min(MAX_ATLAS_SIDE);
         let mut config = litematica_preview_core::mesh_config().with_atlas_max_size(atlas_side);
-        if solid {
+        if solid && rules.is_none() {
             config = config.with_culling(false).with_cull_occluded_blocks(false);
         }
-        let mut stream = MeshStream::new(
-            &source,
-            &pack,
-            &config,
-            usize::from(options.thread_count.unwrap_or(1)),
-            &current,
-        )
+        let workers = usize::from(options.thread_count.unwrap_or(1));
+        let mut stream = match rules.as_deref() {
+            Some(rules) => {
+                MeshStream::with_rules(&source, &pack, &config, rules, workers, &current)
+            }
+            None => MeshStream::new(&source, &pack, &config, workers, &current),
+        }
         .map_err(|error| {
             if error.contains("Atlas building error: Failed to pack ") {
                 format!("{error}. The texture atlas limit is {atlas_side} × {atlas_side}; try a lower-resolution texture pack.")
@@ -303,6 +338,13 @@ pub fn decode(
             texture_count: 0,
             part_count: 0,
         };
+        if rules.is_some() {
+            let maps = stream.material_maps();
+            for texture in [&maps.normal, &maps.specular].into_iter().flatten() {
+                metadata.byte_length += texture.pixels.len();
+            }
+            pack_textures(Arc::clone(&pack), &maps)?;
+        }
         let mut completed = 0;
         let mut last_progress = Instant::now();
         while let Some(mut batch) = stream.next(&current)? {
@@ -472,9 +514,11 @@ mod tests {
                 limits: decode_limits(),
                 max_texture_side: MAX_ATLAS_SIDE,
                 solid: false,
+                rules: None,
             },
             &packs,
             || Ok(()),
+            |_, _| Ok(()),
             |_, _| Ok(()),
             |_| {
                 batches += 1;
@@ -504,9 +548,11 @@ mod tests {
                     limits: decode_limits(),
                     max_texture_side: MAX_ATLAS_SIDE,
                     solid,
+                    rules: None,
                 },
                 &packs,
                 || Ok(()),
+                |_, _| Ok(()),
                 |_, _| Ok(()),
                 |_| Ok(()),
                 |_, _, _| {},

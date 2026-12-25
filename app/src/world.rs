@@ -19,13 +19,13 @@ use std::time::{Duration, Instant};
 
 use litematica_preview_core::{
     MeshBatch, PackAtlas, PreviewInfo, PreviewOptions, RegionSession, RegionSessionOptions,
-    RegionSource, RegionStep,
+    RegionSource, RegionStep, ShaderRules,
 };
 use parking_lot::{Mutex, RwLock};
 
 use crate::browse_thumbnail::FileVersion;
 use crate::preferences::WorldSettings;
-use crate::preview::{self, PackLayer};
+use crate::preview::{self, PackLayer, PackRules};
 use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
@@ -212,6 +212,8 @@ pub(crate) struct Start<'a> {
     pub atlas_side: u32,
     pub thread_count: Option<u8>,
     pub packs: preview::PackCache,
+    /// Mesh for a shader pack, in the layout its programs read.
+    pub rules: Option<Arc<PackRules>>,
 }
 
 impl Streamer {
@@ -230,6 +232,7 @@ impl Streamer {
             atlas_side: start.atlas_side,
             thread_count: start.thread_count,
             packs: start.packs,
+            rules: start.rules,
         };
         let (commands, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -335,6 +338,7 @@ struct State {
     atlas_side: u32,
     thread_count: Option<u8>,
     packs: preview::PackCache,
+    rules: Option<Arc<PackRules>>,
 }
 
 impl State {
@@ -373,6 +377,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let pack = state.packs.resolve(&state.layers, &check)?;
     // Atlas packing has no cancellation hook; it is the only phase that cannot stop early.
     let atlas = PackAtlas::build(&pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
+    let materials = state.rules.is_some().then(|| atlas.material_maps(&pack));
     if let World::Folder(directory) = &state.layout.world
         && directory
             .parent()
@@ -397,7 +402,10 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         },
         limits: preview::stream_decode_limits(),
         caps: true,
-        rules: None,
+        rules: state
+            .rules
+            .clone()
+            .map(|rules| rules as Arc<dyn ShaderRules>),
     };
     let regions = state.layout.regions.iter().cloned();
     let core =
@@ -420,6 +428,14 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut admission = Admission::default();
     let (min, max) = initial_bounds(view.focus.map(|p| p as f32), settings.block_radius());
     state.scene()?.lock().prepare(min, max);
+    if let Some(materials) = materials {
+        let scene = state.scene()?;
+        let mut scene = scene.lock();
+        scene.set_resource_pack(Arc::clone(&pack));
+        scene
+            .upload_materials(&materials)
+            .map_err(|error| error.to_string())?;
+    }
     // The session never releases the atlas, so terrain gets the whole budget on top of it.
     let atlas_bytes = if let Some(texture) = session.core.take_atlas() {
         state

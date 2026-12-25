@@ -16,13 +16,16 @@
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
 use crate::render::daylight::{Daylight, DaylightFrame};
+use crate::render::pack::renderer::{PackRenderer, ScenePack};
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::sun::ShadowView;
 use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
 use crate::section::{HiddenLiquids, LayerRange};
 use crate::world::terrain::TerrainUpdate;
-use litematica_preview_core::{MeshBatch, PreviewInfo, Texture};
+use litematica_preview_core::{MaterialMaps, MeshBatch, PreviewInfo, Texture};
+use litematica_shaderpack::pack::Pack;
+use nucleation::meshing::ResourcePackSource;
 use parking_lot::Mutex;
 use rune::wgpu;
 use std::sync::Arc;
@@ -108,6 +111,8 @@ pub struct LiveScene {
     /// Seconds of terrain motion so far; ages the shadow map.
     clock: f32,
     transition: ColumnTransition,
+    /// The shader pack that replaces the built-in lighting in perspective views.
+    pack: ScenePack,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
     /// Process-unique identity recorded in the shared frame cache.
@@ -162,6 +167,8 @@ struct Targets {
     shadow: Option<ShadowContent>,
     /// Scene, layer and revision of the cut that `Pipelines::write_ground` last uploaded.
     ground: Option<(u64, i32, u64)>,
+    /// The compiled shader pack of the scene drawn last, kept for the next one that uses it.
+    pack: Option<PackRenderer>,
 }
 
 impl LiveScene {
@@ -194,6 +201,7 @@ impl LiveScene {
             daylight: None,
             clock: 0.0,
             transition: ColumnTransition::default(),
+            pack: ScenePack::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
             revision: 0,
@@ -225,6 +233,7 @@ impl LiveScene {
             daylight: None,
             clock: 0.0,
             transition: self.transition,
+            pack: ScenePack::default(),
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
             revision: 0,
@@ -335,6 +344,26 @@ impl LiveScene {
         Ok(())
     }
 
+    /// Uploads the PBR maps that line up with texture 0, after [`Self::prepare`].
+    pub(crate) fn upload_materials(&mut self, maps: &MaterialMaps) -> Result<(), RenderError> {
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
+        scene.upload_materials(maps)?;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Records what the geometry is meshed with, after [`Self::prepare`]. Shader packs take the
+    /// game's other textures from it.
+    pub(crate) fn set_resource_pack(&mut self, pack: Arc<ResourcePackSource>) {
+        if let Some(scene) = &mut self.scene {
+            scene.set_resource_pack(pack);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Adopts the current model bounds while streaming; streamed scenes keep
     /// no ground grid.
     pub fn update_scene_bounds(&mut self, info: &PreviewInfo) {
@@ -410,12 +439,32 @@ impl LiveScene {
         }
     }
 
+    /// Draws perspective views with `pack`, lit at `minute` of the day. It takes over once all
+    /// geometry has the vertex layout packs read.
+    pub(crate) fn set_shader_pack(&mut self, pack: Option<Arc<Pack>>, minute: f32) {
+        if self.pack.set(pack, minute) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether the shader pack wants more frames of an unchanged scene, for effects that build up
+    /// over time.
+    pub(crate) fn pack_settling(&self) -> bool {
+        self.pack.is_settling()
+    }
+
+    /// Why the shader pack stopped drawing this scene. Cleared by setting another one.
+    pub(crate) fn pack_error(&self) -> Option<&str> {
+        self.pack.error()
+    }
+
     pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        self.pack.pass_time(dt);
         let Some(scene) = &mut self.scene else {
             return false;
         };
         self.clock += dt;
-        if scene.advance(dt, reduced_motion) {
+        if scene.advance(dt, reduced_motion, self.transition) {
             self.revision = self.revision.wrapping_add(1);
         }
         scene.animating()
@@ -456,6 +505,10 @@ impl LiveScene {
     /// size, both camera frames, grid visibility, hidden liquids, daylight and
     /// [`Self::revision`], no commands are recorded and the second item is
     /// `false`. Encoding any other scene overwrites the cache.
+    ///
+    /// A shader pack draws the frame in a submission of its own, ahead of `encoder`, and also
+    /// draws unchanged frames while [`Self::pack_settling`]. If it fails, this frame and later
+    /// ones use the built-in lighting and [`Self::pack_error`] says why.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -484,7 +537,8 @@ impl LiveScene {
                     && last.hidden_liquids == hidden_liquids
                     && last.daylight == daylight
             });
-        if unchanged {
+        let pack = self.pack.drawing(camera, self.scene.as_ref());
+        if !self.pack.wants_frame(pack.is_some(), !unchanged) {
             return Ok((
                 targets
                     .presentation
@@ -496,6 +550,44 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
+        let content = Some((
+            self.id,
+            EncodedFrame {
+                size,
+                grid,
+                scene: scene_frame,
+                grid_visible,
+                hidden_liquids,
+                revision: self.revision,
+                daylight,
+            },
+        ));
+        if !self.pack.is_set() {
+            targets.pack = None;
+        }
+        if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
+            scene.sort_blended(camera.eye_position());
+            let target = targets
+                .presentation
+                .as_ref()
+                .expect("the presentation target was just ensured");
+            let view = target.view.clone();
+            let frame = self
+                .pack
+                .frame(self.id, self.model_bounds.unwrap_or_default());
+            let drawn = PackRenderer::shared(&mut targets.pack, &self.device, &self.queue, &pack)
+                .and_then(|renderer| renderer.draw(&view, size, camera, scene, &frame));
+            match drawn {
+                Ok(()) => {
+                    targets.content = content;
+                    return Ok((view, true));
+                }
+                Err(error) => {
+                    targets.pack = None;
+                    self.pack.fail(error);
+                }
+            }
+        }
         let visible = self.has_visible_batch
             || daylight.is_some()
             || self.scene.as_ref().is_some_and(Scene::animating);
@@ -527,18 +619,7 @@ impl LiveScene {
             true,
         )?;
         let view = target.view.clone();
-        targets.content = Some((
-            self.id,
-            EncodedFrame {
-                size,
-                grid,
-                scene: scene_frame,
-                grid_visible,
-                hidden_liquids,
-                revision: self.revision,
-                daylight,
-            },
-        ));
+        targets.content = content;
         Ok((view, true))
     }
 
@@ -548,7 +629,7 @@ impl LiveScene {
     /// presentation texture, its MSAA/depth attachments and the host camera
     /// are untouched; only the shared camera and environment uniforms and the
     /// shadow map are rewritten, and the next scene pass refreshes them before
-    /// it draws.
+    /// it draws. A shader pack draws into targets of its own, and its errors are returned.
     pub fn capture(&self, size: (u32, u32), camera: &Camera) -> Result<CaptureJob, RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         if !self.has_visible_batch || self.scene.is_none() {
@@ -573,7 +654,6 @@ impl LiveScene {
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let (depth, color) = attachments(&self.device, (width, height), self.format, self.samples);
         let stride = padded_stride(width).ok_or_else(|| {
             RenderError::Capture(String::from("The preview image row is too wide."))
         })?;
@@ -592,32 +672,27 @@ impl LiveScene {
             mapped_at_creation: false,
         });
 
-        self.pipelines.write_cameras(
-            &self.queue,
-            camera.frame_camera(true),
-            self.scene_frame(camera, height),
-        );
-        self.write_ground(&mut self.targets.lock().ground, camera);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
-        let sun = self.encode_shadow(&mut encoder, &mut self.targets.lock().shadow, camera, false);
-        self.pipelines.write_environment(
-            &self.queue,
-            None,
-            ColumnTransition::default(),
-            sun.as_ref().map(|(view, frame)| (view, frame)),
-        );
-        self.encode_pass(
-            &mut encoder,
-            &view,
-            Some(&depth),
-            color.as_ref(),
-            camera,
-            false,
-        )?;
+        let scene = self.scene.as_ref();
+        if let (Some(pack), Some(scene)) = (self.pack.drawing(camera, scene), scene) {
+            let frame = self
+                .pack
+                .frame(self.id, self.model_bounds.unwrap_or_default());
+            PackRenderer::shared(
+                &mut self.targets.lock().pack,
+                &self.device,
+                &self.queue,
+                &pack,
+            )
+            .and_then(|renderer| renderer.capture(&view, (width, height), camera, scene, &frame))
+            .map_err(RenderError::Capture)?;
+        } else {
+            self.encode_capture(&mut encoder, &view, (width, height), camera)?;
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -644,6 +719,31 @@ impl LiveScene {
             stride,
             self.format,
         ))
+    }
+
+    /// Draws a capture with the built-in lighting.
+    fn encode_capture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        size: (u32, u32),
+        camera: &Camera,
+    ) -> Result<(), RenderError> {
+        let (depth, color) = attachments(&self.device, size, self.format, self.samples);
+        self.pipelines.write_cameras(
+            &self.queue,
+            camera.frame_camera(true),
+            self.scene_frame(camera, size.1),
+        );
+        self.write_ground(&mut self.targets.lock().ground, camera);
+        let sun = self.encode_shadow(encoder, &mut self.targets.lock().shadow, camera, false);
+        self.pipelines.write_environment(
+            &self.queue,
+            None,
+            ColumnTransition::default(),
+            sun.as_ref().map(|(view, frame)| (view, frame)),
+        );
+        self.encode_pass(encoder, view, Some(&depth), color.as_ref(), camera, false)
     }
 
     /// Redraws the shared shadow map when `content` is out of date, and returns the sun's
@@ -1228,7 +1328,7 @@ pub(crate) mod tests {
     use crate::world::surface::Cells;
     use crate::world::terrain::{Caps, TerrainUpdate};
     use litematica_preview_core::{
-        CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, Texture,
+        CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
     };
     use rune::wgpu;
 
@@ -1271,7 +1371,7 @@ pub(crate) mod tests {
                 max,
                 liquid: None,
                 cap: false,
-                class: litematica_preview_core::PartClass::Terrain,
+                class: PartClass::Terrain,
             });
         }
         MeshBatch {

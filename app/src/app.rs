@@ -1729,6 +1729,7 @@ impl App {
         let rejected = self.oversized.get(&source).copied();
         // The window owns the scene, so a busy loader cannot hold on to a lost device.
         let scene = Arc::downgrade(&scene);
+        let rules = self.pack_rules();
         self.loader.submit(move |packs, current| {
             let check = || current();
             let scene = || {
@@ -1759,6 +1760,7 @@ impl App {
                 limits: preview::decode_limits(),
                 max_texture_side,
                 solid: true,
+                rules: rules.clone(),
             };
             let mut first_visible = true;
             let mut total = 0_usize;
@@ -1779,6 +1781,14 @@ impl App {
                         true
                     });
                     Ok(())
+                },
+                |pack, maps| {
+                    let scene = scene()?;
+                    let mut scene = scene.lock();
+                    scene.set_resource_pack(pack);
+                    scene
+                        .upload_materials(maps)
+                        .map_err(|error| error.to_string())
                 },
                 |batch| {
                     let bytes = batch
@@ -1981,6 +1991,13 @@ impl App {
         self.streamer.is_some() && self.preferences.world.fog
     }
 
+    /// Block and entity IDs for geometry that the active shader pack will draw.
+    fn pack_rules(&self) -> Option<Arc<preview::PackRules>> {
+        self.shader_pack
+            .clone()
+            .map(|pack| Arc::new(preview::PackRules(pack)))
+    }
+
     pub(crate) fn world_sun(&self) -> Option<f32> {
         self.streamer
             .is_some()
@@ -2033,6 +2050,7 @@ impl App {
             atlas_side,
             thread_count: options.thread_count,
             packs: self.parsed_packs.clone(),
+            rules: self.pack_rules(),
         };
         match world::Streamer::start(start) {
             Ok(streamer) => self.streamer = Some(streamer),

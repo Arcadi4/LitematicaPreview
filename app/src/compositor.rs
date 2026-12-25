@@ -95,6 +95,7 @@ impl Compositor<App> for ViewerCompositor {
         let capture = s.capture.take();
         let fog = s.world_fog();
         let sun = s.world_sun();
+        let sky = sun.filter(|_| s.preferences.world.sky_sphere);
         let transition = s.preferences.world.transition;
         let highlight_cut = s.preferences.world.highlight_cut;
         let pack = s.shader_pack.clone();
@@ -110,6 +111,7 @@ impl Compositor<App> for ViewerCompositor {
         let mut scene = scene.lock();
         scene.set_world_fog(fog);
         scene.set_world_sun(sun);
+        scene.set_world_sky(sky);
         scene.set_column_transition(transition);
         scene.set_highlight_cut(highlight_cut);
         scene.set_shader_pack(pack, pack_world, pack_minute);

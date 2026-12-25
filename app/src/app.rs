@@ -1245,6 +1245,9 @@ impl App {
     pub(crate) fn apply_filter(&mut self) {
         if let Some(edit) = &self.library_filter {
             self.library.filter(&edit.text);
+            if let Some(tab) = self.tabs.iter().find(|tab| Some(tab.id) == self.active) {
+                self.library.select(&tab.source);
+            }
         }
     }
 

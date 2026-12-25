@@ -815,6 +815,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_the_filter_hides_is_no_match() {
+        let files = Files::new(&["farms/barn.nbt", "keeps/tower.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        window.click("farms/barn.nbt");
+        window.click("keeps/tower.nbt");
+        window.click("library-filter-toggle");
+        window.press(Key::Text("tower".into()));
+        window.click("tab-0");
+        assert_eq!(window.active().as_deref(), Some("barn"));
+        assert_eq!(window.count(HEADING).as_deref(), Some("1"));
+        assert!(window.0.find("farms/barn.nbt").is_none());
+
+        window.click(FILTER);
+        window.press(Key::Enter);
+        assert_eq!(window.active().as_deref(), Some("tower"));
+
+        window.click("tab-0");
+        window.0.update(|s, _| {
+            s.library_filter = Some(rune::TextEdit::new("barn"));
+            s.apply_filter();
+        });
+        assert_eq!(window.highlighted(), Some("farms/barn.nbt"));
+    }
+
+    #[test]
     fn escape_clears_the_filter_from_the_tree_and_the_viewport() {
         let files = Files::new(&["castles/keep.nbt", "farms/iron.nbt", "farms/wheat.nbt"]);
         let mut window = files.window();

@@ -1,7 +1,9 @@
 use litematica_preview::render;
 use rune::wgpu;
 
-use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, Texture};
+use litematica_preview_core::{
+    CutGroup, CutSide, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
+};
 use render::camera::{Camera, FrameCamera};
 use render::pipelines::Pipelines;
 use render::scene::Scene;
@@ -73,6 +75,7 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
         geometry,
         vertex_stride: stride,
         parts: vec![MeshPart {
+            class: PartClass::Terrain,
             vertex_count: 4,
             index_count: 6,
             texture_index: 7,
@@ -86,7 +89,6 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             max: info.max,
             liquid: None,
             cap: false,
-            class: litematica_preview_core::PartClass::Terrain,
         }],
         textures: vec![Texture {
             index: 7,
@@ -547,6 +549,7 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
         geometry,
         vertex_stride: 24,
         parts: vec![MeshPart {
+            class: PartClass::Terrain,
             vertex_offset: 0,
             index_offset,
             vertex_count: 4,
@@ -560,7 +563,6 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
             max: info.max,
             liquid: None,
             cap: false,
-            class: litematica_preview_core::PartClass::Terrain,
         }],
         textures: vec![Texture {
             index: 0,
@@ -724,6 +726,7 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
         geometry,
         vertex_stride: 24,
         parts: vec![MeshPart {
+            class: PartClass::Terrain,
             vertex_offset: 0,
             index_offset,
             vertex_count: 8,
@@ -737,7 +740,6 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
             max: info.max,
             liquid: None,
             cap: false,
-            class: litematica_preview_core::PartClass::Terrain,
         }],
         textures: vec![Texture {
             index: 0,

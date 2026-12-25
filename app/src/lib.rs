@@ -151,6 +151,19 @@ pub fn run() -> Result<(), String> {
                 s.queue_open(path.clone());
             }
         })
+        .gpu_limits(|adapter, limits| {
+            // OptiFine gives packs 24 texture units, and some store large voxel volumes.
+            limits.max_sampled_textures_per_shader_stage =
+                adapter.max_sampled_textures_per_shader_stage;
+            limits.max_samplers_per_shader_stage = adapter.max_samplers_per_shader_stage;
+            limits.max_storage_textures_per_shader_stage =
+                adapter.max_storage_textures_per_shader_stage;
+            limits.max_storage_buffers_per_shader_stage =
+                adapter.max_storage_buffers_per_shader_stage;
+            limits.max_storage_buffer_binding_size = adapter.max_storage_buffer_binding_size;
+            limits.max_color_attachment_bytes_per_sample =
+                adapter.max_color_attachment_bytes_per_sample;
+        })
         .compositor(ViewerCompositor::default());
     app.try_run()
 }

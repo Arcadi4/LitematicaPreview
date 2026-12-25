@@ -1,12 +1,23 @@
-# Unreleased
+# v1.0.0-rc.4
+
+## Features
+
+- Stream Java Edition worlds from a `region/` folder ([#76](https://github.com/Arcadi4/LitematicaPreview/issues/76)).
+- Choose chunk transitions and toggle distance fog.
+- Open a built-in Woodlands world and new schematic demos.
 
 ## Improvements
 
-- Open streamed worlds in an orthographic view, pan across terrain and use Home to return to the opened region. Choose a projection from live previews in Preferences → World Previews for worlds or Preferences → Controls for schematics.
-- Zoom toward the pointer and switch to isometric, top or front views. In spectator mode, scroll to adjust flight speed.
-- Scroll the mouse wheel the Windows way by default: rolling the wheel up zooms in and steps the layer rail up. Turn on "Invert mouse scroll" in Preferences to reverse both.
-- See the edges of blocks from every angle, including from behind and below. The Lighting preferences are gone because no adjustment is needed.
-- See hills, trees and cliffs in streamed worlds by the shadows they cast, even from straight above. Grab the sun above a floating island in Preferences → World Previews to change the time of day. A low sun gives warm light.
+- Keep tab previews cached, load in the background and offer to reload changed files.
+- Navigate with orthographic or perspective views, zoom toward the pointer and jump to isometric, top or front.
+- Scroll to adjust flight speed in spectator mode.
+- Scroll the mouse wheel the Windows way by default.
+- Shade each block face differently, replacing the Lighting preferences.
+- Cast shadows in streamed worlds, with an adjustable time of day.
+
+## Fixes
+
+- Load the built-in demos even when the cache folder cannot be written.
 
 # v1.0.0-rc.3
 

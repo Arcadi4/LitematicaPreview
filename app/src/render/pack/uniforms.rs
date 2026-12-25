@@ -558,20 +558,25 @@ impl Inputs for StandardUniforms {
 /// takes its default, or zero without one. Values convert to the declared type as in GLSL.
 /// Matrices declared as vectors, or the reverse, stay zero. Only the first element of an array
 /// is written.
+///
+/// `alpha_reference` is the program's `alphaTestRef`, if it has one of its own.
 pub(crate) fn encode(
     layout: &[UniformField],
     size: u32,
     standard: &StandardUniforms,
     custom: &CustomUniforms,
+    alpha_reference: Option<f32>,
     out: &mut Vec<u8>,
 ) {
     out.clear();
     out.resize(size as usize, 0);
     for field in layout {
-        let value = match custom.get(&field.name) {
-            Some(value) => Some(Value::Scalar(value)),
-            None => standard.get(&field.name),
-        };
+        let own = alpha_reference.filter(|_| field.name == "alphaTestRef");
+        let value = custom
+            .get(&field.name)
+            .or(own.map(expr::Value::Float))
+            .map(Value::Scalar)
+            .or_else(|| standard.get(&field.name));
         let out = &mut out[field.offset as usize..];
         match (field.ty, value) {
             (UniformType::Vector(scalar, count), Some(Value::Scalar(value))) => {
@@ -895,6 +900,7 @@ mod tests {
             ("eyeBrightness", UniformType::Vector(Scalar::Int, 2), 152),
             ("unset", UniformType::Vector(Scalar::Float, 4), 160),
             ("initialised", UniformType::Vector(Scalar::Int, 2), 176),
+            ("alphaTestRef", UniformType::Vector(Scalar::Float, 1), 188),
         ]
         .map(|(name, ty, offset)| UniformField {
             name: name.into(),
@@ -904,7 +910,7 @@ mod tests {
             default: (name != "unset").then_some([3.0; 4]),
         });
         let mut bytes = vec![0xff; 300];
-        encode(&layout, 192, &uniforms, &custom, &mut bytes);
+        encode(&layout, 192, &uniforms, &custom, Some(0.5), &mut bytes);
 
         let words = bytes.as_chunks::<4>().0;
         let floats: Vec<f32> = words.iter().copied().map(f32::from_le_bytes).collect();
@@ -926,5 +932,6 @@ mod tests {
             [44, 45, 46].map(|i| i32::from_le_bytes(words[i])),
             [3, 3, 0]
         );
+        assert_eq!(floats[47], 0.5);
     }
 }

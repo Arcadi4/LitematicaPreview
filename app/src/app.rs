@@ -841,12 +841,16 @@ impl App {
 
     /// Moves the pivot along the view to the terrain that a cut or hidden liquid leaves in
     /// sight, because loading, shadows and orbiting centre on it. The picture stays the same.
-    /// A moving camera catches up once it arrives, and a flying one when it lands.
+    /// A moving camera catches up once it arrives, and a flying one when it lands. In a view
+    /// nobody has touched, the first terrain sets the height instead.
     fn reground(&mut self) {
         let spectator = self.spectator;
         let Some(tab) = self.active_tab_mut().filter(|tab| tab.camera.is_world()) else {
             return;
         };
+        if !tab.interacted && !tab.camera.is_home_grounded() {
+            return;
+        }
         tab.interacted = true;
         if spectator || tab.camera.is_animating() {
             return;
@@ -3660,6 +3664,7 @@ mod tests {
         assert_eq!(app.section(), Some(LayerRange::new(10, 14)));
     }
 
+    /// A world in a view that somebody has moved.
     fn world_app(highest: Option<i32>) -> App {
         let mut app = ready_app(None);
         app.preferences.set_invert_scroll(false);
@@ -3667,6 +3672,7 @@ mod tests {
         tab.camera.set_world([8.0, 64.0, 8.0], 384.0, true);
         tab.set_world_layers((-64, 319));
         tab.highest = highest;
+        tab.interacted = true;
         app
     }
 
@@ -4080,6 +4086,22 @@ mod tests {
             assert!((app.tabs[0].camera.focus()[1] + 49.5).abs() < 1e-3);
             app.reset_section();
             assert_same_picture(before, &app);
+        }
+    }
+
+    #[test]
+    fn hiding_something_before_terrain_loads_leaves_the_start_height_to_it() {
+        let hide: [fn(&mut App); 2] = [
+            |app| app.toggle_liquid(Liquid::Water),
+            |app| app.set_section(LayerRange::new(-64, 200)),
+        ];
+        for hide in hide {
+            let mut app = world_app(None);
+            app.tabs[0].interacted = false;
+            hide(&mut app);
+            app.streamer = Some(world::Streamer::idle(7, &[(150.5, false)]));
+            app.stream_event(7, info(1, 1, true));
+            assert_eq!(app.tabs[0].camera.focus()[1], 150.5);
         }
     }
 

@@ -4,12 +4,14 @@ pub(super) mod transition;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
-use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
+use crate::render::pipelines::{GROUND_COLUMNS, PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
 use crate::section::{HiddenLiquids, LayerRange};
+use crate::world::surface::Cells;
 use crate::world::terrain::{
     Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, at_layer, tile,
 };
@@ -100,7 +102,7 @@ impl IndexedBatch {
         &self,
         section: Option<LayerRange>,
         phase: Phase,
-    ) -> impl Iterator<Item = (&Part, Range<u32>, u32)> {
+    ) -> impl Iterator<Item = (&Part, Range<u32>)> {
         let caps = section.map_or(&[][..], |section| {
             at_layer(&self.caps, section.high, |range| range.layer)
         });
@@ -110,12 +112,12 @@ impl IndexedBatch {
             .filter(move |(part, _)| Phase::of(part, true) == phase)
             .map(|(part, range)| {
                 let indices = range.first_index..range.first_index + range.index_count;
-                (part, indices, u32::from(part.liquid != Some(Liquid::Lava)))
+                (part, indices)
             });
         let ordinary = self.parts[..self.ordinary]
             .iter()
             .filter(move |part| Phase::of(part, false) == phase)
-            .map(|part| (part, 0..part.index_count, 0));
+            .map(|part| (part, 0..part.index_count));
         caps.chain(ordinary)
     }
 }
@@ -168,6 +170,9 @@ pub struct Scene {
     patches: HashMap<Coord, TerrainPatch>,
     transitions: Transitions,
     pending_cuts: HashMap<(Coord, usize), CutPartUpdate>,
+    ground: HashMap<Coord, Arc<Cells>>,
+    /// Bumped when `ground` changes.
+    ground_revision: u64,
     grid: Option<Grid>,
 }
 
@@ -182,6 +187,8 @@ impl Scene {
             patches: HashMap::new(),
             transitions: Transitions::default(),
             pending_cuts: HashMap::new(),
+            ground: HashMap::new(),
+            ground_revision: 0,
             grid: None,
         }
     }
@@ -507,11 +514,18 @@ impl Scene {
                 &mut self.batches,
             );
             self.rebuild_batch_index();
+            for coord in removed {
+                self.ground.remove(coord);
+            }
+            self.ground_revision += 1;
         }
         if let Some(batch) = batch {
             if let Some(coord) = batch.chunk_coord {
                 self.transitions
                     .enter(&self.device, &self.queue, pipelines, coord);
+                self.ground
+                    .insert(coord, std::mem::take(&mut update.ground));
+                self.ground_revision += 1;
             }
             self.write_batch(pipelines, batch, std::mem::take(&mut update.caps));
             self.apply_cut_updates(std::mem::take(&mut update.cuts));
@@ -524,10 +538,28 @@ impl Scene {
                         .column(&self.device, pipelines, patch, &self.queue);
                 }
                 Role::Seam => self.transitions.seam(&self.device, &self.queue, patch),
-                Role::Cap => unreachable!("caps belong to their column batch"),
             }
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    pub(super) fn ground_revision(&self) -> u64 {
+        self.ground_revision
+    }
+
+    /// The blocks that a cut at layer `y` goes through. Each texel holds 16 of them along x, and
+    /// bit 16 where their column is loaded.
+    pub(super) fn ground(&self, y: i32) -> Vec<u8> {
+        let columns = GROUND_COLUMNS as usize;
+        let mut texels = vec![0; columns * columns * 16 * 4];
+        for (&(cx, _, cz), cells) in &self.ground {
+            let [x, z] = [cx, cz].map(|at| at.rem_euclid(columns as i32) as usize);
+            for (row, bits) in cells.rows(y).into_iter().enumerate() {
+                let at = ((z * 16 + row) * columns + x) * 4;
+                texels[at..at + 4].copy_from_slice(&(u32::from(bits) | 1 << 16).to_le_bytes());
+            }
+        }
+        texels
     }
 
     fn apply_cut_updates(&mut self, updates: Vec<CutUpdate>) {
@@ -909,7 +941,7 @@ impl Scene {
                     pass,
                     &caps.instances,
                     ranges.iter().map(|(_, draw)| draw),
-                    Role::Cap,
+                    Role::Column,
                     motion,
                 );
             }
@@ -918,7 +950,7 @@ impl Scene {
             return;
         };
         let mut bound = false;
-        for (part, indices, instance) in batch.draws(draw.section, phase) {
+        for (part, indices) in batch.draws(draw.section, phase) {
             if part.index_count == 0 || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
             {
                 continue;
@@ -954,7 +986,7 @@ impl Scene {
                 .map_or((&batch.geometry, part.index_offset), |buffer| (buffer, 0));
             let end = start + part.index_count as u64 * part.index_size as u64;
             pass.set_index_buffer(buffer.slice(start..end), part.index_format);
-            pass.draw_indexed(indices, 0, instance..instance + 1);
+            pass.draw_indexed(indices, 0, 0..1);
         }
     }
 }

@@ -2194,6 +2194,11 @@ impl App {
         self.reground();
     }
 
+    pub(crate) fn toggle_highlight_cut(&mut self) {
+        self.preferences.world.highlight_cut ^= true;
+        self.save_preferences();
+    }
+
     pub(crate) fn rail(&self) -> Option<Rail> {
         let tab = self.active_tab()?;
         let (min, max) = tab.layers?;
@@ -4201,5 +4206,25 @@ mod tests {
         draw(&mut rt);
         assert!(rt.find("view-options-trigger").is_none());
         assert!(!rt.state.view_menu);
+    }
+
+    #[test]
+    fn the_view_menu_turns_the_cut_highlight_off_for_good_in_worlds_only() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        assert!(rt.find("highlight-cut").is_none());
+
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        let mut app = world_app(None);
+        app.preferences_path = path.clone();
+        app.preferences.world.highlight_cut = true;
+        let mut rt = runtime(app);
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        click(&mut rt, "highlight-cut");
+        let saved = Preferences::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!saved.world.highlight_cut);
     }
 }

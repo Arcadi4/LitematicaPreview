@@ -87,6 +87,7 @@ impl Compositor<App> for ViewerCompositor {
         let fog = s.world_fog();
         let sun = s.world_sun();
         let transition = s.preferences.world.transition;
+        let highlight_cut = s.preferences.world.highlight_cut;
         let Some(tab) = s.active_tab_mut() else {
             frame.draw_ui();
             return;
@@ -98,6 +99,7 @@ impl Compositor<App> for ViewerCompositor {
         scene.set_world_fog(fog);
         scene.set_world_sun(sun);
         scene.set_column_transition(transition);
+        scene.set_highlight_cut(highlight_cut);
         let captured = capture.map(|capture| (capture, scene.capture(size, &tab.camera)));
         // Time spent idle or decoding a column must not skip its entrance.
         self.terrain_moving = scene.advance_terrain((frame.dt as f32).min(0.05), reduced_motion);

@@ -949,11 +949,12 @@ fn viewport_overlay(kit: &Kit) -> El {
 /// The menu stays open while options are picked, so several can change at once.
 fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let hidden = s.hidden_liquids();
+    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
     let trigger = IconButton::new(Icon::Eye.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label("View options")
-        .help("Choose what the preview hides")
+        .help("Choose what the preview shows")
         .state(if s.view_menu || hidden.any() {
             rune_kit::State::Pressed
         } else {
@@ -967,15 +968,23 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             .checked(hidden.hides(liquid))
             .on_select(move |s: &mut App| s.toggle_liquid(liquid))
     };
-    Menu::new("view-options")
+    let mut menu = Menu::new("view-options")
         .label("View options")
         .placement(Placement::TopStart)
         .trigger(trigger)
         .open(s.view_menu)
         .on_close(|s: &mut App| s.view_menu = false)
         .item(item("hide-water", "Hide Water", Liquid::Water))
-        .item(item("hide-lava", "Hide Lava", Liquid::Lava))
-        .build(kit, layers)
+        .item(item("hide-lava", "Hide Lava", Liquid::Lava));
+    if world {
+        menu = menu.separator().item(
+            MenuItem::new("Highlight Cut")
+                .key("highlight-cut")
+                .checked(s.preferences.world.highlight_cut)
+                .on_select(App::toggle_highlight_cut),
+        );
+    }
+    menu.build(kit, layers)
 }
 
 fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {

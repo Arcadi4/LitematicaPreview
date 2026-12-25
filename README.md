@@ -114,7 +114,7 @@ sudo apt install litematica-preview
 
 - The app shows builds. It does not edit or convert them, and it has no material list.
 - Worlds must be from Java Edition. From Bedrock Edition, the app opens `.mcstructure` files.
-- The layer rail works for schematics, not for worlds.
+- In a world, the layer rail only hides what is above a height.
 
 ## Build from source
 

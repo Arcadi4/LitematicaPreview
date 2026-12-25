@@ -197,8 +197,9 @@ struct VertexOutput {
     @location(0) tex_uv: vec2<f32>,
     @location(1) normal: vec4<f32>,
     @location(2) tint: vec4<f32>,
-    // Source block space y before the camera's centring offset.
-    @location(3) block_y: f32,
+    // Source block space y before the camera's centring offset. Centroid, like `local_xz`: the
+    // sides of blocks above a cut end on it, and a pixel centre past that end would survive it.
+    @location(3) @interpolate(perspective, centroid) block_y: f32,
     // Centroid: an MSAA edge pixel centre can fall past the quad into a
     // neighbouring column, whose motion would then discard the fragment.
     @location(4) @interpolate(perspective, centroid) local_xz: vec2<f32>,

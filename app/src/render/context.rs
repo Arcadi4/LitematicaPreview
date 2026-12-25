@@ -1345,6 +1345,32 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn the_sides_of_blocks_above_a_cut_leave_no_trace_on_it() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let floor = column((0, 0), &[([0.0, 16.0], 0)]);
+        let mut walled = column((0, 0), &[([0.0, 16.0], 0), ([5.0, 11.0], 1)]);
+        // Turns the upper square into a red side that stands on the lower one.
+        let start = walled.parts[1].vertex_offset;
+        let side = walled.geometry[start..start + 96].as_chunks_mut::<24>().0;
+        for (vertex, y) in side.iter_mut().zip([u16::MAX / 4, 0, 0, u16::MAX / 4]) {
+            vertex[2..4].copy_from_slice(&y.to_le_bytes());
+            vertex[4..6].copy_from_slice(&(u16::MAX / 2).to_le_bytes());
+            vertex[16..20].copy_from_slice(&[0, 0, 127, 0]);
+            vertex[20..24].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let [floor, walled] = [floor, walled].map(|batch| load(&gpu, &batch, Caps::default()));
+        let mut camera = overhead((0, 0), 24.0);
+        camera.preset(Preset::Isometric);
+        assert!(capture(&floor, &camera) != capture(&walled, &camera));
+        camera.set_section(Some(LayerRange::new(-64, 0)));
+        let images = [&floor, &walled].map(|scene| capture(scene, &camera));
+        let pairs = images[0].chunks(4).zip(images[1].chunks(4));
+        assert_eq!(pairs.filter(|(clean, cut)| clean != cut).count(), 0);
+    }
+
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Surface {
         Water,

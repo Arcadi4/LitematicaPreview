@@ -6,9 +6,12 @@
 pub mod conditional;
 pub mod directives;
 pub mod expr;
+mod glsl;
 pub mod ids;
 pub mod options;
+pub mod pack;
 pub mod properties;
 pub mod source;
 pub mod textures;
+pub mod translate;
 pub mod types;

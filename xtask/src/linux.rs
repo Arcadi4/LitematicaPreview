@@ -260,6 +260,11 @@ fn stage_and_build_deb(
         &doc_dir.join("Fluent-UI-System-Icons-LICENSE"),
         0o644,
     )?;
+    install_file(
+        &root.join("shaderpack/licenses/glslang.txt"),
+        &doc_dir.join("glslang-LICENSE"),
+        0o644,
+    )?;
 
     verify_desktop_entry(&root.join("app/linux/litematica-preview.desktop"))?;
 
@@ -608,6 +613,14 @@ fn build_appimage(
             .join("usr/share/doc")
             .join(PACKAGE)
             .join("Fluent-UI-System-Icons-LICENSE"),
+        0o644,
+    )?;
+    install_file(
+        &root.join("shaderpack/licenses/glslang.txt"),
+        &appdir
+            .join("usr/share/doc")
+            .join(PACKAGE)
+            .join("glslang-LICENSE"),
         0o644,
     )?;
 

@@ -82,8 +82,9 @@ pub fn run() -> Result<(), String> {
     let mut argv = std::env::args_os().skip(1).peekable();
     if argv.peek().is_some_and(|arg| arg == "--licenses") {
         println!(
-            "Fluent UI System Icons\n\n{}",
-            include_str!("../icons/LICENSE")
+            "Fluent UI System Icons\n\n{}\n\nglslang\n\n{}",
+            include_str!("../icons/LICENSE"),
+            include_str!("../../shaderpack/licenses/glslang.txt")
         );
         return Ok(());
     }

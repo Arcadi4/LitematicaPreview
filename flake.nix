@@ -37,6 +37,7 @@
         install -Dm644 assets/icon.png "$out/share/icons/hicolor/1024x1024/apps/dev.litematica.preview.png"
         install -Dm644 LICENSE "$out/share/licenses/litematica-preview/LICENSE"
         install -Dm644 app/icons/LICENSE "$out/share/licenses/litematica-preview/Fluent-UI-System-Icons-LICENSE"
+        install -Dm644 shaderpack/licenses/glslang.txt "$out/share/licenses/litematica-preview/glslang-LICENSE"
         wrapProgram "$out/bin/LitematicaPreview" \
           --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath windowLibraries}
       '';

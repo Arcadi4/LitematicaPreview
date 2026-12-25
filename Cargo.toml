@@ -26,4 +26,4 @@ strip = "symbols"
 
 # Until 0.5.0 is on crates.io: https://github.com/Arcadi4/litematica-preview-core/pull/14
 [patch.crates-io]
-litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", rev = "ae71a5b02b19444f93cc078bda59e6695d552a55" }
+litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", rev = "ea50e33960078c2b77b3a415cbf15322402526dc" }

@@ -2721,6 +2721,8 @@ mod tests {
     use super::*;
     use crate::render::context::LiveScene;
     use crate::render::pack::shader_host;
+    use crate::section::LayerRange;
+    use crate::world::surface::tests::{Unmapped, mesh};
 
     const VERTEX: &str = "\
 #version 120
@@ -3025,6 +3027,7 @@ void main() {
             source_max: max,
             chunk_coord: None,
             caps: Vec::new(),
+            shaded_caps: None,
             info: PreviewInfo {
                 min,
                 max,
@@ -3190,5 +3193,71 @@ void main() {
         let first = export(&mut scene, &camera);
         draw_live(&gpu, &mut scene, &camera);
         assert_eq!(first, export(&mut scene, &camera));
+    }
+
+    /// Layers of 3x3 bricks around a glass core, in the layout of shader packs.
+    fn layers(range: std::ops::RangeInclusive<i32>) -> MeshBatch {
+        let cells = range.flat_map(|y| (0..9).map(move |cell| [cell % 3, y, cell / 3]));
+        let (core, walls) = cells.partition(|&[x, _, z]| x == 1 && z == 1);
+        mesh(
+            &[("bricks", walls), ("red_stained_glass", core)],
+            Some(&Unmapped),
+        )
+    }
+
+    #[test]
+    fn a_cut_looks_like_a_build_without_the_hidden_layers() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let textured = "uniform sampler2D texture;\nvarying vec3 color;\nvoid main() {\n\
+                        gl_FragData[0] = texture2D(texture, uv) * vec4(color, 1.0);\n}\n";
+        let pack = Arc::new(load(
+            &[
+                ("gbuffers_terrain", textured),
+                ("final", &copy("colortex0")),
+            ],
+            &[(
+                "gbuffers_terrain.vsh",
+                "#version 120\nvarying vec2 uv;\nvarying vec3 color;\nvoid main() {\n    \
+                 gl_Position = ftransform();\n    uv = gl_MultiTexCoord0.xy;\n    \
+                 color = gl_Normal * 0.25 + 0.5;\n}\n",
+            )],
+        ));
+        let image = |batch: &MeshBatch, section, pitch, with_pack: bool| {
+            let (min, max) = ([-0.5; 3], [2.5, 3.5, 2.5]);
+            let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+            scene.prepare(min, max);
+            let pixels: usize = batch.textures.iter().map(|t| t.pixels.len()).sum();
+            let window = scene.upload_window(1);
+            let permit = window.acquire(batch.geometry.len() + pixels, &|| Ok(()));
+            scene.attach(batch, permit.unwrap()).unwrap();
+            let pack = with_pack.then(|| Arc::clone(&pack));
+            scene.set_shader_pack(pack, World::Overworld, 720.0);
+            let mut camera = Camera::new();
+            camera.resize(SIDE as f32, SIDE as f32);
+            camera.set_model_bounds(min, max);
+            camera.set_orientation(0.6, pitch);
+            camera.set_section(section);
+            export(&mut scene, &camera)
+        };
+        let whole = layers(0..=3);
+        for (low, high, pitch) in [(0, 1, 0.9), (2, 3, -0.9)] {
+            let kept = layers(low..=high);
+            for with_pack in [true, false] {
+                let cut = image(&whole, Some(LayerRange::new(low, high)), pitch, with_pack);
+                let expected = image(&kept, None, pitch, with_pack);
+                let differing = cut
+                    .iter()
+                    .zip(&expected)
+                    .filter(|(a, b)| a.abs_diff(**b) > 2)
+                    .count();
+                // Tile edges bleed a little differently in batches of another size.
+                assert!(
+                    differing < cut.len() / 40,
+                    "{differing} values differ in layers {low} to {high}, pack: {with_pack}"
+                );
+            }
+        }
     }
 }

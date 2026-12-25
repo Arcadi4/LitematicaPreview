@@ -155,6 +155,18 @@ impl Tile {
                 }
             }
         }
+        for row in batch.shaded_caps.iter().flat_map(|caps| caps.tops()) {
+            let x = (row.x - cx * WIDTH) as usize;
+            let z = (row.z - cz * WIDTH) as usize;
+            let (xs, zs) = (x..x + row.length as usize, z..z + 1);
+            let height = ((row.y as f32 + 0.5) * SCALE) as i16;
+            let top = row.liquid.map_or(Top::Full, Top::Liquid);
+            if top == Top::Full && row.alpha_mode == 0 {
+                Arc::make_mut(&mut tile.ground).add(layer(height), xs, zs);
+            } else {
+                tile.add(xs, zs, height, top, true);
+            }
+        }
         tile.finish()
     }
 
@@ -446,7 +458,7 @@ impl Axis {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use litematica_preview_core::{
         BlockRule, MeshStream, PreviewOptions, ShaderRules, decode_with_options, load_chunks,
@@ -506,7 +518,7 @@ mod tests {
     }
 
     /// Maps nothing, which still selects the shader layout.
-    struct Unmapped;
+    pub(crate) struct Unmapped;
 
     impl ShaderRules for Unmapped {
         fn block(&self, _: &str, _: &[(&str, &str)]) -> BlockRule {
@@ -518,18 +530,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_shader_layout_gives_the_same_heights_as_the_default_one() {
-        let blocks = [
-            (
-                "stone",
-                vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [0, 0, 1]],
-            ),
-            ("white_carpet", vec![[0, 1, 0]]),
-            ("enchanting_table", vec![[1, 1, 0]]),
-            ("water", vec![[2, 1, 0], [2, 2, 0]]),
-            ("oak_planks", vec![[3, 3, 0]]),
-        ];
+    /// Meshes blocks given by name and position, with `rules` in the layout of shader packs.
+    pub(crate) fn mesh(
+        blocks: &[(&str, Vec<[i32; 3]>)],
+        rules: Option<&dyn ShaderRules>,
+    ) -> MeshBatch {
         let palette: Vec<_> = blocks
             .iter()
             .map(|(name, _)| format!("\"minecraft:{name}\""))
@@ -543,7 +548,7 @@ mod tests {
             })
             .collect();
         let schematic = format!(
-            "{{DataVersion:3953,size:[4,4,2],palette:[{}],data:[{}],entities:[]}}",
+            "{{DataVersion:3953,size:[4,4,4],palette:[{}],data:[{}],entities:[]}}",
             palette.join(","),
             data.join(",")
         );
@@ -556,17 +561,40 @@ mod tests {
         let source = decode_with_options(schematic.as_bytes(), &limits, options, current).unwrap();
         let pack = crate::preview::vanilla_pack().unwrap();
         let config = mesh_config();
-        let heights = |rules: Option<&dyn ShaderRules>| {
-            let mut stream = match rules {
-                Some(rules) => MeshStream::with_rules(&source, &pack, &config, rules, 1, &current),
-                None => MeshStream::new(&source, &pack, &config, 1, &current),
-            }
-            .unwrap();
-            let batch = stream.next(&current).unwrap().unwrap();
-            assert_eq!(batch.vertex_stride == 44, rules.is_some());
-            let mut field = field();
-            let coord = batch.chunk_coord.unwrap();
-            field.insert(coord, Tile::extract(coord, &batch).unwrap());
+        let mut stream = match rules {
+            Some(rules) => MeshStream::with_rules(&source, &pack, &config, rules, 1, &current),
+            None => MeshStream::new(&source, &pack, &config, 1, &current),
+        }
+        .unwrap();
+        let mut batch = stream.next(&current).unwrap().unwrap();
+        assert_eq!(batch.vertex_stride == 44, rules.is_some());
+        if batch.textures.is_empty() {
+            batch.textures.push(stream.take_atlas());
+        }
+        batch
+    }
+
+    fn heights(batch: &MeshBatch) -> Heightfield {
+        let mut field = field();
+        let coord = batch.chunk_coord.unwrap();
+        field.insert(coord, Tile::extract(coord, batch).unwrap());
+        field
+    }
+
+    #[test]
+    fn the_shader_layout_gives_the_same_heights_as_the_default_one() {
+        let blocks = [
+            (
+                "stone",
+                vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [0, 0, 1]],
+            ),
+            ("white_carpet", vec![[0, 1, 0]]),
+            ("enchanting_table", vec![[1, 1, 0]]),
+            ("water", vec![[2, 1, 0]]),
+            ("oak_planks", vec![[3, 3, 0]]),
+        ];
+        let samples = |rules: Option<&dyn ShaderRules>| {
+            let field = heights(&mesh(&blocks, rules));
             let dry = HiddenLiquids {
                 water: true,
                 lava: false,
@@ -585,7 +613,20 @@ mod tests {
             assert_eq!(field.surface_y(0.0, 0.0, None, VISIBLE), Some(0.5625));
             heights
         };
-        assert_eq!(heights(Some(&Unmapped)), heights(None));
+        assert_eq!(samples(Some(&Unmapped)), samples(None));
+    }
+
+    #[test]
+    fn cuts_through_the_shader_layout_expose_solid_layers() {
+        let column = |x: i32| (0..4).map(|y| [x, y, 0]).collect();
+        let blocks = [("stone", column(0)), ("water", column(1))];
+        let field = heights(&mesh(&blocks, Some(&Unmapped)));
+        for layer in 0..3 {
+            for x in [0.0, 1.0] {
+                let height = field.surface_y(x, 0.0, Some(layer), VISIBLE);
+                assert_eq!(height, Some(f64::from(layer) + 0.5));
+            }
+        }
     }
 
     #[test]

@@ -105,6 +105,7 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
         vertex_count: 4,
         index_count: 6,
         caps: Vec::new(),
+        shaded_caps: None,
         info,
     };
     // Both Core layouts describe the same screen-space quad after centering.
@@ -579,6 +580,7 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
         vertex_count: 4,
         index_count: 6,
         caps: Vec::new(),
+        shaded_caps: None,
         info,
     };
     let camera = FrameCamera {
@@ -756,6 +758,7 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
         vertex_count: 8,
         index_count: 12,
         caps: Vec::new(),
+        shaded_caps: None,
         info,
     };
     let camera = FrameCamera {

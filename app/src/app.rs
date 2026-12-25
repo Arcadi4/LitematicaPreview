@@ -1809,7 +1809,7 @@ impl App {
                         .fold(batch.geometry.len(), |size, texture| {
                             size.saturating_add(texture.pixels.len())
                         });
-                    admit(bytes)?;
+                    admit(bytes + preview::cap_bytes(&batch))?;
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
                     scene()?

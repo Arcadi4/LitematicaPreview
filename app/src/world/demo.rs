@@ -213,6 +213,7 @@ fn copy(batch: &MeshBatch) -> MeshBatch {
         vertex_stride: batch.vertex_stride,
         parts: batch.parts.clone(),
         caps: batch.caps.clone(),
+        shaded_caps: batch.shaded_caps.clone(),
         textures: Vec::new(),
         origin: batch.origin,
         extent: batch.extent,

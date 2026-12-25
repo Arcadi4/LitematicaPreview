@@ -1606,7 +1606,7 @@ mod tests {
         let mut camera = Camera::new();
         camera.resize(SIDE as f32, SIDE as f32);
         camera.set_world([7.5, 0.5, 7.5], 24.0, true);
-        let render = |batch: &MeshBatch| capture(&load(&gpu, batch, Caps::default()), &camera);
+        let render = |batch: &MeshBatch| capture(&mut load(&gpu, batch, Caps::default()), &camera);
         let default = || column((0, 0), &[([0.0, 16.0], 0), ([6.0, 10.0], 4)]);
         let mut batch = shaded(default());
         let expected = render(&default());

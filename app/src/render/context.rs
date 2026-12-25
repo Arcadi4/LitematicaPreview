@@ -632,7 +632,11 @@ impl LiveScene {
     /// are untouched; only the shared camera and environment uniforms and the
     /// shadow map are rewritten, and the next scene pass refreshes them before
     /// it draws. A shader pack draws into targets of its own, and its errors are returned.
-    pub fn capture(&self, size: (u32, u32), camera: &Camera) -> Result<CaptureJob, RenderError> {
+    pub fn capture(
+        &mut self,
+        size: (u32, u32),
+        camera: &Camera,
+    ) -> Result<CaptureJob, RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         if !self.has_visible_batch || self.scene.is_none() {
             return Err(RenderError::Capture(String::from(
@@ -679,8 +683,10 @@ impl LiveScene {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("preview capture"),
             });
-        let scene = self.scene.as_ref();
-        if let (Some(pack), Some(scene)) = (self.pack.drawing(camera, scene), scene) {
+        let pack = self.pack.drawing(camera, self.scene.as_ref());
+        if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
+            // The live view may not have drawn from here yet.
+            scene.sort_blended(camera.eye_position());
             let frame = self
                 .pack
                 .frame(self.id, self.model_bounds.unwrap_or_default());
@@ -1435,7 +1441,7 @@ pub(crate) mod tests {
             .expect("the batch is well formed");
     }
 
-    pub(crate) fn capture(scene: &LiveScene, camera: &Camera) -> Vec<u8> {
+    pub(crate) fn capture(scene: &mut LiveScene, camera: &Camera) -> Vec<u8> {
         let job = scene.capture((SIDE, SIDE), camera).unwrap();
         job.finish().unwrap().into_rgba()
     }
@@ -1446,11 +1452,11 @@ pub(crate) mod tests {
             return;
         };
         let batch = column((0, 0), &[([0.0, 16.0], 0)]);
-        let scene = load(&gpu, &batch, Caps::default());
+        let mut scene = load(&gpu, &batch, Caps::default());
         let mut camera = overhead((0, 0), 8.0);
-        let whole = middle(&capture(&scene, &camera), SIDE);
+        let whole = middle(&capture(&mut scene, &camera), SIDE);
         camera.set_section(Some(LayerRange::new(3, 4)));
-        assert_eq!(middle(&capture(&scene, &camera), SIDE), whole);
+        assert_eq!(middle(&capture(&mut scene, &camera), SIDE), whole);
     }
 
     #[test]
@@ -1478,11 +1484,11 @@ pub(crate) mod tests {
         ];
         for hide in hide {
             let mut camera = overhead((0, 0), 8.0);
-            let image = capture(&scene, &camera);
+            let image = capture(&mut scene, &camera);
             let (shaded, open) = (floor(&image, 5), floor(&image, 11));
             assert!(shaded + 20 < open, "no shadow to clear: {shaded} {open}");
             hide(&mut camera);
-            let image = capture(&scene, &camera);
+            let image = capture(&mut scene, &camera);
             assert_eq!(floor(&image, 5), open, "a hidden caster still shades");
         }
     }
@@ -1503,12 +1509,13 @@ pub(crate) mod tests {
             vertex[16..20].copy_from_slice(&[0, 0, 127, 0]);
             vertex[20..24].copy_from_slice(&[255, 0, 0, 255]);
         }
-        let [floor, walled] = [floor, walled].map(|batch| load(&gpu, &batch, Caps::default()));
+        let [mut floor, mut walled] =
+            [floor, walled].map(|batch| load(&gpu, &batch, Caps::default()));
         let mut camera = overhead((0, 0), 24.0);
         camera.preset(Preset::Isometric);
-        assert!(capture(&floor, &camera) != capture(&walled, &camera));
+        assert!(capture(&mut floor, &camera) != capture(&mut walled, &camera));
         camera.set_section(Some(LayerRange::new(-64, 0)));
-        let images = [&floor, &walled].map(|scene| capture(scene, &camera));
+        let images = [&mut floor, &mut walled].map(|scene| capture(scene, &camera));
         let pairs = images[0].chunks(4).zip(images[1].chunks(4));
         assert_eq!(pairs.filter(|(clean, cut)| clean != cut).count(), 0);
     }
@@ -1580,7 +1587,7 @@ pub(crate) mod tests {
                 for index in order {
                     attach(&mut scene, &batches[index], Caps::default());
                 }
-                capture(&scene, &across())
+                capture(&mut scene, &across())
             });
             let [red, _, blue, _] = middle(&shown[0], SIDE);
             assert!(blue > 0, "{lower:?} is not behind {upper:?}");
@@ -1659,7 +1666,7 @@ pub(crate) mod tests {
         }
         let mut camera = overhead((0, 0), span);
         camera.set_section(Some(LayerRange::new(-64, 0)));
-        capture(&load(gpu, &batch, Caps::default()), &camera)
+        capture(&mut load(gpu, &batch, Caps::default()), &camera)
     }
 
     /// Spans whose blocks are large and small on screen.
@@ -1709,7 +1716,7 @@ pub(crate) mod tests {
             let mut camera = overhead((0, 0), span);
             camera.set_section(Some(LayerRange::new(-64, 0)));
             scene.set_highlight_cut(highlight);
-            let image = capture(&scene, &camera);
+            let image = capture(&mut scene, &camera);
             let start = (SIDE / 2 * SIDE) as usize;
             let row = &image.as_chunks::<4>().0[start..start + SIDE as usize];
             row.iter().map(|pixel| pixel[0]).collect()
@@ -1764,7 +1771,7 @@ pub(crate) mod tests {
             };
             let mut camera = overhead(far, span);
             camera.set_section(Some(LayerRange::new(-64, 0)));
-            let instanced = capture(&load(&gpu, &column(far, &[]), caps), &camera);
+            let instanced = capture(&mut load(&gpu, &column(far, &[]), caps), &camera);
             let indexed = cut_face(&gpu, span, (0, None), true);
             assert!(instanced == indexed, "caps differ across {span} blocks");
         }

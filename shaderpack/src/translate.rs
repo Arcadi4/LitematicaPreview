@@ -3521,10 +3521,13 @@ impl Outputs {
         Some((leaf.scalar, value))
     }
 
-    fn alpha(&self) -> Option<String> {
-        match self.value(0)? {
-            (Scalar::Float, value) => Some(format!("({value}).a")),
-            _ => None,
+    /// The alpha the game tests by itself. Programs with `out` variables test their own, and may
+    /// store something else there.
+    fn alpha(&self) -> Option<&'static str> {
+        const FIRST: &str = "lp_FragData[0]";
+        match self.written.get(&0) {
+            Some(leaf) => (leaf.target == FIRST).then_some("lp_FragData[0].a"),
+            None => self.broadcast.then_some("lp_FragColor.a"),
         }
     }
 
@@ -4129,6 +4132,32 @@ mod tests {
         assert_eq!(modules.layout.textures.len(), 1);
         assert_eq!(modules.layout.textures[0].name, "texture");
         assert!(modules.fragment.contains("discard"));
+    }
+
+    #[test]
+    fn only_legacy_outputs_are_alpha_tested() {
+        let discards = |fragment: &str| {
+            let modules = Program {
+                fragment,
+                alpha_test: Some(AlphaTest {
+                    compare: Compare::Greater,
+                    reference: 0.25,
+                }),
+                ..Program::default()
+            }
+            .translate();
+            modules.fragment.contains("discard")
+        };
+        assert!(discards(
+            "#version 130\nin vec2 uv;\nvoid main() { gl_FragData[0] = uv.xyxy; }"
+        ));
+        assert!(discards(
+            "#version 130\nin vec2 uv;\nvoid main() { gl_FragColor = uv.xyxy; }"
+        ));
+        assert!(!discards(
+            "#version 330\nin vec2 uv;\nlayout(location = 0) out vec4 data;\n\
+             void main() { data = uv.xyxy; }"
+        ));
     }
 
     #[test]

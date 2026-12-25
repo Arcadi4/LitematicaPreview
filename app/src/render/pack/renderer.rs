@@ -1951,6 +1951,9 @@ impl View {
         let has_own_depth = self.custom.get(CENTER_DEPTH).is_some();
         for unit in &kit.units {
             let (_, layout) = unit.place.layout(&kit.pack);
+            // Without a test nothing may be discarded.
+            let test = unit.place.settings(&kit.pack).alpha_test;
+            let alpha_reference = test.map(|test| test.map_or(0.0, |test| test.reference));
             if layout.uniform_size == 0 {
                 continue;
             }
@@ -1959,6 +1962,7 @@ impl View {
                 layout.uniform_size,
                 &self.standard,
                 &self.custom,
+                alpha_reference,
                 &mut self.scratch,
             );
             if let Some(offset) = unit.center_depth

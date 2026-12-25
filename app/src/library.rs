@@ -450,13 +450,17 @@ impl Library {
         (row.and_then(Item::world).cloned()).or_else(|| world::world_of(source))
     }
 
-    /// Selects the row of `source` and unfolds the tree down to it. False when it has none.
+    /// Selects the row of `source` and unfolds the tree down to it, or selects nothing while
+    /// the filter hides it. False when it has none.
     pub(crate) fn reveal(&mut self, source: &Source, tx: &mut Tx) -> bool {
         let Some(id) = self.find(source).map(str::to_owned) else {
             return false;
         };
-        // The tree brings the row back when the filter hides it.
-        self.matched += usize::from(!self.tree.is_match(&id));
+        if !self.tree.is_match(&id) {
+            // The tree would add the row to the matches.
+            self.tree.clear_selection();
+            return true;
+        }
         self.tree.reveal(&id, tx)
     }
 
@@ -1184,7 +1188,8 @@ mod tests {
             Some("keep")
         );
         assert!(library.reveal(&at("farms/iron.nbt"), &mut Tx::default()));
-        assert_eq!(library.matched(), library.matches().count());
+        assert_eq!(shown(&library), ["castles", "  keep", "  tower"]);
+        assert_eq!((library.matched(), library.matches().count()), (2, 2));
         library.filter("");
         assert_eq!(library.matched(), 4);
     }

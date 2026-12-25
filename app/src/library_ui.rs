@@ -98,6 +98,14 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .key("sidebar-texture-packs"),
         )
         .footer(
+            SidebarRow::new("Shader Packs")
+                .icon(Icon::Color.glyph())
+                .height(32.0)
+                .on_select(|s: &mut App, _| s.open_page(Page::ShaderPacks))
+                .build(kit)
+                .key("sidebar-shader-packs"),
+        )
+        .footer(
             SidebarRow::new("Preferences")
                 .icon(Icon::Settings.glyph())
                 .detail(SETTINGS_SHORTCUT)

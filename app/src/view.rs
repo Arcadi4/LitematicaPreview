@@ -18,7 +18,7 @@ use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
-use crate::{library_ui, preferences_ui, preview, update};
+use crate::{library_ui, preferences_ui, preview, shader_packs_ui, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -43,7 +43,7 @@ pub(crate) fn instant_exit(enter: Transition) -> Transition {
     }
 }
 
-fn replace() -> Transition {
+pub(crate) fn replace() -> Transition {
     instant_exit(reveal())
 }
 
@@ -70,12 +70,17 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         Page::Viewer => "page-viewer",
         Page::Preferences => "page-preferences",
         Page::TexturePacks => "page-texture-packs",
+        Page::ShaderPacks => "page-shader-packs",
     };
     let mut layers = vec![toasts(s, &kit)];
     let base = match s.page {
         Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
         Page::TexturePacks => page_shell(cx, &kit, "Texture Packs", texture_packs(s, &kit)),
+        Page::ShaderPacks => {
+            let body = shader_packs_ui::view(s, &kit, &mut layers);
+            page_shell(cx, &kit, "Shader Packs", body)
+        }
     }
     .key(page_key)
     .transition(instant_exit(Transition::opacity().springs(PAGE_SPRINGS)))
@@ -140,6 +145,15 @@ fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
                     .on_press(|s: &mut App| s.open_page(Page::TexturePacks))
                     .build(kit)
                     .key("texture-packs"),
+            )
+            .trailing(
+                IconButton::new(Icon::Color.glyph())
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Shader Packs")
+                    .help("Manage shader packs")
+                    .on_press(|s: &mut App| s.open_page(Page::ShaderPacks))
+                    .build(kit)
+                    .key("shader-packs"),
             )
             .trailing(
                 IconButton::new(Icon::Settings.glyph())

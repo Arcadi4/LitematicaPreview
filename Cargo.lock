@@ -1307,6 +1307,7 @@ dependencies = [
  "image",
  "libc",
  "litematica-preview-core",
+ "litematica-shaderpack",
  "nucleation",
  "parking_lot",
  "pollster",

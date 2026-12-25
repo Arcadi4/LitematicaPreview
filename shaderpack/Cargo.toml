@@ -1,0 +1,19 @@
+[package]
+name = "litematica-shaderpack"
+version = "0.0.0"
+description = "Loads Iris and OptiFine shader packs and translates them for Litematica Preview's renderer."
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+rustc-hash = "2"
+serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1238,6 +1238,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "litematica-shaderpack"
+version = "0.0.0"
+dependencies = [
+ "image",
+ "rustc-hash",
+ "serde_json",
+ "tempfile",
+ "zip 9.10.1",
+]
+
+[[package]]
 name = "litrs"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

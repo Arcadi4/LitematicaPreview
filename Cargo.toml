@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "xtask"]
+members = ["app", "shaderpack", "xtask"]
 resolver = "2"
 
 [workspace.package]

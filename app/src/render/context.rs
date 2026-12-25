@@ -1299,6 +1299,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_world_cut_keeps_what_lies_below_the_rail() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        let scene = load(&gpu, &batch, Caps::default());
+        let mut camera = overhead((0, 0), 8.0);
+        let whole = middle(&capture(&scene, &camera), SIDE);
+        camera.set_section(Some(LayerRange::new(3, 4)));
+        assert_eq!(middle(&capture(&scene, &camera), SIDE), whole);
+    }
+
+    #[test]
     fn hiding_a_caster_alone_clears_its_shadow() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;

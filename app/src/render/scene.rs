@@ -710,7 +710,7 @@ impl Scene {
         let mut draw = Draw {
             pipelines,
             frustum: camera.frustum(),
-            section: camera.section(),
+            section: camera.drawn_layers(),
             hidden: camera.hidden_liquids(),
             shadow: false,
             animating: transitions.is_some(),
@@ -747,7 +747,7 @@ impl Scene {
         let mut draw = Draw {
             pipelines,
             frustum,
-            section: camera.section(),
+            section: camera.drawn_layers(),
             hidden: camera.hidden_liquids(),
             shadow: true,
             animating: transitions.is_some(),

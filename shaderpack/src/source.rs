@@ -45,8 +45,6 @@ pub struct ProgramFiles {
 }
 
 impl World {
-    const ALL: [Self; 3] = [Self::Overworld, Self::Nether, Self::End];
-
     fn prefix(self) -> &'static str {
         match self {
             Self::Overworld => "world0/",
@@ -147,16 +145,11 @@ impl PackSource {
     /// - With a `dimension.properties`, they come from the folder it assigns, or
     ///   from the root when it assigns none.
     /// - Otherwise they come from the dimension's `world` folder, or from the
-    ///   root when the pack has no `world` folder at all.
+    ///   root when the pack has no such folder.
     pub fn programs(&self, dimension: World) -> BTreeMap<String, ProgramFiles> {
         let prefix: Cow<'_, str> = match self.text("dimension.properties") {
             Some(properties) => assigned_prefix(&properties, dimension).into(),
-            None if World::ALL
-                .iter()
-                .any(|world| self.under(world.prefix()).next().is_some()) =>
-            {
-                dimension.prefix().into()
-            }
+            None if self.under(dimension.prefix()).next().is_some() => dimension.prefix().into(),
             None => "".into(),
         };
 
@@ -725,10 +718,10 @@ mod tests {
     }
 
     #[test]
-    fn a_world_folder_hides_the_root() {
+    fn a_world_folder_hides_the_root_in_its_dimension() {
         let source = pack(&[("final.fsh", ""), ("world0/composite.fsh", "")]);
         assert_eq!(program_names(&source, World::Overworld), ["composite"]);
-        assert!(source.programs(World::Nether).is_empty());
+        assert_eq!(program_names(&source, World::Nether), ["final"]);
     }
 
     #[test]

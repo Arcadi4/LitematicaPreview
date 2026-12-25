@@ -962,7 +962,8 @@ fn viewport_overlay(kit: &Kit) -> El {
 /// The menu stays open while options are picked, so several can change at once.
 fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let hidden = s.hidden_liquids();
-    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
+    let highlights =
+        s.active_tab().is_some_and(|tab| tab.camera.is_world()) && !s.pack_lights_view();
     let trigger = IconButton::new(Icon::Eye.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -989,7 +990,7 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .on_close(|s: &mut App| s.view_menu = false)
         .item(item("hide-water", "Hide Water", Liquid::Water))
         .item(item("hide-lava", "Hide Lava", Liquid::Lava));
-    if world {
+    if highlights {
         menu = menu.separator().item(
             MenuItem::new("Highlight Cut")
                 .key("highlight-cut")

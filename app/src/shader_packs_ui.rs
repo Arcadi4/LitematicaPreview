@@ -208,6 +208,16 @@ impl App {
         }
     }
 
+    /// Whether a shader pack draws the active tab, which then shows nothing that only the
+    /// built-in lighting draws.
+    pub(crate) fn pack_lights_view(&self) -> bool {
+        self.shader_pack.is_some()
+            && !matches!(self.shader_status, ShaderStatus::Failed(_))
+            && self
+                .active_tab()
+                .is_some_and(|tab| !tab.camera.is_orthographic())
+    }
+
     /// The dimension of the active tab.
     pub(crate) fn shader_world(&self) -> World {
         self.active_tab()

@@ -538,6 +538,8 @@ pub struct WorldSettings {
     /// Render radius in 16-block columns around the camera focus.
     pub render_distance: u32,
     pub fog: bool,
+    /// Draws a sky behind the terrain in place of the app's own background.
+    pub sky_sphere: bool,
     /// Minute of the day that places the sun.
     pub sun_minute: u32,
     /// Whether ground that a cut goes through gets an even tone and an outline.
@@ -553,6 +555,7 @@ impl Default for WorldSettings {
             enabled: true,
             render_distance: 24,
             fog: true,
+            sky_sphere: false,
             sun_minute: 14 * 60 + 30,
             highlight_cut: true,
             memory_mb: 256,

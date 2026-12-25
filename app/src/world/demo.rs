@@ -31,6 +31,11 @@ const ENTER_STEP: f32 = 0.15;
 const LEAVE_START: f32 = 3.6;
 const LEAVE_STEP: f32 = 0.1;
 const CORE_STEP: f32 = 0.07;
+/// The lens and lowest view that keep the horizon above the terrain.
+const HORIZON_FOV: f32 = 50.0;
+const HORIZON_MIN_PITCH: f32 = 0.1;
+/// Blocks that view spans vertically at the terrain's centre.
+const HORIZON_SPAN: f32 = 124.0;
 
 pub(crate) struct Sample {
     batches: Vec<MeshBatch>,
@@ -359,6 +364,29 @@ impl Preview {
         Ok(())
     }
 
+    /// Draws the terrain under the sun at `minute`, before the horizon of the world's sky or
+    /// before nothing. Its framing replaces the one [`Self::encode`] chooses, so a preview uses
+    /// only one of the two.
+    pub(crate) fn encode_background(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        minute: f32,
+        sky: bool,
+        size: (u32, u32),
+        orientation: [f32; 2],
+    ) -> Result<wgpu::TextureView, String> {
+        self.scene.set_world_sun(Some(minute));
+        self.scene.set_world_sky(sky.then_some(minute));
+        if self.fitted.replace(size) != Some(size) {
+            self.camera.set_fov(HORIZON_FOV);
+            self.camera.resize(size.0 as f32, size.1 as f32);
+            let span = HORIZON_SPAN * (1.25 / self.camera.aspect()).max(1.0);
+            self.camera
+                .set_island(self.sample.centre(), 256.0, span, HORIZON_MIN_PITCH);
+        }
+        self.render(encoder, size, orientation)
+    }
+
     pub(crate) fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -377,6 +405,15 @@ impl Preview {
                 self.camera.zoom(0.93);
             }
         }
+        self.render(encoder, size, orientation)
+    }
+
+    fn render(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        size: (u32, u32),
+        orientation: [f32; 2],
+    ) -> Result<wgpu::TextureView, String> {
         self.camera.set_orientation(orientation[0], orientation[1]);
         let (view, _) = self
             .scene

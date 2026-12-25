@@ -1,10 +1,10 @@
 //! Sky, clouds and an orbiting block sun around a scene. They share its depth buffer, so
-//! terrain hides what passes behind it.
+//! terrain hides what passes behind it. Streamed worlds use only the sky, with its own sun.
 
 use rune::wgpu;
 
 use crate::render::camera::Camera;
-use crate::render::math::{Vec3, add3, sub3};
+use crate::render::math::{Mat4, Vec3, add3, sub3};
 use crate::render::sun;
 
 const VALUES: usize = 44;
@@ -54,16 +54,39 @@ impl DaylightFrame {
                 sun::angle(view.last),
             ),
         ];
+        Self::pack(
+            &frame.view_projection,
+            rows,
+            ((view.last - view.first) / 60.0) as u32 + 1,
+        )
+    }
+
+    /// A sky infinitely far from the camera, for [`Daylight::draw_behind`] alone. It depends
+    /// on where the camera looks but not where it stands. Parallel views borrow the
+    /// perspective lens, since their rays would all meet the sky at one point.
+    pub(crate) fn world(camera: &Camera, minute: f32) -> Self {
+        let [right, up] = camera.lens();
+        let rows = [
+            (right, 0.0),
+            (up, 0.0),
+            (camera.forward(), 0.0),
+            // An orbit of zero selects the world sky in the shader.
+            ([0.0; 3], 0.0),
+            ([0.0; 3], sun::angle(minute)),
+            (sun::direction(sun::NOON), 0.0),
+            ([0.0; 3], 0.0),
+        ];
+        Self::pack(&[0.0; 16], rows, 0)
+    }
+
+    fn pack(view_projection: &Mat4, rows: [(Vec3, f32); 7], hours: u32) -> Self {
         let mut values = [0.0; VALUES];
-        values[..16].copy_from_slice(&frame.view_projection);
+        values[..16].copy_from_slice(view_projection);
         for (slot, (vector, scalar)) in values[16..].chunks_mut(4).zip(rows) {
             slot[..3].copy_from_slice(&vector);
             slot[3] = scalar;
         }
-        Self {
-            values,
-            hours: ((view.last - view.first) / 60.0) as u32 + 1,
-        }
+        Self { values, hours }
     }
 }
 

@@ -15,6 +15,7 @@ use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
+use crate::packs_ui::PackUi;
 use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
@@ -390,6 +391,8 @@ pub(crate) struct App {
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
+    pub(crate) pack_order: rune_kit::SortableState,
+    pub(crate) texture_ui: PackUi,
     pub(crate) pack_busy: bool,
     pub(crate) shader_library: ShaderPackLibrary,
     pub(crate) shader_packs: ShaderPackState,
@@ -427,7 +430,7 @@ pub(crate) struct App {
     images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
-    pack_library: TexturePackLibrary,
+    pub(crate) pack_library: TexturePackLibrary,
     send: Sender<Handler>,
     receive: Receiver<Handler>,
     dispatch: Option<Dispatch>,
@@ -524,6 +527,8 @@ impl App {
             browse_direction: 1,
             capture: None,
             packs,
+            pack_order: rune_kit::SortableState::new(),
+            texture_ui: PackUi::default(),
             pack_busy: false,
             shader_library,
             shader_packs,
@@ -2621,56 +2626,6 @@ impl App {
             move || update::install(&release),
             |s, result, _| {
                 s.update_state = result.map_or_else(State::Failed, |()| State::Installed);
-            },
-        );
-    }
-
-    pub(crate) fn show_texture_picker(&mut self, tx: &mut Tx) {
-        tx.open_file(
-            rune::FileDialogOptions {
-                title: "Import a Minecraft resource pack".into(),
-                ..Default::default()
-            }
-            .filter("Resource pack ZIP", &["zip"]),
-            |s: &mut App, result, _| match result {
-                Ok(Some(path)) => s.change_packs(move |library| {
-                    let bytes = std::fs::read(&path)
-                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    library.import(&name, &bytes, |bytes| {
-                        preview::validate_texture_pack(&name, bytes)
-                    })?;
-                    Ok(())
-                }),
-                Ok(None) => (),
-                Err(error) => s.notice = Some(error.to_string()),
-            },
-        );
-    }
-
-    pub(crate) fn change_packs(
-        &mut self,
-        work: impl FnOnce(&TexturePackLibrary) -> Result<(), String> + Send + 'static,
-    ) {
-        if self.pack_busy {
-            return;
-        }
-        self.pack_busy = true;
-        let library = self.pack_library.clone();
-        self.background(
-            move || {
-                work(&library)?;
-                library.state().map(|state| state.packs)
-            },
-            |s, result, _| {
-                s.pack_busy = false;
-                match result {
-                    Ok(packs) => {
-                        s.packs = packs;
-                        s.reload_previews();
-                    }
-                    Err(error) => s.notice = Some(error),
-                }
             },
         );
     }

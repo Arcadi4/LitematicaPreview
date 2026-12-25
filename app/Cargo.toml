@@ -43,6 +43,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
   "menu",
   "shell-layout",
+  "sortable",
 ] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

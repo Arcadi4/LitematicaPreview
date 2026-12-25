@@ -3,7 +3,7 @@
 ## Features
 
 - Open a folder to browse every schematic and world below it as a tree. Find one by name with Ctrl+F (⌘F on macOS), and choose a folder to open at launch in Preferences → Library ([#77](https://github.com/Arcadi4/LitematicaPreview/issues/77)).
-- Hide everything above a height in a streamed world to look into caves and buildings. Drag or scroll the layer rail, which marks the highest loaded layer and sticks to it as you drag past. The cut shows solid ground with its own texture, and copied and saved images match it.
+- Hide everything above a height in a streamed world to look into caves and buildings. Drag or scroll the layer rail, which marks the highest loaded layer and sticks to it as you drag past. Cut ground turns into flat, dark areas with one colour per material and a white outline, at any zoom and in copied and saved images. Turn that off with Highlight Cut in the View options.
 - Hide water or lava in worlds and schematics with the new View options button.
 
 ## Improvements

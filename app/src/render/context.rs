@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Opaque backdrop for browser thumbnails, which never expose transparency.
 const THUMBNAIL_CLEAR: [f64; 3] = [0.00335, 0.00518, 0.00802];
 
+/// Points between the edge of a cut and the end of the line drawn around it.
+const CUT_LINE: f32 = 1.5;
+
 /// Format of every presentation and capture target. The Rune compositor
 /// samples the same sRGB view, so its blit pipeline must declare this format.
 pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -98,6 +101,8 @@ pub struct LiveScene {
     fog: bool,
     /// Minute of the day that places the sun over a streamed world.
     sun: Option<f32>,
+    /// Whether cut ground stands out from the rest.
+    highlight_cut: bool,
     /// Surroundings drawn with the scene. Not part of the shadow map's content.
     daylight: Option<(Daylight, DaylightFrame)>,
     /// Seconds of terrain motion so far; ages the shadow map.
@@ -155,6 +160,8 @@ struct Targets {
     /// Scene identity and snapshot of the frame currently in the presentation.
     content: Option<(u64, EncodedFrame)>,
     shadow: Option<ShadowContent>,
+    /// Scene, layer and revision of the cut that `Pipelines::write_ground` last uploaded.
+    ground: Option<(u64, i32, u64)>,
 }
 
 impl LiveScene {
@@ -183,6 +190,7 @@ impl LiveScene {
             has_visible_batch: false,
             fog: false,
             sun: None,
+            highlight_cut: false,
             daylight: None,
             clock: 0.0,
             transition: ColumnTransition::default(),
@@ -213,6 +221,7 @@ impl LiveScene {
             has_visible_batch: false,
             fog: false,
             sun: None,
+            highlight_cut: false,
             daylight: None,
             clock: 0.0,
             transition: self.transition,
@@ -374,6 +383,13 @@ impl LiveScene {
         }
     }
 
+    pub(crate) fn set_highlight_cut(&mut self, highlight: bool) {
+        if self.highlight_cut != highlight {
+            self.highlight_cut = highlight;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Surrounds the live view with a sky and an orbiting sun. Captures leave them out.
     pub(crate) fn set_daylight(&mut self, frame: DaylightFrame) {
         match &mut self.daylight {
@@ -405,6 +421,26 @@ impl LiveScene {
         scene.animating()
     }
 
+    /// The camera of the scene pass for a target this many pixels high.
+    fn scene_frame(&self, camera: &Camera, height: u32) -> FrameCamera {
+        let mut frame = camera.frame_camera(false);
+        if self.highlight_cut && camera.is_world() && camera.section().is_some() {
+            let [_, middle] = camera.viewport_center();
+            frame.section[3] = CUT_LINE * height as f32 / (middle * 2.0);
+        }
+        frame
+    }
+
+    fn write_ground(&self, content: &mut Option<(u64, i32, u64)>, camera: &Camera) {
+        let Some((scene, cut)) = self.scene.as_ref().zip(camera.section()) else {
+            return;
+        };
+        let next = (self.id, cut.high, scene.ground_revision());
+        if self.highlight_cut && camera.is_world() && content.replace(next) != Some(next) {
+            (self.pipelines).write_ground(&self.queue, &scene.ground(cut.high));
+        }
+    }
+
     /// Encodes the scene at `size` and returns an owned clone of the
     /// premultiplied sRGB view to blit. Empty and loading scenes produce a
     /// transparent view, so the UI backdrop shows through and readback can
@@ -429,7 +465,7 @@ impl LiveScene {
         self.device_status.check().map_err(RenderError::Device)?;
         let size = backing_size(size, self.max_texture_side());
         let grid = camera.frame_camera(true);
-        let scene_frame = camera.frame_camera(false);
+        let scene_frame = self.scene_frame(camera, size.1);
         let grid_visible = camera.grid_visible();
         let hidden_liquids = camera.hidden_liquids();
         let daylight = self.daylight.as_ref().map(|(_, frame)| *frame);
@@ -467,6 +503,7 @@ impl LiveScene {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
+        self.write_ground(&mut targets.ground, camera);
         if let Some((daylight, frame)) = &self.daylight {
             daylight.write(&self.queue, frame);
         }
@@ -558,8 +595,9 @@ impl LiveScene {
         self.pipelines.write_cameras(
             &self.queue,
             camera.frame_camera(true),
-            camera.frame_camera(false),
+            self.scene_frame(camera, height),
         );
+        self.write_ground(&mut self.targets.lock().ground, camera);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1187,6 +1225,7 @@ pub(crate) mod tests {
     use super::{LiveScene, backing_size, padded_stride};
     use crate::render::camera::{Camera, Preset};
     use crate::section::{HiddenLiquids, LayerRange};
+    use crate::world::surface::Cells;
     use crate::world::terrain::{Caps, TerrainUpdate};
     use litematica_preview_core::{
         CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, Texture,
@@ -1520,33 +1559,70 @@ pub(crate) mod tests {
         capture(&load(gpu, &batch, Caps::default()), &camera)
     }
 
-    /// Spans whose blocks are large enough on screen for full stripes, and too small for any.
+    /// Spans whose blocks are large and small on screen.
     const NEAR: f32 = 2.0;
-    const FAR: [f32; 2] = [32.0, 128.0];
+    const FAR: f32 = 32.0;
 
     #[test]
-    fn dry_caps_are_striped_up_close_and_evenly_darker_far_away() {
+    fn cut_ground_and_its_outline_look_the_same_at_every_distance() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
-        let change = |span, material| {
-            let plain = cut_face(&gpu, span, material, false);
-            let capped = cut_face(&gpu, span, material, true);
-            let pairs = plain.iter().zip(&capped);
-            let change = pairs.map(|(plain, capped)| i16::from(*capped) - i16::from(*plain));
-            (change.clone().min().unwrap(), change.max().unwrap())
-        };
-        for material in [(0, None), (1, None)] {
-            let (darker, lighter) = change(NEAR, material);
-            assert!(darker < -8 && lighter > 8, "{darker} {lighter}");
-            for span in FAR {
-                let (darker, lighter) = change(span, material);
-                assert!(
-                    darker < -4 && lighter == 0,
-                    "striped across {span} blocks: {darker} {lighter}"
-                );
-            }
+        let mut batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        // A grainy texture on every block, and uneven shade over them.
+        let corners = [[0.0, 0.0], [0.0, 16.0], [16.0, 16.0], [16.0, 0.0f32]];
+        for (vertex, uv) in batch
+            .geometry
+            .as_chunks_mut::<24>()
+            .0
+            .iter_mut()
+            .zip(corners)
+        {
+            vertex[8..12].copy_from_slice(&uv[0].to_le_bytes());
+            vertex[12..16].copy_from_slice(&uv[1].to_le_bytes());
+            vertex[20..23].fill(255 - uv[0] as u8 * 6);
         }
+        batch.textures[0] = Texture {
+            index: 0,
+            width: 16,
+            height: 16,
+            pixels: (0..256u32)
+                .flat_map(|i| [100 + (i * 37 % 70) as u8, 100, 100, 255])
+                .collect(),
+            repeat: true,
+        };
+        let mut scene = LiveScene::new(&gpu.device, &gpu.queue);
+        scene.prepare(batch.info.min, batch.info.max);
+        // Solid up to the middle of the view, open beyond it, and nothing loaded around it.
+        let mut update = TerrainUpdate {
+            ground: Cells::flat(0, 0..8, 0..16).into(),
+            ..TerrainUpdate::default()
+        };
+        let permit = scene.upload_window(1).acquire(4096, &|| Ok(())).unwrap();
+        scene
+            .update_terrain(Some(&batch), &[], &mut update, permit)
+            .unwrap();
+        let mut row = |span, highlight| -> Vec<u8> {
+            let mut camera = overhead((0, 0), span);
+            camera.set_section(Some(LayerRange::new(-64, 0)));
+            scene.set_highlight_cut(highlight);
+            let image = capture(&scene, &camera);
+            let start = (SIDE / 2 * SIDE) as usize;
+            let row = &image.as_chunks::<4>().0[start..start + SIDE as usize];
+            row.iter().map(|pixel| pixel[0]).collect()
+        };
+        let edge = SIDE as usize / 2;
+        let [near, middle, far] = [NEAR, 8.0, FAR].map(|span| {
+            let (plain, cut) = (row(span, false), row(span, true));
+            assert_eq!(plain[edge..], cut[edge..], "open ground across {span}");
+            let ground = edge - 24..edge - 2;
+            let tone = cut[ground.start];
+            assert!(cut[ground.clone()].iter().all(|value| *value == tone));
+            assert!(plain[ground].iter().all(|value| *value > tone));
+            (tone, cut.iter().filter(|value| **value > 175).count())
+        });
+        assert_eq!(near.1, 2);
+        assert_eq!((near, middle), (middle, far));
     }
 
     #[test]
@@ -1554,7 +1630,7 @@ pub(crate) mod tests {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
-        for span in [NEAR, FAR[0]] {
+        for span in [NEAR, FAR] {
             for material in [(2, Some(Liquid::Water)), (0, Some(Liquid::Lava))] {
                 let plain = cut_face(&gpu, span, material, false);
                 assert!(plain.iter().any(|value| *value != 0));
@@ -1578,7 +1654,7 @@ pub(crate) mod tests {
         instances.extend_from_slice(&[16, 0, 16, 0]);
         instances.extend_from_slice(&[0, 127, 0, 0]);
         instances.extend_from_slice(&[255; 4]);
-        for span in [NEAR, 4.0, FAR[0]] {
+        for span in [NEAR, 4.0, FAR] {
             let caps = Caps {
                 instances: instances.clone(),
                 draws: vec![(0, (0, 0..1))],

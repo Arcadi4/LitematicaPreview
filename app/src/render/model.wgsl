@@ -9,7 +9,8 @@ struct Camera {
     view_projection: mat4x4<f32>,
     // Negative render origin: chunk-aligned in streamed worlds.
     offset: vec3<f32>,
-    // Inclusive source block layers, as `[low, high, enabled, 0]`.
+    // Inclusive source block layers and whether they apply, then the width in pixels of the line
+    // around a cut; 0 draws cut ground like any other.
     section: vec4<f32>,
 };
 
@@ -38,6 +39,8 @@ struct Environment {
 @group(0) @binding(1) var<uniform> environment: Environment;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
+// The blocks the cut goes through; see `Scene::ground`.
+@group(0) @binding(4) var cut_ground: texture_2d<u32>;
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
@@ -49,7 +52,6 @@ struct Environment {
 const ROLE_MERGED: u32 = 0u;
 const ROLE_COLUMN: u32 = 1u;
 const ROLE_SEAM: u32 = 2u;
-const ROLE_CAP: u32 = 3u;
 
 fn cell_index(column: vec2<i32>) -> u32 {
     let cell = vec2<u32>(column + 2) & vec2<u32>(3u);
@@ -216,7 +218,6 @@ fn mesh_vertex(
     tex_uv: vec2<f32>,
     normal: vec4<f32>,
     tint: vec4<f32>,
-    instance: u32,
 ) -> VertexOutput {
     var output: VertexOutput;
     let chunk = vec2<i32>(part.chunk_x, part.chunk_z);
@@ -232,34 +233,31 @@ fn mesh_vertex(
     output.block_y = local.y;
     output.local_xz = local.xz;
     output.chunk = chunk;
-    // Lava caps draw as instance 0, so they never carry the hatch.
-    output.role = select(ROLE_COLUMN, ROLE_CAP, instance == 1u);
+    output.role = ROLE_COLUMN;
     return output;
 }
 
 // Compact positions are normalized within the batch's bounding box.
 @vertex
 fn vertex_compact(
-    @builtin(instance_index) instance: u32,
     @location(0) packed_position: vec4<f32>,
     @location(1) tex_uv: vec2<f32>,
     @location(2) normal: vec4<f32>,
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
-    return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, tint, instance);
+    return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, tint);
 }
 
 // 28-byte wide vertex: float3 position relative to the part origin, float2 uv,
 // SNORM8x4 normal, UNORM8x4 color.
 @vertex
 fn vertex_float(
-    @builtin(instance_index) instance: u32,
     @location(0) position: vec3<f32>,
     @location(1) tex_uv: vec2<f32>,
     @location(2) normal: vec4<f32>,
     @location(3) tint: vec4<f32>,
 ) -> VertexOutput {
-    return mesh_vertex(position, tex_uv, normal, tint, instance);
+    return mesh_vertex(position, tex_uv, normal, tint);
 }
 
 // Core's tiled UV orientation, with both triangles wound outwards.
@@ -295,7 +293,7 @@ fn vertex_terrain(
     var output: VertexOutput;
     let role = vertex_index / 6u;
     let cell = cell_index(chunk);
-    let drop = select(0.0, displacement(cell), role == ROLE_COLUMN || role == ROLE_CAP);
+    let drop = select(0.0, displacement(cell), role == ROLE_COLUMN);
     output.relative = vec3<f32>(origin.x, camera.offset.y, origin.y) + local;
     output.position = camera.view_projection * vec4<f32>(settle(output.relative, drop), 1.0);
     output.opacity = 1.0 - drop;
@@ -375,32 +373,64 @@ fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return mix(shade, lit, min(facing, sun_exposure(relative, lift)));
 }
 
-const HATCH_LIT: f32 = 0.25;
-const HATCH_SHADED: f32 = 0.25;
-// Keeps the lit stripe visible on near-black blocks.
-const HATCH_LIFT: f32 = 0.015;
-// Even shade that replaces the stripes on small blocks.
-const HATCH_FLAT: f32 = 0.12;
-// Pixels from one stripe to the next where the stripes start to show, and where they are full.
-const HATCH_FADE = vec2<f32>(14.0, 36.0);
-// Stripes run 2:1 across blocks, so they stay diagonal from above and in the isometric view.
-const HATCH_SLOPE = vec2<f32>(2.0, -1.0);
+const CUT_SATURATION: f32 = 0.7;
+const CUT_SHADE: f32 = 0.42;
+const CUT_LINE = vec3<f32>(0.9);
+// The widest line on small blocks, as a share of the block.
+const CUT_LINE_SHARE: f32 = 0.3;
+// Texels that stand for a whole face, as shares of it. Mirrored, so turned faces use the same ones.
+const CUT_TEXELS = array<f32, 4>(1.5 / 16.0, 5.5 / 16.0, 10.5 / 16.0, 14.5 / 16.0);
 
-// Grooves on cut rock, a lit stripe against a shaded one, repeating every 16 texels along
-// `HATCH_SLOPE`. Integer world texels line them up between columns at any distance from the
-// origin. `across` and `down` are the texels one pixel spans along each screen axis.
-fn hatch(color: vec3<f32>, chunk: vec2<i32>, local_xz: vec2<f32>, across: vec2<f32>, down: vec2<f32>) -> vec3<f32> {
-    let texel = chunk * 256 + vec2<i32>(floor((local_xz + 0.5) * 16.0));
-    let stripe = ((2 * texel.x - texel.y) & 15) / 4;
-    let rate = length(vec2<f32>(dot(across, HATCH_SLOPE), dot(down, HATCH_SLOPE)));
-    let grooves = smoothstep(HATCH_FADE.x, HATCH_FADE.y, 16.0 / max(rate, 0.001));
-    var grooved = color;
-    if stripe == 0 {
-        grooved = color * (1.0 + HATCH_LIT) + HATCH_LIFT;
-    } else if stripe == 1 {
-        grooved = color * (1.0 - HATCH_SHADED);
+fn ground_row(block: vec2<i32>) -> u32 {
+    let wrap = vec2<i32>(textureDimensions(cut_ground)) - 1;
+    return textureLoad(cut_ground, vec2<i32>(block.x >> 4u, block.y) & wrap, 0).r;
+}
+
+fn is_cut(block: vec2<i32>) -> bool {
+    let row = ground_row(block);
+    return ((row >> 16u) & (row >> u32(block.x & 15)) & 1u) == 1u;
+}
+
+// Whether the cut passes through air here. Unknown where no column is loaded, so false.
+fn is_open(block: vec2<i32>) -> bool {
+    let row = ground_row(block);
+    return ((row >> 16u) & ~(row >> u32(block.x & 15)) & 1u) == 1u;
+}
+
+// One dark colour per material, so that cut ground looks the same from any distance. `within` is
+// the place of `tex_uv` in its block, and `turn` maps steps across the block to steps in the texture.
+fn cut_tone(tex_uv: vec2<f32>, tint: vec3<f32>, within: vec2<f32>, turn: mat2x2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(block_texture));
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 16u; i++) {
+        let point = vec2<f32>(CUT_TEXELS[i % 4u], CUT_TEXELS[i / 4u]);
+        let texel = fract(tex_uv + turn * (point - within)) * size;
+        sum += textureLoad(block_texture, vec2<i32>(texel), 0).rgb;
     }
-    return mix(color * (1.0 - HATCH_FLAT), grooved, grooves);
+    // The brightest channel carries the corner shade from blocks above the cut.
+    let even = sum / 16.0 * tint / max(max(tint.r, tint.g), max(tint.b, 1e-3));
+    let grey = vec3<f32>(dot(even, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return mix(grey, even, CUT_SATURATION) * CUT_SHADE;
+}
+
+// How much of a pixel the line around the cut covers. `within` is its place in `block`, and
+// `across` and `down` are the blocks it spans along each screen axis.
+fn cut_line(block: vec2<i32>, within: vec2<f32>, across: vec2<f32>, down: vec2<f32>) -> f32 {
+    let pixel = max(sqrt(across * across + down * down), vec2<f32>(1e-6));
+    let gap = min(within, 1.0 - within) / pixel;
+    let side = select(vec2<i32>(-1), vec2<i32>(1), within > vec2<f32>(0.5));
+    var nearest = 1e6;
+    if is_open(block + vec2<i32>(side.x, 0)) {
+        nearest = gap.x;
+    }
+    if is_open(block + vec2<i32>(0, side.y)) {
+        nearest = min(nearest, gap.y);
+    }
+    if is_open(block + side) {
+        nearest = min(nearest, max(gap.x, gap.y));
+    }
+    let width = min(camera.section.w, CUT_LINE_SHARE / max(pixel.x, pixel.y));
+    return clamp(width + 0.5 - nearest, 0.0, 1.0);
 }
 
 // Depth-only pass from the sun.
@@ -427,8 +457,9 @@ fn fragment_scene(
 ) -> @location(0) vec4<f32> {
     // Derivatives need uniform control flow. Centroid positions jump at quad edges, so
     // `relative` stands in for `local_xz`.
-    let across = dpdx(input.relative.xz) * 16.0;
-    let down = dpdy(input.relative.xz) * 16.0;
+    let across = dpdx(input.relative.xz);
+    let down = dpdy(input.relative.xz);
+    let uv_steps = mat2x2<f32>(dpdx(input.tex_uv), dpdy(input.tex_uv));
     if outside_section(input.block_y, input.normal.y) {
         discard;
     }
@@ -463,10 +494,21 @@ fn fragment_scene(
         }
     }
     var albedo = base.rgb;
-    if input.role == ROLE_CAP && alpha_mode != 2u {
-        albedo = hatch(albedo, input.chunk, input.local_xz, across, down);
+    var line = 0.0;
+    if camera.section.w > 0.0 && alpha_mode == 0u && normal.y > 0.9
+        && abs(input.block_y - camera.section.y - 0.5) < 0.02 {
+        let corner = floor(input.local_xz + 0.5);
+        let block = input.chunk * 16 + vec2<i32>(corner);
+        if is_cut(block) {
+            let within = input.relative.xz - render_origin(input.chunk) + 0.5 - corner;
+            let steps = mat2x2<f32>(down.y, -across.y, -down.x, across.x);
+            let turn = uv_steps * steps * (1.0 / determinant(steps));
+            albedo = cut_tone(input.tex_uv, input.tint.rgb, within, turn);
+            line = cut_line(block, within, across, down);
+        }
     }
     var color = albedo * face_light(normal) * sunlight(input.relative, normal);
+    color = mix(color, CUT_LINE, line);
     if environment.fog.x > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
         var ray = environment.fog.yz;

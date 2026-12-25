@@ -3,7 +3,7 @@
 pub(crate) mod demo;
 mod height;
 mod planner;
-mod surface;
+pub(crate) mod surface;
 pub(crate) mod terrain;
 
 use std::collections::HashSet;
@@ -554,6 +554,9 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     // the shared lock and publish only after the upload succeeds.
                     let surface = surface::Tile::extract(coord, &batch);
                     let mut update = session.terrain.insert(coord, &mut batch);
+                    if let Some(surface) = &surface {
+                        update.ground = surface.ground();
+                    }
                     upload(state, Some(&batch), &[], &mut update, &check)?;
                     if let Some(surface) = surface {
                         session.heights.write().insert(coord, surface);

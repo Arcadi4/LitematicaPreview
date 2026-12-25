@@ -3,9 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, VERTEX_STRIDE};
 
+use super::surface::Cells;
 use super::{Coord, WIDTH, WORLD_LAYERS};
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
@@ -25,11 +27,10 @@ pub(crate) fn tile((x, y, z): Coord) -> Coord {
 pub(crate) enum Role {
     /// A stationary tile with cut faces cancelled between resident columns.
     Merged,
-    /// One closed column, drawn only while it rises or sinks.
+    /// One closed column, drawn only while it rises or sinks, or the caps of any column.
     Column,
     /// Neighbouring cut faces an entering column cancelled, drawn until it settles.
     Seam,
-    Cap,
 }
 
 impl Role {
@@ -72,6 +73,8 @@ pub(crate) struct TerrainUpdate {
     pub patches: Vec<Patch>,
     pub cuts: Vec<CutUpdate>,
     pub caps: Caps,
+    /// Where cuts at each layer of the new column go through solid ground.
+    pub ground: Arc<Cells>,
 }
 
 pub(crate) struct CutUpdate {
@@ -178,6 +181,7 @@ impl Terrain {
             patches: updates,
             cuts,
             caps,
+            ground: Arc::default(),
         }
     }
 
@@ -249,6 +253,7 @@ impl Terrain {
             patches: updates,
             cuts,
             caps: Caps::default(),
+            ground: Arc::default(),
         }
     }
 

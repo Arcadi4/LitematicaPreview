@@ -3155,4 +3155,40 @@ void main() {
         assert_eq!(export(&mut scene, &camera), elsewhere);
         assert_ne!(lit, elsewhere);
     }
+
+    #[test]
+    fn an_export_blends_in_the_order_its_camera_sees() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        // The far side of the glass shows through the near one, each in the colour of its normal.
+        let pack = load(
+            &[
+                (
+                    "gbuffers_terrain",
+                    "varying vec3 color;\nvoid main() { gl_FragData[0] = vec4(color, 0.5); }\n",
+                ),
+                ("final", &copy("colortex0")),
+            ],
+            &[
+                (
+                    "gbuffers_terrain.vsh",
+                    "#version 120\nvarying vec2 uv;\nvarying vec3 color;\nvoid main() {\n    \
+                     gl_Position = ftransform();\n    uv = vec2(0.0);\n    \
+                     color = gl_Normal * 0.5 + 0.5;\n}\n",
+                ),
+                ("shaders.properties", "backFace.translucent=true\n"),
+            ],
+        );
+        let mut batch = block(0);
+        batch.parts[0].alpha_mode = 2;
+        let (mut scene, mut camera) = stage_block(&gpu, &batch);
+        scene.set_shader_pack(Some(Arc::new(pack)), World::Overworld, 720.0);
+        draw_live(&gpu, &mut scene, &camera);
+
+        camera.set_orientation(std::f32::consts::PI, 0.0);
+        let first = export(&mut scene, &camera);
+        draw_live(&gpu, &mut scene, &camera);
+        assert_eq!(first, export(&mut scene, &camera));
+    }
 }

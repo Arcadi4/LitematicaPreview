@@ -4219,7 +4219,7 @@ mod tests {
         camera.preset(crate::render::camera::Preset::Top);
         camera.zoom_at(8.0 / camera.span(), camera.viewport_center(), None);
         app.set_section(LayerRange::new(-64, 5));
-        let image = capture(&scene, &app.tabs[0].camera);
+        let image = capture(&mut scene, &app.tabs[0].camera);
         let floor = |block: u32| {
             let pixel = (block - 4) * 32;
             image[((pixel * SIDE + pixel) * 4) as usize]

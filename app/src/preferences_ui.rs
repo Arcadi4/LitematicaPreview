@@ -580,6 +580,11 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
     ]
 }
 
+pub(crate) const TIME_LABEL: &str = "Time of day";
+pub(crate) const WORLD_TIME_DESCRIPTION: &str = "Moves the sun and the shadows in streamed worlds.";
+pub(crate) const TIME_KEY_STEP: i32 = 15;
+pub(crate) const TIME_DRAG_STEP: u32 = 5;
+
 fn set_sun(s: &mut App, minute: u32) {
     let minute = minute.clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
     if minute != s.preferences.world.sun_minute {
@@ -591,7 +596,6 @@ fn set_sun(s: &mut App, minute: u32) {
 
 /// The [`crate::diorama::Diorama`], with the whole pane as its slider.
 fn sun_pane(s: &App, k: &Kit) -> El {
-    const STEP: i32 = 15;
     let minute = s.preferences.world.sun_minute;
     let (first, last) = (WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
     let time = format!("{}:{:02}", minute / 60, minute % 60);
@@ -602,16 +606,16 @@ fn sun_pane(s: &App, k: &Kit) -> El {
             Cursor::Grab
         })
         .role("slider")
-        .label("Time of day")
-        .description("Moves the sun and the shadows in streamed worlds.")
+        .label(TIME_LABEL)
+        .description(WORLD_TIME_DESCRIPTION)
         .range_value(f64::from(minute), f64::from(first), f64::from(last))
-        .range_step(f64::from(STEP))
+        .range_step(f64::from(TIME_KEY_STEP))
         .a11y_value(time)
         .focusable(true)
         .focus_ring(2.0, 2.0, k.c.border_focus)
         .on_step(|s: &mut App, steps, _| {
             let minute = s.preferences.world.sun_minute;
-            set_sun(s, minute.saturating_add_signed(steps * STEP));
+            set_sun(s, minute.saturating_add_signed(steps * TIME_KEY_STEP));
         })
         .on_step_limit(move |s: &mut App, end, _| {
             set_sun(s, if end { last } else { first });
@@ -631,7 +635,7 @@ fn sun_pane(s: &App, k: &Kit) -> El {
                 s.preferences.world.sun_minute = if drag.cancelled() {
                     minute as u32
                 } else {
-                    ((minute / 5.0).round() as u32 * 5)
+                    ((minute / TIME_DRAG_STEP as f32).round() as u32 * TIME_DRAG_STEP)
                         .clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE)
                 };
             }

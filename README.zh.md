@@ -48,6 +48,8 @@
 
 区块围绕镜头加载。按 <kbd>V</kbd> 开始飞行。拖动太阳，山丘和树木的影子会随之移动。还可以加上天空，或者让整片土地浮在云海之上。
 
+在起始页选择 **Explore a world**，无需打开存档即可游览主世界、下界和末地。
+
 <p align="center">
   <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/world.webp" alt="应用窗口中的雪山山脊、森林和河流，地面下方是云层，天空被晚霞染成橙色" width="100%"/>
 </p>

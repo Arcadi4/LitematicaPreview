@@ -6,6 +6,7 @@ use std::path::Path;
 
 use flate2::read::GzDecoder;
 use litematica_preview_core::RegionSession;
+use litematica_shaderpack::source::World as ShaderWorld;
 use nucleation::nbt::io::{NbtReadLimits, read_nbt_header_with_limits};
 use nucleation::nbt::{Endian, NbtValue};
 
@@ -13,6 +14,8 @@ use crate::source::World;
 
 /// `DataVersion` of Minecraft 1.18, which made the Overworld taller.
 const TALL_OVERWORLD: i32 = 2860;
+const TALL_LAYERS: (i32, i32) = (-64, 319);
+const SHORT_LAYERS: (i32, i32) = (0, 255);
 const MAX_COMPRESSED: u64 = 8 * 1024 * 1024;
 const MAX_DECOMPRESSED: u64 = 32 * 1024 * 1024;
 
@@ -25,8 +28,10 @@ pub(super) fn bounds(world: &World) -> (i32, i32) {
 }
 
 fn vanilla_layers(world: &World) -> Option<(i32, i32)> {
-    let World::Folder(regions) = world else {
-        return None;
+    let regions = match world {
+        World::Folder(regions) => regions,
+        World::Woodlands(ShaderWorld::Overworld) => return Some(TALL_LAYERS),
+        World::Woodlands(ShaderWorld::Nether | ShaderWorld::End) => return Some(SHORT_LAYERS),
     };
     let save = world.dimension()?.save;
     let dimension = regions.parent()?.strip_prefix(save).ok()?;
@@ -44,9 +49,9 @@ fn vanilla_layers(world: &World) -> Option<(i32, i32)> {
     }
     let version = data_version(save)?;
     Some(if overworld && version >= TALL_OVERWORLD {
-        (-64, 319)
+        TALL_LAYERS
     } else {
-        (0, 255)
+        SHORT_LAYERS
     })
 }
 
@@ -155,6 +160,7 @@ mod tests {
                 assert_eq!(save.bounds(dimension), expected, "{version} {dimension:?}");
             }
         }
+        assert_eq!(bounds(&World::Woodlands(ShaderWorld::Overworld)), FULL);
     }
 
     #[test]
@@ -184,7 +190,6 @@ mod tests {
         ] {
             assert_eq!(save.bounds(dimension), FULL, "{dimension}");
         }
-        assert_eq!(bounds(&World::Woodlands), FULL);
     }
 
     #[test]

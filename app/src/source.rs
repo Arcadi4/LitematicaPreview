@@ -17,8 +17,8 @@ use crate::resources::{self, Demo};
 pub enum Source {
     File(PathBuf),
     Demo(Demo),
-    /// A region of the built-in Woodlands world, by region coordinates.
-    Woodlands((i32, i32)),
+    /// A region of a built-in dimension, by region coordinates.
+    Woodlands(ShaderWorld, (i32, i32)),
 }
 
 impl From<PathBuf> for Source {
@@ -36,7 +36,9 @@ impl Source {
                 .to_string_lossy()
                 .into_owned(),
             Self::Demo(demo) => demo.info().name.into(),
-            Self::Woodlands((x, z)) => format!("r.{x}.{z}"),
+            Self::Woodlands(dimension, (x, z)) => {
+                format!("{} · r.{x}.{z}", resources::dimension_name(*dimension))
+            }
         }
     }
 
@@ -44,7 +46,7 @@ impl Source {
         match self {
             Self::File(path) => path.display().to_string(),
             Self::Demo(demo) => format!("Built-in schematic by {}", demo.info().author),
-            Self::Woodlands(_) => "Built-in world".into(),
+            Self::Woodlands(..) => "Built-in world".into(),
         }
     }
 
@@ -54,7 +56,7 @@ impl Source {
         match self {
             Self::File(path) => region_directory(path).and_then(|_| region_coord(path)),
             Self::Demo(_) => None,
-            Self::Woodlands(region) => Some(*region),
+            Self::Woodlands(_, region) => Some(*region),
         }
     }
 
@@ -63,12 +65,15 @@ impl Source {
         match self {
             Self::File(path) => region_directory(path).map(|path| World::Folder(path.to_owned())),
             Self::Demo(_) => None,
-            Self::Woodlands(_) => Some(World::Woodlands),
+            Self::Woodlands(dimension, _) => Some(World::Woodlands(*dimension)),
         }
     }
 
     /// The dimension whose shader programs draw this source.
     pub(crate) fn shader_world(&self) -> ShaderWorld {
+        if let Self::Woodlands(dimension, _) = self {
+            return *dimension;
+        }
         self.world()
             .as_ref()
             .and_then(World::dimension)
@@ -79,7 +84,7 @@ impl Source {
     pub(crate) fn version(&self) -> io::Result<Option<FileVersion>> {
         match self {
             Self::File(path) => file_version(path),
-            Self::Demo(_) | Self::Woodlands(_) => Ok(Some(FileVersion::default())),
+            Self::Demo(_) | Self::Woodlands(..) => Ok(Some(FileVersion::default())),
         }
     }
 
@@ -90,7 +95,9 @@ impl Source {
                     .map_err(|error| format!("Unable to read {}: {error}", path.display()))?,
             ),
             Self::Demo(demo) => Box::new(demo.info().bytes),
-            Self::Woodlands(region) => Box::new(Cursor::new(resources::woodlands(*region)?)),
+            Self::Woodlands(dimension, region) => {
+                Box::new(Cursor::new(resources::woodlands(*dimension, *region)?))
+            }
         })
     }
 
@@ -101,7 +108,9 @@ impl Source {
         Ok(match self {
             Self::File(path) => Cow::Owned(preview::read_schematic(path, current)?),
             Self::Demo(demo) => Cow::Borrowed(demo.info().bytes),
-            Self::Woodlands(region) => Cow::Owned(resources::woodlands(*region)?),
+            Self::Woodlands(dimension, region) => {
+                Cow::Owned(resources::woodlands(*dimension, *region)?)
+            }
         })
     }
 }
@@ -111,7 +120,7 @@ impl Source {
 pub(crate) enum World {
     /// The dimension's `region` directory.
     Folder(PathBuf),
-    Woodlands,
+    Woodlands(ShaderWorld),
 }
 
 impl World {
@@ -120,17 +129,17 @@ impl World {
             (Self::Folder(directory), Source::File(path)) => {
                 path.parent() == Some(directory) && source.region().is_some()
             }
-            (Self::Woodlands, Source::Woodlands(_)) => true,
+            (Self::Woodlands(own), Source::Woodlands(dimension, _)) => own == dimension,
             _ => false,
         }
     }
 
-    /// The save's folder name, after the dimension's name outside the Overworld.
+    /// On disk, the save's folder name follows the dimension's name outside the Overworld.
     pub(crate) fn title(&self) -> String {
         let Some(dimension) = self.dimension() else {
             return match self {
                 Self::Folder(_) => "Anvil regions".into(),
-                Self::Woodlands => "Woodlands".into(),
+                Self::Woodlands(dimension) => resources::dimension_name(*dimension).into(),
             };
         };
         let save = dimension.save.file_name().map(OsStr::to_string_lossy);
@@ -195,7 +204,7 @@ impl World {
     pub(crate) fn location(&self) -> String {
         match self {
             Self::Folder(directory) => directory.display().to_string(),
-            Self::Woodlands => "Built-in world".into(),
+            Self::Woodlands(_) => "Built-in world".into(),
         }
     }
 
@@ -294,9 +303,20 @@ mod tests {
         ] {
             assert_eq!(Source::File(path.into()).shader_world(), expected, "{path}");
         }
-        assert_eq!(
-            Source::Woodlands((0, 0)).shader_world(),
-            ShaderWorld::Overworld
-        );
+    }
+
+    #[test]
+    fn demo_regions_at_the_origin_have_distinct_content_keys() {
+        use crate::browse_thumbnail::{ThumbnailSource, content_hash};
+
+        let mut keys = std::collections::HashSet::new();
+        for dimension in resources::DIMENSIONS {
+            let source = Source::Woodlands(dimension, (0, 0));
+            assert_eq!(source.shader_world(), dimension);
+            let key = content_hash(&source.read(|| Ok(())).unwrap());
+            let thumbnail = ThumbnailSource::open(source).unwrap().unwrap();
+            assert_eq!(thumbnail.key(), key);
+            assert!(keys.insert(key));
+        }
     }
 }

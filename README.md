@@ -48,6 +48,8 @@ Drag the layer rail down to look into rooms and caves. In a world, cut ground is
 
 Land loads around the camera. Press <kbd>V</kbd> to fly. Move the sun, and the shadows of hills and trees move with it. Add a sky, or let the land float above the clouds.
 
+Choose **Explore a world** on the start page to visit the Overworld, the Nether and The End without opening a save.
+
 <p align="center">
   <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/world.webp" alt="A snowy ridge, forests and a river in the app window, with clouds below the land and an orange evening sky" width="100%"/>
 </p>

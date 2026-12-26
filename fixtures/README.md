@@ -22,6 +22,17 @@
   from Y 48 upward. Export through the highest non-air block in each chunk:
   the terrain heightmap predates trees and other surface features.
   The Transitions previews use the centre of `r.1.0.mca`.
+- `demos/Nether.zip` and `demos/End.zip` are original procedural landscapes
+  generated for this preview with a custom Node.js script. They use seed `88`
+  for the noise and feature placement, not Minecraft's terrain generator.
+  Each archive contains one Java Edition Anvil region, `r.0.0.mca`
+  (`DataVersion` 5023). It spans chunks X and Z 0–31, with the first view
+  centred at block X 256, Z 256.
+  - The Nether (Y 0–102) has an open roof to expose the lava basin, caves,
+    glowstone and giant fungi around the fortress bridge.
+  - The End (Y 9–113) has a central island with an exit portal and ten
+    obsidian pillars. Smaller islands across the void carry chorus plants
+    and End cities.
 
 # Format fixtures
 

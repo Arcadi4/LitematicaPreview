@@ -7,6 +7,7 @@ use litematica_preview_core::{
     MeshBatch, PackAtlas, PreviewOptions, RegionSession, RegionSessionOptions, RegionSource,
     RegionStep, Texture,
 };
+use litematica_shaderpack::source::World as ShaderWorld;
 use rune::wgpu;
 
 use super::surface::{Heightfield, Tile};
@@ -139,10 +140,11 @@ impl Sample {
     }
 
     pub(crate) fn mesh_world() -> Result<Self, String> {
-        let region = resources::WOODLANDS_START;
+        let dimension = ShaderWorld::Overworld;
+        let region = resources::woodlands_start(dimension);
         let source = RegionSource::Memory {
             region,
-            bytes: resources::woodlands(region)?.into(),
+            bytes: resources::woodlands(dimension, region)?.into(),
         };
         let pack = preview::vanilla_pack()?;
         let atlas = PackAtlas::build(&pack, preview::MAX_ATLAS_SIDE)?;

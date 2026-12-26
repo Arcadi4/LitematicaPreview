@@ -10,11 +10,11 @@ use rune_kit::shell::{
     TabOverflow, TabStrip, Toolbar, toolbar_height,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonMetrics, IconButtonVariant,
-    Kit, Menu, MenuItem, Placement, Spinner, TextInput, Toast, ToastRegion,
+    Button, ButtonVariant, ControlSize, CopyButton, Divider, IconButton, IconButtonMetrics,
+    IconButtonVariant, Kit, Menu, MenuItem, Placement, Spinner, TextInput, Toast, ToastRegion,
 };
 
-use crate::app::{App, Capture, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
+use crate::app::{App, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
 use crate::formats;
 use crate::icons::Icon;
 use crate::packs_ui::PackKind;
@@ -1456,13 +1456,17 @@ fn export_controls(s: &App, kit: &Kit) -> El {
         .pin(None, Some(8.0), Some(8.0), None)
         .gap(2.0)
         .child(
-            IconButton::new(Icon::Copy.glyph())
-                .variant(IconButtonVariant::GhostMuted)
+            CopyButton::on_press_tx(|s: &mut App, _| s.copy_image())
+                .icon(Icon::Copy.glyph())
+                .copied_icon(Icon::Checkmark.glyph())
+                .icon_variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label("Copy image")
                 .help("Copy the preview as an image")
+                .copied_label("Image copied")
+                .copied_help("Image copied")
+                .copied(s.image_copied())
                 .disabled(!loaded)
-                .on_press(|s: &mut App| s.capture = Some(Capture::Copy))
                 .build(kit)
                 .key("copy-image"),
         )

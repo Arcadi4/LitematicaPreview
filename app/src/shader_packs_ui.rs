@@ -766,51 +766,91 @@ fn value_label(options: &Options, name: &str, value: &str) -> String {
     format!("{}{text}{}", part("prefix"), part("suffix"))
 }
 
-fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
-    let options = s.shader_options.as_deref()?;
-    let path = &s.shader_ui.path;
-    let name = path.last().map_or("", String::as_str);
-    let screen = options.screens().get(name)?;
-    let title = |name: &str| {
-        if name.is_empty() {
-            "Options".to_owned()
-        } else {
-            label(options, "screen", name)
-        }
-    };
-
-    let mut header = row()
-        .key(OPTIONS_HEADER)
-        .w_full()
-        .min_h(28.0)
-        .gap(8.0)
-        .center_y();
-    if !path.is_empty() {
-        let parent = path.iter().rev().nth(1).map_or("", String::as_str);
-        header = header.child(
-            IconButton::new(Icon::Back.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label(format!("Back to {}", title(parent)))
-                .on_press(|s: &mut App| {
-                    s.shader_ui.path.pop();
-                    s.reset_confirming = false;
-                })
-                .build(kit)
-                .key("shader-options-back"),
-        );
+fn screen_title(options: &Options, name: &str) -> String {
+    if name.is_empty() {
+        "Options".to_owned()
+    } else {
+        label(options, "screen", name)
     }
-    header = header
-        .child(
-            text(title(name))
+}
+
+/// Where the open screen is, from the main one down. Every screen above it is a link.
+fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
+    const INSET: f32 = 6.0;
+    let mut trail = row()
+        .key("shader-options-path")
+        .role("navigation")
+        .label("Option screens")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y();
+    let names = std::iter::once("").chain(path.iter().map(String::as_str));
+    for (depth, name) in names.enumerate() {
+        let title = screen_title(options, name);
+        if depth == path.len() {
+            let current = text(title)
                 .role("heading")
                 .level(2)
                 .font(kit.ty.ui_medium)
                 .color(kit.c.text_base)
                 .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+                .min_w(0.0);
+            return trail.child(if depth == 0 {
+                current
+            } else {
+                current.ml(INSET)
+            });
+        }
+        let link = row()
+            .key(format!("shader-options-up-{depth}"))
+            .px(INSET)
+            .py(4.0)
+            // The first link's text lines up with the heading of the main screen.
+            .ml(if depth == 0 { -INSET } else { 0.0 })
+            .min_w(0.0)
+            .shrink()
+            .radius(kit.radius.sm)
+            .child(
+                text(title.as_str())
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+                    .truncate()
+                    .min_w(0.0),
+            );
+        trail = trail
+            .child(
+                kit.interactive(link)
+                    .role("link")
+                    .focusable(true)
+                    .focus_ring(2.0, 0.0, kit.c.border_focus)
+                    .label(title)
+                    .on_press(move |s: &mut App| {
+                        s.shader_ui.path.truncate(depth);
+                        s.reset_confirming = false;
+                    }),
+            )
+            .child(
+                icon(kit.glyph.caret_right, 12.0)
+                    .color(kit.c.icon_muted)
+                    .a11y_hidden(),
+            );
+    }
+    trail
+}
+
+fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
+    let options = s.shader_options.as_deref()?;
+    let path = &s.shader_ui.path;
+    let name = path.last().map_or("", String::as_str);
+    let screen = options.screens().get(name)?;
+    let header = row()
+        .key(OPTIONS_HEADER)
+        .w_full()
+        .min_h(28.0)
+        .gap(8.0)
+        .center_y()
+        .child(breadcrumb(kit, options, path))
         .child(reset_all(s, kit));
 
     let mut rows = Vec::with_capacity(screen.items.len());

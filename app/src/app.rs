@@ -3340,6 +3340,7 @@ mod tests {
             app.preferences.world.enabled = true;
             app.world_enabled = true;
             app.started = true;
+            app.shader_packs = Default::default();
             app.setup(Arc::new(|| ()));
             app.set_gpu(&gpu.device, &gpu.queue);
             let sparse = app.add_tab(opened.clone(), None);

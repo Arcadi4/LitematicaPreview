@@ -521,6 +521,7 @@ mod tests {
         }
 
         fn start(&self, mut app: App) -> Window {
+            app.shader_packs = Default::default();
             app.setup(Arc::new(|| ()));
             let mut window = Window(Runtime::new(
                 app,

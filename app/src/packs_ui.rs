@@ -1,21 +1,20 @@
-//! What the Texture Packs and Shader Packs pages share: importing, the Recommended menu and
-//! the page around the packs.
+//! Shared pack controls for the preview and the pack pages.
 
 use std::path::PathBuf;
 
 use rune::{El, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
-    ProgressCircle, Spinner,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    MenuState, Placement, Popover, ProgressCircle, Spinner,
 };
 
-use crate::app::{App, Page};
+use crate::app::{App, Page, VIEWPORT};
 use crate::icons::Icon;
 use crate::modrinth::{self, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::view::{drop_overlay, replace};
-use crate::{preview, shader_packs_ui};
+use crate::{preview, shader_packs_ui, texture_packs_ui};
 
 const MENU_WIDTH: f32 = 500.0;
 const PACK_ICON: f32 = 40.0;
@@ -53,9 +52,9 @@ impl PackKind {
     }
 }
 
-/// What a page keeps between frames for the controls above its packs.
 #[derive(Default)]
 pub(crate) struct PackUi {
+    pub(crate) picker: MenuState,
     pub(crate) menu_open: bool,
     /// Imports under way, each of one or more files.
     importing: usize,
@@ -422,6 +421,71 @@ pub(crate) fn remove_button(name: &str) -> IconButton {
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label(format!("Remove {name}"))
+}
+
+pub(crate) fn picker(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
+    let (key, label, manage, page) = match kind {
+        PackKind::Texture => (
+            "texture-picker",
+            "Choose texture packs",
+            "Manage Texture Packs…",
+            Page::TexturePacks,
+        ),
+        PackKind::Shader => (
+            "shader-picker",
+            "Choose a shader pack",
+            "Manage Shader Packs…",
+            Page::ShaderPacks,
+        ),
+    };
+    let ui = s.pack_ui(kind);
+    let trigger = IconButton::new(kit.glyph.chevron_up)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(label)
+        .help(label)
+        .expanded(ui.picker.is_open())
+        .build(kit)
+        .key(match kind {
+            PackKind::Texture => "choose-textures",
+            PackKind::Shader => "choose-shaders",
+        });
+    let mut menu = Menu::new(key)
+        .label(label)
+        .placement(Placement::TopEnd)
+        .boundary(VIEWPORT)
+        .max_width(288.0)
+        .trigger(trigger)
+        .open_state(&ui.picker, move |s: &mut App| {
+            &mut s.pack_ui_mut(kind).picker
+        });
+    if ui.picker.is_open() {
+        menu = match kind {
+            PackKind::Texture => texture_packs_ui::picker_items(s, menu),
+            PackKind::Shader => shader_packs_ui::picker_items(s, menu),
+        };
+        let importing = ui.importing > 0;
+        menu = menu
+            .separator()
+            .item(
+                MenuItem::new(if importing {
+                    "Importing…"
+                } else {
+                    "Import ZIP…"
+                })
+                .key(format!("{key}-import"))
+                .icon(Icon::OpenFiles.glyph())
+                .aria_disabled(importing || (kind == PackKind::Texture && s.pack_busy.is_some()))
+                .on_select_tx(move |s: &mut App, tx| s.show_pack_picker(kind, tx)),
+            )
+            .item(
+                MenuItem::new(manage)
+                    .key(format!("{key}-manage"))
+                    .icon(Icon::Settings.glyph())
+                    .on_select(move |s: &mut App| s.open_page(page)),
+            );
+    }
+    menu.build(kit, layers)
 }
 
 /// The menu goes to `layers`.

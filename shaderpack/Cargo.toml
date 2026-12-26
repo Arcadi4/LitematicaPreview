@@ -12,6 +12,7 @@ doctest = false
 [dependencies]
 glslang = "0.9.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
 naga = { version = "31.0.1", features = ["spv-in", "wgsl-out"] }
 rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
 rustc-hash = "2"

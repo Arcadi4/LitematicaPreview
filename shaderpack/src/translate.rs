@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::{Once, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -3799,13 +3800,27 @@ fn compile(
     Ok(wgsl)
 }
 
+/// Held while glslang runs. Exiting the process destroys tables that glslang reads while other
+/// threads still run, so the exit waits for this lock and then keeps it.
+static GLSLANG: RwLock<()> = RwLock::new(());
+static EXIT_HANDLER: Once = Once::new();
+
+extern "C" fn stop_glslang() {
+    std::mem::forget(GLSLANG.write());
+}
+
 fn spirv(stage: Stage, text: &str) -> Result<Vec<u32>, String> {
     use glslang::{
         Compiler, CompilerOptions, Shader, ShaderInput, ShaderSource, ShaderStage, SourceLanguage,
         SpirvVersion, Target, VulkanVersion,
     };
 
+    let _running = GLSLANG.read();
     let compiler = Compiler::acquire().ok_or("glslang did not start")?;
+    // SAFETY: the handler is safe to run at any time and does not unwind.
+    EXIT_HANDLER.call_once(|| unsafe {
+        libc::atexit(stop_glslang);
+    });
     let source = ShaderSource::from(text);
     let options = CompilerOptions {
         source_language: SourceLanguage::GLSL,

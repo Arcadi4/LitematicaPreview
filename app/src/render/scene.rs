@@ -377,13 +377,19 @@ impl Scene {
 
         if !removed.is_empty() {
             self.apply_cut_updates(std::mem::take(&mut update.cuts));
-            self.transitions
-                .retire(&self.device, pipelines, removed, &mut self.batches);
+            self.transitions.retire(
+                &self.device,
+                &self.queue,
+                pipelines,
+                removed,
+                &mut self.batches,
+            );
             self.rebuild_batch_index();
         }
         if let Some(batch) = batch {
             if let Some(coord) = batch.chunk_coord {
-                self.transitions.enter(&self.device, pipelines, coord);
+                self.transitions
+                    .enter(&self.device, &self.queue, pipelines, coord);
             }
             self.write_batch(pipelines, batch);
             self.apply_cut_updates(std::mem::take(&mut update.cuts));

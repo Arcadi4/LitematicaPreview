@@ -242,6 +242,13 @@ impl Blit {
     }
 }
 
+/// The hidden share of a slot above and below its visible part, as unorm16s in the low and high
+/// half: the instance index `viewport.wgsl` reads.
+fn crop_margins(above: f32, below: f32, height: f32) -> u32 {
+    let margin = |pixels: f32| (pixels / height * 65535.0).round() as u32;
+    margin(above) | (margin(below) << 16)
+}
+
 struct SlotPipeline {
     label: &'static str,
     shader: wgpu::ShaderModule,
@@ -258,10 +265,7 @@ impl SlotPipeline {
     ) -> Self {
         Self {
             label,
-            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            }),
+            shader: crate::render::shader(device, label, wgsl),
             layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(bindings)],
@@ -290,9 +294,8 @@ impl SlotPipeline {
                 let width = width.min(site.size[0] as f32 - x);
                 let visible = (top + height).min(site.size[1] as f32) - y;
                 if width > 0.0 && visible > 0.0 {
-                    // The GPU viewport must fit its target. Pass the cropped texture margins as unorm16s.
-                    let margin = |pixels: f32| (pixels / height * 65535.0).round() as u32;
-                    let crop = margin(y - top) | (margin(top + height - y - visible) << 16);
+                    // The GPU viewport must fit its target, so the shader crops the texture instead.
+                    let crop = crop_margins(y - top, top + height - y - visible, height);
                     let Some((binding, index)) = layer(site.mark, crop) else {
                         return;
                     };
@@ -376,5 +379,106 @@ mod tests {
         assert!(compositor.blit.is_none());
         assert!(compositor.sky.is_none());
         assert!(compositor.previews.is_none());
+    }
+
+    #[test]
+    fn a_partly_hidden_viewport_shows_only_the_rows_in_view() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+        const ROWS: u32 = 4;
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let texture = |height, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let scene = texture(
+            ROWS,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let rows = [
+            [10, 0, 0, 255],
+            [20, 0, 0, 255],
+            [30, 0, 0, 255],
+            [40, 0, 0, 255],
+        ];
+        queue.write_texture(
+            scene.as_image_copy(),
+            rows.as_flattened(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: None,
+            },
+            scene.size(),
+        );
+        let mut blit = Blit::new(device);
+        blit.bind(device, 0, &scene.create_view(&Default::default()));
+
+        // One row is hidden above the window and one below it.
+        let crop = crop_margins(1.0, 1.0, ROWS as f32);
+        let target = texture(
+            2,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride) * 2,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let view = target.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(blit.slot.pipeline(device, FORMAT));
+            pass.set_bind_group(0, &blit.bindings[0].as_ref().expect("bound").1, &[]);
+            pass.draw(0..3, crop..crop + 1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        buffer.map_async(wgpu::MapMode::Read, .., |result| result.expect("mapped"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the copy finished");
+        let pixels = buffer.get_mapped_range(..).unwrap();
+
+        assert_eq!([pixels[0], pixels[stride as usize]], [20, 30]);
     }
 }

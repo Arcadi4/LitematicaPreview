@@ -222,7 +222,7 @@ impl LiveScene {
     /// shares the compiled pipelines but has its own cameras and targets.
     pub(crate) fn sibling(&self) -> Self {
         Self {
-            pipelines: Arc::new(self.pipelines.sibling(&self.device)),
+            pipelines: Arc::new(self.pipelines.sibling(&self.device, &self.queue)),
             targets: Arc::default(),
             ..self.fork()
         }
@@ -590,11 +590,10 @@ impl LiveScene {
             },
             extent,
         );
-        let submission = self.queue.submit(Some(encoder.finish()));
+        self.queue.submit(Some(encoder.finish()));
         Ok(CaptureJob::new(
             self.device.clone(),
             buffer,
-            submission,
             width,
             height,
             stride,
@@ -932,11 +931,10 @@ fn capture_scene_thumbnail(
         },
         extent,
     );
-    let submission = queue.submit(Some(encoder.finish()));
+    queue.submit(Some(encoder.finish()));
     Ok(CaptureJob::new(
         device.clone(),
         buffer,
-        submission,
         side,
         side,
         stride,

@@ -71,7 +71,7 @@ impl Column {
             .flatten()
             .map(|p| p.instances.size())
             .sum::<u64>()
-            + self.batch.as_ref().map_or(0, |b| b.geometry.size())
+            + self.batch.as_ref().map_or(0, GeometryBatch::bytes)
     }
 }
 
@@ -136,7 +136,7 @@ impl Transitions {
         if let Some(index) = columns.iter().position(|c| c.coord == coord) {
             let column = &mut columns[index];
             if let Some(batch) = column.batch.take() {
-                self.retained -= batch.geometry.size();
+                self.retained -= batch.bytes();
             }
             // A leaving column's neighbours already show their own cut faces.
             if leaving && let Some(seam) = column.seam.take() {
@@ -207,7 +207,7 @@ impl Transitions {
             batch.coord.is_some_and(|c| removed.contains(&c))
         }) {
             let coord = batch.coord.unwrap();
-            let bytes = batch.geometry.size();
+            let bytes = batch.bytes();
             if self.retained + bytes <= MOTION_BYTES {
                 self.retained += bytes;
                 self.start(device, queue, pipelines, coord, true).batch = Some(batch);

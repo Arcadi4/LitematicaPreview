@@ -9,6 +9,7 @@
 //!   emitted as reversed duplicates — so culling draws each surface once and
 //!   translucent layers still stack in blend order.
 
+use crate::preferences::WorldSettings;
 use crate::render::camera::{Camera, FrameCamera};
 use crate::render::daylight::Daylight;
 use crate::render::scene::ColumnTransition;
@@ -23,6 +24,9 @@ pub const CAMERA_UNIFORM_BYTES: u64 = 96;
 pub const PART_UNIFORM_BYTES: u64 = 32;
 /// The shader `Environment` struct: fog, motion, sun projection and sun.
 const ENVIRONMENT_UNIFORM_BYTES: u64 = 112;
+/// Columns along each axis that [`Pipelines::write_ground`] covers before it wraps.
+pub(super) const GROUND_COLUMNS: u32 = 128;
+const _: () = assert!(GROUND_COLUMNS > 2 * (WorldSettings::MAX_DISTANCE + 2));
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
 /// UNORM8x4 color — the attribute offsets from core's `MeshPart` packing.
@@ -149,6 +153,7 @@ struct Views {
     grid_camera: wgpu::BindGroup,
     scene_camera: wgpu::BindGroup,
     sun_camera: wgpu::BindGroup,
+    ground: wgpu::Texture,
     /// Created by the first sunlit scene.
     shadow: OnceLock<Shadow>,
 }
@@ -180,6 +185,20 @@ impl Views {
         );
         // The layout needs a map even when nothing samples it.
         let unshadowed = shadow_map(device, depth_format, 1);
+        let ground = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cut ground"),
+            size: wgpu::Extent3d {
+                width: GROUND_COLUMNS,
+                height: GROUND_COLUMNS * WorldSettings::COLUMN_BLOCKS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
         let bind_camera = |label, camera| {
             camera_bindings(
                 device,
@@ -187,8 +206,8 @@ impl Views {
                 layout,
                 camera,
                 &environment_buffer,
-                &unshadowed,
-                sampler,
+                (&unshadowed, sampler),
+                &ground,
             )
         };
         let grid_camera = bind_camera("grid camera bind group", &grid_camera_buffer);
@@ -202,6 +221,7 @@ impl Views {
             grid_camera,
             scene_camera,
             sun_camera,
+            ground,
             shadow: OnceLock::new(),
         }
     }
@@ -288,6 +308,16 @@ impl Pipelines {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -720,6 +750,25 @@ impl Pipelines {
         queue.write_buffer(&self.views.scene_camera_buffer, 0, &scene.encode());
     }
 
+    /// Uploads the blocks that a cut goes through, laid out by `Scene::ground`.
+    pub(super) fn write_ground(&self, queue: &wgpu::Queue, texels: &[u8]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.views.ground,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(GROUND_COLUMNS * 4),
+                rows_per_image: None,
+            },
+            self.views.ground.size(),
+        );
+    }
+
     /// Uploads the sun's camera and returns the shadow map to render into.
     pub(super) fn begin_shadow(
         &self,
@@ -737,8 +786,8 @@ impl Pipelines {
                 &self.camera_layout,
                 &self.views.scene_camera_buffer,
                 &self.views.environment_buffer,
-                &map,
-                &self.shadow_sampler,
+                (&map, &self.shadow_sampler),
+                &self.views.ground,
             );
             Shadow { map, scene_camera }
         });
@@ -909,8 +958,8 @@ fn camera_bindings(
     layout: &wgpu::BindGroupLayout,
     camera: &wgpu::Buffer,
     environment: &wgpu::Buffer,
-    shadow: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    (shadow, sampler): (&wgpu::TextureView, &wgpu::Sampler),
+    ground: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
@@ -931,6 +980,12 @@ fn camera_bindings(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(
+                    &ground.create_view(&wgpu::TextureViewDescriptor::default()),
+                ),
             },
         ],
     })

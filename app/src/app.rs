@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use litematica_preview_core::Liquid;
 use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
 
@@ -18,7 +19,7 @@ use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{self, Bounds, Edge, LayerRange};
+use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange, Mode, Rail};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
@@ -26,6 +27,7 @@ use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
+pub(crate) const SECTION_ENTRY: &str = "section-entry";
 /// Rows above and below the ones on screen that get thumbnails too.
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
@@ -123,6 +125,7 @@ struct ParkedPreview {
     scene: Arc<Mutex<LiveScene>>,
     preview: Preview,
     streamer: Option<world::Streamer>,
+    world_layers: Option<(i32, i32)>,
     load_id: u64,
     loading: bool,
     visible: bool,
@@ -251,8 +254,10 @@ pub(crate) struct Tab {
     pub interacted: bool,
     /// Whether the first preview payload has framed this tab.
     pub loaded: bool,
-    /// Inclusive source block layers in the loaded schematic.
+    /// Inclusive source block layers in the loaded schematic, or in the world's dimension.
     pub layers: Option<(i32, i32)>,
+    /// The highest source block layer loaded in the streamed world.
+    pub highest: Option<i32>,
     /// The world this tab streams, when `source` is one of its regions.
     pub world: Option<World>,
 }
@@ -289,6 +294,30 @@ impl Tab {
         self.camera.set_section(bounds.section(section));
         self.apply_bounds(metadata.min, metadata.max);
     }
+
+    /// Frames the world around `focus`. A section on a tab that already shows a world is its
+    /// cut and stays; one from a schematic does not.
+    fn enter_world(&mut self, focus: [f32; 3], radius: f32, orthographic: bool) {
+        let in_world = self.world.is_some() || self.camera.is_world();
+        let cut = self.camera.section().filter(|_| in_world);
+        self.camera.set_world(focus, radius, orthographic);
+        self.camera.set_section(cut);
+    }
+
+    fn set_world_layers(&mut self, (min, max): (i32, i32)) {
+        self.layers = Some((min, max));
+        let bounds = Bounds { min, max };
+        let cut = self.camera.section();
+        self.camera
+            .set_section(cut.and_then(|cut| bounds.ceiling(cut.high)));
+    }
+
+    /// Starts over with `camera`, keeping what this tab hides.
+    fn replace_camera(&mut self, camera: Camera) {
+        let hidden = self.camera.hidden_liquids();
+        self.camera = camera;
+        self.camera.set_hidden_liquids(hidden);
+    }
 }
 
 #[derive(Default)]
@@ -303,6 +332,13 @@ pub(crate) enum Preview {
 pub(crate) enum Capture {
     Copy,
     Save(PathBuf),
+}
+
+/// A layer being typed into the rail's readout.
+pub(crate) struct SectionEntry {
+    pub edge: Edge,
+    pub edit: TextEdit,
+    pub invalid: bool,
 }
 
 pub(crate) struct App {
@@ -321,6 +357,7 @@ pub(crate) struct App {
     pub(crate) library: Library,
     pub(crate) library_filter: Option<TextEdit>,
     pub(crate) library_menu: bool,
+    pub(crate) view_menu: bool,
     /// The tree row whose menu is open, and where.
     pub(crate) row_menu: Option<(String, PointerPress)>,
     browse_direction: isize,
@@ -329,6 +366,8 @@ pub(crate) struct App {
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
     streamer: Option<world::Streamer>,
+    /// Layers of the dimension `streamer` shows.
+    world_layers: Option<(i32, i32)>,
     active_key: Option<CacheKey>,
     source: Option<FileVersion>,
     pub(crate) source_changed: bool,
@@ -353,6 +392,7 @@ pub(crate) struct App {
     pub(crate) grid: bool,
     pub(crate) section_drag: Option<section::Drag>,
     pub(crate) section_hover: bool,
+    pub(crate) section_entry: Option<SectionEntry>,
     /// The rail's drawn rect, read by drag handlers for a stable y mapping.
     pub(crate) section_rail: Live<[f32; 4]>,
     section_wheel_accum: f32,
@@ -445,6 +485,7 @@ impl App {
             active: None,
             preview: Preview::None,
             streamer: None,
+            world_layers: None,
             active_key: None,
             source: None,
             source_changed: false,
@@ -460,6 +501,7 @@ impl App {
             library: Library::default(),
             library_filter: None,
             library_menu: false,
+            view_menu: false,
             row_menu: None,
             browse_direction: 1,
             capture: None,
@@ -471,6 +513,7 @@ impl App {
             grid: false,
             section_drag: None,
             section_hover: false,
+            section_entry: None,
             section_rail: Live::new([0.0; 4]),
             section_wheel_accum: 0.0,
             drag_previous: [0.0; 2],
@@ -600,11 +643,17 @@ impl App {
             }
             tx.wake_after(std::time::Duration::from_millis(16));
         }
+        let mut arrived = false;
         if let Some(camera) = self.active_tab_mut().map(|tab| &mut tab.camera) {
+            arrived = camera.is_animating();
             changed |= camera.advance(now);
             if camera.is_animating() {
+                arrived = false;
                 tx.wake_after(std::time::Duration::from_millis(16));
             }
+        }
+        if arrived {
+            self.reground();
         }
         if self.streamer.is_some()
             && let Some(tab) = self.active_tab()
@@ -719,8 +768,9 @@ impl App {
 
     fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
         let stream = self.streamer.as_ref()?;
-        let (origin, ray) = self.active_tab()?.camera.ray(point);
-        stream.pick(origin, ray)
+        let camera = &self.active_tab()?.camera;
+        let (origin, ray) = camera.ray(point);
+        stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
     }
 
     pub(crate) fn start_drag(&mut self, point: [f32; 2], panning: bool) {
@@ -787,6 +837,27 @@ impl App {
         if let Some(camera) = self.camera_mut() {
             camera.ground_pivot(hit, height);
         }
+    }
+
+    /// Moves the pivot along the view to the terrain that a cut or hidden liquid leaves in
+    /// sight, because loading, shadows and orbiting centre on it. The picture stays the same.
+    /// A moving camera catches up once it arrives, and a flying one when it lands. In a view
+    /// nobody has touched, the first terrain sets the height instead.
+    fn reground(&mut self) {
+        let spectator = self.spectator;
+        let Some(tab) = self.active_tab_mut().filter(|tab| tab.camera.is_world()) else {
+            return;
+        };
+        if !tab.interacted && !tab.camera.is_home_grounded() {
+            return;
+        }
+        tab.interacted = true;
+        if spectator || tab.camera.is_animating() {
+            return;
+        }
+        let height = tab.camera.focus()[1];
+        let height = ceiling(&tab.camera).map_or(height, |top| height.min(f64::from(top) + 0.5));
+        self.ground_pivot(height);
     }
 
     pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
@@ -1078,6 +1149,7 @@ impl App {
             interacted: false,
             loaded: false,
             layers: None,
+            highest: None,
             world,
         });
         id
@@ -1091,7 +1163,9 @@ impl App {
             && tab.source != source
         {
             tab.source = source;
-            tab.camera = camera;
+            let cut = tab.camera.section();
+            tab.replace_camera(camera);
+            tab.camera.set_section(cut);
             tab.interacted = false;
             tab.loaded = false;
             if self.active == Some(id) {
@@ -1300,6 +1374,7 @@ impl App {
         self.source_changed = false;
         self.scene_visible = false;
         self.streamer = None;
+        self.world_layers = None;
         self.stream_view = None;
         self.gpu.lock().set_scene(None);
         self.preview = Preview::Failed(message);
@@ -1343,6 +1418,7 @@ impl App {
             scene,
             preview: std::mem::take(&mut self.preview),
             streamer: self.streamer.take(),
+            world_layers: self.world_layers.take(),
             bytes,
         });
     }
@@ -1387,6 +1463,8 @@ impl App {
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
+        self.section_entry = None;
+        self.view_menu = false;
     }
 
     fn start_preview(&mut self, cached: Option<ParkedPreview>) {
@@ -1406,6 +1484,7 @@ impl App {
         self.source = None;
         self.scene_visible = false;
         self.streamer = None;
+        self.world_layers = None;
         self.preview = Preview::None;
         self.gpu.lock().set_scene(None);
         let Some(tab) = self.active_tab_mut() else {
@@ -1413,6 +1492,7 @@ impl App {
             return;
         };
         tab.layers = None;
+        tab.highest = None;
         tab.loaded = false;
         let source = tab.source.clone();
         if self.preferences.world.enabled && source.region().is_some() {
@@ -1494,6 +1574,7 @@ impl App {
         self.gpu.lock().set_scene(Some(entry.scene));
         self.preview = entry.preview;
         self.streamer = entry.streamer;
+        self.world_layers = entry.world_layers;
         if let Some(streamer) = &self.streamer {
             streamer.set_settings(self.preferences.world.clone());
             streamer.set_paused(false);
@@ -1601,6 +1682,7 @@ impl App {
                     source: None,
                     noticed: None,
                     streamer: None,
+                    world_layers: None,
                     load_id,
                     loading: true,
                     visible: false,
@@ -1788,8 +1870,10 @@ impl App {
     }
 
     fn resolve_home(&mut self, initial: bool) {
-        if let Some([x, _, z]) = self.active_tab().and_then(|tab| tab.camera.home())
-            && let Some(y) = self.streamer.as_ref().and_then(|s| s.surface_y(x, z))
+        if let Some(camera) = self.active_tab().map(|tab| &tab.camera)
+            && let Some([x, _, z]) = camera.home()
+            && let Some(streamer) = &self.streamer
+            && let Some(y) = streamer.surface_y(x, z, ceiling(camera), camera.hidden_liquids())
             && let Some(tab) = self.active_tab_mut()
         {
             tab.camera.set_home_height(y, initial);
@@ -1800,7 +1884,11 @@ impl App {
         self.stream_view = None;
         let radius = self.preferences.world.block_radius();
         let ortho = self.preferences.world_orthographic;
-        let ready = matches!(self.preview, Preview::Ready(_));
+        let (ready, highest) = match &self.preview {
+            Preview::Ready(metadata) => (true, highest_loaded(metadata)),
+            _ => (false, None),
+        };
+        let layers = self.world_layers;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -1810,11 +1898,15 @@ impl App {
         {
             let focus = world::region_focus(region);
             tab.interacted = false;
-            tab.camera.set_world(focus, radius, ortho);
+            tab.enter_world(focus, radius, ortho);
             unframed = Some((tab.id, tab.source.clone(), focus));
         }
         // Terrain that is already resident sends no event to finish this tab's setup.
         tab.loaded |= ready;
+        tab.highest = highest;
+        if let Some(layers) = layers {
+            tab.set_world_layers(layers);
+        }
         if !tab.interacted {
             self.resolve_home(true);
         }
@@ -1852,7 +1944,7 @@ impl App {
         if tab.interacted || !tab.camera.is_world() {
             return;
         }
-        tab.camera.set_world(focus, radius, ortho);
+        tab.enter_world(focus, radius, ortho);
         if self.streamer.is_some() && self.active == Some(id) {
             self.focus_world();
         }
@@ -1890,14 +1982,16 @@ impl App {
         self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
         let radius = self.preferences.world.block_radius();
         let ortho = self.preferences.world_orthographic;
+        self.world_layers = Some(layout.layers);
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        tab.world = Some(layout.world.clone());
         if !tab.camera.is_world() {
             tab.interacted = false;
-            tab.camera.set_world(layout.focus, radius, ortho);
+            tab.enter_world(layout.focus, radius, ortho);
         }
+        tab.world = Some(layout.world.clone());
+        tab.set_world_layers(layout.layers);
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         let options = self.preferences.preview_options();
         let start = world::Start {
@@ -1958,6 +2052,7 @@ impl App {
                 min_layer,
                 max_layer,
                 resident_bytes,
+                bounded,
                 settled,
             } => {
                 if let Some(started) = self.load_started {
@@ -1981,17 +2076,13 @@ impl App {
                     texture_count: info.texture_count,
                     part_count: info.part_count,
                 };
-                let bounded = info.part_count > 0
-                    && info
-                        .min
-                        .iter()
-                        .chain(info.max.iter())
-                        .all(|value| value.is_finite());
                 if self.active_tab().is_some_and(|tab| !tab.interacted) {
                     self.resolve_home(true);
                 }
+                let highest = highest_loaded(&metadata);
                 if let Some(tab) = self.active_tab_mut() {
                     tab.loaded = true;
+                    tab.highest = highest;
                 }
                 if bounded {
                     let scene = self.gpu.lock().scene();
@@ -2089,9 +2180,43 @@ impl App {
         }
     }
 
+    pub(crate) fn hidden_liquids(&self) -> HiddenLiquids {
+        self.active_tab()
+            .map_or_else(HiddenLiquids::default, |tab| tab.camera.hidden_liquids())
+    }
+
+    pub(crate) fn toggle_liquid(&mut self, liquid: Liquid) {
+        if let Some(tab) = self.active_tab_mut() {
+            let mut hidden = tab.camera.hidden_liquids();
+            hidden.toggle(liquid);
+            tab.camera.set_hidden_liquids(hidden);
+        }
+        self.reground();
+    }
+
+    pub(crate) fn toggle_highlight_cut(&mut self) {
+        self.preferences.world.highlight_cut ^= true;
+        self.save_preferences();
+    }
+
+    pub(crate) fn rail(&self) -> Option<Rail> {
+        let tab = self.active_tab()?;
+        let (min, max) = tab.layers?;
+        let mode = if tab.camera.is_world() {
+            Mode::Ceiling {
+                marker: self.section_drag.map_or(tab.highest, section::Drag::marker),
+            }
+        } else {
+            Mode::Range
+        };
+        (min <= max).then_some(Rail {
+            bounds: Bounds { min, max },
+            mode,
+        })
+    }
+
     fn section_bounds(&self) -> Option<Bounds> {
-        let (min, max) = self.active_tab()?.layers?;
-        (min <= max).then_some(Bounds { min, max })
+        self.rail().map(|rail| rail.bounds)
     }
 
     pub(crate) fn section(&self) -> Option<LayerRange> {
@@ -2102,6 +2227,7 @@ impl App {
         if let Some(tab) = self.active_tab_mut() {
             tab.camera.set_section(section);
         }
+        self.reground();
     }
 
     pub(crate) fn set_section(&mut self, range: LayerRange) {
@@ -2117,7 +2243,11 @@ impl App {
     }
 
     pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
-        self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
+        if self.rail().is_some_and(Rail::is_ceiling) {
+            self.step_section(delta);
+        } else {
+            self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
+        }
     }
 
     pub(crate) fn limit_section_edge(&mut self, edge: Edge, to_max: bool) {
@@ -2141,31 +2271,62 @@ impl App {
         self.set_section(current.with_edge(edge, target(current, bounds), bounds));
     }
 
+    pub(crate) fn edit_section_edge(&mut self, edge: Edge, tx: &mut Tx) {
+        let Some(bounds) = self.section_bounds() else {
+            return;
+        };
+        let range = self.section().unwrap_or_else(|| bounds.all());
+        self.section_entry = Some(SectionEntry {
+            edge,
+            edit: TextEdit::new(range.edge(edge).to_string()),
+            invalid: false,
+        });
+        tx.focus_when_shown(SECTION_ENTRY, false);
+    }
+
+    pub(crate) fn submit_section_entry(&mut self, tx: &mut Tx) {
+        let Some(entry) = &mut self.section_entry else {
+            return;
+        };
+        let Some(layer) = section::parse_layer(&entry.edit.text) else {
+            entry.invalid = true;
+            return;
+        };
+        let edge = entry.edge;
+        self.set_section_edge(edge, layer);
+        self.close_section_entry(tx);
+    }
+
+    pub(crate) fn close_section_entry(&mut self, tx: &mut Tx) {
+        self.section_entry = None;
+        tx.focus(VIEWPORT, false);
+    }
+
     pub(crate) fn step_section(&mut self, delta: i32) {
         if delta == 0 {
             return;
         }
-        let Some(bounds) = self.section_bounds() else {
+        let Some(rail) = self.rail() else {
             return;
         };
-        self.apply_section(bounds.step(self.section(), delta));
+        self.apply_section(rail.step(self.section(), delta));
     }
 
     pub(crate) fn section_drag(&mut self, drag: &mut Drag, tx: &mut Tx) {
-        let Some(bounds) = self.section_bounds() else {
+        let Some(rail) = self.rail() else {
             return;
         };
         let [_, rail_y, _, rail_h] = self.section_rail.get();
         if rail_h <= 0.0 {
             return;
         }
-        let y = (drag.window_point()[1] - rail_y).clamp(0.0, rail_h);
+        let y = drag.window_point()[1] - rail_y;
         match drag.phase {
             Phase::Down => {
                 if drag.clicks == 2 {
                     self.reset_section();
                 } else {
-                    let state = section::Drag::start(self.section(), y, bounds, rail_h);
+                    let mut state = rail.drag(self.section(), y, rail_h);
                     if let Some(edge) = state.edge() {
                         tx.focus(
                             match edge {
@@ -2175,12 +2336,17 @@ impl App {
                             false,
                         );
                     }
+                    if rail.is_ceiling() {
+                        let precise = tx.mods().shift;
+                        self.set_section(state.follow(y, precise, rail.bounds));
+                    }
                     self.section_drag = Some(state);
                 }
             }
             Phase::Move => {
-                if let Some(state) = self.section_drag {
-                    self.set_section(state.range(y, bounds));
+                if let Some(state) = &mut self.section_drag {
+                    let range = state.follow(y, tx.mods().shift, rail.bounds);
+                    self.set_section(range);
                 }
             }
             Phase::Up => {
@@ -2234,6 +2400,7 @@ impl App {
             camera.enter_flight(fov);
             tx.set_pointer_mode(rune::PointerMode::locked());
             self.spectator = true;
+            self.view_menu = false;
             self.look_previous = None;
             tx.focus(VIEWPORT, false);
         }
@@ -2245,8 +2412,9 @@ impl App {
         }
         let streamer = self.streamer.as_ref();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
+            let (ceiling, hidden) = (ceiling(&tab.camera), tab.camera.hidden_liquids());
             tab.camera
-                .leave_flight(|eye, forward| streamer?.pick(eye, forward));
+                .leave_flight(|eye, forward| streamer?.pick(eye, forward, ceiling, hidden));
         }
         self.spectator = false;
         self.movement.clear();
@@ -2258,6 +2426,7 @@ impl App {
         self.page = page;
         self.recording = None;
         self.reset_confirming = false;
+        self.view_menu = false;
     }
 
     fn apply_preview_preferences(&mut self) {
@@ -2308,10 +2477,11 @@ impl App {
             self.library.set_streaming(enabled);
             for tab in &mut self.tabs {
                 if tab.source.region().is_some() {
-                    tab.camera = camera.clone();
+                    tab.replace_camera(camera.clone());
                     tab.interacted = false;
                     tab.loaded = false;
                     tab.layers = None;
+                    tab.highest = None;
                     let world = enabled.then(|| self.library.world_of(&tab.source));
                     tab.world = world.flatten();
                 }
@@ -2493,7 +2663,7 @@ impl App {
             self.clear_filter(tx);
             return true;
         }
-        if self.active.is_none() {
+        if self.active.is_none() || tx.text_focused() {
             return false;
         }
         let bound = |action| self.preferences.binding(action).matches(event, tx);
@@ -2576,10 +2746,18 @@ impl App {
     }
 }
 
+fn ceiling(camera: &Camera) -> Option<i32> {
+    camera.section().map(|range| range.high)
+}
+
+fn highest_loaded(metadata: &Metadata) -> Option<i32> {
+    (metadata.block_count > 0).then_some(metadata.max_layer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, Mods, PhysicalInput, Runtime};
 
     fn file(path: &str) -> Source {
         Source::File(path.into())
@@ -2598,6 +2776,7 @@ mod tests {
             interacted: false,
             loaded: true,
             layers: Some((min, max)),
+            highest: None,
             world: None,
         });
         app.active = Some(0);
@@ -2658,6 +2837,7 @@ mod tests {
             scene: Arc::new(Mutex::new(factory.fork())),
             preview: Preview::Ready(metadata(bytes)),
             streamer: None,
+            world_layers: None,
             load_id: id,
             visible: true,
             loading: false,
@@ -2726,6 +2906,46 @@ mod tests {
         assert_eq!(app.load_id, id);
         assert_eq!(app.next_load, next);
         assert_eq!(app.loader_job, None);
+    }
+
+    #[test]
+    fn hidden_liquids_belong_to_the_tab_and_outlive_its_camera() {
+        let water = HiddenLiquids {
+            water: true,
+            lava: false,
+        };
+        let lava = HiddenLiquids {
+            water: false,
+            lava: true,
+        };
+        let mut app = ready_app(None);
+        app.preferences.world.enabled = true;
+        app.world_enabled = true;
+        let world = World::Folder("world/region".into());
+        let id = app.add_tab(file("world/region/r.0.0.mca"), Some(world.clone()));
+        app.toggle_liquid(Liquid::Water);
+        app.switch_preview(id);
+        assert_eq!(app.hidden_liquids(), HiddenLiquids::default());
+        app.toggle_liquid(Liquid::Lava);
+        app.switch_preview(0);
+        assert_eq!(app.hidden_liquids(), water);
+
+        let tab = &mut app.tabs[1];
+        tab.enter_world([256.0, 64.0, 256.0], 384.0, true);
+        tab.set_world_layers((-64, 319));
+        tab.camera.set_section(Some(LayerRange::new(-64, 40)));
+        let moved = app.open_region_or_tab(file("world/region/r.1.0.mca"), Some(world));
+        assert_eq!(moved, id);
+        let tab = &mut app.tabs[1];
+        assert!(!tab.camera.is_world(), "the camera was replaced");
+        tab.enter_world([768.0, 64.0, 256.0], 384.0, true);
+        assert_eq!(tab.camera.section(), Some(LayerRange::new(-64, 40)));
+        assert_eq!(tab.camera.hidden_liquids(), lava);
+
+        app.preferences.world.enabled = false;
+        app.apply_preview_preferences();
+        assert!(!app.tabs[1].camera.is_world());
+        assert_eq!(app.tabs[1].camera.hidden_liquids(), lava);
     }
 
     #[test]
@@ -3125,6 +3345,9 @@ mod tests {
             let id = app.add_tab(sibling.clone(), None);
             app.switch_preview(id);
             assert!(app.active_tab().unwrap().loaded);
+            let [shown, new] = [&app.tabs[0], &app.tabs[1]];
+            assert!(new.layers.is_some() && new.layers == shown.layers);
+            assert!(new.highest.is_some() && new.highest == shown.highest);
 
             // A region shown for the first time beside its loaded neighbour.
             app.tabs[0].camera = app.new_camera();
@@ -3278,7 +3501,7 @@ mod tests {
         let mut rt = runtime(ready_app(None));
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
-        let x = rail[0] + rail[2] * 0.5;
+        let x = rail[0] + section::TRACK_X;
         let y = rail[1] + rail[3] * 0.5;
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
@@ -3444,5 +3667,564 @@ mod tests {
         wheel.ticks = Some(1.0);
         assert!(app.section_wheel(&wheel));
         assert_eq!(app.section(), Some(LayerRange::new(10, 14)));
+    }
+
+    /// A world in a view that somebody has moved.
+    fn world_app(highest: Option<i32>) -> App {
+        let mut app = ready_app(None);
+        app.preferences.set_invert_scroll(false);
+        let tab = &mut app.tabs[0];
+        tab.camera.set_world([8.0, 64.0, 8.0], 384.0, true);
+        tab.set_world_layers((-64, 319));
+        tab.highest = highest;
+        tab.interacted = true;
+        app
+    }
+
+    fn draw(rt: &mut Runtime<App>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn click(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is drawn"));
+        rt.pointer_move(x, y);
+        draw(rt);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        draw(rt);
+    }
+
+    fn drag_to(rt: &mut Runtime<App>, x: f32, y: f32) -> LayerRange {
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.state.section().expect("the drag keeps a section")
+    }
+
+    #[test]
+    fn a_world_rail_moves_only_the_top_edge() {
+        let mut app = world_app(Some(150));
+        app.set_section(LayerRange::new(-64, 100));
+        let mut rt = runtime(app);
+        rt.frame(0.0);
+        assert!(rt.presented("section-high").is_some());
+        assert!(rt.presented("section-low").is_none());
+        assert!(rt.presented("section-marker").is_some());
+
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let x = rail[0] + section::TRACK_X;
+        rt.pointer_move(x, rail[1] + rail[3] - 2.0);
+        rt.pointer_down(x, rail[1] + rail[3] - 2.0);
+        rt.frame(0.0);
+        let pressed = rt.state.section().expect("a press cuts the world");
+        assert_eq!(pressed.low, -64);
+        assert!(pressed.high < -55, "{pressed:?}");
+        let moved = drag_to(&mut rt, x, rail[1] + rail[3] * 0.5);
+        assert_eq!(moved.low, -64);
+        assert!((120..=135).contains(&moved.high), "{moved:?}");
+        assert!(rt.presented("section-ruler").is_none());
+    }
+
+    #[test]
+    fn world_steps_start_at_the_marker_and_clear_at_the_top() {
+        let high = |app: &App| app.section().map(|cut| cut.high);
+        let mut wheel = WheelEvent::new(0.0, -24.0);
+        wheel.ticks = Some(-1.0);
+        let mut app = world_app(Some(150));
+        app.section_wheel(&wheel);
+        assert_eq!(high(&app), Some(150));
+        app.section_wheel(&wheel);
+        assert_eq!(high(&app), Some(149));
+        app.step_section(1);
+        app.step_section(1);
+        assert_eq!(high(&app), Some(151));
+        app.step_section(168);
+        assert_eq!(high(&app), None);
+        app.adjust_section_edge(Edge::High, -1);
+        assert_eq!(high(&app), Some(150));
+
+        let mut app = world_app(None);
+        app.section_wheel(&wheel);
+        assert_eq!(high(&app), Some(318));
+    }
+
+    #[test]
+    fn streaming_does_not_move_the_marker_or_the_cut_during_a_drag() {
+        let marker = |rt: &Runtime<App>| rt.state.rail().expect("the world has a rail").mode;
+        let mut rt = runtime(world_app(Some(150)));
+        rt.frame(0.0);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.section(),
+            None,
+            "a press on the handle cuts nothing"
+        );
+        rt.update(|s, _| s.tabs[0].highest = Some(250));
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let stuck = rail[1] + rt.state.rail().unwrap().marker_y(rail[3]).unwrap() + 2.0;
+        assert_eq!(drag_to(&mut rt, x, stuck).high, 150);
+        rt.update(|s, _| s.tabs[0].highest = Some(90));
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+        assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(150) });
+        rt.pointer_up(x, stuck);
+        rt.frame(0.0);
+        assert_eq!(marker(&rt), Mode::Ceiling { marker: Some(90) });
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+    }
+
+    #[test]
+    fn a_dragged_world_handle_stays_under_the_pointer_except_at_the_marker() {
+        let mut rt = runtime(world_app(Some(150)));
+        draw(&mut rt);
+        let (x, top) = rt.find("section-high").expect("the top handle is drawn");
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let marker = rail[1] + rt.state.rail().unwrap().marker_y(rail[3]).unwrap();
+        rt.pointer_move(x, top);
+        rt.pointer_down(x, top);
+        let (below, above) = (marker + 40.0, marker - 40.0);
+        let mut y = top;
+        for end in [below, above, below, above] {
+            let step = (end - y).signum();
+            let mut held = 0;
+            while (end - y) * step > 0.0 {
+                y += step;
+                let high = drag_to(&mut rt, x, y).high;
+                rt.settle_all();
+                rt.frame(0.0);
+                let (_, handle) = rt.find("section-high").expect("the top handle is drawn");
+                if high == 150 {
+                    held += 1;
+                    assert!((handle - marker).abs() < 0.5, "{handle} off {marker}");
+                } else {
+                    assert!((handle - y).abs() < 1.0, "{handle} is not under {y}");
+                }
+            }
+            assert!((11..=13).contains(&held), "held for {held} pt toward {end}");
+        }
+        rt.pointer_up(x, y);
+    }
+
+    #[test]
+    fn layers_beside_the_marker_stay_reachable() {
+        let mut rt = typing(world_app(Some(150)));
+        for beside in [149, 151] {
+            type_layer(&mut rt, "section-high-number", &beside.to_string());
+            assert_eq!(rt.state.section(), Some(LayerRange::new(-64, beside)));
+            rt.update(|s, _| s.step_section(150 - beside));
+            assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 150)));
+            rt.update(|s, _| s.step_section(beside - 150));
+            assert_eq!(rt.state.section(), Some(LayerRange::new(-64, beside)));
+        }
+
+        rt.update(|s, _| s.set_section(LayerRange::new(-64, 150)));
+        draw(&mut rt);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        assert_eq!(drag_to(&mut rt, x, y + 4.0).high, 150);
+        rt.physical_input(PhysicalInput::Modifiers(Mods {
+            shift: true,
+            ..Mods::default()
+        }));
+        assert_eq!(drag_to(&mut rt, x, y + 5.0).high, 150);
+        assert_eq!(drag_to(&mut rt, x, y + 11.0).high, 149);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        assert_eq!(drag_to(&mut rt, x, y + 11.2).high, 149);
+        rt.pointer_up(x, y + 11.2);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 149)));
+    }
+
+    #[test]
+    fn holding_shift_slows_a_drag_without_a_jump() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(0, 60))));
+        rt.frame(0.0);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        let start = drag_to(&mut rt, x, y + 100.0).high;
+        rt.physical_input(PhysicalInput::Modifiers(Mods {
+            shift: true,
+            ..Mods::default()
+        }));
+        let slow = drag_to(&mut rt, x, y + 180.0).high;
+        assert!((1..=3).contains(&(start - slow)), "{start} to {slow}");
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        let end = drag_to(&mut rt, x, y + 234.0).high;
+        assert!((9..=11).contains(&(slow - end)), "{slow} to {end}");
+    }
+
+    fn typing(app: App) -> Runtime<App> {
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        rt.frame(0.0);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        rt.pointer_move(rail[0] + section::TRACK_X, rail[1] + rail[3] * 0.5);
+        draw(&mut rt);
+        rt
+    }
+
+    fn press(rt: &mut Runtime<App>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        draw(rt);
+    }
+
+    fn type_layer(rt: &mut Runtime<App>, number: &str, layer: &str) {
+        click(rt, number);
+        for letter in layer.chars() {
+            press(rt, Key::Text(letter.to_string()));
+        }
+        press(rt, Key::Enter);
+    }
+
+    #[test]
+    fn a_typed_layer_applies_clamps_or_is_rejected() {
+        let mut rt = typing(world_app(Some(150)));
+        type_layer(&mut rt, "section-high-number", "40");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
+        assert!(rt.state.section_entry.is_none());
+
+        type_layer(&mut rt, "section-high-number", "fv");
+        press(&mut rt, Key::PageDown);
+        let entry = rt.state.section_entry.as_ref().expect("still typing");
+        assert!(entry.invalid);
+        assert_eq!(entry.edit.text, "fv");
+        assert!(!rt.state.spectator, "shortcuts stay off while typing");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.section_entry.is_none());
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
+
+        type_layer(&mut rt, "section-high-number", "-9999");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(-64, -64)));
+        type_layer(&mut rt, "section-high-number", "9999");
+        assert_eq!(rt.state.section(), None);
+    }
+
+    #[test]
+    fn each_number_of_a_range_types_its_own_edge() {
+        let mut rt = typing(ready_app(Some(LayerRange::new(10, 50))));
+        type_layer(&mut rt, "section-low-number", "20");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(20, 50)));
+        type_layer(&mut rt, "section-high-number", "99");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(20, 63)));
+        type_layer(&mut rt, "section-high-number", "5");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(20, 20)));
+    }
+
+    #[test]
+    fn a_short_schematic_types_layers_from_the_full_and_a_thin_range() {
+        let mut app = app_with_layers(0, 2);
+        app.preview = Preview::Ready(metadata(0));
+        let mut rt = typing(app);
+        assert_eq!(rt.state.section(), None);
+        type_layer(&mut rt, "section-low-number", "1");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(1, 2)));
+        assert!(rt.presented("section-ruler").is_some());
+        type_layer(&mut rt, "section-high-number", "1");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(1, 1)));
+        type_layer(&mut rt, "section-low-number", "0");
+        assert_eq!(rt.state.section(), Some(LayerRange::new(0, 1)));
+        type_layer(&mut rt, "section-high-number", "2");
+        assert_eq!(rt.state.section(), None);
+    }
+
+    #[test]
+    fn a_thin_range_keeps_its_picker_beside_the_numbers() {
+        for layer in [0, 20, 37, 63] {
+            let mut rt = typing(ready_app(Some(LayerRange::new(layer, layer))));
+            let shown = |rt: &Runtime<App>| {
+                ["section-rail", "section-ruler", "section-readout"]
+                    .map(|key| rt.presented(key).expect(key).0)
+            };
+            let [rail, ruler, readout] = shown(&rt);
+            assert!(
+                readout[1] >= ruler[1] + ruler[3] || readout[1] + readout[3] <= ruler[1],
+                "layer {layer}: {ruler:?} {readout:?}"
+            );
+            assert!(readout[1] >= rail[1] && readout[1] + readout[3] <= rail[1] + rail[3]);
+            click(&mut rt, "section-high-number");
+            assert!(rt.state.section_entry.is_some());
+            assert_eq!(shown(&rt), [rail, ruler, readout], "editing moves nothing");
+        }
+    }
+
+    #[test]
+    fn empty_space_beside_the_track_orbits_instead_of_cutting() {
+        for app in [
+            world_app(Some(150)),
+            ready_app(Some(LayerRange::new(10, 50))),
+        ] {
+            let section = app.section();
+            let mut rt = runtime(app);
+            draw(&mut rt);
+            let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+            let (x, y) = (rail[0] + 40.0, rail[1] + rail[3] * 0.25);
+            rt.pointer_move(x, y);
+            draw(&mut rt);
+            let forward = rt.state.tabs[0].camera.forward();
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            assert_eq!(rt.state.section(), section);
+            rt.pointer_move(x + 40.0, y);
+            rt.frame(0.0);
+            rt.pointer_up(x + 40.0, y);
+            draw(&mut rt);
+            assert_eq!(rt.state.section(), section);
+            assert_ne!(rt.state.tabs[0].camera.forward(), forward, "no orbit");
+        }
+    }
+
+    #[test]
+    fn the_press_layer_keeps_the_cursors_below_it() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(10, 50))));
+        draw(&mut rt);
+        for (key, cursor) in [
+            ("section-high", rune::Cursor::ResizeRow),
+            ("section-band", rune::Cursor::Grab),
+        ] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is drawn"));
+            rt.pointer_move(x, y);
+            draw(&mut rt);
+            assert_eq!(rt.cursor(), cursor, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_double_click_clears_the_cut_wherever_the_handle_moves() {
+        for (start, y) in [(100, 103.0), (100, 100.0), (100, 250.0), (-20, 60.0)] {
+            let mut app = world_app(Some(150));
+            app.set_section(LayerRange::new(-64, start));
+            let mut rt = runtime(app);
+            draw(&mut rt);
+            let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+            let (x, y) = (rail[0] + section::TRACK_X, rail[1] + y);
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            for _ in 0..2 {
+                rt.pointer_down(x, y);
+                rt.frame(0.05);
+                rt.pointer_up(x, y);
+                rt.frame(0.05);
+            }
+            assert_eq!(rt.state.section(), None, "from {start} at {y}");
+        }
+        let mut rt = runtime(ready_app(Some(LayerRange::new(10, 50))));
+        draw(&mut rt);
+        let (x, y) = rt.find("section-high").expect("the top handle is drawn");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.frame(0.05);
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+        }
+        assert_eq!(rt.state.section(), None);
+    }
+
+    /// Where fixed points of the world land on screen.
+    fn picture(app: &App) -> [[f32; 2]; 3] {
+        let frame = app.tabs[0].camera.frame_camera(false);
+        [[8.0, 64.0, 8.0], [20.0, -50.0, 3.0], [-5.0, 10.0, 30.0]].map(|point: [f32; 3]| {
+            let at: [f32; 3] = std::array::from_fn(|i| point[i] + frame.offset[i]);
+            let row = |row: usize| {
+                let m = &frame.view_projection;
+                m[row] * at[0] + m[4 + row] * at[1] + m[8 + row] * at[2] + m[12 + row]
+            };
+            [row(0) / row(3), row(1) / row(3)]
+        })
+    }
+
+    fn assert_same_picture(before: [[f32; 2]; 3], app: &App) {
+        let after = picture(app);
+        let moved = |(a, b): (&f32, &f32)| (a - b).abs() > 1e-3;
+        assert!(
+            !before
+                .as_flattened()
+                .iter()
+                .zip(after.as_flattened())
+                .any(moved),
+            "{before:?} became {after:?}"
+        );
+    }
+
+    fn info(blocks: i64, parts: u32, bounded: bool) -> Event {
+        Event::Info {
+            info: litematica_preview_core::PreviewInfo {
+                block_count: blocks,
+                part_count: parts,
+                ..Default::default()
+            },
+            min_layer: -64,
+            max_layer: if blocks > 0 { 90 } else { 319 },
+            resident_bytes: 0,
+            bounded,
+            settled: false,
+        }
+    }
+
+    #[test]
+    fn a_first_cut_keeps_the_picture_when_more_terrain_loads() {
+        for ortho in [true, false] {
+            let mut app = world_app(Some(200));
+            app.tabs[0].camera.set_orthographic(ortho);
+            app.streamer = Some(world::Streamer::idle(7, &[(64.5, false), (-49.5, true)]));
+            app.tabs[0].interacted = false;
+            app.stream_event(7, info(1, 1, true));
+            assert_eq!(app.tabs[0].camera.focus()[1], 64.5);
+            let before = picture(&app);
+            app.set_section(LayerRange::new(-64, -50));
+            assert_same_picture(before, &app);
+            app.stream_event(7, info(1, 1, true));
+            assert_same_picture(before, &app);
+            // The view leaves the only loaded column on its way down, so nothing is hit.
+            assert!((app.tabs[0].camera.focus()[1] + 49.5).abs() < 1e-3);
+            app.reset_section();
+            assert_same_picture(before, &app);
+        }
+    }
+
+    #[test]
+    fn hiding_something_before_terrain_loads_leaves_the_start_height_to_it() {
+        let hide: [fn(&mut App); 2] = [
+            |app| app.toggle_liquid(Liquid::Water),
+            |app| app.set_section(LayerRange::new(-64, 200)),
+        ];
+        for hide in hide {
+            let mut app = world_app(None);
+            app.tabs[0].interacted = false;
+            hide(&mut app);
+            app.streamer = Some(world::Streamer::idle(7, &[(150.5, false)]));
+            app.stream_event(7, info(1, 1, true));
+            assert_eq!(app.tabs[0].camera.focus()[1], 150.5);
+        }
+    }
+
+    #[test]
+    fn the_pivot_follows_cuts_except_in_motion_or_flight() {
+        let mut app = world_app(Some(200));
+        app.streamer = Some(world::Streamer::idle(7, &[(64.5, false), (-49.5, true)]));
+        let height = |app: &App| app.tabs[0].camera.focus()[1];
+        app.tabs[0]
+            .camera
+            .preset(crate::render::camera::Preset::Top);
+        app.set_section(LayerRange::new(-64, -50));
+        assert!((height(&app) + 49.5).abs() < 1e-3, "hit under the cut");
+        app.reset_section();
+        assert!((height(&app) - 64.5).abs() < 1e-3, "hit back on the ground");
+
+        app.tabs[0].camera.zoom(0.5);
+        app.tabs[0].camera.animate_fit(0.0);
+        assert!(app.tabs[0].camera.is_animating());
+        app.set_section(LayerRange::new(-64, -50));
+        assert!(
+            app.tabs[0].camera.is_animating(),
+            "the cut stops the motion"
+        );
+        app.poll(10.0, &mut Tx::default());
+        assert!(!app.tabs[0].camera.is_animating());
+        assert!((height(&app) + 49.5).abs() < 1e-3, "caught up after moving");
+
+        app.reset_section();
+        app.toggle_flying(&mut Tx::default());
+        let eye = app.tabs[0].camera.eye64();
+        app.set_section(LayerRange::new(-64, -50));
+        assert_eq!(app.tabs[0].camera.eye64(), eye);
+        assert!(app.spectator);
+    }
+
+    #[test]
+    fn a_deep_cut_in_a_zoomed_view_keeps_the_shadows_below_it() {
+        use crate::render::context::tests::{SIDE, capture, column, load};
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0), ([6.0, 10.0], 4)]);
+        let mut scene = load(&gpu, &batch, Default::default());
+        scene.set_world_sun(Some(600.0));
+        let mut app = world_app(Some(254));
+        let camera = &mut app.tabs[0].camera;
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([7.5, 254.0, 7.5], 384.0, true);
+        camera.preset(crate::render::camera::Preset::Top);
+        camera.zoom_at(8.0 / camera.span(), camera.viewport_center(), None);
+        app.set_section(LayerRange::new(-64, 5));
+        let image = capture(&scene, &app.tabs[0].camera);
+        let floor = |block: u32| {
+            let pixel = (block - 4) * 32;
+            image[((pixel * SIDE + pixel) * 4) as usize]
+        };
+        let (shaded, open) = (floor(5), floor(11));
+        assert!(shaded + 20 < open, "no shadow: {shaded} {open}");
+    }
+
+    #[test]
+    fn terrain_with_only_cut_faces_still_marks_its_highest_layer() {
+        let mut app = world_app(None);
+        app.streamer = Some(world::Streamer::idle(7, &[(64.5, false)]));
+        app.stream_event(7, info(0, 0, false));
+        assert_eq!(app.tabs[0].highest, None);
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(-64, 318)));
+        app.reset_section();
+        app.stream_event(7, info(5, 0, true));
+        assert_eq!(app.tabs[0].highest, Some(90));
+        app.step_section(-1);
+        assert_eq!(app.section(), Some(LayerRange::new(-64, 90)));
+    }
+
+    #[test]
+    fn the_view_menu_stays_open_while_liquids_are_hidden() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        click(&mut rt, "hide-water");
+        click(&mut rt, "hide-lava");
+        assert!(rt.state.view_menu);
+        assert_eq!(
+            rt.state.hidden_liquids(),
+            HiddenLiquids {
+                water: true,
+                lava: true
+            }
+        );
+        click(&mut rt, "hide-water");
+        assert!(!rt.state.hidden_liquids().water);
+
+        rt.update(App::toggle_flying);
+        draw(&mut rt);
+        assert!(rt.find("view-options-trigger").is_none());
+        assert!(!rt.state.view_menu);
+    }
+
+    #[test]
+    fn the_view_menu_turns_the_cut_highlight_off_for_good_in_worlds_only() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        assert!(rt.find("highlight-cut").is_none());
+
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        let mut app = world_app(None);
+        app.preferences_path = path.clone();
+        app.preferences.world.highlight_cut = true;
+        let mut rt = runtime(app);
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        click(&mut rt, "highlight-cut");
+        let saved = Preferences::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!saved.world.highlight_cut);
     }
 }

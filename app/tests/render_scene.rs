@@ -84,6 +84,8 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
             cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
+            liquid: None,
+            cap: false,
         }],
         textures: vec![Texture {
             index: 7,
@@ -99,6 +101,7 @@ fn quad(compact: bool, alpha_mode: u32, alpha: u8) -> (MeshBatch, FrameCamera) {
         chunk_coord: None,
         vertex_count: 4,
         index_count: 6,
+        caps: Vec::new(),
         info,
     };
     // Both Core layouts describe the same screen-space quad after centering.
@@ -554,6 +557,8 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
             cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
+            liquid: None,
+            cap: false,
         }],
         textures: vec![Texture {
             index: 0,
@@ -569,6 +574,7 @@ fn section_quad() -> (MeshBatch, FrameCamera) {
         chunk_coord: None,
         vertex_count: 4,
         index_count: 6,
+        caps: Vec::new(),
         info,
     };
     let camera = FrameCamera {
@@ -727,6 +733,8 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
             cut_group: CutGroup::None,
             min: info.min,
             max: info.max,
+            liquid: None,
+            cap: false,
         }],
         textures: vec![Texture {
             index: 0,
@@ -742,6 +750,7 @@ fn boundary_quads() -> (MeshBatch, FrameCamera) {
         chunk_coord: None,
         vertex_count: 8,
         index_count: 12,
+        caps: Vec::new(),
         info,
     };
     let camera = FrameCamera {

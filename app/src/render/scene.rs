@@ -3,13 +3,19 @@
 pub(super) mod transition;
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
 
 use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
-use crate::render::pipelines::{PART_UNIFORM_BYTES, Pipelines};
+use crate::render::pipelines::{GROUND_COLUMNS, PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::UploadPermit;
-use crate::world::terrain::{CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, tile};
-use litematica_preview_core::{CutSide, MeshBatch, PreviewInfo, Texture};
+use crate::section::{HiddenLiquids, LayerRange};
+use crate::world::surface::Cells;
+use crate::world::terrain::{
+    Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, at_layer, tile,
+};
+use litematica_preview_core::{CapRange, CutSide, Liquid, MeshBatch, PreviewInfo, Texture};
 use rune::wgpu;
 pub use transition::ColumnTransition;
 use transition::Transitions;
@@ -22,6 +28,7 @@ const TERRAIN_INSTANCE_STRIDE: usize = 24;
 /// One mesh part.
 struct Part {
     alpha_mode: u32,
+    liquid: Option<Liquid>,
     texture_index: u32,
     vertex_offset: u64,
     vertex_length: u64,
@@ -39,15 +46,80 @@ struct Part {
 
 /// One Core batch's retained GPU geometry.
 struct GeometryBatch {
+    indexed: Option<IndexedBatch>,
+    caps: Option<Caps<wgpu::Buffer>>,
+    /// Source chunk coordinate for streamed batches.
+    coord: Option<Coord>,
+    /// Source-space geometry bounds for frustum culling.
+    bounds: ([f32; 3], [f32; 3]),
+}
+
+impl GeometryBatch {
+    fn bytes(&self) -> u64 {
+        self.indexed.as_ref().map_or(0, |b| b.geometry.size())
+            + self.caps.as_ref().map_or(0, |c| c.instances.size())
+    }
+}
+
+struct IndexedBatch {
     geometry: wgpu::Buffer,
     compact: bool,
     transform: wgpu::BindGroup,
     has_blend: bool,
     parts: Vec<Part>,
-    /// Source chunk coordinate for streamed batches.
-    coord: Option<Coord>,
-    /// Source-space geometry bounds for frustum culling.
-    bounds: ([f32; 3], [f32; 3]),
+    ordinary: usize,
+    caps: Vec<CapRange>,
+}
+
+/// Blended parts write no depth and are unsorted, so each blended phase draws across every
+/// batch before the next one starts: glass blends over the water of any column behind it.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Solid,
+    Liquid,
+    Dry,
+    DryCaps,
+}
+
+impl Phase {
+    const BLENDED: [Phase; 3] = [Phase::Liquid, Phase::Dry, Phase::DryCaps];
+
+    fn of(part: &Part, cap: bool) -> Self {
+        if part.alpha_mode != 2 {
+            Phase::Solid
+        } else if part.liquid.is_some() {
+            Phase::Liquid
+        } else if cap {
+            Phase::DryCaps
+        } else {
+            Phase::Dry
+        }
+    }
+}
+
+impl IndexedBatch {
+    fn draws(
+        &self,
+        section: Option<LayerRange>,
+        phase: Phase,
+    ) -> impl Iterator<Item = (&Part, Range<u32>)> {
+        let caps = section.map_or(&[][..], |section| {
+            at_layer(&self.caps, section.high, |range| range.layer)
+        });
+        let caps = caps
+            .iter()
+            .map(|range| (&self.parts[range.part], range))
+            .filter(move |(part, _)| Phase::of(part, true) == phase)
+            .map(|(part, range)| {
+                let indices = range.first_index..range.first_index + range.index_count;
+                (part, indices)
+            });
+        let ordinary = self.parts[..self.ordinary]
+            .iter()
+            .filter(move |part| Phase::of(part, false) == phase)
+            .map(|part| (part, 0..part.index_count));
+        caps.chain(ordinary)
+    }
 }
 
 /// One instanced terrain patch: a buffer of merged quads plus the texture
@@ -56,21 +128,25 @@ struct TerrainPatch {
     bounds: ([f32; 3], [f32; 3]),
     instances: wgpu::Buffer,
     /// Texture slot and instance range pairs, in draw order.
-    draws: Vec<(u32, std::ops::Range<u32>)>,
+    draws: Vec<TextureDraw>,
+}
+
+fn upload_instances(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {
+    let instances = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("terrain instances"),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&instances, 0, bytes);
+    instances
 }
 
 impl TerrainPatch {
     fn upload(device: &wgpu::Device, queue: &wgpu::Queue, patch: &mut Patch) -> Self {
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("terrain instances"),
-            size: patch.instances.len() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&instances, 0, &patch.instances);
         Self {
             bounds: patch.bounds,
-            instances,
+            instances: upload_instances(device, queue, &patch.instances),
             draws: std::mem::take(&mut patch.draws),
         }
     }
@@ -94,6 +170,9 @@ pub struct Scene {
     patches: HashMap<Coord, TerrainPatch>,
     transitions: Transitions,
     pending_cuts: HashMap<(Coord, usize), CutPartUpdate>,
+    ground: HashMap<Coord, Arc<Cells>>,
+    /// Bumped when `ground` changes.
+    ground_revision: u64,
     grid: Option<Grid>,
 }
 
@@ -108,6 +187,8 @@ impl Scene {
             patches: HashMap::new(),
             transitions: Transitions::default(),
             pending_cuts: HashMap::new(),
+            ground: HashMap::new(),
+            ground_revision: 0,
             grid: None,
         }
     }
@@ -121,17 +202,24 @@ impl Scene {
     ) -> Result<(), RenderError> {
         permit.check(&self.device).map_err(RenderError::Device)?;
         self.validate_batch(batch)?;
-        self.write_batch(pipelines, batch);
+        self.write_batch(pipelines, batch, Caps::default());
         permit.submit(&self.queue).map_err(RenderError::Device)
     }
 
     /// Uploads a validated batch's first-use textures and packed geometry.
-    fn write_batch(&mut self, pipelines: &Pipelines, batch: &MeshBatch) {
+    fn write_batch(&mut self, pipelines: &Pipelines, batch: &MeshBatch, caps: Caps) {
         for texture in &batch.textures {
             self.write_texture(pipelines, texture);
         }
 
-        if !batch.parts.is_empty() {
+        if batch.parts.is_empty() && caps.instances.is_empty() {
+            return;
+        }
+        let caps = (!caps.instances.is_empty()).then(|| Caps {
+            instances: upload_instances(&self.device, &self.queue, &caps.instances),
+            draws: caps.draws,
+        });
+        let indexed = (!batch.parts.is_empty()).then(|| {
             let geometry = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh batch geometry"),
                 size: batch.geometry.len() as u64,
@@ -171,13 +259,14 @@ impl Scene {
             let mut parts = Vec::with_capacity(batch.parts.len());
             for part in &batch.parts {
                 has_blend |= part.alpha_mode == 2;
-                let cut_indices = (part.cut_side != CutSide::None).then(|| {
+                let cut_indices = (!part.cap && part.cut_side != CutSide::None).then(|| {
                     let start = part.index_offset;
                     let end = start + (part.index_count * part.index_size) as usize;
                     batch.geometry[start..end].to_vec()
                 });
                 parts.push(Part {
                     alpha_mode: part.alpha_mode,
+                    liquid: part.liquid,
                     texture_index: part.texture_index,
                     vertex_offset: part.vertex_offset as u64,
                     vertex_length: part.vertex_count as u64 * batch.vertex_stride as u64,
@@ -193,20 +282,27 @@ impl Scene {
                     cut_buffer: None,
                 });
             }
-            let batch_index = self.batches.len();
-            if let Some(coord) = batch.chunk_coord {
-                self.batch_by_coord.insert(coord, batch_index);
-            }
-            self.batches.push(GeometryBatch {
+            let mut caps = batch.caps.clone();
+            caps.sort_unstable_by_key(|r| (r.layer, r.part));
+            IndexedBatch {
                 geometry,
                 compact,
                 transform: pipelines.bind_part(&self.device, &uniform),
                 has_blend,
                 parts,
-                coord: batch.chunk_coord,
-                bounds: (batch.info.min, batch.info.max),
-            });
+                ordinary: batch.parts.partition_point(|part| !part.cap),
+                caps,
+            }
+        });
+        if let Some(coord) = batch.chunk_coord {
+            self.batch_by_coord.insert(coord, self.batches.len());
         }
+        self.batches.push(GeometryBatch {
+            indexed,
+            caps,
+            coord: batch.chunk_coord,
+            bounds: (batch.info.min, batch.info.max),
+        });
     }
 
     /// Uploads one stream texture. A filled slot keeps its first pixels.
@@ -291,7 +387,9 @@ impl Scene {
                 "the batch geometry exceeds the graphics device limit",
             ));
         }
-        for part in &batch.parts {
+        let mut caps = batch.caps.iter().peekable();
+        let mut in_caps = false;
+        for (index, part) in batch.parts.iter().enumerate() {
             let vertex_length = part.vertex_count as u64 * batch.vertex_stride as u64;
             let vertex_end = (part.vertex_offset as u64).checked_add(vertex_length);
             let index_end = (part.index_offset as u64)
@@ -314,6 +412,31 @@ impl Scene {
                     "the part references a texture slot no batch uploaded",
                 ));
             }
+            if part.cap {
+                in_caps = true;
+                let mut end = 0;
+                let mut previous = None;
+                while let Some(range) = caps.next_if(|range| range.part == index) {
+                    if previous.is_some_and(|layer| layer >= range.layer)
+                        || range.first_index != end
+                        || range.index_count == 0
+                        || !range.index_count.is_multiple_of(6)
+                        || range.index_count > part.index_count - end
+                    {
+                        return Err(RenderError::malformed_batch("invalid cap index range"));
+                    }
+                    previous = Some(range.layer);
+                    end += range.index_count;
+                }
+                if end != part.index_count || part.vertex_count != end / 6 * 4 {
+                    return Err(RenderError::malformed_batch("incomplete cap geometry"));
+                }
+            } else if in_caps {
+                return Err(RenderError::malformed_batch("unordered cap parts"));
+            }
+        }
+        if caps.next().is_some() {
+            return Err(RenderError::malformed_batch("unknown cap part"));
         }
         Ok(())
     }
@@ -326,27 +449,28 @@ impl Scene {
                 .is_some_and(|batch| batch.textures.iter().any(|texture| texture.index == index))
     }
 
-    fn validate_patch(&self, patch: &Patch, batch: Option<&MeshBatch>) -> Result<(), RenderError> {
-        if patch.instances.is_empty() {
+    fn validate_instances<'a>(
+        &self,
+        instances: &[u8],
+        draws: impl Iterator<Item = &'a TextureDraw>,
+        batch: Option<&MeshBatch>,
+    ) -> Result<(), RenderError> {
+        if instances.is_empty() {
             return Ok(());
         }
-        if !patch
-            .instances
-            .len()
-            .is_multiple_of(TERRAIN_INSTANCE_STRIDE)
-        {
+        if !instances.len().is_multiple_of(TERRAIN_INSTANCE_STRIDE) {
             return Err(RenderError::malformed_batch(
                 "the terrain patch instance layout is invalid",
             ));
         }
-        if patch.instances.len() as u64 > self.device.limits().max_buffer_size {
+        if instances.len() as u64 > self.device.limits().max_buffer_size {
             return Err(RenderError::malformed_batch(
                 "the terrain patch exceeds the graphics device limit",
             ));
         }
-        let count = u32::try_from(patch.instances.len() / TERRAIN_INSTANCE_STRIDE)
+        let count = u32::try_from(instances.len() / TERRAIN_INSTANCE_STRIDE)
             .map_err(|_| RenderError::malformed_batch("the terrain patch is too large"))?;
-        for (texture_index, range) in &patch.draws {
+        for (texture_index, range) in draws {
             if range.start >= range.end
                 || range.end > count
                 || !self.has_texture(*texture_index, batch)
@@ -370,9 +494,14 @@ impl Scene {
         permit.check(&self.device).map_err(RenderError::Device)?;
         if let Some(batch) = batch {
             self.validate_batch(batch)?;
+            self.validate_instances(
+                &update.caps.instances,
+                update.caps.draws.iter().map(|(_, draw)| draw),
+                Some(batch),
+            )?;
         }
         for patch in update.patches.iter() {
-            self.validate_patch(patch, batch)?;
+            self.validate_instances(&patch.instances, patch.draws.iter(), batch)?;
         }
 
         if !removed.is_empty() {
@@ -385,13 +514,20 @@ impl Scene {
                 &mut self.batches,
             );
             self.rebuild_batch_index();
+            for coord in removed {
+                self.ground.remove(coord);
+            }
+            self.ground_revision += 1;
         }
         if let Some(batch) = batch {
             if let Some(coord) = batch.chunk_coord {
                 self.transitions
                     .enter(&self.device, &self.queue, pipelines, coord);
+                self.ground
+                    .insert(coord, std::mem::take(&mut update.ground));
+                self.ground_revision += 1;
             }
-            self.write_batch(pipelines, batch);
+            self.write_batch(pipelines, batch, std::mem::take(&mut update.caps));
             self.apply_cut_updates(std::mem::take(&mut update.cuts));
         }
         for patch in &mut update.patches {
@@ -405,6 +541,25 @@ impl Scene {
             }
         }
         permit.submit(&self.queue).map_err(RenderError::Device)
+    }
+
+    pub(super) fn ground_revision(&self) -> u64 {
+        self.ground_revision
+    }
+
+    /// The blocks that a cut at layer `y` goes through. Each texel holds 16 of them along x, and
+    /// bit 16 where their column is loaded.
+    pub(super) fn ground(&self, y: i32) -> Vec<u8> {
+        let columns = GROUND_COLUMNS as usize;
+        let mut texels = vec![0; columns * columns * 16 * 4];
+        for (&(cx, _, cz), cells) in &self.ground {
+            let [x, z] = [cx, cz].map(|at| at.rem_euclid(columns as i32) as usize);
+            for (row, bits) in cells.rows(y).into_iter().enumerate() {
+                let at = ((z * 16 + row) * columns + x) * 4;
+                texels[at..at + 4].copy_from_slice(&(u32::from(bits) | 1 << 16).to_le_bytes());
+            }
+        }
+        texels
     }
 
     fn apply_cut_updates(&mut self, updates: Vec<CutUpdate>) {
@@ -450,14 +605,19 @@ impl Scene {
 
     fn cut_part(&self, coord: Coord, part_index: usize) -> Option<&Part> {
         let batch = self.batch_by_coord.get(&coord)?;
-        self.batches.get(*batch)?.parts.get(part_index)
+        self.batches
+            .get(*batch)?
+            .indexed
+            .as_ref()?
+            .parts
+            .get(part_index)
     }
 
     fn write_cut_part(&mut self, coord: Coord, update: &CutPartUpdate) {
         let Some(batch) = self.batch_by_coord.get(&coord).copied() else {
             return;
         };
-        let Some(batch) = self.batches.get_mut(batch) else {
+        let Some(batch) = self.batches.get_mut(batch).and_then(|b| b.indexed.as_mut()) else {
             return;
         };
         let Some(part) = batch.parts.get_mut(update.part_index) else {
@@ -582,6 +742,8 @@ impl Scene {
         let mut draw = Draw {
             pipelines,
             frustum: camera.frustum(),
+            section: camera.drawn_layers(),
+            hidden: camera.hidden_liquids(),
             shadow: false,
             animating: transitions.is_some(),
             interior: transition.shows_interior(),
@@ -590,13 +752,15 @@ impl Scene {
         };
         self.draw_solid(&mut draw, pass, camera, transitions);
         let tile_motion = |coord: Option<Coord>| transitions.and_then(|t| t.binding(tile(coord?)));
-        let active = self
-            .batches
-            .iter()
-            .map(|batch| (batch, tile_motion(batch.coord)));
-        let leaving = transitions.into_iter().flat_map(Transitions::batches);
-        for (batch, motion) in active.chain(leaving) {
-            self.draw_batch(&mut draw, pass, batch, motion, true);
+        for phase in Phase::BLENDED {
+            let active = self
+                .batches
+                .iter()
+                .map(|batch| (batch, tile_motion(batch.coord)));
+            let leaving = transitions.into_iter().flat_map(Transitions::batches);
+            for (batch, motion) in active.chain(leaving) {
+                self.draw_batch(&mut draw, pass, batch, motion, phase);
+            }
         }
         Ok(())
     }
@@ -615,6 +779,8 @@ impl Scene {
         let mut draw = Draw {
             pipelines,
             frustum,
+            section: camera.drawn_layers(),
+            hidden: camera.hidden_liquids(),
             shadow: true,
             animating: transitions.is_some(),
             interior: false,
@@ -648,7 +814,7 @@ impl Scene {
             self.draw_patch(draw, pass, patch, Role::Seam, Some(motion));
         }
         for batch in self.batches.iter().filter(|batch| !moving(batch)) {
-            self.draw_batch(draw, pass, batch, tile_motion(batch.coord), false);
+            self.draw_batch(draw, pass, batch, tile_motion(batch.coord), Phase::Solid);
         }
         if let Some(transitions) = transitions {
             for flight in self.flights(transitions, camera) {
@@ -656,7 +822,7 @@ impl Scene {
                     self.draw_patch(draw, pass, patch, Role::Column, Some(flight.motion));
                 }
                 if let Some(batch) = flight.batch {
-                    self.draw_batch(draw, pass, batch, Some(flight.motion), false);
+                    self.draw_batch(draw, pass, batch, Some(flight.motion), Phase::Solid);
                 }
             }
         }
@@ -709,9 +875,28 @@ impl Scene {
         role: Role,
         motion: Option<&wgpu::BindGroup>,
     ) {
-        if !transition::in_view(&draw.frustum, patch.bounds, role == Role::Column) {
+        if !draw.in_view(patch.bounds, role == Role::Column) {
             return;
         }
+        self.draw_instances(
+            draw,
+            pass,
+            &patch.instances,
+            patch.draws.iter(),
+            role,
+            motion,
+        );
+    }
+
+    fn draw_instances<'a>(
+        &self,
+        draw: &mut Draw,
+        pass: &mut wgpu::RenderPass,
+        instances: &wgpu::Buffer,
+        draws: impl Iterator<Item = &'a TextureDraw>,
+        role: Role,
+        motion: Option<&wgpu::BindGroup>,
+    ) {
         let interior = draw.interior && role == Role::Column;
         if draw.pipeline != Some(Bound::Terrain(interior)) {
             pass.set_pipeline(if draw.shadow {
@@ -727,8 +912,8 @@ impl Scene {
         if draw.animating {
             pass.set_bind_group(3, motion.unwrap_or(&draw.pipelines.settled), &[]);
         }
-        pass.set_vertex_buffer(0, patch.instances.slice(..));
-        for (texture_index, range) in &patch.draws {
+        pass.set_vertex_buffer(0, instances.slice(..));
+        for (texture_index, range) in draws {
             draw.bind_texture(pass, &self.textures, *texture_index);
             pass.draw(role.vertices(), range.clone());
         }
@@ -740,16 +925,34 @@ impl Scene {
         pass: &mut wgpu::RenderPass,
         batch: &GeometryBatch,
         motion: Option<&wgpu::BindGroup>,
-        blended: bool,
+        phase: Phase,
     ) {
-        if (blended && !batch.has_blend)
-            || !transition::in_view(&draw.frustum, batch.bounds, motion.is_some())
+        let blended = phase != Phase::Solid;
+        if (blended && !batch.indexed.as_ref().is_some_and(|b| b.has_blend))
+            || !draw.in_view(batch.bounds, motion.is_some())
         {
             return;
         }
+        if !blended && let (Some(caps), Some(section)) = (&batch.caps, draw.section) {
+            let ranges = caps.at(section.high);
+            if !ranges.is_empty() {
+                self.draw_instances(
+                    draw,
+                    pass,
+                    &caps.instances,
+                    ranges.iter().map(|(_, draw)| draw),
+                    Role::Column,
+                    motion,
+                );
+            }
+        }
+        let Some(batch) = &batch.indexed else {
+            return;
+        };
         let mut bound = false;
-        for part in &batch.parts {
-            if part.index_count == 0 || (part.alpha_mode == 2) != blended {
+        for (part, indices) in batch.draws(draw.section, phase) {
+            if part.index_count == 0 || part.liquid.is_some_and(|liquid| draw.hidden.hides(liquid))
+            {
                 continue;
             }
             if !bound {
@@ -777,13 +980,13 @@ impl Scene {
                     .geometry
                     .slice(part.vertex_offset..part.vertex_offset + part.vertex_length),
             );
-            let (indices, start) = part
+            let (buffer, start) = part
                 .cut_buffer
                 .as_ref()
                 .map_or((&batch.geometry, part.index_offset), |buffer| (buffer, 0));
             let end = start + part.index_count as u64 * part.index_size as u64;
-            pass.set_index_buffer(indices.slice(start..end), part.index_format);
-            pass.draw_indexed(0..part.index_count, 0, 0..1);
+            pass.set_index_buffer(buffer.slice(start..end), part.index_format);
+            pass.draw_indexed(indices, 0, 0..1);
         }
     }
 }
@@ -808,6 +1011,8 @@ enum Bound {
 struct Draw<'a> {
     pipelines: &'a Pipelines,
     frustum: Frustum,
+    section: Option<LayerRange>,
+    hidden: HiddenLiquids,
     /// Depth only, from the sun.
     shadow: bool,
     animating: bool,
@@ -818,6 +1023,12 @@ struct Draw<'a> {
 }
 
 impl Draw<'_> {
+    fn in_view(&self, bounds: ([f32; 3], [f32; 3]), moving: bool) -> bool {
+        self.section.is_none_or(|range| {
+            bounds.0[1] <= range.high as f32 + 0.5 && bounds.1[1] >= range.low as f32 - 0.5
+        }) && transition::in_view(&self.frustum, bounds, moving)
+    }
+
     fn bind_texture(
         &mut self,
         pass: &mut wgpu::RenderPass,
@@ -843,6 +1054,7 @@ mod tests {
     fn part(indices: Vec<u8>) -> Part {
         Part {
             alpha_mode: 2,
+            liquid: None,
             texture_index: 0,
             vertex_offset: 0,
             vertex_length: 0,

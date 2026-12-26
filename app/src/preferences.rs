@@ -536,6 +536,8 @@ pub struct WorldSettings {
     pub fog: bool,
     /// Minute of the day that places the sun.
     pub sun_minute: u32,
+    /// Whether ground that a cut goes through gets an even tone and an outline.
+    pub highlight_cut: bool,
     /// Resident geometry and decoded chunk budget in MiB.
     pub memory_mb: u32,
     pub transition: ColumnTransition,
@@ -548,6 +550,7 @@ impl Default for WorldSettings {
             render_distance: 24,
             fog: true,
             sun_minute: 14 * 60 + 30,
+            highlight_cut: true,
             memory_mb: 256,
             transition: ColumnTransition::default(),
         }

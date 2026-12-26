@@ -69,11 +69,11 @@ impl ShadowView {
         self.radius * 2.0 / SHADOW_SIDE as f32
     }
 
-    /// Reversed-depth parallel projection of positions relative to `offset`.
-    pub fn frame(&self, offset: Vec3) -> FrameCamera {
+    /// Reversed-depth parallel projection of everything `scene` draws, cut to the same section.
+    pub fn frame(&self, scene: FrameCamera) -> FrameCamera {
         let radius = f64::from(self.radius);
         let depth = radius + RELIEF;
-        let origin = offset.map(f64::from);
+        let origin = scene.offset.map(f64::from);
         let mut matrix = [0.0; 16];
         for (row, (axis, scale, bias)) in [
             (self.right, 1.0 / radius, 0.0),
@@ -91,8 +91,7 @@ impl ShadowView {
         matrix[15] = 1.0;
         FrameCamera {
             view_projection: matrix,
-            offset,
-            section: [0.0; 4],
+            ..scene
         }
     }
 }
@@ -109,7 +108,7 @@ mod tests {
     }
 
     fn project(view: &ShadowView, camera: &Camera, point: Vec3) -> Vec3 {
-        let frame = view.frame(camera.frame_camera(false).offset);
+        let frame = view.frame(camera.frame_camera(false));
         let relative: Vec3 = std::array::from_fn(|i| point[i] + frame.offset[i]);
         std::array::from_fn(|row| {
             (0..3)

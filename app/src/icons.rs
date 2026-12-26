@@ -27,8 +27,6 @@ fluent_icons! {
     Search => "search",
     More => "more_horizontal",
     Dismiss => "dismiss",
-    ChevronDown => "chevron_down",
-    ArrowUp => "arrow_up",
     Settings => "settings",
     FullScreen => "full_screen_maximize",
     Copy => "copy",
@@ -51,4 +49,5 @@ fluent_icons! {
     Keyboard => "keyboard",
     Gauge => "gauge",
     Color => "color",
+    ReorderDots => "re_order_dots_vertical",
 }

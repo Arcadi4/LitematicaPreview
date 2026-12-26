@@ -14,15 +14,20 @@ pub mod update;
 mod app;
 mod compositor;
 mod diorama;
+mod download;
 mod icons;
 mod library;
 mod library_ui;
 mod memory;
+mod modrinth;
+mod packs_ui;
 mod preferences_ui;
 mod section;
 mod shader_packs_ui;
+mod texture_packs_ui;
 mod thumbnails;
 mod view;
+mod watch;
 mod world;
 
 use std::path::PathBuf;
@@ -151,6 +156,8 @@ pub fn run() -> Result<(), String> {
                 s.queue_open(path.clone());
             }
         })
+        // Rune picks the display's GPU otherwise, which on many laptops is the slow one.
+        .gpu_power_preference(rune::wgpu::PowerPreference::HighPerformance)
         .gpu_limits(|adapter, limits| {
             // OptiFine gives packs 24 texture units, and some store large voxel volumes.
             limits.max_sampled_textures_per_shader_stage =

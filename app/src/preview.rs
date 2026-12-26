@@ -19,7 +19,7 @@ use crate::resources;
 use crate::source::Source;
 
 pub const MAX_ATLAS_SIDE: u32 = 8192;
-const MAX_TEXTURE_PACK_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_TEXTURE_PACK_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

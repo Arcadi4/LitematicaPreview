@@ -15,6 +15,7 @@ use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
+use crate::packs_ui::PackUi;
 use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
@@ -27,6 +28,7 @@ use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
+use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
@@ -390,6 +392,8 @@ pub(crate) struct App {
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
+    pub(crate) pack_order: rune_kit::SortableState,
+    pub(crate) texture_ui: PackUi,
     pub(crate) pack_busy: bool,
     pub(crate) shader_library: ShaderPackLibrary,
     pub(crate) shader_packs: ShaderPackState,
@@ -424,13 +428,14 @@ pub(crate) struct App {
     loader_job: Option<u64>,
     /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
     oversized: HashMap<Source, FileVersion>,
-    images: Option<rune::ImageCache>,
+    pub(crate) images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
-    pack_library: TexturePackLibrary,
+    file_watch: FileWatch,
+    pub(crate) pack_library: TexturePackLibrary,
     send: Sender<Handler>,
     receive: Receiver<Handler>,
-    dispatch: Option<Dispatch>,
+    pub(crate) dispatch: Option<Dispatch>,
     pending_paths: Vec<PathBuf>,
     next_tab: u64,
     next_load: u64,
@@ -524,6 +529,8 @@ impl App {
             browse_direction: 1,
             capture: None,
             packs,
+            pack_order: rune_kit::SortableState::new(),
+            texture_ui: PackUi::default(),
             pack_busy: false,
             shader_library,
             shader_packs,
@@ -554,6 +561,7 @@ impl App {
             images: None,
             logo: None,
             cache_dir,
+            file_watch: FileWatch::default(),
             pack_library,
             send,
             receive,
@@ -582,6 +590,13 @@ impl App {
             wake,
         };
         self.dispatch = Some(dispatch.clone());
+        let changed = dispatch.clone();
+        self.file_watch.start(move |changes| {
+            changed.update(move |s, _| {
+                s.apply_file_changes(&changes);
+                false
+            });
+        });
         let gpu = Arc::clone(&self.gpu);
         self.thumbnails.start(
             Box::new(move || gpu.lock().device_queue()),
@@ -631,6 +646,7 @@ impl App {
             self.open_paths(paths);
             changed = true;
         }
+        self.watch_files();
         changed |= self.expire_notice(now, tx);
         changed |= self.poll_shader_options(now, tx);
         let dt = self
@@ -1099,6 +1115,28 @@ impl App {
     /// Picks up files that were added, removed or edited outside the app.
     pub(crate) fn rescan_library(&mut self) {
         self.scan_library(false);
+    }
+
+    fn watch_files(&mut self) {
+        // The game saves an open world all the time. It is compared when the window gets the
+        // focus instead, so that the offer to reload does not keep coming back.
+        let folder = match &self.active_key {
+            Some(CacheKey::File(Source::File(path))) => path.parent(),
+            _ => None,
+        };
+        self.file_watch.watch(self.library.root(), folder);
+    }
+
+    fn apply_file_changes(&mut self, changes: &Changes) {
+        if self.library.misses(changes) {
+            self.rescan_library();
+        } else {
+            self.thumbnails.recheck();
+            self.queue_thumbnails();
+        }
+        if matches!(self.active_key, Some(CacheKey::File(_))) {
+            self.check_source();
+        }
     }
 
     fn scan_library(&mut self, open_single: bool) {
@@ -2479,6 +2517,7 @@ impl App {
         self.recording = None;
         self.reset_confirming = false;
         self.view_menu = false;
+        self.close_pack_menus();
     }
 
     fn apply_preview_preferences(&mut self) {
@@ -2625,56 +2664,6 @@ impl App {
         );
     }
 
-    pub(crate) fn show_texture_picker(&mut self, tx: &mut Tx) {
-        tx.open_file(
-            rune::FileDialogOptions {
-                title: "Import a Minecraft resource pack".into(),
-                ..Default::default()
-            }
-            .filter("Resource pack ZIP", &["zip"]),
-            |s: &mut App, result, _| match result {
-                Ok(Some(path)) => s.change_packs(move |library| {
-                    let bytes = std::fs::read(&path)
-                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    library.import(&name, &bytes, |bytes| {
-                        preview::validate_texture_pack(&name, bytes)
-                    })?;
-                    Ok(())
-                }),
-                Ok(None) => (),
-                Err(error) => s.notice = Some(error.to_string()),
-            },
-        );
-    }
-
-    pub(crate) fn change_packs(
-        &mut self,
-        work: impl FnOnce(&TexturePackLibrary) -> Result<(), String> + Send + 'static,
-    ) {
-        if self.pack_busy {
-            return;
-        }
-        self.pack_busy = true;
-        let library = self.pack_library.clone();
-        self.background(
-            move || {
-                work(&library)?;
-                library.state().map(|state| state.packs)
-            },
-            |s, result, _| {
-                s.pack_busy = false;
-                match result {
-                    Ok(packs) => {
-                        s.packs = packs;
-                        s.reload_previews();
-                    }
-                    Err(error) => s.notice = Some(error),
-                }
-            },
-        );
-    }
-
     /// Builds the open previews again from what the packs now provide.
     pub(crate) fn reload_previews(&mut self) {
         self.clear_parked();
@@ -2709,7 +2698,9 @@ impl App {
         }
         if self.page != Page::Viewer {
             if matches!(event.key, Key::Escape) {
-                self.open_page(Page::Viewer);
+                if !self.close_pack_menus() {
+                    self.open_page(Page::Viewer);
+                }
                 return true;
             }
             return false;
@@ -3382,6 +3373,7 @@ mod tests {
             app.preferences.world.enabled = true;
             app.world_enabled = true;
             app.started = true;
+            app.shader_packs = Default::default();
             app.setup(Arc::new(|| ()));
             app.set_gpu(&gpu.device, &gpu.queue);
             let sparse = app.add_tab(opened.clone(), None);

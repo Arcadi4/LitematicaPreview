@@ -15,6 +15,7 @@ use rune_kit::{FileNode, FileTree, TreeModel, natural_cmp};
 use crate::formats;
 use crate::resources::{self, Demo};
 use crate::source::{Source, World, region_coord, region_folder};
+use crate::watch::Changes;
 use crate::world;
 
 /// Directory entries one scan reads before it stops, so that opening a whole drive ends.
@@ -278,6 +279,25 @@ impl Library {
     /// Whether another scan has to follow the one that just ended.
     pub(crate) fn is_outdated(&self) -> bool {
         self.outdated
+    }
+
+    /// Whether `changes` added files to the opened folder or removed some that are listed. A
+    /// folder too large to list whole does not tell, so only a refresh looks for new files there.
+    pub(crate) fn misses(&self, changes: &Changes) -> bool {
+        let Some(root) = self.root() else {
+            return false;
+        };
+        let is_new =
+            |file: &PathBuf| file.starts_with(root) && self.files.binary_search(file).is_err();
+        let is_listed = |gone: &PathBuf| {
+            let next = self.files.partition_point(|file| file < gone);
+            self.files
+                .get(next)
+                .is_some_and(|file| file.starts_with(gone))
+        };
+        changes.unknown
+            || (!self.incomplete && changes.files.iter().any(is_new))
+            || changes.gone.iter().any(is_listed)
     }
 
     /// Lists what a scan found, keeping open folders open. True for the first scan.
@@ -824,13 +844,8 @@ pub(crate) fn scan(root: &Path, cancelled: &AtomicBool) -> Result<Scan, String> 
             break;
         }
         folders.sort();
-        let named = |path: &Path, name: &str| {
-            path.file_name()
-                .is_some_and(|own| own.eq_ignore_ascii_case(name))
-        };
-        // Beside `region`, these hold Anvil files without terrain.
-        if folders.iter().any(|path| named(path, "region")) {
-            folders.retain(|path| !named(path, "entities") && !named(path, "poi"));
+        if folders.iter().any(|path| is_named(path, "region")) {
+            folders.retain(|path| !holds_no_terrain(path));
         }
         for path in folders {
             if std::fs::canonicalize(&path).is_ok_and(|real| seen.insert(real)) {
@@ -840,6 +855,22 @@ pub(crate) fn scan(root: &Path, cancelled: &AtomicBool) -> Result<Scan, String> 
     }
     scan.files.sort();
     Ok(scan)
+}
+
+fn is_named(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .is_some_and(|own| own.eq_ignore_ascii_case(name))
+}
+
+/// Beside `region`, these folders hold Anvil files without terrain.
+fn holds_no_terrain(folder: &Path) -> bool {
+    is_named(folder, "entities") || is_named(folder, "poi")
+}
+
+/// Whether [`scan`] leaves `file` out for the folder it is in.
+pub(crate) fn is_beside_regions(file: &Path) -> bool {
+    file.parent()
+        .is_some_and(|folder| holds_no_terrain(folder) && folder.with_file_name("region").is_dir())
 }
 
 /// What a set of picked, dropped or forwarded paths asks for.

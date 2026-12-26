@@ -1,0 +1,683 @@
+//! What the Texture Packs and Shader Packs pages share: importing, the Recommended menu and
+//! the page around the packs.
+
+use std::path::PathBuf;
+
+use rune::{El, ScrollSpec, Tx, col, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
+    ProgressCircle, Spinner,
+};
+
+use crate::app::App;
+use crate::icons::Icon;
+use crate::modrinth::{self, Loader, Project};
+use crate::shader_packs::ShaderPackLibrary;
+use crate::texture_packs::{TexturePack, TexturePackLibrary};
+use crate::view::{drop_overlay, replace};
+use crate::{preview, shader_packs_ui};
+
+const MENU_WIDTH: f32 = 500.0;
+const PACK_ICON: f32 = 40.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackKind {
+    Texture,
+    Shader,
+}
+
+impl PackKind {
+    fn loader(self) -> Loader {
+        match self {
+            Self::Texture => Loader::Minecraft,
+            Self::Shader => Loader::Iris,
+        }
+    }
+
+    fn recommended(self) -> &'static [(&'static str, &'static [Project])] {
+        static TEXTURES: [(&str, &[Project]); 2] = [
+            ("Add-ons", &modrinth::ADD_ONS),
+            ("Full packs", &modrinth::FULL_PACKS),
+        ];
+        static SHADERS: [(&str, &[Project]); 1] = [("Shader packs", &modrinth::SHADER_PACKS)];
+        match self {
+            Self::Texture => &TEXTURES,
+            Self::Shader => &SHADERS,
+        }
+    }
+
+    fn projects(self) -> impl Iterator<Item = &'static Project> {
+        self.recommended()
+            .iter()
+            .flat_map(|(_, projects)| *projects)
+    }
+}
+
+/// What a page keeps between frames for the controls above its packs.
+#[derive(Default)]
+pub(crate) struct PackUi {
+    pub(crate) menu_open: bool,
+    /// Imports under way, each of one or more files.
+    importing: usize,
+    downloads: Vec<Download>,
+    /// Why projects could not be downloaded, by ID. Only for the open menu.
+    failed: Vec<(&'static str, String)>,
+    /// The icons of recommended projects, by ID.
+    icons: Vec<(&'static str, rune::Image)>,
+    /// Requests for icons under way.
+    icon_requests: usize,
+}
+
+struct Download {
+    /// The project's ID.
+    id: &'static str,
+    /// How much of the archive arrived. The app checks and imports it at 100.
+    percent: Option<u8>,
+}
+
+/// The index at which a downloaded texture pack joins the stack: add-ons on top, and a full
+/// pack above everything but the recommended add-ons that lead the stack.
+fn place(packs: &[TexturePack], project: &Project) -> usize {
+    let is_add_on = |id: &str| modrinth::ADD_ONS.iter().any(|add_on| add_on.id == id);
+    if is_add_on(project.id) {
+        return 0;
+    }
+    packs
+        .iter()
+        .position(|pack| !pack.project.as_deref().is_some_and(is_add_on))
+        .unwrap_or(packs.len())
+}
+
+/// Both libraries, for a background task.
+struct Libraries {
+    textures: TexturePackLibrary,
+    shaders: ShaderPackLibrary,
+}
+
+impl Libraries {
+    /// Returns the ID of the new pack.
+    fn add(
+        &self,
+        kind: PackKind,
+        name: &str,
+        bytes: &[u8],
+        project: Option<&Project>,
+    ) -> Result<String, String> {
+        match kind {
+            PackKind::Texture => {
+                let validate = |bytes: &[u8]| preview::validate_texture_pack(name, bytes);
+                match project {
+                    None => self.textures.import(name, bytes, validate),
+                    Some(project) => self.textures.add(
+                        name,
+                        Some(project.id),
+                        bytes,
+                        |packs| place(packs, project),
+                        validate,
+                    ),
+                }
+                .map(|pack| pack.id)
+            }
+            PackKind::Shader => {
+                let validate = |bytes: &[u8]| shader_packs_ui::validate(name, bytes);
+                self.shaders
+                    .add(name, project.map(|project| project.id), bytes, validate)
+                    .map(|pack| pack.id)
+            }
+        }
+    }
+}
+
+impl App {
+    fn pack_ui(&self, kind: PackKind) -> &PackUi {
+        match kind {
+            PackKind::Texture => &self.texture_ui,
+            PackKind::Shader => &self.shader_ui.packs,
+        }
+    }
+
+    pub(crate) fn pack_ui_mut(&mut self, kind: PackKind) -> &mut PackUi {
+        match kind {
+            PackKind::Texture => &mut self.texture_ui,
+            PackKind::Shader => &mut self.shader_ui.packs,
+        }
+    }
+
+    fn libraries(&self) -> Libraries {
+        Libraries {
+            textures: self.pack_library.clone(),
+            shaders: self.shader_library.clone(),
+        }
+    }
+
+    fn has_project(&self, kind: PackKind, id: &str) -> bool {
+        match kind {
+            PackKind::Texture => self
+                .packs
+                .iter()
+                .any(|pack| pack.project.as_deref() == Some(id)),
+            PackKind::Shader => self
+                .shader_packs
+                .packs
+                .iter()
+                .any(|pack| pack.project.as_deref() == Some(id)),
+        }
+    }
+
+    fn show_pack_picker(&mut self, kind: PackKind, tx: &mut Tx) {
+        let (title, filter) = match kind {
+            PackKind::Texture => ("Import Minecraft resource packs", "Resource pack ZIP"),
+            PackKind::Shader => ("Import Minecraft shader packs", "Shader pack ZIP"),
+        };
+        tx.open_files(
+            rune::FileDialogOptions {
+                title: title.into(),
+                ..Default::default()
+            }
+            .filter(filter, &["zip"]),
+            move |s: &mut App, result, _| match result {
+                Ok(Some(paths)) => s.import_packs(kind, paths),
+                Ok(None) => (),
+                Err(error) => s.notice = Some(error.to_string()),
+            },
+        );
+    }
+
+    /// Imports the ZIPs and opens everything else, as a drop on any other page does.
+    pub(crate) fn drop_on_packs(&mut self, kind: PackKind, paths: Vec<PathBuf>) {
+        let (packs, others): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        });
+        if !packs.is_empty() {
+            self.import_packs(kind, packs);
+        }
+        if !others.is_empty() {
+            self.open_paths(others);
+        }
+    }
+
+    /// A file that cannot be imported does not keep the others out.
+    fn import_packs(&mut self, kind: PackKind, paths: Vec<PathBuf>) {
+        self.pack_ui_mut(kind).importing += 1;
+        let libraries = self.libraries();
+        self.background(
+            move || {
+                let mut newest = None;
+                let mut errors = Vec::new();
+                for path in paths {
+                    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                    let added = std::fs::read(&path)
+                        .map_err(|error| format!("Could not read {}: {error}", path.display()))
+                        .and_then(|bytes| libraries.add(kind, &name, &bytes, None));
+                    match added {
+                        Ok(id) => newest = Some(id),
+                        Err(error) => errors.push(error),
+                    }
+                }
+                Ok((newest, errors))
+            },
+            move |s, result, _| {
+                s.pack_ui_mut(kind).importing -= 1;
+                let (newest, errors) = result.unwrap_or_else(|error| (None, vec![error]));
+                if let Some(id) = newest {
+                    s.use_new_pack(kind, &id);
+                }
+                if !errors.is_empty() {
+                    s.notice = Some(errors.join("\n"));
+                }
+            },
+        );
+    }
+
+    fn download_pack(&mut self, kind: PackKind, project: &'static Project) {
+        let ui = self.pack_ui_mut(kind);
+        if ui
+            .downloads
+            .iter()
+            .any(|download| download.id == project.id)
+        {
+            return;
+        }
+        ui.downloads.push(Download {
+            id: project.id,
+            percent: None,
+        });
+        ui.failed.retain(|(id, _)| *id != project.id);
+        let libraries = self.libraries();
+        let dispatch = self.dispatch.clone();
+        let progress = move |percent| {
+            if let Some(dispatch) = &dispatch {
+                dispatch.update(move |s, _| s.set_download_progress(kind, project.id, percent));
+            }
+        };
+        self.background(
+            move || {
+                let archive = project.download(kind.loader(), progress)?;
+                libraries.add(kind, &archive.name, &archive.bytes, Some(project))
+            },
+            move |s, result, _| {
+                s.pack_ui_mut(kind)
+                    .downloads
+                    .retain(|download| download.id != project.id);
+                match result {
+                    Ok(id) => s.use_new_pack(kind, &id),
+                    Err(error) => {
+                        let ui = s.pack_ui_mut(kind);
+                        if ui.menu_open {
+                            ui.failed.push((project.id, error));
+                        } else {
+                            s.notice = Some(format!("{} was not added. {error}", project.title));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn set_download_progress(&mut self, kind: PackKind, id: &str, percent: u8) -> bool {
+        let downloads = &mut self.pack_ui_mut(kind).downloads;
+        let Some(download) = downloads.iter_mut().find(|download| download.id == id) else {
+            return false;
+        };
+        download.percent = Some(percent);
+        true
+    }
+
+    fn open_pack_menu(&mut self, kind: PackKind) {
+        self.pack_ui_mut(kind).menu_open = true;
+        self.request_icons(kind);
+    }
+
+    /// Asks for the icons that are missing. One that fails is asked for when the menu opens again.
+    fn request_icons(&mut self, kind: PackKind) {
+        let ui = self.pack_ui_mut(kind);
+        if ui.icon_requests > 0 {
+            return;
+        }
+        let missing: Vec<_> = kind
+            .projects()
+            .filter(|project| !ui.icons.iter().any(|(id, _)| *id == project.id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        ui.icon_requests += 1;
+        self.background(
+            move || modrinth::icon_urls(&missing),
+            move |s, urls, _| {
+                s.pack_ui_mut(kind).icon_requests -= 1;
+                for (id, url) in urls.unwrap_or_default() {
+                    s.request_icon(kind, id, url);
+                }
+            },
+        );
+    }
+
+    fn request_icon(&mut self, kind: PackKind, id: &'static str, url: String) {
+        self.pack_ui_mut(kind).icon_requests += 1;
+        self.background(
+            move || modrinth::icon(&url),
+            move |s, bytes, _| {
+                let images = s.images.as_ref();
+                let image = images
+                    .zip(bytes.ok())
+                    .map(|(images, bytes)| images.load_scaled(bytes, PACK_ICON, 2.0));
+                let ui = s.pack_ui_mut(kind);
+                ui.icon_requests -= 1;
+                ui.icons.extend(image.map(|image| (id, image)));
+            },
+        );
+    }
+
+    /// False when no Recommended menu was open.
+    pub(crate) fn close_pack_menus(&mut self) -> bool {
+        let mut closed = false;
+        for kind in [PackKind::Texture, PackKind::Shader] {
+            let ui = self.pack_ui_mut(kind);
+            closed |= std::mem::take(&mut ui.menu_open);
+            ui.failed.clear();
+        }
+        closed
+    }
+
+    /// Texture packs join the stack enabled. Only one shader pack draws, so the new one does.
+    fn use_new_pack(&mut self, kind: PackKind, id: &str) {
+        match kind {
+            PackKind::Texture => self.update_packs(TexturePackLibrary::state),
+            PackKind::Shader => {
+                if self.update_shader_library(ShaderPackLibrary::state) {
+                    self.choose_shader_pack(Some(id));
+                }
+            }
+        }
+    }
+}
+
+/// The scrolling page keyed `key` around a column of `content`.
+pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce(El) -> El) -> El {
+    let scroll = col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .padding(16.0)
+        .items_center()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content);
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(wrap(scroll))
+        .children(s.dropping.then(|| {
+            drop_overlay(
+                kit,
+                "Drop packs to import them",
+                "Each pack is one ZIP. Other files open in tabs.",
+            )
+        }))
+}
+
+pub(crate) fn intro(kit: &Kit, copy: &str) -> El {
+    text(copy)
+        .font(kit.ty.small)
+        .color(kit.c.text_muted)
+        .wrap()
+        .w_full()
+}
+
+pub(crate) fn card(kit: &Kit) -> El {
+    row()
+        .w_full()
+        .min_h(44.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(kit.radius.lg)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_base)
+}
+
+pub(crate) fn empty(kit: &Kit, key: &str, title: &str) -> El {
+    col()
+        .key(key)
+        .transition(replace())
+        .w_full()
+        .padding(18.0)
+        .gap(4.0)
+        .center()
+        .radius(kit.radius.lg)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_base)
+        .child(text(title).font(kit.ty.ui_medium).color(kit.c.text_base))
+        .child(
+            text("Choose one under Recommended, or drop a ZIP here.")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        )
+}
+
+pub(crate) fn remove_button(name: &str) -> IconButton {
+    IconButton::new(Icon::Delete.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(format!("Remove {name}"))
+}
+
+/// The menu goes to `layers`.
+pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
+    let importing = s.pack_ui(kind).importing > 0;
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Import…")
+                .icon(Icon::OpenFiles.glyph())
+                .on_press(move |s: &mut App, tx: &mut Tx| s.show_pack_picker(kind, tx))
+                .build(kit)
+                .key("import-pack"),
+        )
+        .child(recommended(s, kit, kind, layers))
+        .children(importing.then(|| {
+            busy(kit, "Importing…")
+                .key("importing")
+                .role("status")
+                .transition(replace())
+        }))
+}
+
+pub(crate) fn busy(kit: &Kit, copy: &str) -> El {
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(Spinner::new().size(12.0).color(kit.c.icon_muted).build(kit))
+        .child(text(copy).font(kit.ty.small).color(kit.c.text_muted))
+}
+
+pub(crate) fn done(kit: &Kit, copy: &str) -> El {
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            icon(Icon::Checkmark.glyph(), 12.0)
+                .color(kit.c.success.fg)
+                .a11y_hidden(),
+        )
+        .child(text(copy).font(kit.ty.small).color(kit.c.text_muted))
+}
+
+fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
+    let trigger = Button::new("Recommended")
+        .icon(Icon::ArrowDownload.glyph())
+        .trailing(
+            icon(kit.glyph.chevron_down, 12.0)
+                .color(kit.c.icon_muted)
+                .a11y_hidden(),
+        )
+        .on_press(move |s: &mut App| {
+            if !s.close_pack_menus() {
+                s.open_pack_menu(kind);
+            }
+        })
+        .build(kit)
+        .key("recommended");
+    let mut list = col()
+        .key("recommended-list")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        // Leaves room for the buttons' borders and focus rings, which scrolling clips.
+        .pr(4.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let sections = kind.recommended();
+    for (title, projects) in sections {
+        if sections.len() > 1 {
+            list = list.child(
+                text(*title)
+                    .role("heading")
+                    .level(3)
+                    .pt(8.0)
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_muted),
+            );
+        }
+        list = list.children(
+            projects
+                .iter()
+                .map(|project| recommendation(s, kit, kind, project)),
+        );
+    }
+    Popover::new("recommended-packs")
+        .label("Recommended packs")
+        .trigger(trigger)
+        .placement(Placement::BottomStart)
+        .width(MENU_WIDTH)
+        .child(list)
+        .child(
+            text(
+                "Packs download from Modrinth. Neither Modrinth nor the authors endorse this app.",
+            )
+            .pt(10.0)
+            .font(kit.ty.caption())
+            .color(kit.c.text_muted)
+            .wrap(),
+        )
+        .open(s.pack_ui(kind).menu_open)
+        .on_close(|s: &mut App| {
+            s.close_pack_menus();
+        })
+        .build(kit, layers)
+}
+
+fn pack_icon(s: &App, kit: &Kit, kind: PackKind, project: &Project) -> El {
+    let icons = &s.pack_ui(kind).icons;
+    let image = icons
+        .iter()
+        .find(|(id, image)| *id == project.id && image.error().is_none());
+    let tile = row()
+        .key("icon")
+        .size(PACK_ICON, PACK_ICON)
+        .center()
+        .radius(kit.radius.md)
+        .a11y_hidden();
+    match image {
+        Some((_, image)) => tile.pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        None => tile
+            .fill(kit.c.layer_01)
+            .child(icon(Icon::BoxMultiple.glyph(), 20.0).color(kit.c.icon_muted)),
+    }
+}
+
+fn download_status(kit: &Kit, project: &Project, download: &Download) -> El {
+    match download.percent {
+        None => busy(kit, "Starting…").key("busy").role("status"),
+        Some(100) => busy(kit, "Installing…").key("installing").role("status"),
+        Some(percent) => row()
+            .key("progress")
+            .gap(6.0)
+            .center_y()
+            .child(
+                ProgressCircle::new(f32::from(percent) / 100.0)
+                    .size(16.0)
+                    .color(kit.c.icon_base)
+                    .label(format!("Downloading {}", project.title))
+                    .build(kit),
+            )
+            .child(
+                text(format!("{percent}%"))
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    // Keeps the circle in place as digits are added.
+                    .w(30.0)
+                    .a11y_hidden(),
+            ),
+    }
+}
+
+fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project) -> El {
+    let ui = s.pack_ui(kind);
+    let error = ui.failed.iter().find(|(id, _)| *id == project.id);
+    let download = ui
+        .downloads
+        .iter()
+        .find(|download| download.id == project.id);
+    let status = if let Some(download) = download {
+        download_status(kit, project, download)
+    } else if s.has_project(kind, project.id) {
+        done(kit, "Installed").key("installed").role("status")
+    } else {
+        Button::new("Download")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut App| s.download_pack(kind, project))
+            .build(kit)
+            .key(format!("download-{}", project.id))
+            .label(format!("Download {}", project.title))
+    };
+    row()
+        .key(format!("recommended-{}", project.id))
+        .w_full()
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(pack_icon(s, kit, kind, project))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(project.title)
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base),
+                )
+                .child(
+                    text(project.about)
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    text(format!("{} · {}", project.author, project.license))
+                        .font(kit.ty.caption())
+                        .color(kit.c.text_faint)
+                        .wrap(),
+                )
+                .children(error.map(|(_, error)| {
+                    text(error)
+                        .key("error")
+                        .role("alert")
+                        .font(kit.ty.caption())
+                        .color(kit.c.danger.fg)
+                        .wrap_anywhere()
+                })),
+        )
+        .child(
+            IconButton::new(Icon::Globe.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Open {} on Modrinth", project.title))
+                .help("Open on Modrinth")
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if let Err(error) = tx.open_url(&project.page()) {
+                        s.notice = Some(error.to_string());
+                    }
+                })
+                .build(kit)
+                .key("page"),
+        )
+        .child(row().w(104.0).justify_end().child(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_lands_where_it_can_be_seen() {
+        let pack = |project: Option<&str>| TexturePack {
+            id: String::new(),
+            name: String::new(),
+            project: project.map(str::to_owned),
+            enabled: true,
+        };
+        let add_on = &modrinth::ADD_ONS[0];
+        let full = &modrinth::FULL_PACKS[0];
+        assert_eq!(place(&[], full), 0);
+        let stack = [
+            pack(Some(modrinth::ADD_ONS[1].id)),
+            pack(None),
+            pack(Some(modrinth::FULL_PACKS[1].id)),
+        ];
+        assert_eq!(place(&stack, add_on), 0);
+        assert_eq!(place(&stack, full), 1, "above other packs, below add-ons");
+        assert_eq!(place(&stack[..1], full), 1);
+    }
+}

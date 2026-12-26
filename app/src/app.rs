@@ -44,6 +44,7 @@ pub(crate) const SECTION_ENTRY: &str = "section-entry";
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
 const NOTICE_SECONDS: f64 = 5.0;
+const IMAGE_COPIED: &str = "Preview image copied.";
 /// Minimum interval between camera updates sent to the region worker.
 const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
 const STREAM_VIEW_BLOCKS: f64 = 8.0;
@@ -426,6 +427,11 @@ pub(crate) struct App {
     stream_view: Option<StreamView>,
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
+    copy_button: rune_kit::CopyButtonState,
+    /// Only the latest press may write its PNG or report a clipboard result.
+    copy_epoch: u64,
+    /// Changing previews hides confirmation without cancelling an in-flight copy.
+    copy_from_current_preview: bool,
     pub(crate) packs: Vec<TexturePack>,
     pub(crate) textures_bypassed: bool,
     pub(crate) pack_order: rune_kit::SortableState,
@@ -570,6 +576,9 @@ impl App {
             row_menu: None,
             browse_direction: 1,
             capture: None,
+            copy_button: rune_kit::CopyButtonState::new(),
+            copy_epoch: 0,
+            copy_from_current_preview: false,
             packs,
             textures_bypassed: false,
             pack_order: rune_kit::SortableState::new(),
@@ -691,6 +700,7 @@ impl App {
         }
         self.watch_files();
         changed |= self.expire_notice(now, tx);
+        changed |= self.copy_button.poll(now);
         changed |= self.poll_shader_options(now, tx);
         let dt = self
             .last_poll
@@ -1494,6 +1504,7 @@ impl App {
 
     pub(crate) fn fail_preview(&mut self, message: String) {
         self.stop_flying();
+        self.reset_copy();
         self.load_id = self.fresh_load();
         self.reap_loader();
         self.active_key = None;
@@ -1588,6 +1599,7 @@ impl App {
         self.stop_flying();
         self.scene_size = None;
         self.capture = None;
+        self.reset_copy();
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
@@ -2312,7 +2324,28 @@ impl App {
         self.thumbnails.want(sources, paused);
     }
 
+    fn reset_copy(&mut self) {
+        self.copy_from_current_preview = false;
+        self.copy_button.reset();
+        if self.notice.as_deref() == Some(IMAGE_COPIED) {
+            self.notice = None;
+            self.notice_shown = None;
+        }
+    }
+
+    pub(crate) fn copy_image(&mut self) {
+        self.reset_copy();
+        self.copy_epoch += 1;
+        self.copy_from_current_preview = true;
+        self.capture = Some(Capture::Copy);
+    }
+
+    pub(crate) fn image_copied(&self) -> bool {
+        self.copy_button.is_copied()
+    }
+
     pub(crate) fn finish_capture(&mut self, capture: Capture, job: CaptureJob) {
+        let copy = matches!(capture, Capture::Copy).then_some(self.copy_epoch);
         self.background(
             move || {
                 let image = job.finish().map_err(|error| error.to_string())?;
@@ -2321,24 +2354,39 @@ impl App {
                     Capture::Save(path) => preview_image::save(&image, path).map(|_| None),
                 }
             },
-            |s, result, tx| match result {
-                Ok(Some(png)) => {
-                    let Some(image) = rune::ClipboardImage::from_png(png) else {
-                        s.notice = Some("Cannot copy this preview. Save the image instead.".into());
-                        return;
-                    };
-                    tx.copy_rich_then(
-                        rune::ClipboardContent::default().with_image(image),
-                        |s: &mut App, result, _| {
-                            s.notice = Some(match result {
-                                Ok(()) => "Preview image copied.".into(),
-                                Err(error) => format!("Could not copy the preview image: {error}"),
-                            });
-                        },
-                    );
+            move |s, result, tx| {
+                if copy.is_some_and(|epoch| epoch != s.copy_epoch) {
+                    return;
                 }
-                Ok(None) => s.notice = Some("Preview image saved.".into()),
-                Err(error) => s.notice = Some(error),
+                match result {
+                    Ok(Some(png)) => s.copy_png(png, tx),
+                    Ok(None) => s.notice = Some("Preview image saved.".into()),
+                    Err(error) => s.notice = Some(error),
+                }
+            },
+        );
+    }
+
+    fn copy_png(&mut self, png: Vec<u8>, tx: &mut Tx) {
+        let Some(image) = rune::ClipboardImage::from_png(png) else {
+            self.notice = Some("Cannot copy this preview. Save the image instead.".into());
+            return;
+        };
+        let epoch = self.copy_epoch;
+        tx.copy_rich_then(
+            rune::ClipboardContent::default().with_image(image),
+            move |s: &mut App, result, tx| {
+                if s.copy_epoch != epoch {
+                    return;
+                }
+                s.notice = Some(match result {
+                    Ok(()) if !s.copy_from_current_preview => return,
+                    Ok(()) => {
+                        s.copy_button.trigger_tx(2.0, tx);
+                        IMAGE_COPIED.into()
+                    }
+                    Err(error) => format!("Could not copy the preview image: {error}"),
+                });
             },
         );
     }
@@ -5090,6 +5138,75 @@ mod tests {
         assert_eq!(app.tabs[0].highest, Some(90));
         app.step_section(-1);
         assert_eq!(app.section(), Some(LayerRange::new(-64, 90)));
+    }
+
+    fn copy_label(rt: &Runtime<App>) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("copy-image"))
+            .expect("copy button")
+            .label
+            .expect("copy button label")
+    }
+
+    fn request_copy(rt: &mut Runtime<App>) -> u64 {
+        click(rt, "copy-image");
+        assert!(matches!(rt.state.capture.take(), Some(Capture::Copy)));
+        assert_eq!(copy_label(rt), "Copy image");
+        let image = preview_image::PreviewImage::new(1, 1, vec![255; 4]).unwrap();
+        rt.update(|s, tx| s.copy_png(image.png_bytes().unwrap(), tx));
+        rt.take_copy_request().unwrap().id().unwrap()
+    }
+
+    #[test]
+    fn copy_confirmation_starts_on_clipboard_success_and_expires_before_the_toast() {
+        let mut rt = runtime(ready_app(None));
+        rt.poll = Some(App::poll);
+        draw(&mut rt);
+        let id = request_copy(&mut rt);
+        rt.frame(1.0);
+        assert_eq!(copy_label(&rt), "Copy image");
+        assert!(rt.complete_copy(id, Ok(())));
+        draw(&mut rt);
+        assert_eq!(copy_label(&rt), "Image copied");
+        rt.frame(1.9);
+        assert_eq!(copy_label(&rt), "Image copied");
+        rt.frame(0.2);
+        assert_eq!(copy_label(&rt), "Copy image");
+        assert_eq!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+    }
+
+    #[test]
+    fn retrying_copy_clears_success_and_reports_clipboard_failure() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        let first = request_copy(&mut rt);
+        assert!(rt.complete_copy(first, Ok(())));
+        draw(&mut rt);
+        assert_eq!(copy_label(&rt), "Image copied");
+        let retry = request_copy(&mut rt);
+        assert_ne!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+        assert!(rt.complete_copy(retry, Err(rune::CopyError::Failed("denied".into()))));
+        draw(&mut rt);
+        assert_eq!(copy_label(&rt), "Copy image");
+        assert!(rt.state.notice.as_deref().unwrap().contains("denied"));
+    }
+
+    #[test]
+    fn a_late_clipboard_result_cannot_confirm_a_new_press_or_preview() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        let first = request_copy(&mut rt);
+        click(&mut rt, "copy-image");
+        assert!(rt.complete_copy(first, Ok(())));
+        draw(&mut rt);
+        assert_eq!(copy_label(&rt), "Copy image");
+        let next = request_copy(&mut rt);
+        rt.update(|s, _| s.reset_preview_view());
+        assert!(rt.complete_copy(next, Ok(())));
+        draw(&mut rt);
+        assert_eq!(copy_label(&rt), "Copy image");
+        assert_ne!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
     }
 
     #[test]

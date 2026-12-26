@@ -19,6 +19,7 @@ use crate::render::context::LiveScene;
 use crate::render::scene::ColumnTransition;
 use crate::render::upload::UploadWindow;
 use crate::resources::{self, Demo};
+use crate::section::HiddenLiquids;
 use crate::source::Source;
 
 const RADIUS: i32 = 2;
@@ -76,8 +77,14 @@ impl Sample {
     }
 
     /// Where a ray first meets the sample's terrain.
-    pub(crate) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
-        self.heights.pick(origin, dir)
+    pub(crate) fn pick(
+        &self,
+        origin: [f64; 3],
+        dir: [f32; 3],
+        ceiling: Option<i32>,
+        hidden: HiddenLiquids,
+    ) -> Option<[f64; 3]> {
+        self.heights.pick(origin, dir, ceiling, hidden)
     }
 
     pub(crate) fn cottage() -> Option<&'static Result<Self, String>> {
@@ -134,6 +141,7 @@ impl Sample {
                 ..PreviewOptions::default()
             },
             limits: preview::stream_decode_limits(),
+            caps: false,
         };
         let mut session = RegionSession::open_columns([source], &pack, atlas, options, &|| Ok(()))
             .map_err(|error| error.to_string())?;
@@ -201,6 +209,7 @@ fn copy(batch: &MeshBatch) -> MeshBatch {
         geometry: batch.geometry.clone(),
         vertex_stride: batch.vertex_stride,
         parts: batch.parts.clone(),
+        caps: batch.caps.clone(),
         textures: Vec::new(),
         origin: batch.origin,
         extent: batch.extent,

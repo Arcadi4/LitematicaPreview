@@ -2,7 +2,7 @@
 //! module; the camera owns no GPU state and the host compares encoded frames.
 
 use crate::render::math::{self, Mat4, Vec3, add3, cross3, dot3, mul3, normalize3, sub3};
-use crate::section::LayerRange;
+use crate::section::{HiddenLiquids, LayerRange};
 
 mod navigation;
 pub(crate) use navigation::Preset;
@@ -184,6 +184,7 @@ pub struct Camera {
     grid_visible: bool,
     /// Inclusive source block layers visible in the scene; `None` shows all.
     section: Option<LayerRange>,
+    hidden_liquids: HiddenLiquids,
     motion: Option<Motion>,
     has_model: bool,
 }
@@ -209,6 +210,7 @@ impl Camera {
             look_sensitivity: 1.0,
             grid_visible: false,
             section: None,
+            hidden_liquids: HiddenLiquids::default(),
             motion: None,
             has_model: false,
         }
@@ -493,8 +495,26 @@ impl Camera {
         self.section = section;
     }
 
+    /// The layers to draw. A cut through a world only has a top, because the rail can start
+    /// above blocks that a data pack put lower.
+    pub(crate) fn drawn_layers(&self) -> Option<LayerRange> {
+        let mut layers = self.section?;
+        if self.is_world() {
+            layers.low = i32::MIN;
+        }
+        Some(layers)
+    }
+
+    pub(crate) fn hidden_liquids(&self) -> HiddenLiquids {
+        self.hidden_liquids
+    }
+
+    pub(crate) fn set_hidden_liquids(&mut self, hidden: HiddenLiquids) {
+        self.hidden_liquids = hidden;
+    }
+
     fn section_uniform(&self) -> [f32; 4] {
-        self.section.map_or([0.0; 4], |range| {
+        self.drawn_layers().map_or([0.0; 4], |range| {
             [range.low as f32, range.high as f32, 1.0, 0.0]
         })
     }

@@ -1,22 +1,23 @@
+use litematica_preview_core::Liquid;
 use rune::{
-    Cursor, Cx, Edge, Effect, El, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
-    Transition, Tx, col, el, icon, row, text,
+    Cursor, Cx, Edge, Effect, El, Key, Phase, PointerButton, Spring, SpringPair, Stagger,
+    TextStyle, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{
     Page as ShellPage, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation, TabOverflow,
     TabStrip, Toolbar,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner, Switch, Toast,
-    ToastRegion,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Placement, Spinner, Switch, TextInput, Toast, ToastRegion,
 };
 
-use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP};
+use crate::app::{App, Capture, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
-use crate::section::{self, Bounds, LayerRange, Overlay};
+use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
 use crate::{library_ui, preferences_ui, preview, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
@@ -116,7 +117,7 @@ fn drop_overlay(kit: &Kit) -> El {
 }
 
 fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let main = viewer(s, kit);
+    let main = viewer(s, kit, layers);
     let mut toolbar = Toolbar::new();
     if !s.tabs.is_empty() {
         let mut strip = tabs(s, cx, kit);
@@ -199,11 +200,11 @@ fn home_button(kit: &Kit) -> El {
         )
 }
 
-fn viewer(s: &App, kit: &Kit) -> El {
+fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let content = if s.active.is_none() {
         welcome(s, kit)
     } else {
-        stage(s, kit)
+        stage(s, kit, layers)
     };
     let mut viewer = col()
         .key("viewer")
@@ -388,7 +389,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
         )
 }
 
-fn stage(s: &App, kit: &Kit) -> El {
+fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let model = rune::effect(SCENE_EFFECT)
         .key(VIEWPORT)
         .label("Schematic viewport")
@@ -453,7 +454,7 @@ fn stage(s: &App, kit: &Kit) -> El {
             .pin(Some(8.0), None, Some(12.0), Some(8.0))
             .gap(12.0)
             .center_y()
-            .child(viewport_overlay(kit).child(view_controls(s, kit))),
+            .child(viewport_overlay(kit).child(view_controls(s, kit, layers))),
     );
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
@@ -490,7 +491,6 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .radius(section::CAP_HEIGHT * 0.5)
         .fill(kit.c.bg_accent)
         .hover(kit.alpha(kit.c.text_base, 0.18))
-        .cursor(Cursor::ResizeRow)
         .role("slider")
         .label(label)
         .help(label)
@@ -505,7 +505,6 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(edge, steps))
         .on_step_limit(move |s: &mut App, to_max, _| s.limit_section_edge(edge, to_max))
         .on_set_value(move |s: &mut App, value, _| s.set_section_edge(edge, value as i32))
-        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
 }
 
 fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> El {
@@ -572,22 +571,26 @@ fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> 
     picker
 }
 
-fn section_readout(kit: &Kit, range: LayerRange, band: section::Band) -> El {
-    let top = (band.top + band.height * 0.5 - 13.0).clamp(0.0, section::RAIL_HEIGHT - 26.0);
-    col()
-        .key("section-readout")
-        .absolute(0.0, top)
-        .w(112.0)
-        .h(26.0)
+fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
+    let (key, help) = match edge {
+        section::Edge::High => ("section-high-number", "Type the top visible layer"),
+        section::Edge::Low => ("section-low-number", "Type the bottom visible layer"),
+    };
+    row()
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .center()
-        .radius(6.0)
-        .fill(kit.c.bg_base)
-        .border(1.0, kit.c.border_base)
-        .inert()
+        .radius(5.0)
+        .hover(kit.alpha(kit.c.text_base, 0.1))
+        .cursor(Cursor::Text)
+        .role("button")
+        .label(help)
+        .help(help)
+        .on_press(move |s: &mut App, tx: &mut Tx| s.edit_section_edge(edge, tx))
         .child(
-            text(format!("{}–{}", range.low, range.high))
-                .w_full()
-                .align(rune::Align::Center)
+            text(label)
                 .font(TextStyle {
                     line_height: 16.0,
                     ..kit.ty.small
@@ -597,16 +600,93 @@ fn section_readout(kit: &Kit, range: LayerRange, band: section::Band) -> El {
         )
 }
 
+fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
+    let label = match entry.edge {
+        section::Edge::High => "Top visible layer",
+        section::Edge::Low => "Bottom visible layer",
+    };
+    let input = TextInput::new(&entry.edit)
+        .label(label)
+        .plain()
+        .text_style(kit.ty.small)
+        .height(24.0)
+        .width(None)
+        .invalid(entry.invalid)
+        .select_all_on_focus(true)
+        .on_edit_opt(|s: &mut App| s.section_entry.as_mut().map(|entry| &mut entry.edit))
+        .on_change(|s: &mut App, _| {
+            if let Some(entry) = &mut s.section_entry {
+                entry.invalid = false;
+            }
+        })
+        .on_submit(App::submit_section_entry)
+        .on_key(|s: &mut App, event, tx| {
+            let cancels = matches!(event.key, Key::Escape);
+            if cancels {
+                s.close_section_entry(tx);
+            }
+            cancels
+        })
+        .on_focus_change(|s: &mut App, focused, _| {
+            if !focused {
+                s.section_entry = None;
+            }
+        })
+        .build(kit)
+        .key(SECTION_ENTRY);
+    row().grow(1.0).min_w(0.0).h_full().center_y().child(input)
+}
+
+fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) -> El {
+    let entry = s.section_entry.as_ref();
+    let cell = |edge: section::Edge, label: String| match entry {
+        Some(entry) if entry.edge == edge => section_entry(kit, entry),
+        _ => section_number(kit, edge, label),
+    };
+    let border = match entry {
+        Some(entry) if entry.invalid => kit.c.danger.fg,
+        Some(_) => kit.c.border_focus,
+        None => kit.c.border_base,
+    };
+    let mut readout = row()
+        .key("section-readout")
+        .absolute(0.0, top)
+        .w(112.0)
+        .h(section::READOUT_HEIGHT)
+        .center_y()
+        .radius(6.0)
+        .fill(kit.c.bg_base)
+        .border(1.0, border);
+    readout = if rail.is_ceiling() {
+        readout.child(cell(section::Edge::High, format!("Y {}", range.high)))
+    } else {
+        readout
+            .child(cell(section::Edge::Low, range.low.to_string()))
+            .child(
+                text("–")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(cell(section::Edge::High, range.high.to_string()))
+    };
+    if s.section_drag.is_some() {
+        readout = readout.inert();
+    }
+    readout
+}
+
 fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     if !matches!(s.preview, Preview::Ready(_)) {
         return None;
     }
-    let tab = s.active_tab()?;
-    let (min, max) = tab.layers?;
-    let bounds = Bounds { min, max };
-    let section = tab.camera.section();
+    let model = s.rail()?;
+    let bounds = model.bounds;
+    let Bounds { min, max } = bounds;
+    let ceiling = model.is_ceiling();
+    let section = s.section();
     let range = section.unwrap_or_else(|| bounds.all());
-    let band = section::band(range, bounds, section::RAIL_HEIGHT);
+    let band = model.band(range, section::RAIL_HEIGHT);
     let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
 
     let mut rail = row()
@@ -615,11 +695,12 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .drawn_rect_into(&s.section_rail)
         .hover_group()
         .role("group")
-        .label("Layer section")
-        .help(
-            "Drag the top or bottom edge to show a layer range. Scroll to step. Double-click to show every layer.",
-        )
-        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx))
+        .label(if ceiling { "Layer cut" } else { "Layer section" })
+        .help(if ceiling {
+            "Drag or click to hide everything above a layer. Drags stick to the line, which marks the highest loaded layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. Double-click to show every layer."
+        } else {
+            "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
+        })
         .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
         .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
 
@@ -642,7 +723,6 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 })
                 .group_opacity(0.75, 1.0)
                 .hover(kit.alpha(kit.c.text_base, 0.14))
-                .cursor(Cursor::Grab)
                 .on_hover_change_any(|_, _| {}),
         )
         .child(
@@ -656,7 +736,20 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .inert(),
         );
 
-    if !full && range.low == range.high {
+    if let Some(y) = model.marker_y(section::RAIL_HEIGHT) {
+        rail = rail.child(
+            el().key("section-marker")
+                .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, y - 1.0)
+                .w(section::CAP_WIDTH)
+                .h(2.0)
+                .radius(1.0)
+                .fill(kit.c.icon_muted)
+                .inert()
+                .a11y_hidden(),
+        );
+    }
+
+    if !full && !ceiling && range.low == range.high {
         rail = rail.child(
             el().key("section-layer-line")
                 .absolute(
@@ -669,18 +762,18 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         );
     }
 
-    rail = rail
-        .child(section_handle(
-            kit,
-            section::Edge::High,
-            band.top,
-            range.high,
-            LayerRange {
-                low: range.low,
-                high: max,
-            },
-        ))
-        .child(section_handle(
+    rail = rail.child(section_handle(
+        kit,
+        section::Edge::High,
+        band.top,
+        range.high,
+        LayerRange {
+            low: range.low,
+            high: max,
+        },
+    ));
+    if !ceiling {
+        rail = rail.child(section_handle(
             kit,
             section::Edge::Low,
             band.top + band.height - section::CAP_HEIGHT,
@@ -689,7 +782,40 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 low: min,
                 high: range.high,
             },
-        ))
+        ));
+    }
+    // One layer takes every press, because a press can move a handle under the pointer and a
+    // double click only counts on a single element. Its zones only set the cursor.
+    let mut press = el()
+        .key("section-press")
+        .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, 0.0)
+        .size(section::CAP_WIDTH, section::RAIL_HEIGHT)
+        .hover_passes_below()
+        .cursor(if ceiling {
+            Cursor::ResizeRow
+        } else {
+            Cursor::Grab
+        })
+        .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx));
+    if !ceiling {
+        for (key, top) in [
+            ("section-press-high", band.top),
+            (
+                "section-press-low",
+                band.top + band.height - section::CAP_HEIGHT,
+            ),
+        ] {
+            press = press.child(
+                el().key(key)
+                    .absolute(0.0, top)
+                    .size(section::CAP_WIDTH, section::CAP_HEIGHT)
+                    .hover_passes_below()
+                    .cursor(Cursor::ResizeRow),
+            );
+        }
+    }
+    rail = rail
+        .child(press)
         .child(
             text(format!("{max}"))
                 .key("section-max-label")
@@ -715,15 +841,30 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    match section::overlay(section, s.section_hover, s.section_drag) {
+    let editing = s.section_entry.is_some();
+    match model.overlay(section, s.section_hover, s.section_drag, editing) {
         Some(Overlay::Picker {
             centre,
             interactive,
         }) => {
             rail = rail.child(section_picker(kit, bounds, centre, interactive));
+            if interactive {
+                let ruler = section::ruler_top(
+                    section::edge_y(centre, bounds, section::RAIL_HEIGHT),
+                    section::RAIL_HEIGHT,
+                );
+                let top = section::readout_beside(ruler, section::RAIL_HEIGHT);
+                rail = rail.child(section_readout(s, kit, model, range, top));
+            }
         }
         Some(Overlay::Readout(range)) => {
-            rail = rail.child(section_readout(kit, range, band));
+            let height = if ceiling {
+                section::CAP_HEIGHT
+            } else {
+                band.height
+            };
+            let top = section::readout_top(band.top + height * 0.5, section::RAIL_HEIGHT);
+            rail = rail.child(section_readout(s, kit, model, range, top));
         }
         None => {}
     }
@@ -805,7 +946,48 @@ fn viewport_overlay(kit: &Kit) -> El {
         .fill(kit.alpha(kit.c.bg_base, 0.9))
 }
 
-fn view_controls(s: &App, kit: &Kit) -> El {
+/// The menu stays open while options are picked, so several can change at once.
+fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let hidden = s.hidden_liquids();
+    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
+    let trigger = IconButton::new(Icon::Eye.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("View options")
+        .help("Choose what the preview shows")
+        .state(if s.view_menu || hidden.any() {
+            rune_kit::State::Pressed
+        } else {
+            rune_kit::State::Rest
+        })
+        .on_press(|s: &mut App| s.view_menu = !s.view_menu)
+        .build(kit);
+    let item = |key: &str, label: &str, liquid| {
+        MenuItem::new(label)
+            .key(key)
+            .checked(hidden.hides(liquid))
+            .on_select(move |s: &mut App| s.toggle_liquid(liquid))
+    };
+    let mut menu = Menu::new("view-options")
+        .label("View options")
+        .placement(Placement::TopStart)
+        .trigger(trigger)
+        .open(s.view_menu)
+        .on_close(|s: &mut App| s.view_menu = false)
+        .item(item("hide-water", "Hide Water", Liquid::Water))
+        .item(item("hide-lava", "Hide Lava", Liquid::Lava));
+    if world {
+        menu = menu.separator().item(
+            MenuItem::new("Highlight Cut")
+                .key("highlight-cut")
+                .checked(s.preferences.world.highlight_cut)
+                .on_select(App::toggle_highlight_cut),
+        );
+    }
+    menu.build(kit, layers)
+}
+
+fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
     let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
@@ -921,6 +1103,7 @@ fn view_controls(s: &App, kit: &Kit) -> El {
                 .build(kit)
                 .key("toggle-grid")
         }))
+        .child(view_options(s, kit, layers))
         .child(
             IconButton::new(Icon::Person.glyph())
                 .variant(IconButtonVariant::GhostMuted)

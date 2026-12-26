@@ -6,6 +6,8 @@ use super::{
 #[derive(Clone, Copy)]
 pub(super) struct World {
     pub home: Point,
+    /// Whether loaded terrain has set the height of `home`.
+    pub grounded: bool,
     pub radius: f32,
     pub minimum_pitch: f32,
 }
@@ -38,6 +40,7 @@ impl Camera {
     pub(crate) fn set_world(&mut self, focus: Vec3, radius: f32, orthographic: bool) {
         self.world = Some(World {
             home: focus.map(f64::from),
+            grounded: false,
             radius,
             minimum_pitch: 20.0_f32.to_radians(),
         });
@@ -66,9 +69,14 @@ impl Camera {
         self.world.map(|world| world.home)
     }
 
+    pub(crate) fn is_home_grounded(&self) -> bool {
+        self.world.is_some_and(|world| world.grounded)
+    }
+
     pub(crate) fn set_home_height(&mut self, y: f64, initial: bool) {
         if let Some(world) = &mut self.world {
             world.home[1] = y;
+            world.grounded = true;
             if initial {
                 self.target[1] = y;
             }

@@ -1,8 +1,9 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
 pub(crate) mod demo;
+mod height;
 mod planner;
-mod surface;
+pub(crate) mod surface;
 pub(crate) mod terrain;
 
 use std::collections::HashSet;
@@ -29,6 +30,7 @@ use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
 use crate::resources;
+use crate::section::HiddenLiquids;
 use crate::source::{Source, World, region_coord};
 use surface::Heightfield;
 use terrain::Terrain;
@@ -46,6 +48,7 @@ const CANCELLED: &str = "The region stream was cancelled.";
 pub(crate) struct Layout {
     pub world: World,
     pub regions: Vec<RegionSource>,
+    pub layers: (i32, i32),
     /// Where the first view looks; see [`start_focus`].
     pub focus: [f32; 3],
 }
@@ -113,6 +116,7 @@ pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
                 .collect::<Result<_, String>>()?;
             Ok(Some(Layout {
                 world: World::Woodlands,
+                layers: height::bounds(&World::Woodlands),
                 regions,
                 focus,
             }))
@@ -134,6 +138,7 @@ fn detect_folder(source: &Source, path: &Path) -> Option<Layout> {
     let mut paths = sibling_regions(path)?;
     paths.sort_by_cached_key(|path| region_coord(path));
     Some(Layout {
+        layers: height::bounds(&world),
         world,
         regions: paths.into_iter().map(RegionSource::File).collect(),
         focus: start_focus(source)?,
@@ -165,6 +170,8 @@ pub(crate) enum Event {
         min_layer: i32,
         max_layer: i32,
         resident_bytes: usize,
+        /// Whether `info` holds the bounds of any geometry, cut faces included.
+        bounded: bool,
         /// The first view has finished loading.
         settled: bool,
     },
@@ -244,12 +251,24 @@ impl Streamer {
         let _ = self.commands.send(Command::View(view));
     }
 
-    pub(crate) fn pick(&self, origin: [f64; 3], dir: [f32; 3]) -> Option<[f64; 3]> {
-        self.heights.read().pick(origin, dir)
+    pub(crate) fn pick(
+        &self,
+        origin: [f64; 3],
+        dir: [f32; 3],
+        ceiling: Option<i32>,
+        hidden: HiddenLiquids,
+    ) -> Option<[f64; 3]> {
+        self.heights.read().pick(origin, dir, ceiling, hidden)
     }
 
-    pub(crate) fn surface_y(&self, x: f64, z: f64) -> Option<f64> {
-        self.heights.read().surface_y(x, z)
+    pub(crate) fn surface_y(
+        &self,
+        x: f64,
+        z: f64,
+        ceiling: Option<i32>,
+        hidden: HiddenLiquids,
+    ) -> Option<f64> {
+        self.heights.read().surface_y(x, z, ceiling, hidden)
     }
 
     pub(crate) fn set_settings(&self, settings: WorldSettings) {
@@ -258,6 +277,24 @@ impl Streamer {
 
     pub(crate) fn set_paused(&self, paused: bool) {
         let _ = self.commands.send(Command::Paused(paused));
+    }
+}
+
+#[cfg(test)]
+impl Streamer {
+    /// A stream without a worker, over one column whose cells hold `surfaces`: the height of
+    /// each and whether only a cut exposes it.
+    pub(crate) fn idle(load_id: u64, surfaces: &[(f32, bool)]) -> Self {
+        let mut heights = Heightfield::default();
+        heights.set_bounds([0.0; 3], 384.0);
+        heights.insert((0, 0, 0), surface::Tile::flat(surfaces));
+        Self {
+            load_id,
+            commands: mpsc::channel().0,
+            heights: Arc::new(RwLock::new(heights)),
+            cancel: Arc::default(),
+            join: None,
+        }
     }
 }
 
@@ -359,6 +396,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             speed_first: state.thread_count.is_some(),
         },
         limits: preview::stream_decode_limits(),
+        caps: true,
     };
     let regions = state.layout.regions.iter().cloned();
     let core =
@@ -516,6 +554,9 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     // the shared lock and publish only after the upload succeeds.
                     let surface = surface::Tile::extract(coord, &batch);
                     let mut update = session.terrain.insert(coord, &mut batch);
+                    if let Some(surface) = &surface {
+                        update.ground = surface.ground();
+                    }
                     upload(state, Some(&batch), &[], &mut update, &check)?;
                     if let Some(surface) = surface {
                         session.heights.write().insert(coord, surface);
@@ -631,6 +672,7 @@ fn upload(
         .iter()
         .map(|patch| patch.instances.len())
         .sum();
+    bytes += update.caps.instances.len();
     bytes += update
         .cuts
         .iter()
@@ -714,6 +756,7 @@ fn maybe_info(
             min_layer,
             max_layer,
             resident_bytes: resident_bytes(session),
+            bounded: session.core.bounds().is_some(),
             settled,
         },
     );

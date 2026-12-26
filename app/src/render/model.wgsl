@@ -9,7 +9,8 @@ struct Camera {
     view_projection: mat4x4<f32>,
     // Negative render origin: chunk-aligned in streamed worlds.
     offset: vec3<f32>,
-    // Inclusive source block layers, as `[low, high, enabled, 0]`.
+    // Inclusive source block layers and whether they apply, then the width in pixels of the line
+    // around a cut; 0 draws cut ground like any other.
     section: vec4<f32>,
 };
 
@@ -38,6 +39,8 @@ struct Environment {
 @group(0) @binding(1) var<uniform> environment: Environment;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
+// The blocks the cut goes through; see `Scene::ground`.
+@group(0) @binding(4) var cut_ground: texture_2d<u32>;
 @group(1) @binding(0) var<uniform> part: Part;
 @group(2) @binding(0) var block_texture: texture_2d<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
@@ -167,13 +170,38 @@ fn settle(position: vec3<f32>, drop: f32) -> vec3<f32> {
     return position - vec3<f32>(0, drop * environment.motion.y, 0);
 }
 
+// Block centers sit on integer source layers and block cells span half a
+// layer either side. A fragment belongs to the cell containing it, except
+// on a horizontal cell boundary: the face of a full block belongs to the
+// block on the opposite side of its outward normal. Faces inside a cell
+// (slabs, stairs) keep the cell regardless of their normal.
+fn outside_section(y: f32, normal_y: f32) -> bool {
+    if camera.section.z <= 0.5 {
+        return false;
+    }
+    var layer = floor(y + 0.5);
+    // Quantized positions can land just either side of a half-layer
+    // boundary, so test both sides before snapping to the plane.
+    let f = fract(y + 0.5);
+    if f < 0.01 || f > 0.99 {
+        let plane = floor(y) + 0.5;
+        if normal_y > 0.5 {
+            layer = floor(plane);
+        } else if normal_y < -0.5 {
+            layer = floor(plane) + 1.0;
+        }
+    }
+    return layer < camera.section.x || layer > camera.section.y;
+}
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) tex_uv: vec2<f32>,
     @location(1) normal: vec4<f32>,
     @location(2) tint: vec4<f32>,
-    // Source block space y before the camera's centring offset.
-    @location(3) block_y: f32,
+    // Source block space y before the camera's centring offset. Centroid, like `local_xz`: the
+    // sides of blocks above a cut end on it, and a pixel centre past that end would survive it.
+    @location(3) @interpolate(perspective, centroid) block_y: f32,
     // Centroid: an MSAA edge pixel centre can fall past the quad into a
     // neighbouring column, whose motion would then discard the fragment.
     @location(4) @interpolate(perspective, centroid) local_xz: vec2<f32>,
@@ -345,9 +373,72 @@ fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return mix(shade, lit, min(facing, sun_exposure(relative, lift)));
 }
 
+const CUT_SATURATION: f32 = 0.7;
+const CUT_SHADE: f32 = 0.42;
+const CUT_LINE = vec3<f32>(0.9);
+// The widest line on small blocks, as a share of the block.
+const CUT_LINE_SHARE: f32 = 0.3;
+// Texels that stand for a whole face, as shares of it. Mirrored, so turned faces use the same ones.
+const CUT_TEXELS = array<f32, 4>(1.5 / 16.0, 5.5 / 16.0, 10.5 / 16.0, 14.5 / 16.0);
+
+fn ground_row(block: vec2<i32>) -> u32 {
+    let wrap = vec2<i32>(textureDimensions(cut_ground)) - 1;
+    return textureLoad(cut_ground, vec2<i32>(block.x >> 4u, block.y) & wrap, 0).r;
+}
+
+fn is_cut(block: vec2<i32>) -> bool {
+    let row = ground_row(block);
+    return ((row >> 16u) & (row >> u32(block.x & 15)) & 1u) == 1u;
+}
+
+// Whether the cut passes through air here. Unknown where no column is loaded, so false.
+fn is_open(block: vec2<i32>) -> bool {
+    let row = ground_row(block);
+    return ((row >> 16u) & ~(row >> u32(block.x & 15)) & 1u) == 1u;
+}
+
+// One dark colour per material, so that cut ground looks the same from any distance. `within` is
+// the place of `tex_uv` in its block, and `turn` maps steps across the block to steps in the texture.
+fn cut_tone(tex_uv: vec2<f32>, tint: vec3<f32>, within: vec2<f32>, turn: mat2x2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(block_texture));
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 16u; i++) {
+        let point = vec2<f32>(CUT_TEXELS[i % 4u], CUT_TEXELS[i / 4u]);
+        let texel = fract(tex_uv + turn * (point - within)) * size;
+        sum += textureLoad(block_texture, vec2<i32>(texel), 0).rgb;
+    }
+    // The brightest channel carries the corner shade from blocks above the cut.
+    let even = sum / 16.0 * tint / max(max(tint.r, tint.g), max(tint.b, 1e-3));
+    let grey = vec3<f32>(dot(even, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return mix(grey, even, CUT_SATURATION) * CUT_SHADE;
+}
+
+// How much of a pixel the line around the cut covers. `within` is its place in `block`, and
+// `across` and `down` are the blocks it spans along each screen axis.
+fn cut_line(block: vec2<i32>, within: vec2<f32>, across: vec2<f32>, down: vec2<f32>) -> f32 {
+    let pixel = max(sqrt(across * across + down * down), vec2<f32>(1e-6));
+    let gap = min(within, 1.0 - within) / pixel;
+    let side = select(vec2<i32>(-1), vec2<i32>(1), within > vec2<f32>(0.5));
+    var nearest = 1e6;
+    if is_open(block + vec2<i32>(side.x, 0)) {
+        nearest = gap.x;
+    }
+    if is_open(block + vec2<i32>(0, side.y)) {
+        nearest = min(nearest, gap.y);
+    }
+    if is_open(block + side) {
+        nearest = min(nearest, max(gap.x, gap.y));
+    }
+    let width = min(camera.section.w, CUT_LINE_SHARE / max(pixel.x, pixel.y));
+    return clamp(width + 0.5 - nearest, 0.0, 1.0);
+}
+
 // Depth-only pass from the sun.
 @fragment
 fn fragment_shadow(input: VertexOutput) {
+    if outside_section(input.block_y, input.normal.y) {
+        discard;
+    }
     let alpha = textureSample(block_texture, block_sampler, input.tex_uv).a * input.tint.a;
     let owner = floor((input.local_xz + 0.5 - input.normal.xz * 0.25) / 16.0);
     let index = cell_index(input.chunk + vec2<i32>(owner));
@@ -364,29 +455,13 @@ fn fragment_scene(
     input: VertexOutput,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    // Block centers sit on integer source layers and block cells span half a
-    // layer either side. A fragment belongs to the cell containing it, except
-    // on a horizontal cell boundary: the face of a full block belongs to the
-    // block on the opposite side of its outward normal. Faces inside a cell
-    // (slabs, stairs) keep the cell regardless of their normal.
-    if camera.section.z > 0.5 {
-        let y = input.block_y;
-        let cell = floor(y + 0.5);
-        var layer = cell;
-        // Quantized positions can land just either side of a half-layer
-        // boundary, so test both sides before snapping to the plane.
-        let f = fract(y + 0.5);
-        if f < 0.01 || f > 0.99 {
-            let plane = floor(y) + 0.5;
-            if input.normal.y > 0.5 {
-                layer = floor(plane);
-            } else if input.normal.y < -0.5 {
-                layer = floor(plane) + 1.0;
-            }
-        }
-        if layer < camera.section.x || layer > camera.section.y {
-            discard;
-        }
+    // Derivatives need uniform control flow. Centroid positions jump at quad edges, so
+    // `relative` stands in for `local_xz`.
+    let across = dpdx(input.relative.xz);
+    let down = dpdy(input.relative.xz);
+    let uv_steps = mat2x2<f32>(dpdx(input.tex_uv), dpdy(input.tex_uv));
+    if outside_section(input.block_y, input.normal.y) {
+        discard;
     }
     let base = textureSample(block_texture, block_sampler, input.tex_uv) * input.tint;
     let owner = floor((input.local_xz + 0.5 - input.normal.xz * 0.25) / 16.0);
@@ -418,7 +493,22 @@ fn fragment_scene(
             mist = 1.0 - input.opacity;
         }
     }
-    var color = base.rgb * face_light(normal) * sunlight(input.relative, normal);
+    var albedo = base.rgb;
+    var line = 0.0;
+    if camera.section.w > 0.0 && alpha_mode == 0u && normal.y > 0.9
+        && abs(input.block_y - camera.section.y - 0.5) < 0.02 {
+        let corner = floor(input.local_xz + 0.5);
+        let block = input.chunk * 16 + vec2<i32>(corner);
+        if is_cut(block) {
+            let within = input.relative.xz - render_origin(input.chunk) + 0.5 - corner;
+            let steps = mat2x2<f32>(down.y, -across.y, -down.x, across.x);
+            let turn = uv_steps * steps * (1.0 / determinant(steps));
+            albedo = cut_tone(input.tex_uv, input.tint.rgb, within, turn);
+            line = cut_line(block, within, across, down);
+        }
+    }
+    var color = albedo * face_light(normal) * sunlight(input.relative, normal);
+    color = mix(color, CUT_LINE, line);
     if environment.fog.x > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
         var ray = environment.fog.yz;

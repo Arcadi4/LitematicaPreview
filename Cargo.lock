@@ -1329,7 +1329,7 @@ dependencies = [
 [[package]]
 name = "litematica-preview-core"
 version = "0.5.0"
-source = "git+https://github.com/Arcadi4/litematica-preview-core?rev=ea50e33960078c2b77b3a415cbf15322402526dc#ea50e33960078c2b77b3a415cbf15322402526dc"
+source = "git+https://github.com/Arcadi4/litematica-preview-core?rev=b955796c82905ba7bb5208e82d0c950cc3d797de#b955796c82905ba7bb5208e82d0c950cc3d797de"
 dependencies = [
  "flate2",
  "image",

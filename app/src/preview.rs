@@ -253,12 +253,11 @@ impl PackCache {
     }
 }
 
-/// Bytes a batch keeps for the faces of cuts through it.
+/// Bytes a batch keeps for cuts through it, including the faces of the largest one.
 pub(crate) fn cap_bytes(batch: &MeshBatch) -> usize {
-    batch
-        .shaded_caps
-        .as_ref()
-        .map_or(0, |caps| caps.byte_length())
+    batch.shaded_caps.as_ref().map_or(0, |caps| {
+        caps.byte_length() + caps.largest_cut().into_iter().sum::<usize>()
+    })
 }
 
 /// Bytes of the PBR atlases a shader pack samples.

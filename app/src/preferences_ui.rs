@@ -10,8 +10,8 @@
 
 use rune::{
     Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
-    PhysicalKeyCode, PointerEvent, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el,
-    icon, row, text,
+    PhysicalKeyCode, PointerEvent, Shadow, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
+    canvas_with, col, el, icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
@@ -20,7 +20,8 @@ use crate::app::App;
 use crate::icons::Icon;
 use crate::preferences::{
     Action, Conflict, KeyChord, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY,
-    Mode, PreviewSettings, Theme, WorldSettings, key_chord, key_chord_from_physical,
+    Mode, PreviewSettings, Theme, WorldBackground, WorldSettings, key_chord,
+    key_chord_from_physical,
 };
 use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
@@ -424,6 +425,7 @@ pub(crate) enum PreviewPane {
 pub(crate) enum PreviewChoice {
     World(bool),
     Schematic(bool),
+    Background(WorldBackground),
     Transition(ColumnTransition),
 }
 
@@ -434,6 +436,9 @@ impl PreferencesSection {
         match self {
             Self::WorldPreviews => &[
                 Sun,
+                Choice(Background(WorldBackground::Original)),
+                Choice(Background(WorldBackground::Sky)),
+                Choice(Background(WorldBackground::FloatingIslands)),
                 Choice(World(true)),
                 Choice(World(false)),
                 Choice(Transition(ColumnTransition::Rise)),
@@ -454,6 +459,9 @@ impl PreviewPane {
             Self::Choice(World(false)) => "world-perspective",
             Self::Choice(Schematic(true)) => "schematic-orthographic",
             Self::Choice(Schematic(false)) => "schematic-perspective",
+            Self::Choice(Background(WorldBackground::Original)) => "background-original",
+            Self::Choice(Background(WorldBackground::Sky)) => "background-sky",
+            Self::Choice(Background(WorldBackground::FloatingIslands)) => "background-floating",
             Self::Choice(Transition(ColumnTransition::Rise)) => "transition-rise",
             Self::Choice(Transition(ColumnTransition::Grow)) => "transition-grow",
         }
@@ -479,6 +487,7 @@ impl PreviewChoice {
         match self {
             Self::World(ortho) => s.preferences.world_orthographic == ortho,
             Self::Schematic(ortho) => s.preferences.schematic_orthographic == ortho,
+            Self::Background(background) => s.preferences.world.background == background,
             Self::Transition(t) => s.preferences.world.transition == t,
         }
     }
@@ -490,6 +499,7 @@ impl PreviewChoice {
         match self {
             Self::World(ortho) => s.preferences.world_orthographic = ortho,
             Self::Schematic(ortho) => s.preferences.schematic_orthographic = ortho,
+            Self::Background(background) => s.preferences.world.background = background,
             Self::Transition(t) => s.preferences.world.transition = t,
         }
         s.save_preferences();
@@ -519,8 +529,23 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
             "Drag the sun to change the time of day and the shadows in streamed worlds. Drag anywhere else to look around, and double-click to return.",
         )),
     );
+    let background = group(
+        k,
+        "background",
+        Some("World background"),
+        vec![preview_row(
+            s,
+            k,
+            WorldBackground::ALL.map(PreviewChoice::Background),
+        )],
+        Some(note(
+            k,
+            "Original keeps exported images transparent. Sky and Floating islands follow the time chosen above and appear in exports; Floating islands adds clouds below the world. Shader packs draw their own sky.",
+        )),
+    );
     vec![
         sun,
+        background,
         projection(s, k, PreviewChoice::World, "World projection"),
         transitions,
     ]
@@ -612,8 +637,35 @@ fn pane_title(k: &Kit, title: &str) -> El {
         .a11y_hidden()
 }
 
+/// Covers the square corners of an opaque picture with the page's surface.
+fn round_corners(k: &Kit) -> El {
+    let (r, surface) = (k.radius.lg, k.c.bg_base);
+    canvas_with(move |[w, h], _| {
+        let (right, bottom) = (w - r, h - r);
+        let arc = format!("A{r} {r} 0 0 0");
+        Shape::new().fill_svg(
+            &format!(
+                "M0 0H{r}{arc} 0 {r}Z M{w} 0V{r}{arc} {right} 0Z \
+                 M{w} {h}H{right}{arc} {w} {bottom}Z M0 {h}V{bottom}{arc} {r} {h}Z"
+            ),
+            surface,
+        )
+    })
+    .absolute(0.0, 0.0)
+    .w_full()
+    .h_full()
+    .inert()
+    .a11y_hidden()
+}
+
 /// A live picture with `heading` in its corner.
 fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) -> El {
+    let opaque = matches!(
+        pane,
+        PreviewPane::Choice(PreviewChoice::Background(
+            WorldBackground::Sky | WorldBackground::FloatingIslands
+        ))
+    );
     col()
         .key(pane.key())
         .grow(1.0)
@@ -621,6 +673,7 @@ fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) 
         .min_w(0.0)
         .radius(k.radius.lg)
         .child(pane.effect(s.preferences_section))
+        .children(opaque.then(|| round_corners(k)))
         .child(
             el().absolute(0.0, 0.0)
                 .w_full()
@@ -639,6 +692,7 @@ fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) 
         .child(
             row().px(12.0).py(10.0).inert().child(
                 col()
+                    .shrink()
                     .radius(k.radius.md)
                     .px(7.0)
                     .py(4.0)
@@ -653,15 +707,23 @@ fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> El {
     let title = match choice {
         PreviewChoice::World(true) | PreviewChoice::Schematic(true) => "Orthographic",
         PreviewChoice::World(false) | PreviewChoice::Schematic(false) => "Perspective",
+        PreviewChoice::Background(WorldBackground::Original) => "Original",
+        PreviewChoice::Background(WorldBackground::Sky) => "Sky",
+        PreviewChoice::Background(WorldBackground::FloatingIslands) => "Floating islands",
         PreviewChoice::Transition(ColumnTransition::Rise) => "Rise",
         PreviewChoice::Transition(ColumnTransition::Grow) => "Grow",
     };
     let label = match choice {
         PreviewChoice::World(_) => format!("{title} view for streamed worlds"),
         PreviewChoice::Schematic(_) => format!("{title} view for schematics"),
+        PreviewChoice::Background(_) => format!("{title} background for streamed worlds"),
         PreviewChoice::Transition(_) => format!("Use the {title} transition"),
     };
-    let heading = row().gap(6.0).center_y().child(pane_title(k, title));
+    // Three cards abreast are narrower than the longest title in a small window.
+    let heading = row()
+        .gap(6.0)
+        .center_y()
+        .child(pane_title(k, title).wrap().shrink());
     let heading = if chosen {
         heading.child(
             icon(Icon::Checkmark.glyph(), 14.0)
@@ -1817,6 +1879,20 @@ mod tests {
         runtime.frame(0.0);
     }
 
+    /// Scrolls the preferences page until the control labelled `label` is in the middle of it.
+    fn reveal(runtime: &mut rune::Runtime<App>, label: &str) {
+        let control = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("the {label} control is on the page"));
+        let y = control.rect[1] + control.rect[3] * 0.5;
+        runtime.wheel(700.0, 300.0, 300.0 - y);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+    }
+
     #[test]
     fn projection_previews_save_independently_alongside_the_transition_choice() {
         use rune::{Env, Runtime};
@@ -1840,24 +1916,90 @@ mod tests {
         assert!(saved.schematic_orthographic);
         assert!(saved.world_orthographic);
 
-        let scroll = |runtime: &mut Runtime<App>, by: f32| {
-            runtime.wheel(700.0, 300.0, by);
-            for _ in 0..30 {
-                runtime.frame(1.0 / 60.0);
-            }
-        };
         press(&mut runtime, "World Previews");
         runtime.frame(1.0);
-        scroll(&mut runtime, -480.0);
+        reveal(&mut runtime, "Perspective view for streamed worlds");
         press(&mut runtime, "Perspective view for streamed worlds");
         press(&mut runtime, "Perspective view for streamed worlds");
-        scroll(&mut runtime, -560.0);
+        reveal(&mut runtime, "Use the Grow transition");
         press(&mut runtime, "Use the Grow transition");
         let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
         std::fs::remove_file(&runtime.state.preferences_path).unwrap();
         assert!(saved.schematic_orthographic);
         assert!(!saved.world_orthographic);
         assert_eq!(saved.world.transition, ColumnTransition::Grow);
+    }
+
+    #[test]
+    fn the_world_background_switches_by_pointer_and_keyboard_saves_and_resets() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        const ORIGINAL: &str = "Original background for streamed worlds";
+        const SKY: &str = "Sky background for streamed worlds";
+        const ISLANDS: &str = "Floating islands background for streamed worlds";
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::WorldPreviews;
+        app.preferences_path = std::env::temp_dir().join(format!(
+            "litematica-preview-background-{}.json",
+            std::process::id()
+        ));
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let saved = |runtime: &Runtime<App>| {
+            Preferences::load(&runtime.state.preferences_path)
+                .unwrap()
+                .world
+                .background
+        };
+
+        reveal(&mut runtime, ISLANDS);
+        press(&mut runtime, ORIGINAL);
+        assert!(
+            !runtime.state.preferences_path.exists(),
+            "the shipped background is already chosen"
+        );
+        for (label, background) in [
+            (SKY, WorldBackground::Sky),
+            (ISLANDS, WorldBackground::FloatingIslands),
+        ] {
+            press(&mut runtime, label);
+            assert_eq!(runtime.state.preferences.world.background, background);
+            assert_eq!(saved(&runtime), background);
+        }
+
+        for (label, background) in [
+            (ORIGINAL, WorldBackground::Original),
+            (SKY, WorldBackground::Sky),
+            (ISLANDS, WorldBackground::FloatingIslands),
+        ] {
+            runtime.focus_by_role("button", label);
+            // Space presses a focused button; Return is for the window's default button.
+            runtime.key(key_event(Key::Text(" ".into())));
+            runtime.frame(0.0);
+            assert_eq!(runtime.state.preferences.world.background, background);
+            assert_eq!(saved(&runtime), background);
+        }
+
+        for key in ["reset-settings", "confirm-reset-settings"] {
+            let (x, y) = runtime.find(key).expect("reset action is in view");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            for _ in 0..30 {
+                runtime.frame(1.0 / 60.0);
+            }
+        }
+        let reset = saved(&runtime);
+        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        assert_eq!(
+            runtime.state.preferences.world.background,
+            WorldBackground::Original
+        );
+        assert_eq!(reset, WorldBackground::Original);
     }
 
     #[test]

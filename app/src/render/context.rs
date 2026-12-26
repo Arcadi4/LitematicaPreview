@@ -13,6 +13,7 @@
 //! only consumes it. Scene state lives in [`crate::render::scene::Scene`];
 //! camera math lives in [`crate::render::camera::Camera`].
 
+use crate::preferences::WorldBackground;
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
 use crate::render::daylight::{Daylight, DaylightFrame};
@@ -29,8 +30,8 @@ use litematica_shaderpack::source::World;
 use nucleation::meshing::ResourcePackSource;
 use parking_lot::Mutex;
 use rune::wgpu;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Opaque backdrop for browser thumbnails, which never expose transparency.
 const THUMBNAIL_CLEAR: [f64; 3] = [0.00335, 0.00518, 0.00802];
@@ -107,8 +108,14 @@ pub struct LiveScene {
     sun: Option<f32>,
     /// Whether cut ground stands out from the rest.
     highlight_cut: bool,
-    /// Surroundings drawn with the scene. Not part of the shadow map's content.
-    daylight: Option<(Daylight, DaylightFrame)>,
+    /// Minute of the day of the sky behind the built-in render, and whether it has clouds
+    /// underfoot. Not part of the shadow map's content.
+    sky: Option<(f32, bool)>,
+    /// Sky and orbit around a live diorama, in place of `sky`. Not part of the shadow map's
+    /// content.
+    diorama: Option<DaylightFrame>,
+    /// Created by the first pass that draws a sky.
+    daylight: OnceLock<Daylight>,
     /// Seconds of terrain motion so far; ages the shadow map.
     clock: f32,
     transition: ColumnTransition,
@@ -199,7 +206,9 @@ impl LiveScene {
             fog: false,
             sun: None,
             highlight_cut: false,
-            daylight: None,
+            sky: None,
+            diorama: None,
+            daylight: OnceLock::new(),
             clock: 0.0,
             transition: ColumnTransition::default(),
             pack: ScenePack::default(),
@@ -231,7 +240,9 @@ impl LiveScene {
             fog: false,
             sun: None,
             highlight_cut: false,
-            daylight: None,
+            sky: None,
+            diorama: None,
+            daylight: OnceLock::new(),
             clock: 0.0,
             transition: self.transition,
             pack: ScenePack::default(),
@@ -420,17 +431,34 @@ impl LiveScene {
         }
     }
 
+    /// Draws `background` at `minute` of the day behind the built-in render, in captures too.
+    /// [`WorldBackground::Original`] or no minute leaves the background transparent. Shader
+    /// packs draw their own sky.
+    pub(crate) fn set_world_sky(&mut self, minute: Option<f32>, background: WorldBackground) {
+        let floating_islands = match background {
+            WorldBackground::Original => None,
+            WorldBackground::Sky => Some(false),
+            WorldBackground::FloatingIslands => Some(true),
+        };
+        self.sky = minute.zip(floating_islands);
+    }
+
     /// Surrounds the live view with a sky and an orbiting sun. Captures leave them out.
     pub(crate) fn set_daylight(&mut self, frame: DaylightFrame) {
-        match &mut self.daylight {
-            Some((_, current)) => *current = frame,
-            None => {
-                let daylight = self
-                    .pipelines
-                    .daylight(&self.device, self.samples, self.format);
-                self.daylight = Some((daylight, frame));
-            }
-        }
+        self.diorama = Some(frame);
+    }
+
+    fn world_sky(&self, camera: &Camera) -> Option<DaylightFrame> {
+        self.sky.map(|(minute, floating_islands)| {
+            DaylightFrame::world(camera, minute, floating_islands)
+        })
+    }
+
+    fn daylight(&self) -> &Daylight {
+        self.daylight.get_or_init(|| {
+            self.pipelines
+                .daylight(&self.device, self.samples, self.format)
+        })
     }
 
     pub(crate) fn set_column_transition(&mut self, transition: ColumnTransition) {
@@ -493,15 +521,15 @@ impl LiveScene {
     }
 
     /// Encodes the scene at `size` and returns an owned clone of the
-    /// premultiplied sRGB view to blit. Empty and loading scenes produce a
-    /// transparent view, so the UI backdrop shows through and readback can
-    /// preserve coverage.
+    /// premultiplied sRGB view to blit. Without a sky, empty and loading scenes
+    /// produce a transparent view, so the UI backdrop shows through and readback
+    /// can preserve coverage.
     ///
     /// Presentation and depth/MSAA targets are shared with every fork. The
     /// presentation target has `TEXTURE_BINDING | COPY_SRC` usage, so the Rune
     /// compositor samples it directly and exports can still copy it; it is
     /// replaced only when the size changes. Attachments are created lazily on
-    /// the first encode with a visible batch for the current size.
+    /// the first encode with a visible batch or a sky for the current size.
     ///
     /// If the shared presentation already holds this scene's frame at the same
     /// size, both camera frames, grid visibility, hidden liquids, daylight and
@@ -523,7 +551,11 @@ impl LiveScene {
         let scene_frame = self.scene_frame(camera, size.1);
         let grid_visible = camera.grid_visible();
         let hidden_liquids = camera.hidden_liquids();
-        let daylight = self.daylight.as_ref().map(|(_, frame)| *frame);
+        let pack = self.pack.drawing(camera, self.scene.as_ref());
+        let mut daylight = self.diorama;
+        if daylight.is_none() && pack.is_none() {
+            daylight = self.world_sky(camera);
+        }
         let mut targets = self.targets.lock();
         let unchanged = targets
             .presentation
@@ -539,7 +571,6 @@ impl LiveScene {
                     && last.hidden_liquids == hidden_liquids
                     && last.daylight == daylight
             });
-        let pack = self.pack.drawing(camera, self.scene.as_ref());
         if !self.pack.wants_frame(pack.is_some(), !unchanged) {
             return Ok((
                 targets
@@ -552,18 +583,15 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        let content = Some((
-            self.id,
-            EncodedFrame {
-                size,
-                grid,
-                scene: scene_frame,
-                grid_visible,
-                hidden_liquids,
-                revision: self.revision,
-                daylight,
-            },
-        ));
+        let mut content = EncodedFrame {
+            size,
+            grid,
+            scene: scene_frame,
+            grid_visible,
+            hidden_liquids,
+            revision: self.revision,
+            daylight,
+        };
         if !self.pack.is_set() {
             targets.pack = None;
         }
@@ -584,25 +612,26 @@ impl LiveScene {
                 .and_then(|renderer| renderer.draw(&view, size, camera, scene, &frame));
             match drawn {
                 Ok(()) => {
-                    targets.content = content;
+                    targets.content = Some((self.id, content));
                     return Ok((view, true));
                 }
                 Err(error) => {
                     targets.pack = None;
                     self.pack.fail(error);
+                    content.daylight = self.diorama.or_else(|| self.world_sky(camera));
                 }
             }
         }
         let visible = self.has_visible_batch
-            || daylight.is_some()
+            || content.daylight.is_some()
             || self.scene.as_ref().is_some_and(Scene::animating);
         if visible && targets.depth_view.is_none() {
             targets.rebuild_attachments(&self.device, size, self.format, self.samples);
         }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
         self.write_ground(&mut targets.ground, camera);
-        if let Some((daylight, frame)) = &self.daylight {
-            daylight.write(&self.queue, frame);
+        if let Some(frame) = &content.daylight {
+            self.daylight().write(&self.queue, frame);
         }
         let sun = self.encode_shadow(encoder, &mut targets.shadow, camera, true);
         self.pipelines.write_environment(
@@ -624,7 +653,7 @@ impl LiveScene {
             true,
         )?;
         let view = target.view.clone();
-        targets.content = content;
+        targets.content = Some((self.id, content));
         Ok((view, true))
     }
 
@@ -632,8 +661,8 @@ impl LiveScene {
     ///
     /// The caller waits for [`CaptureJob::finish`] on a background task. The
     /// presentation texture, its MSAA/depth attachments and the host camera
-    /// are untouched; only the shared camera and environment uniforms and the
-    /// shadow map are rewritten, and the next scene pass refreshes them before
+    /// are untouched; only the shared camera and environment uniforms, the scene's sky
+    /// uniform and the shadow map are rewritten, and the next scene pass refreshes them before
     /// it draws. A shader pack draws into targets of its own, and its errors are returned.
     pub fn capture(
         &mut self,
@@ -750,6 +779,9 @@ impl LiveScene {
             self.scene_frame(camera, size.1),
         );
         self.write_ground(&mut self.targets.lock().ground, camera);
+        if let Some(frame) = self.world_sky(camera) {
+            self.daylight().write(&self.queue, &frame);
+        }
         let sun = self.encode_shadow(encoder, &mut self.targets.lock().shadow, camera, false);
         self.pipelines.write_environment(
             &self.queue,
@@ -855,8 +887,9 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let daylight = self.daylight.as_ref().filter(|_| animate);
-        if let Some((daylight, _)) = daylight {
+        let diorama = self.diorama.as_ref().filter(|_| animate);
+        let daylight = (diorama.is_some() || self.sky.is_some()).then(|| self.daylight());
+        if let Some(daylight) = daylight {
             daylight.draw_behind(&mut pass);
         }
         if let Some(scene) = &self.scene
@@ -864,7 +897,7 @@ impl LiveScene {
         {
             scene.draw_frame(&self.pipelines, &mut pass, camera, animate, self.transition)?;
         }
-        if let Some((daylight, frame)) = daylight {
+        if let (Some(daylight), Some(frame)) = (daylight, diorama) {
             daylight.draw_around(&mut pass, frame);
         }
         Ok(())
@@ -1337,6 +1370,7 @@ const _: () = {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{LiveScene, backing_size, padded_stride};
+    use crate::preferences::WorldBackground;
     use crate::render::camera::{Camera, Preset};
     use crate::section::{HiddenLiquids, LayerRange};
     use crate::world::surface::Cells;
@@ -1651,6 +1685,144 @@ pub(crate) mod tests {
         });
         assert!(encode_once(&gpu.device, &mut scene, &camera).1);
         assert!(!encode_once(&gpu.device, &mut scene, &camera).1);
+    }
+
+    #[test]
+    fn the_world_sky_fills_only_the_background_of_captures_and_follows_the_view() {
+        use std::f32::consts::FRAC_PI_2;
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        let evening = 1020.0;
+        for orthographic in [true, false] {
+            let mut scene = load(&gpu, &batch, Caps::default());
+            scene.set_world_sun(Some(evening));
+            let mut camera = Camera::new();
+            camera.resize(SIDE as f32, SIDE as f32);
+            camera.set_world([7.5, 0.5, 7.5], 32.0, orthographic);
+            let west = FRAC_PI_2;
+            camera.set_orientation(west, 0.0);
+            let clear = capture(&mut scene, &camera);
+            assert_eq!(clear[..4], [0; 4], "the background is not transparent");
+            assert_eq!(middle(&clear, SIDE)[3], 255, "no terrain in view");
+
+            for background in [WorldBackground::Sky, WorldBackground::FloatingIslands] {
+                camera.set_orientation(west, 0.0);
+                scene.set_world_sky(Some(evening), background);
+                let toward_sun = capture(&mut scene, &camera);
+                let mut alphas = toward_sun.iter().skip(3).step_by(4);
+                assert!(alphas.all(|alpha| *alpha == 255), "the sky has holes");
+                assert_eq!(middle(&toward_sun, SIDE), middle(&clear, SIDE));
+                camera.set_orientation(-west, 0.0);
+                let away = capture(&mut scene, &camera);
+                assert!(
+                    toward_sun[0] > away[0].saturating_add(8),
+                    "the sky ignores the view: {} {}",
+                    toward_sun[0],
+                    away[0]
+                );
+            }
+
+            camera.set_orientation(west, 0.0);
+            scene.set_world_sky(Some(evening), WorldBackground::Original);
+            assert!(
+                capture(&mut scene, &camera) == clear,
+                "the sky left a trace"
+            );
+        }
+    }
+
+    #[test]
+    fn only_floating_islands_have_clouds_underfoot() {
+        use std::f32::consts::FRAC_PI_4;
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        let mut scene = load(&gpu, &batch, Caps::default());
+        // Far from the terrain, which captures need but these views must not show.
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([2000.0, 0.5, 2000.0], 32.0, false);
+        camera.enter_flight(70.0);
+        // The largest step between neighbours in a row: the edge of a cloud, or just dither.
+        let sharpest = |image: &[u8]| {
+            image
+                .as_chunks::<{ SIDE as usize * 4 }>()
+                .0
+                .iter()
+                .flat_map(|row| row.iter().zip(&row[4..]))
+                .map(|(left, right)| left.abs_diff(*right))
+                .max()
+                .unwrap()
+        };
+        let brightness = |row: &[u8]| row.iter().map(|value| u32::from(*value)).sum::<u32>();
+        for minute in [870.0, 1020.0] {
+            let mut views = |pitch| {
+                camera.set_orientation(0.0, pitch);
+                [WorldBackground::Sky, WorldBackground::FloatingIslands].map(|background| {
+                    scene.set_world_sky(Some(minute), background);
+                    capture(&mut scene, &camera)
+                })
+            };
+            // Both views stop 10 degrees short of the horizon.
+            let [sky, islands] = views(-FRAC_PI_4);
+            assert!(sky == islands, "the upper hemispheres differ at {minute}");
+            assert!(sharpest(&sky) > 24, "no clouds overhead at {minute}");
+
+            let [sky, islands] = views(FRAC_PI_4);
+            let (haze, clouds) = (sharpest(&sky), sharpest(&islands));
+            assert!(haze <= 8, "the haze has edges at {minute}: {haze}");
+            assert!(clouds > 24, "no clouds underfoot at {minute}: {clouds}");
+            let row = SIDE as usize * 4;
+            let (top, bottom) = (&sky[..row], &sky[sky.len() - row..]);
+            assert!(
+                brightness(top) > brightness(bottom),
+                "the haze does not fade toward the nadir at {minute}"
+            );
+        }
+    }
+
+    #[test]
+    fn sky_changes_alone_reencode_the_frame_and_stay_with_their_scene() {
+        use crate::world::terrain::tests::animated_frame;
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut world = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut schematic = world.fork();
+        let mut camera = Camera::new();
+        camera.resize(SIDE as f32, SIDE as f32);
+        camera.set_world([0.0; 3], 32.0, false);
+        encode_once(&gpu.device, &mut world, &camera);
+        // Each step changes only the minute or only the background.
+        for (minute, background) in [
+            (Some(600.0), WorldBackground::Sky),
+            (Some(600.0), WorldBackground::FloatingIslands),
+            (Some(1020.0), WorldBackground::FloatingIslands),
+            (Some(1020.0), WorldBackground::Original),
+            (Some(1020.0), WorldBackground::Sky),
+            (None, WorldBackground::Sky),
+        ] {
+            for changed in [true, false] {
+                world.set_world_sky(minute, background);
+                let encoded = encode_once(&gpu.device, &mut world, &camera).1;
+                assert_eq!(encoded, changed, "{minute:?} {background:?}");
+            }
+        }
+
+        world.set_world_sky(Some(600.0), WorldBackground::Sky);
+        let frame = |scene: &mut LiveScene| {
+            animated_frame(&gpu.device, &gpu.queue, scene, &camera, 0.0).into_rgba()
+        };
+        let sky = frame(&mut world);
+        assert!(sky.iter().skip(3).step_by(4).all(|alpha| *alpha == 255));
+        assert!(frame(&mut schematic).iter().all(|value| *value == 0));
+        assert!(frame(&mut world) == sky, "the sky changed after a switch");
     }
 
     /// The top of layer 0 under a cut at that layer, as an ordinary face or as a cap.

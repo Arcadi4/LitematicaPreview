@@ -167,6 +167,9 @@ impl App {
         {
             self.switch_shader_pack();
         }
+        if id.is_some() && self.shader_packs.active.as_deref() == id {
+            self.resume_preview_shader();
+        }
     }
 
     fn confirm_shader_removal(&mut self, tx: &mut Tx) {
@@ -198,12 +201,8 @@ impl App {
 
     fn resume_preview_shader(&mut self) {
         self.shader_ui.paused = false;
-        if self
-            .active_tab()
-            .is_some_and(|tab| tab.camera.is_orthographic())
-            && let Some(camera) = self.camera_mut()
-        {
-            camera.set_orthographic(false);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.camera.set_orthographic(false);
         }
         if matches!(self.shader_status, ShaderStatus::Failed(_)) {
             self.apply_shader_pack();
@@ -521,12 +520,7 @@ pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
                 _ => item,
             };
         }
-        menu = menu.item(item.on_select(move |s: &mut App| {
-            s.choose_shader_pack(Some(&id));
-            if s.shader_packs.active.as_ref() == Some(&id) {
-                s.resume_preview_shader();
-            }
-        }));
+        menu = menu.item(item.on_select(move |s: &mut App| s.choose_shader_pack(Some(&id))));
     }
     menu
 }
@@ -750,7 +744,7 @@ fn preview_lighting(s: &App, kit: &Kit) -> Option<El> {
     }
     let orthographic = s
         .active_tab()
-        .is_some_and(|tab| tab.camera.has_bounds() && tab.camera.is_orthographic());
+        .is_some_and(|tab| tab.camera.is_orthographic());
     let (description, action, key) = if s.shader_ui.paused {
         let description = if orthographic {
             "Shader packs are paused. Resuming switches this preview to perspective."
@@ -1592,6 +1586,22 @@ mod tests {
         assert_eq!(app.tabs[1].camera.eye_position(), eye);
         assert!(Arc::ptr_eq(&pack, app.shader_pack.as_ref().unwrap()));
         assert!(matches!(app.preview, Preview::Ready(_)));
+    }
+
+    #[test]
+    fn choosing_a_shader_before_schematic_bounds_keeps_the_pack_in_perspective() {
+        let mut fixture = dimensions();
+        let id = fixture.app.shader_packs.active.clone().unwrap();
+        let app = &mut fixture.app;
+        app.active = Some(0);
+        app.preview = Preview::Loading("Opening schematic", 0, 0);
+        app.tabs[0].loaded = false;
+        app.tabs[0].camera.set_orthographic(true);
+        assert!(!app.pack_lights_view());
+        app.choose_shader_pack(Some(&id));
+        app.tabs[0].camera.set_model_bounds([500.0; 3], [600.0; 3]);
+        assert!(app.pack_lights_view());
+        assert_eq!(app.tabs[0].camera.focus(), [550.0; 3]);
     }
 
     #[test]

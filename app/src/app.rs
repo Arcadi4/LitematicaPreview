@@ -309,12 +309,12 @@ impl Tab {
         self.apply_bounds(metadata.min, metadata.max);
     }
 
-    /// Frames the world around `focus`. A section on a tab that already shows a world is its
-    /// cut and stays; one from a schematic does not.
-    fn enter_world(&mut self, focus: [f32; 3], radius: f32, orthographic: bool) {
+    /// Framing keeps the tab's lens, even when chosen before the first terrain arrived.
+    fn enter_world(&mut self, focus: [f32; 3], radius: f32) {
         let in_world = self.world.is_some() || self.camera.is_world();
         let cut = self.camera.section().filter(|_| in_world);
-        self.camera.set_world(focus, radius, orthographic);
+        self.camera
+            .set_world(focus, radius, self.camera.is_orthographic());
         self.camera.set_section(cut);
     }
 
@@ -1231,9 +1231,13 @@ impl App {
         self.queue_thumbnails();
     }
 
-    fn new_camera(&self) -> Camera {
+    fn new_camera(&self, world: bool) -> Camera {
         let mut camera = Camera::new();
-        camera.set_orthographic(self.preferences.schematic_orthographic);
+        camera.set_orthographic(if world {
+            self.preferences.world_orthographic
+        } else {
+            self.preferences.schematic_orthographic
+        });
         camera.set_grid(self.grid);
         camera
     }
@@ -1248,7 +1252,7 @@ impl App {
         }
         let id = self.next_tab;
         self.next_tab += 1;
-        let camera = self.new_camera();
+        let camera = self.new_camera(world.is_some());
         self.tabs.push(Tab {
             id,
             tab_token: id.to_string(),
@@ -1265,11 +1269,15 @@ impl App {
 
     /// Like [`Self::add_tab`], but a tab that already shows the region's world moves there.
     fn open_region_or_tab(&mut self, source: Source, world: Option<World>) -> u64 {
+        let streaming = world.is_some();
         let id = self.add_tab(source.clone(), world);
-        let camera = self.new_camera();
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-            && tab.source != source
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == id && tab.source != source)
         {
+            let camera = self.new_camera(streaming);
+            let tab = &mut self.tabs[index];
             tab.source = source;
             let cut = tab.camera.section();
             tab.replace_camera(camera);
@@ -1647,13 +1655,11 @@ impl App {
 
     fn load_file(&mut self, source: Source) {
         let orthographic = self.preferences.schematic_orthographic;
-        if let Some(tab) = self.active_tab_mut()
-            && tab.camera.is_world()
-        {
-            tab.interacted = false;
-            tab.camera.set_orthographic(orthographic);
-        }
         if let Some(tab) = self.active_tab_mut() {
+            if tab.world.is_some() || tab.camera.is_world() {
+                tab.interacted = false;
+                tab.camera.set_orthographic(orthographic);
+            }
             tab.world = None;
         }
         self.preview = Preview::Loading("Opening schematic", 0, 0);
@@ -2040,7 +2046,6 @@ impl App {
     fn focus_world(&mut self) {
         self.stream_view = None;
         let radius = self.preferences.world.block_radius();
-        let ortho = self.preferences.world_orthographic;
         let (ready, highest) = match &self.preview {
             Preview::Ready(metadata) => (true, highest_loaded(metadata)),
             _ => (false, None),
@@ -2055,7 +2060,7 @@ impl App {
         {
             let focus = world::region_focus(region);
             tab.interacted = false;
-            tab.enter_world(focus, radius, ortho);
+            tab.enter_world(focus, radius);
             unframed = Some((tab.id, tab.source.clone(), focus));
         }
         // Terrain that is already resident sends no event to finish this tab's setup.
@@ -2093,7 +2098,6 @@ impl App {
     /// exists.
     fn reframe_region(&mut self, id: u64, region: &Source, focus: [f32; 3]) {
         let radius = self.preferences.world.block_radius();
-        let ortho = self.preferences.world_orthographic;
         let shows = |tab: &&mut Tab| tab.id == id && tab.source == *region;
         let Some(tab) = self.tabs.iter_mut().find(shows) else {
             return;
@@ -2101,7 +2105,7 @@ impl App {
         if tab.interacted || !tab.camera.is_world() {
             return;
         }
-        tab.enter_world(focus, radius, ortho);
+        tab.enter_world(focus, radius);
         if self.streamer.is_some() && self.active == Some(id) {
             self.focus_world();
         }
@@ -2145,14 +2149,13 @@ impl App {
         let upload = scene.lock().upload_window(3);
         self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
         let radius = self.preferences.world.block_radius();
-        let ortho = self.preferences.world_orthographic;
         self.world_layers = Some(layout.layers);
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
         if !tab.camera.is_world() {
             tab.interacted = false;
-            tab.enter_world(layout.focus, radius, ortho);
+            tab.enter_world(layout.focus, radius);
         }
         tab.world = Some(layout.world.clone());
         tab.set_world_layers(layout.layers);
@@ -2658,7 +2661,7 @@ impl App {
             self.preferences.world_orthographic,
         ];
         for tab in &mut self.tabs {
-            let world = tab.camera.is_world();
+            let world = tab.world.is_some() || tab.camera.is_world();
             if world {
                 tab.camera
                     .set_world_radius(self.preferences.world.block_radius());
@@ -2696,7 +2699,7 @@ impl App {
         }
         if toggled {
             // A region opened alone sits at its own origin, so its framing never fits the world.
-            let camera = self.new_camera();
+            let camera = self.new_camera(false);
             self.library.set_streaming(enabled);
             for tab in &mut self.tabs {
                 if tab.source.region().is_some() {
@@ -2707,6 +2710,10 @@ impl App {
                     tab.highest = None;
                     let world = enabled.then(|| self.library.world_of(&tab.source));
                     tab.world = world.flatten();
+                    if tab.world.is_some() {
+                        tab.camera
+                            .set_orthographic(self.preferences.world_orthographic);
+                    }
                 }
             }
             let active = self.active_tab().map(|tab| tab.source.clone());
@@ -3275,14 +3282,14 @@ mod tests {
         assert_eq!(app.hidden_liquids(), water);
 
         let tab = &mut app.tabs[1];
-        tab.enter_world([256.0, 64.0, 256.0], 384.0, true);
+        tab.enter_world([256.0, 64.0, 256.0], 384.0);
         tab.set_world_layers((-64, 319));
         tab.camera.set_section(Some(LayerRange::new(-64, 40)));
         let moved = app.open_region_or_tab(file("world/region/r.1.0.mca"), Some(world));
         assert_eq!(moved, id);
         let tab = &mut app.tabs[1];
         assert!(!tab.camera.is_world(), "the camera was replaced");
-        tab.enter_world([768.0, 64.0, 256.0], 384.0, true);
+        tab.enter_world([768.0, 64.0, 256.0], 384.0);
         assert_eq!(tab.camera.section(), Some(LayerRange::new(-64, 40)));
         assert_eq!(tab.camera.hidden_liquids(), lava);
 
@@ -3941,7 +3948,7 @@ mod tests {
             assert!(new.highest.is_some() && new.highest == shown.highest);
 
             // A region shown for the first time beside its loaded neighbour.
-            app.tabs[0].camera = app.new_camera();
+            app.tabs[0].camera = app.new_camera(true);
             app.tabs[0].interacted = false;
             app.switch_preview(sparse);
             while app.tabs[0].camera.focus()[0] != 568.0 {
@@ -4675,6 +4682,32 @@ mod tests {
                 .any(moved),
             "{before:?} became {after:?}"
         );
+    }
+
+    #[test]
+    fn resuming_a_shader_during_world_load_keeps_perspective_and_finds_the_surface() {
+        for before_framing in [true, false] {
+            let mut app = App::new();
+            app.preferences = Preferences::default();
+            let source = file("world/region/r.0.0.mca");
+            let id = app.add_tab(source.clone(), Some(World::Folder("world/region".into())));
+            app.active = Some(id);
+            app.preview = Preview::Loading("Loading region", 0, 0);
+            app.shader_packs.active = Some("Dusk".into());
+            assert!(app.tabs[0].camera.is_orthographic());
+            if before_framing {
+                app.toggle_preview_shader();
+            }
+            app.tabs[0].enter_world([256.0, 64.0, 256.0], 384.0);
+            if !before_framing {
+                app.toggle_preview_shader();
+            }
+            app.reframe_region(id, &source, [8.0, 64.0, 8.0]);
+            app.streamer = Some(world::Streamer::idle(7, &[(150.5, false)]));
+            app.stream_event(7, info(1, 1, true), &mut Tx::default());
+            assert!(!app.tabs[0].camera.is_orthographic());
+            assert_eq!(app.tabs[0].camera.focus(), [8.0, 150.5, 8.0]);
+        }
     }
 
     fn info(blocks: i64, parts: u32, bounded: bool) -> Event {

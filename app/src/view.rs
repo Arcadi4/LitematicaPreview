@@ -1222,8 +1222,8 @@ fn camera_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, world: bool) -> El {
                 .key(key)
                 .radio(ortho == enabled)
                 .on_select(move |s: &mut App| {
-                    if let Some(camera) = s.camera_mut() {
-                        camera.set_orthographic(enabled);
+                    if let Some(tab) = s.active_tab_mut() {
+                        tab.camera.set_orthographic(enabled);
                     }
                 })
         };

@@ -10,14 +10,17 @@ use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World as ShaderWorld;
 use parking_lot::Mutex;
-use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
+use rune::{
+    Drag, Key, KeyEvent, Live, Phase, PhysicalInput, PhysicalKeyCode, PointerPress, TextEdit, Tx,
+    Waker, WheelEvent, wgpu,
+};
 
 use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
 use crate::packs_ui::PackUi;
-use crate::preferences::{Action, Preferences};
+use crate::preferences::{Action, HoldKey, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
@@ -367,6 +370,12 @@ pub(crate) struct SectionEntry {
     pub invalid: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FlightKey {
+    Key(Option<PhysicalKeyCode>),
+    Modifier(HoldKey),
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) preferences_path: PathBuf,
@@ -470,7 +479,7 @@ pub(crate) struct App {
     load_started: Option<Instant>,
     load_cost: Duration,
     last_poll: Option<f64>,
-    movement: HashSet<(Action, Option<rune::PhysicalKeyCode>)>,
+    movement: HashSet<(Action, FlightKey)>,
     pub(crate) started: bool,
     auto_check_pending: bool,
     update_choice: (bool, update::Source),
@@ -2854,19 +2863,116 @@ impl App {
         true
     }
 
+    fn press_flight_key(&mut self, action: Action, key: FlightKey, tx: &mut Tx) {
+        if action == Action::FlyExit {
+            self.release_flight(tx);
+        } else if !tx.key_repeat() {
+            if self.movement.is_empty() {
+                self.last_poll = Some(tx.clock());
+            }
+            self.movement.insert((action, key));
+        }
+    }
+
+    fn flight_chord(
+        &mut self,
+        event: &KeyEvent,
+        physical: Option<PhysicalKeyCode>,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(action) = self.preferences.flight_action(event, tx) else {
+            return false;
+        };
+        self.press_flight_key(action, FlightKey::Key(physical), tx);
+        true
+    }
+
+    fn flight_modifier(&mut self, hold: HoldKey, down: bool, tx: &mut Tx) -> bool {
+        let Some(action) = self.preferences.flight_modifier(hold) else {
+            return false;
+        };
+        let key = FlightKey::Modifier(hold);
+        if down {
+            self.press_flight_key(action, key, tx);
+            true
+        } else {
+            self.movement.remove(&(action, key))
+        }
+    }
+
+    pub(crate) fn flight_input(&mut self, input: &PhysicalInput, tx: &mut Tx) -> bool {
+        if !self.spectator {
+            return false;
+        }
+        match input {
+            PhysicalInput::FocusLost => {
+                self.release_flight(tx);
+                true
+            }
+            PhysicalInput::Modifiers(mods) => {
+                // A flags-only change need not have a corresponding modifier key press.
+                let mut changed = false;
+                for hold in [
+                    HoldKey::Control,
+                    HoldKey::Shift,
+                    HoldKey::Alt,
+                    HoldKey::Super,
+                ] {
+                    let down = hold.held(*mods);
+                    let held = self
+                        .movement
+                        .iter()
+                        .any(|&(_, key)| key == FlightKey::Modifier(hold));
+                    if held != down {
+                        changed |= self.flight_modifier(hold, down, tx);
+                        if !self.spectator {
+                            break;
+                        }
+                    }
+                }
+                changed
+            }
+            PhysicalInput::Key {
+                key,
+                pressed: false,
+                ..
+            } => {
+                let before = self.movement.len();
+                self.movement
+                    .retain(|&(_, held)| held != FlightKey::Key(Some(*key)));
+                self.movement.len() != before
+            }
+            PhysicalInput::Key {
+                key: PhysicalKeyCode::Space,
+                mods,
+                text: None,
+                ..
+            } => {
+                let event = KeyEvent {
+                    key: Key::Text(" ".into()),
+                    mods: *mods,
+                };
+                self.flight_chord(&event, Some(PhysicalKeyCode::Space), tx)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn flight_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.spectator {
+            return false;
+        }
+        if let Key::Modifier { modifier, pressed } = event.key {
+            return HoldKey::from_modifier(modifier).is_some_and(|hold| {
+                self.flight_modifier(hold, pressed || hold.held(event.mods), tx)
+            });
+        }
+        self.flight_chord(event, tx.physical_key(), tx)
+    }
+
     pub(crate) fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         use Action::*;
-        if self.spectator
-            && let Some(action) = self.preferences.flight_action(event, tx)
-        {
-            if action == FlyExit {
-                self.release_flight(tx);
-            } else {
-                if self.movement.is_empty() {
-                    self.last_poll = Some(tx.clock());
-                }
-                self.movement.insert((action, tx.physical_key()));
-            }
+        if self.flight_key(event, tx) {
             return true;
         }
         if self.recording.is_some() {
@@ -2965,11 +3071,21 @@ impl App {
     }
 
     pub(crate) fn key_up(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if let Key::Modifier {
+            modifier,
+            pressed: false,
+        } = event.key
+        {
+            return HoldKey::from_modifier(modifier).is_some_and(|hold| {
+                !hold.held(event.mods) && self.flight_modifier(hold, false, tx)
+            });
+        }
         let before = self.movement.len();
         self.movement
-            .retain(|(action, pressed)| match (*pressed, tx.physical_key()) {
-                (Some(down), Some(up)) => down != up,
-                _ => !self.preferences.binding(*action).matches_release(event),
+            .retain(|&(action, held)| match (held, tx.physical_key()) {
+                (FlightKey::Modifier(_), _) => true,
+                (FlightKey::Key(Some(down)), Some(up)) => down != up,
+                (FlightKey::Key(_), _) => !self.preferences.matches_release(action, event),
             });
         self.movement.len() != before
     }
@@ -2986,7 +3102,7 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Mods, PhysicalInput, Runtime};
+    use rune::{Env, Mods, Runtime};
 
     fn file(path: &str) -> Source {
         Source::File(path.into())
@@ -3769,6 +3885,178 @@ mod tests {
         assert!(rt.state.page == Page::Preferences);
     }
 
+    fn flight_runtime(preferences: Preferences) -> Runtime<App> {
+        let mut app = ready_app(None);
+        app.preferences = preferences;
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        rt.poll = Some(App::poll);
+        rt.set_modifier_keys(true);
+        draw(&mut rt);
+        press(&mut rt, Key::Text("v".into()));
+        assert!(rt.state.spectator);
+        rt
+    }
+
+    fn physical(key: PhysicalKeyCode, pressed: bool, mods: Mods) -> PhysicalInput {
+        PhysicalInput::Key {
+            key,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::NONE,
+        }
+    }
+
+    fn flight_step(rt: &mut Runtime<App>) -> [f64; 3] {
+        rt.step_headless(0.1);
+        rt.state.tabs[0].camera.eye64()
+    }
+
+    fn stopped_eye(rt: &mut Runtime<App>) -> [f64; 3] {
+        for _ in 0..8 {
+            flight_step(rt);
+        }
+        let eye = flight_step(rt);
+        assert_eq!(flight_step(rt), eye, "the camera must stop after coasting");
+        eye
+    }
+
+    #[test]
+    fn viewport_space_rises_on_hold_and_stops_on_logical_or_physical_release() {
+        let mut rt = flight_runtime(Preferences::default());
+        let start = flight_step(&mut rt);
+        let space = KeyEvent::from(Key::Text(" ".into()));
+        rt.key(space.clone());
+        rt.step_headless(0.0);
+        let rising = flight_step(&mut rt);
+        assert!(rising[1] > start[1]);
+        rt.repeat_key(space.clone());
+        assert!(flight_step(&mut rt)[1] > rising[1]);
+        rt.key_up(space.clone());
+        let stopped = stopped_eye(&mut rt);
+        assert_eq!([stopped[0], stopped[2]], [start[0], start[2]]);
+
+        let key = PhysicalKeyCode::Space;
+        rt.key_with(space, key, Some(' '));
+        rt.key_with(
+            KeyEvent::from(Key::Text("w".into())),
+            PhysicalKeyCode::KeyW,
+            Some('w'),
+        );
+        rt.step_headless(0.0);
+        let diagonal = flight_step(&mut rt);
+        assert!(diagonal[1] > stopped[1] && diagonal[2] < stopped[2]);
+        rt.physical_input(physical(key, false, Mods::NONE));
+        rt.physical_input(physical(PhysicalKeyCode::KeyW, false, Mods::NONE));
+        let stopped = stopped_eye(&mut rt);
+
+        rt.physical_input(physical(key, true, Mods::NONE));
+        rt.step_headless(0.0);
+        assert!(flight_step(&mut rt)[1] > stopped[1]);
+        rt.physical_input(physical(key, false, Mods::NONE));
+        stopped_eye(&mut rt);
+    }
+
+    #[test]
+    fn flight_tracks_modifier_keys_and_flags_independently_of_forward_motion() {
+        let mut rt = flight_runtime(Preferences::default());
+        let start = flight_step(&mut rt);
+        // AppKit sends the key transition before the new flags.
+        let ctrl = PhysicalKeyCode::ControlLeft;
+        rt.physical_input(physical(ctrl, true, Mods::NONE));
+        rt.physical_input(PhysicalInput::Modifiers(Mods::CTRL));
+        rt.step_headless(0.0);
+        let down = flight_step(&mut rt);
+        assert!(down[1] < start[1]);
+        let w = PhysicalKeyCode::KeyW;
+        let forward = KeyEvent {
+            key: Key::Command('w'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::CTRL
+            },
+        };
+        rt.key_with(forward, w, Some('w'));
+        rt.step_headless(0.0);
+        let diagonal = flight_step(&mut rt);
+        assert!(diagonal[1] < down[1] && diagonal[2] < down[2]);
+        let both = Mods {
+            shift: true,
+            ..Mods::CTRL
+        };
+        rt.physical_input(PhysicalInput::Modifiers(both));
+        rt.physical_input(physical(ctrl, false, both));
+        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+        rt.step_headless(0.0);
+        for _ in 0..5 {
+            flight_step(&mut rt);
+        }
+        let still_descending = flight_step(&mut rt);
+        let next = flight_step(&mut rt);
+        assert!(next[1] < still_descending[1] - 0.5 && next[2] < still_descending[2]);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+        for _ in 0..12 {
+            flight_step(&mut rt);
+        }
+        let level = flight_step(&mut rt);
+        let next = flight_step(&mut rt);
+        assert!((next[1] - level[1]).abs() < 1e-5 && next[2] < level[2]);
+        rt.physical_key_input(
+            physical(w, false, Mods::NONE),
+            KeyEvent::from(Key::Text("w".into())),
+            Some('w'),
+        );
+        let stopped = stopped_eye(&mut rt);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+        rt.step_headless(0.0);
+        assert!(flight_step(&mut rt)[1] < stopped[1]);
+        rt.physical_input(PhysicalInput::FocusLost);
+        rt.step_headless(0.0);
+        assert!(!rt.state.spectator);
+        rt.key(KeyEvent::from(Key::Text("v".into())));
+        rt.step_headless(0.0);
+        assert!(rt.state.spectator);
+        let reentered = rt.state.tabs[0].camera.eye64();
+        assert_eq!(flight_step(&mut rt), reentered);
+    }
+
+    #[test]
+    fn rebound_vertical_keys_replace_space_and_both_descent_modifiers() {
+        let mut preferences = Preferences::default();
+        for (action, letter) in [(Action::FlyUp, 'e'), (Action::FlyDown, 'q')] {
+            let event = KeyEvent::from(Key::Text(letter.to_string()));
+            preferences
+                .assign_binding(action, crate::preferences::key_chord(&event).unwrap())
+                .unwrap();
+        }
+        let mut rt = flight_runtime(preferences);
+        let start = flight_step(&mut rt);
+        rt.key(KeyEvent::from(Key::Text(" ".into())));
+        rt.step_headless(0.0);
+        assert_eq!(flight_step(&mut rt), start);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+        rt.step_headless(0.0);
+        assert_eq!(flight_step(&mut rt), start);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::CTRL));
+        rt.step_headless(0.0);
+        assert_eq!(flight_step(&mut rt), start);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+        let up = KeyEvent::from(Key::Text("e".into()));
+        rt.key(up.clone());
+        rt.step_headless(0.0);
+        assert!(flight_step(&mut rt)[1] > start[1]);
+        rt.key_up(up);
+        let stopped = stopped_eye(&mut rt);
+        rt.key(KeyEvent::from(Key::Text("q".into())));
+        rt.step_headless(0.0);
+        assert!(flight_step(&mut rt)[1] < stopped[1]);
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.step_headless(0.0);
+        assert!(!rt.state.spectator);
+    }
+
     #[test]
     fn descending_and_moving_forward_does_not_close_the_tab() {
         let mut app = ready_app(None);
@@ -3793,8 +4081,10 @@ mod tests {
             &mut tx
         ));
         assert!(app.spectator);
-        assert!(app.movement.contains(&(Action::FlyForward, None)));
-        assert!(app.movement.contains(&(Action::FlyDown, None)));
+        let start = app.tabs[0].camera.eye64();
+        app.poll(0.1, &mut tx);
+        let moved = app.tabs[0].camera.eye64();
+        assert!(moved[1] < start[1] && moved[2] < start[2]);
         app.preferences.clear_binding(Action::FlyForward);
         assert!(app.key(
             &KeyEvent {
@@ -3844,7 +4134,11 @@ mod tests {
         let event = KeyEvent::from(Key::Text("ц".into()));
         rt.key_with(event.clone(), key, Some('ц'));
         rt.frame(0.0);
-        assert!(rt.state.movement.contains(&(Action::FlyForward, Some(key))));
+        assert!(
+            rt.state
+                .movement
+                .contains(&(Action::FlyForward, FlightKey::Key(Some(key))))
+        );
         rt.physical_key_input(
             PhysicalInput::Key {
                 key,

@@ -590,6 +590,9 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .label("Schematic viewport")
         .role("region")
         .focusable(true)
+        // Rune handles Space as focused-control activation before the window's key handler.
+        .on_key(App::flight_key)
+        .on_physical_input(App::flight_input)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1370,9 +1373,18 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     if s.spectator
         && let Some(tab) = s.active_tab()
     {
+        let binding = |action| {
+            let keys = shortcut(action);
+            if keys.is_empty() {
+                "Not bound".to_owned()
+            } else {
+                keys
+            }
+        };
         return footer.child(
             viewport_overlay(kit)
                 .key("flight-controls")
+                .shrink()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -1387,9 +1399,13 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 )
                 .child(
                     text(format!(
-                        "{:.1} blocks/s · Scroll for speed · Escape to exit",
-                        tab.camera.flight_speed()
+                        "{:.1} blocks/s · Scroll for speed · Rise: {} · Descend: {} · Esc to exit",
+                        tab.camera.flight_speed(),
+                        binding(Action::FlyUp),
+                        binding(Action::FlyDown)
                     ))
+                    .wrap()
+                    .shrink()
                     .font(kit.ty.small)
                     .color(kit.c.text_base),
                 ),

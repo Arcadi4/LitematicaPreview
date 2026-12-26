@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest, Sha512};
 
-use crate::download::{MAX_METADATA_BYTES, fetch};
+use crate::download::{MAX_METADATA_BYTES, fetch, fetch_with_progress};
 use crate::preview::MAX_TEXTURE_PACK_BYTES;
 
 const API: &str = "https://api.modrinth.com/v2";
@@ -175,8 +175,13 @@ impl Project {
         format!("https://modrinth.com/project/{}", self.id)
     }
 
-    /// The newest release, checked against the hash Modrinth publishes for it.
-    pub(crate) fn download(&self, loader: Loader) -> Result<Archive, String> {
+    /// The newest release, checked against the hash Modrinth publishes for it. `progress` gets
+    /// each new percentage of the archive.
+    pub(crate) fn download(
+        &self,
+        loader: Loader,
+        progress: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<Archive, String> {
         let loader = match loader {
             Loader::Minecraft => "minecraft",
             Loader::Iris => "iris",
@@ -197,8 +202,14 @@ impl Project {
             .map_err(|error| format!("Modrinth's list of versions is invalid: {error}"))?;
         let (version, file) =
             newest_release(versions).ok_or("Modrinth lists no release of this pack.")?;
-        let bytes = fetch(&file.url, "*/*", ARCHIVE_TIMEOUT, MAX_TEXTURE_PACK_BYTES)
-            .map_err(unreachable)?;
+        let bytes = fetch_with_progress(
+            &file.url,
+            "*/*",
+            ARCHIVE_TIMEOUT,
+            MAX_TEXTURE_PACK_BYTES,
+            progress,
+        )
+        .map_err(unreachable)?;
         if !matches_sha512(&bytes, &file.hashes.sha512) {
             return Err("The downloaded file does not match the hash Modrinth lists.".into());
         }
@@ -296,7 +307,7 @@ mod tests {
             .chain(SHADER_PACKS.iter().map(|project| (project, Loader::Iris)));
         for (project, loader) in packs {
             let archive = project
-                .download(loader)
+                .download(loader, |_| ())
                 .unwrap_or_else(|error| panic!("{}: {error}", project.title));
             match loader {
                 Loader::Minecraft => {

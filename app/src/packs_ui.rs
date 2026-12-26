@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rune::{El, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
-    Spinner,
+    ProgressCircle, Spinner,
 };
 
 use crate::app::App;
@@ -59,14 +59,20 @@ pub(crate) struct PackUi {
     pub(crate) menu_open: bool,
     /// Imports under way, each of one or more files.
     importing: usize,
-    /// The IDs of the projects being downloaded.
-    downloading: Vec<&'static str>,
+    downloads: Vec<Download>,
     /// Why projects could not be downloaded, by ID. Only for the open menu.
     failed: Vec<(&'static str, String)>,
     /// The icons of recommended projects, by ID.
     icons: Vec<(&'static str, rune::Image)>,
     /// Requests for icons under way.
     icon_requests: usize,
+}
+
+struct Download {
+    /// The project's ID.
+    id: &'static str,
+    /// How much of the archive arrived. The app checks and imports it at 100.
+    percent: Option<u8>,
 }
 
 /// The index at which a downloaded texture pack joins the stack: add-ons on top, and a full
@@ -226,21 +232,34 @@ impl App {
 
     fn download_pack(&mut self, kind: PackKind, project: &'static Project) {
         let ui = self.pack_ui_mut(kind);
-        if ui.downloading.contains(&project.id) {
+        if ui
+            .downloads
+            .iter()
+            .any(|download| download.id == project.id)
+        {
             return;
         }
-        ui.downloading.push(project.id);
+        ui.downloads.push(Download {
+            id: project.id,
+            percent: None,
+        });
         ui.failed.retain(|(id, _)| *id != project.id);
         let libraries = self.libraries();
+        let dispatch = self.dispatch.clone();
+        let progress = move |percent| {
+            if let Some(dispatch) = &dispatch {
+                dispatch.update(move |s, _| s.set_download_progress(kind, project.id, percent));
+            }
+        };
         self.background(
             move || {
-                let archive = project.download(kind.loader())?;
+                let archive = project.download(kind.loader(), progress)?;
                 libraries.add(kind, &archive.name, &archive.bytes, Some(project))
             },
             move |s, result, _| {
                 s.pack_ui_mut(kind)
-                    .downloading
-                    .retain(|id| *id != project.id);
+                    .downloads
+                    .retain(|download| download.id != project.id);
                 match result {
                     Ok(id) => s.use_new_pack(kind, &id),
                     Err(error) => {
@@ -254,6 +273,15 @@ impl App {
                 }
             },
         );
+    }
+
+    fn set_download_progress(&mut self, kind: PackKind, id: &str, percent: u8) -> bool {
+        let downloads = &mut self.pack_ui_mut(kind).downloads;
+        let Some(download) = downloads.iter_mut().find(|download| download.id == id) else {
+            return false;
+        };
+        download.percent = Some(percent);
+        true
     }
 
     fn open_pack_menu(&mut self, kind: PackKind) {
@@ -527,11 +555,41 @@ fn pack_icon(s: &App, kit: &Kit, kind: PackKind, project: &Project) -> El {
     }
 }
 
+fn download_status(kit: &Kit, project: &Project, download: &Download) -> El {
+    match download.percent {
+        None => busy(kit, "Starting…").key("busy").role("status"),
+        Some(100) => busy(kit, "Installing…").key("installing").role("status"),
+        Some(percent) => row()
+            .key("progress")
+            .gap(6.0)
+            .center_y()
+            .child(
+                ProgressCircle::new(f32::from(percent) / 100.0)
+                    .size(16.0)
+                    .color(kit.c.icon_base)
+                    .label(format!("Downloading {}", project.title))
+                    .build(kit),
+            )
+            .child(
+                text(format!("{percent}%"))
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    // Keeps the circle in place as digits are added.
+                    .w(30.0)
+                    .a11y_hidden(),
+            ),
+    }
+}
+
 fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project) -> El {
-    let failed = &s.pack_ui(kind).failed;
-    let error = failed.iter().find(|(id, _)| *id == project.id);
-    let status = if s.pack_ui(kind).downloading.contains(&project.id) {
-        busy(kit, "Downloading…").key("busy").role("status")
+    let ui = s.pack_ui(kind);
+    let error = ui.failed.iter().find(|(id, _)| *id == project.id);
+    let download = ui
+        .downloads
+        .iter()
+        .find(|download| download.id == project.id);
+    let status = if let Some(download) = download {
+        download_status(kit, project, download)
     } else if s.has_project(kind, project.id) {
         done(kit, "Installed").key("installed").role("status")
     } else {

@@ -433,7 +433,7 @@ pub(crate) struct App {
     pub(crate) pack_library: TexturePackLibrary,
     send: Sender<Handler>,
     receive: Receiver<Handler>,
-    dispatch: Option<Dispatch>,
+    pub(crate) dispatch: Option<Dispatch>,
     pending_paths: Vec<PathBuf>,
     next_tab: u64,
     next_load: u64,

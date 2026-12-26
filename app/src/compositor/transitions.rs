@@ -91,6 +91,7 @@ impl PreviewStage {
             let (orthographic, transition) = match choice {
                 PreviewChoice::Schematic(ortho) | PreviewChoice::World(ortho) => (ortho, None),
                 PreviewChoice::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
+                PreviewChoice::Background(_) => (false, None),
             };
             if self.previews[index].is_none() {
                 let sample = match choice {
@@ -125,14 +126,30 @@ impl PreviewStage {
             } else {
                 0.0
             };
+            // The backgrounds look lower and tilt less, so the horizon and the clouds overhead
+            // stay above the terrain wherever the pointer is.
+            let (pitch, tilt) = match choice {
+                PreviewChoice::Background(_) => (0.24, 0.06),
+                _ => (0.52, 0.16),
+            };
             let orientation = [
                 std::f32::consts::FRAC_PI_4 + orbit + self.aim[0] * 0.35,
-                0.52 - self.aim[1] * 0.16,
+                pitch - self.aim[1] * tilt,
             ];
             let size = pixels(width, height, scale);
-            let result = preview
-                .advance(self.clock, dt, reduced_motion)
-                .and_then(|()| preview.encode(frame.encoder, orthographic, size, orientation));
+            let result =
+                preview
+                    .advance(self.clock, dt, reduced_motion)
+                    .and_then(|()| match choice {
+                        PreviewChoice::Background(background) => preview.encode_background(
+                            frame.encoder,
+                            rt.state.preferences.world.sun_minute as f32,
+                            background,
+                            size,
+                            orientation,
+                        ),
+                        _ => preview.encode(frame.encoder, orthographic, size, orientation),
+                    });
             match result {
                 Ok(view) => self.blit.bind(frame.device, index, &view),
                 Err(error) => eprintln!("Failed to render {}: {error}", pane.key()),

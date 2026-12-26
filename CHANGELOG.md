@@ -11,7 +11,7 @@
 ## Improvements
 
 - Choose an angle or switch projection from the Camera menu. Changing the angle or fitting the view no longer switches off shader packs.
-- Toggle texture packs and shaders in the preview without changing your saved selections. Turning shaders back on also restores perspective if needed.
+- Choose texture packs and shaders without leaving the preview. Toggle them off to compare with the built-in look without losing your selections. Turning shaders back on restores perspective if needed.
 - See each world as one entry and one tab named after its save, instead of a list of region files.
 - Drag texture packs to change their order, and see the Minecraft textures they fall back to at the end of the list.
 - Import several texture or shader packs at once, or drop their ZIPs on the page. Downloading or importing a shader pack leaves the current lighting unchanged until you select it. Before removing a pack, you can copy its ZIP path to back it up.

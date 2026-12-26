@@ -1575,8 +1575,23 @@ impl App {
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
         self.section_entry = None;
-        self.camera_menu.close();
-        self.view_menu.close();
+        self.close_view_menus();
+    }
+
+    fn close_view_menus(&mut self) -> bool {
+        let mut closed = false;
+        for menu in [
+            &mut self.camera_menu,
+            &mut self.view_menu,
+            &mut self.texture_ui.picker,
+            &mut self.shader_ui.packs.picker,
+        ] {
+            if menu.is_open() {
+                menu.close();
+                closed = true;
+            }
+        }
+        closed
     }
 
     fn start_preview(&mut self, cached: Option<ParkedPreview>) {
@@ -2596,8 +2611,7 @@ impl App {
             camera.enter_flight(fov);
             tx.set_pointer_mode(rune::PointerMode::locked());
             self.spectator = true;
-            self.camera_menu.close();
-            self.view_menu.close();
+            self.close_view_menus();
             self.look_previous = None;
             tx.focus(VIEWPORT, false);
         }
@@ -2632,8 +2646,7 @@ impl App {
         self.recording = None;
         self.recording_modifier = None;
         self.reset_confirming = false;
-        self.camera_menu.close();
-        self.view_menu.close();
+        self.close_view_menus();
         self.library_menu.close();
         self.row_menu = None;
         self.close_pack_menus();
@@ -2893,6 +2906,9 @@ impl App {
         }
         if event.is_command('f') && !event.mods.shift && !event.mods.alt {
             self.open_filter(tx);
+            return true;
+        }
+        if matches!(event.key, Key::Escape) && self.close_view_menus() {
             return true;
         }
         if matches!(event.key, Key::Escape) && self.library_filter.is_some() {
@@ -3229,7 +3245,8 @@ mod tests {
         let load = app.load_id;
         app.update_packs(|library| library.set_enabled(&id, false, |_| unreachable!()));
         app.toggle_preview_textures();
-        assert!(app.page == Page::TexturePacks);
+        assert!(app.page == Page::Viewer);
+        assert!(app.texture_ui.picker.is_open());
         assert_eq!(app.load_id, load);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4803,6 +4820,117 @@ mod tests {
         draw(&mut rt);
         assert_eq!(copy_label(&rt), "Copy image");
         assert_ne!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+    }
+
+    #[test]
+    fn empty_pack_pickers_fit_the_narrow_viewer_and_escape_spares_a_loading_tab() {
+        let mut app = ready_app(None);
+        app.packs.clear();
+        app.shader_packs = ShaderPackState::default();
+        app.preview = Preview::Loading("Opening schematic", 0, 0);
+        app.sidebar.set_open(true);
+        app.sidebar.set_width(app.sidebar.max_width());
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        rt.set_viewport((680.0, 480.0), 1.0);
+        rt.set_system_reduced_motion(true);
+        draw(&mut rt);
+        let (footer, _) = rt.presented("preview-footer").unwrap();
+        let (camera, _) = rt.presented("view-controls").unwrap();
+        let (packs, _) = rt.presented("appearance-controls").unwrap();
+        assert!(camera[0] + camera[2] <= packs[0]);
+        assert!(packs[0] + packs[2] <= footer[0] + footer[2] + 1.0);
+
+        for (toggle, picker) in [
+            ("toggle-textures", "texture-picker"),
+            ("toggle-shaders", "shader-picker"),
+        ] {
+            click(&mut rt, toggle);
+            assert!(rt.state.page == Page::Viewer);
+            let (menu, _) = rt.presented(&format!("{picker}-menu")).unwrap();
+            assert!(menu[1] + menu[3] <= footer[1] + 4.0);
+            assert!(rt.find(&format!("{picker}-empty")).is_some());
+            assert!(rt.find(&format!("{picker}-import")).is_some());
+            press(&mut rt, Key::Escape);
+            assert!(rt.find(&format!("{picker}-menu")).is_none());
+            assert_eq!(rt.state.active, Some(0));
+        }
+
+        click(&mut rt, "shader-picker-trigger");
+        click(&mut rt, "shader-picker-manage");
+        assert!(rt.state.page == Page::ShaderPacks);
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.page == Page::Viewer);
+        assert!(rt.find("shader-picker-menu").is_none());
+        click(&mut rt, "texture-picker-trigger");
+        click(&mut rt, "texture-picker-manage");
+        assert!(rt.state.page == Page::TexturePacks);
+    }
+
+    #[test]
+    fn texture_picker_edits_the_saved_stack_without_leaving_the_preview() {
+        let mut app = ready_app(None);
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        app.pack_library = TexturePackLibrary::new(root.clone());
+        let pack = app.pack_library.import("Sky", b"sky", |_| Ok(())).unwrap();
+        let option = format!("texture-picker-{}", pack.id);
+        let archive = app.pack_library.layers().unwrap().remove(0).path;
+        app.packs = vec![pack];
+        app.started = true;
+        app.setup(Arc::new(|| ()));
+        let mut rt = runtime(app);
+        rt.set_system_reduced_motion(true);
+        draw(&mut rt);
+        click(&mut rt, "toggle-textures");
+        assert!(rt.state.textures_bypassed);
+        assert!(rt.state.pack_library.state().unwrap().packs[0].enabled);
+        let load = rt.state.load_id;
+        click(&mut rt, "texture-picker-trigger");
+        click(&mut rt, &option);
+        assert!(rt.find("texture-picker-menu").is_none());
+        assert!(rt.state.pack_busy.is_some());
+        let settle = |rt: &mut Runtime<App>| {
+            while rt.state.pack_busy.is_some() {
+                let apply = rt
+                    .state
+                    .receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                rt.update(|s, tx| {
+                    apply(s, tx);
+                });
+            }
+            draw(rt);
+        };
+        settle(&mut rt);
+        assert!(rt.state.page == Page::Viewer);
+        assert!(!rt.state.pack_library.state().unwrap().packs[0].enabled);
+        assert!(!rt.state.textures_bypassed);
+        assert_eq!(rt.state.load_id, load);
+
+        std::fs::remove_file(archive).unwrap();
+        click(&mut rt, "toggle-textures");
+        click(&mut rt, &option);
+        settle(&mut rt);
+        assert!(rt.state.notice.as_ref().unwrap().contains("Sky"));
+        assert!(!rt.state.pack_library.state().unwrap().packs[0].enabled);
+        assert_eq!(rt.state.load_id, load);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flight_dismisses_the_pack_picker_before_the_toolbar_returns() {
+        let mut rt = runtime(ready_app(None));
+        draw(&mut rt);
+        click(&mut rt, "shader-picker-trigger");
+        assert!(rt.find("shader-picker-built-in").is_some());
+        rt.update(App::toggle_flying);
+        draw(&mut rt);
+        assert!(rt.find("shader-picker-trigger").is_none());
+        rt.update(App::toggle_flying);
+        draw(&mut rt);
+        assert!(rt.find("shader-picker-trigger").is_some());
+        assert!(rt.find("shader-picker-menu").is_none());
     }
 
     #[test]

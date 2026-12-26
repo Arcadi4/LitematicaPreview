@@ -23,7 +23,7 @@ use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
-use crate::{library_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
+use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -1285,7 +1285,6 @@ fn control_divider(kit: &Kit) -> El {
 
 fn texture_toggle(s: &App, kit: &Kit) -> El {
     let button = Button::new("Textures")
-        .icon(Icon::BoxMultiple.glyph())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .disabled(s.pack_busy.is_some())
@@ -1295,19 +1294,24 @@ fn texture_toggle(s: &App, kit: &Kit) -> El {
     } else if s.packs.iter().any(|p| p.enabled) {
         button.pressed(false).help("Resume enabled texture packs")
     } else {
-        button.help("Choose texture packs")
+        button
+            .expanded(s.texture_ui.picker.is_open())
+            .press_on_return(true)
+            .help("Choose texture packs")
     };
-    button.build(kit).key("toggle-textures")
+    button.build(kit).px(6.0).key("toggle-textures")
 }
 
 fn shader_toggle(s: &App, kit: &Kit) -> El {
     let button = Button::new("Shaders")
-        .icon(Icon::Color.glyph())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .on_press(App::toggle_preview_shader);
     let button = match &s.shader_status {
-        ShaderStatus::Off => button.help("Choose a shader pack"),
+        ShaderStatus::Off => button
+            .expanded(s.shader_ui.packs.picker.is_open())
+            .press_on_return(true)
+            .help("Choose a shader pack"),
         ShaderStatus::Failed(_) => button.help("Retry the selected shader pack"),
         ShaderStatus::Loading => button.aria_disabled(true).help("Loading shader pack…"),
         ShaderStatus::Ready { .. } => {
@@ -1324,7 +1328,7 @@ fn shader_toggle(s: &App, kit: &Kit) -> El {
             })
         }
     };
-    button.build(kit).key("toggle-shaders")
+    button.build(kit).px(6.0).key("toggle-shaders")
 }
 
 fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -1441,8 +1445,18 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         }))
         .child(view_options(s, kit, layers))
         .child(control_divider(kit))
-        .child(texture_toggle(s, kit))
-        .child(shader_toggle(s, kit));
+        .child(row().child(texture_toggle(s, kit)).child(packs_ui::picker(
+            s,
+            kit,
+            PackKind::Texture,
+            layers,
+        )))
+        .child(row().child(shader_toggle(s, kit)).child(packs_ui::picker(
+            s,
+            kit,
+            PackKind::Shader,
+            layers,
+        )));
     footer
         .child(camera)
         .child(el().grow(1.0).inert())

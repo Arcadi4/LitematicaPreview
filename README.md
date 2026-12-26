@@ -64,7 +64,7 @@ Open a folder to see every schematic and world below it, with thumbnails for sch
 - Download recommended texture packs or import your own, and drag them into order.
 - Copy the view as a picture, or save it as PNG or JPEG.
 - Choose a camera angle without changing projection. Use **Camera** to switch between perspective and orthographic.
-- Compare a preview with the built-in textures or lighting using **Textures** and **Shaders**. Your pack selections stay saved.
+- Choose packs from the menus beside **Textures** and **Shaders**. Click either label to compare with the built-in textures or lighting without losing your selection.
 
 ## Install
 

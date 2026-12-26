@@ -12,8 +12,8 @@ use litematica_shaderpack::types::PackError;
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, Collapsible, ControlSize, Dialog, IconButton,
-    IconButtonVariant, Kit, RadioItem, RadioSurface, Select, SelectOption, SelectState, Slider,
-    Switch,
+    IconButtonVariant, Kit, Menu, MenuItem, RadioItem, RadioSurface, Select, SelectOption,
+    SelectState, Slider, Switch,
 };
 use uuid::Uuid;
 
@@ -155,7 +155,7 @@ impl App {
         }
     }
 
-    /// Imports and downloads only refresh the list. The radio group controls lighting.
+    /// Imports and downloads only refresh the list. Lighting changes by explicit choice.
     pub(crate) fn refresh_shader_packs(&mut self) {
         self.update_shader_library(ShaderPackLibrary::state);
     }
@@ -188,7 +188,7 @@ impl App {
 
     pub(crate) fn toggle_preview_shader(&mut self) {
         if self.shader_packs.active.is_none() {
-            self.open_page(Page::ShaderPacks);
+            self.shader_ui.packs.picker.toggle();
         } else if self.pack_lights_view() {
             self.shader_ui.paused = true;
         } else {
@@ -491,6 +491,44 @@ impl App {
             self.shader_options_changed(tx);
         }
     }
+}
+
+pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
+    menu = menu.item(
+        MenuItem::new("Built-in lighting")
+            .key("shader-picker-built-in")
+            .radio(s.shader_packs.active.is_none())
+            .on_select(|s: &mut App| s.choose_shader_pack(None)),
+    );
+    if s.shader_packs.packs.is_empty() {
+        return menu.item(
+            MenuItem::new("No shader packs installed")
+                .key("shader-picker-empty")
+                .aria_disabled(true),
+        );
+    }
+    for pack in &s.shader_packs.packs {
+        let id = pack.id.clone();
+        let active = s.shader_packs.active.as_ref() == Some(&id);
+        let mut item = MenuItem::new(&pack.name)
+            .key(format!("shader-picker-{id}"))
+            .radio(active);
+        if active {
+            item = match s.shader_status {
+                ShaderStatus::Loading => item.badge("Loading…").aria_disabled(true),
+                ShaderStatus::Failed(_) => item.badge("Failed").help("Retry this shader pack"),
+                ShaderStatus::Ready { .. } if s.shader_ui.paused => item.badge("Paused"),
+                _ => item,
+            };
+        }
+        menu = menu.item(item.on_select(move |s: &mut App| {
+            s.choose_shader_pack(Some(&id));
+            if s.shader_packs.active.as_ref() == Some(&id) {
+                s.resume_preview_shader();
+            }
+        }));
+    }
+    menu
 }
 
 /// The profile menu and removal dialog go to `layers`.
@@ -1557,14 +1595,44 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_opens_shader_packs_without_a_selection_and_retries_a_failed_one() {
-        let mut fixture = Fixture::new();
-        fixture.app.toggle_preview_shader();
-        assert!(fixture.app.page == Page::ShaderPacks);
-        let id = fixture.import("Dusk", FRAGMENT);
-        fixture.app.choose_shader_pack(Some(&id));
-        fixture.settle();
-        fixture.app.open_page(Page::Viewer);
+    fn the_shader_picker_resumes_a_paused_pack_and_saves_built_in_lighting() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+
+        let (fixture, id) = Fixture::ready();
+        let mut app = fixture.app;
+        app.tabs.push(tab(0, "/tmp/shader-test.schematic"));
+        app.active = Some(0);
+        app.preview = preview();
+        let shown = app.shader_pack.clone().unwrap();
+        let mut rt = Runtime::new(app, crate::view::view, (680.0, 480.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.on_key = Some(App::key);
+        rt.frame(0.0);
+        let press = |rt: &mut Runtime<App>, key: &str, action| {
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            rt.key(KeyEvent::from(action));
+            rt.frame(0.0);
+        };
+        press(&mut rt, "toggle-shaders", Key::Text(" ".into()));
+        assert!(!rt.state.pack_lights_view());
+        press(&mut rt, "choose-shaders", Key::Enter);
+        press(&mut rt, &format!("shader-picker-{id}"), Key::Enter);
+        assert!(rt.state.pack_lights_view());
+        assert!(Arc::ptr_eq(&shown, rt.state.shader_pack.as_ref().unwrap()));
+        assert_eq!(rt.state.shader_library.state().unwrap().active, Some(id));
+        assert!(rt.find("shader-picker-menu").is_none());
+
+        press(&mut rt, "choose-shaders", Key::Enter);
+        press(&mut rt, "shader-picker-built-in", Key::Enter);
+        assert!(rt.state.page == Page::Viewer);
+        assert!(rt.state.shader_pack.is_none());
+        assert!(rt.state.shader_library.state().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn the_preview_retries_a_failed_shader() {
+        let (mut fixture, _) = Fixture::ready();
         fixture.app.fail_shader_pack("draw failed".into());
         fixture.app.toggle_preview_shader();
         fixture.settle();

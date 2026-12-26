@@ -1,9 +1,11 @@
 //! The Texture Packs page.
 
 use rune::{El, col, icon, row, text};
-use rune_kit::{Kit, SortableItem, SortableList, SortableMove, Switch, watch_scroll_viewport};
+use rune_kit::{
+    Kit, Menu, MenuItem, SortableItem, SortableList, SortableMove, Switch, watch_scroll_viewport,
+};
 
-use crate::app::{App, Page};
+use crate::app::App;
 use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind};
 use crate::preview;
@@ -29,7 +31,7 @@ impl App {
             return;
         }
         if enabled(&self.packs).next().is_none() {
-            self.open_page(Page::TexturePacks);
+            self.texture_ui.picker.toggle();
             return;
         }
         // A pack can change the model bounds. Compare without fitting the camera again.
@@ -100,6 +102,32 @@ impl App {
             },
         );
     }
+}
+
+pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
+    if s.packs.is_empty() {
+        return menu.item(
+            MenuItem::new("No texture packs installed")
+                .key("texture-picker-empty")
+                .aria_disabled(true),
+        );
+    }
+    if s.textures_bypassed {
+        menu = menu.group_label("Texture packs paused");
+    }
+    for pack in &s.packs {
+        let id = pack.id.clone();
+        let enable = !pack.enabled;
+        let mut item = MenuItem::new(&pack.name)
+            .key(format!("texture-picker-{id}"))
+            .checked(pack.enabled)
+            .aria_disabled(s.pack_busy.is_some());
+        if s.pack_busy.as_ref() == Some(&id) {
+            item = item.badge("Checking…");
+        }
+        menu = menu.item(item.on_select(move |s: &mut App| s.toggle_pack(id.clone(), enable)));
+    }
+    menu
 }
 
 /// The Recommended menu goes to `layers`.

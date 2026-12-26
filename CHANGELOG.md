@@ -15,6 +15,7 @@
 - Import several texture or shader packs at once, or drop their ZIPs on the page. A new shader pack is used right away.
 - See how many items a closed folder holds in a pill beside its name. The pill next to the sidebar title counts everything listed, or the matches while you filter.
 - See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
+- See schematics appear, change and disappear in the sidebar while other apps work in the opened folder, and get the offer to reload an open schematic as soon as it is saved.
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.
 - Drag a schematic from the sidebar into a folder or another app to copy it there.
 - Previews use the faster graphics card on computers with two.

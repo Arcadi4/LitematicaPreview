@@ -28,6 +28,7 @@ use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
+use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
@@ -430,6 +431,7 @@ pub(crate) struct App {
     pub(crate) images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
+    file_watch: FileWatch,
     pub(crate) pack_library: TexturePackLibrary,
     send: Sender<Handler>,
     receive: Receiver<Handler>,
@@ -559,6 +561,7 @@ impl App {
             images: None,
             logo: None,
             cache_dir,
+            file_watch: FileWatch::default(),
             pack_library,
             send,
             receive,
@@ -587,6 +590,13 @@ impl App {
             wake,
         };
         self.dispatch = Some(dispatch.clone());
+        let changed = dispatch.clone();
+        self.file_watch.start(move |changes| {
+            changed.update(move |s, _| {
+                s.apply_file_changes(&changes);
+                false
+            });
+        });
         let gpu = Arc::clone(&self.gpu);
         self.thumbnails.start(
             Box::new(move || gpu.lock().device_queue()),
@@ -636,6 +646,7 @@ impl App {
             self.open_paths(paths);
             changed = true;
         }
+        self.watch_files();
         changed |= self.expire_notice(now, tx);
         changed |= self.poll_shader_options(now, tx);
         let dt = self
@@ -1104,6 +1115,28 @@ impl App {
     /// Picks up files that were added, removed or edited outside the app.
     pub(crate) fn rescan_library(&mut self) {
         self.scan_library(false);
+    }
+
+    fn watch_files(&mut self) {
+        // The game saves an open world all the time. It is compared when the window gets the
+        // focus instead, so that the offer to reload does not keep coming back.
+        let folder = match &self.active_key {
+            Some(CacheKey::File(Source::File(path))) => path.parent(),
+            _ => None,
+        };
+        self.file_watch.watch(self.library.root(), folder);
+    }
+
+    fn apply_file_changes(&mut self, changes: &Changes) {
+        if self.library.misses(changes) {
+            self.rescan_library();
+        } else {
+            self.thumbnails.recheck();
+            self.queue_thumbnails();
+        }
+        if matches!(self.active_key, Some(CacheKey::File(_))) {
+            self.check_source();
+        }
     }
 
     fn scan_library(&mut self, open_single: bool) {

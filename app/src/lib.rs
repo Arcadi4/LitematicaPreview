@@ -27,6 +27,7 @@ mod shader_packs_ui;
 mod texture_packs_ui;
 mod thumbnails;
 mod view;
+mod watch;
 mod world;
 
 use std::path::PathBuf;

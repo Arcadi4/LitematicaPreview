@@ -20,6 +20,7 @@
 - Use the arrow keys to orbit the preview even when a folder is open. Use Alt+Left and Alt+Right (⌥ on macOS) to browse files.
 - See how many items a closed folder holds in a pill beside its name. The pill next to the sidebar title counts everything listed, or the matches while you filter.
 - See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
+- Keep the preview corners rounded even when sky or terrain fills the entire view.
 - See schematics appear, change and disappear in the sidebar while other apps work in the opened folder, and get the offer to reload an open schematic as soon as it is saved.
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.
 - Drag a schematic from the sidebar into a folder or another app to copy it there.

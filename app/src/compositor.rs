@@ -153,11 +153,7 @@ impl Compositor<App> for ViewerCompositor {
         if !changed {
             frame.effects_unchanged();
         }
-        let Blit { slot, bindings, .. } = blit;
-        let (_, binding) = bindings[0].as_ref().expect("bound preview texture");
-        slot.draw(frame, |mark, crop| {
-            (mark == SCENE_EFFECT).then_some((binding, crop))
-        });
+        blit.draw_scene(frame);
     }
 
     fn partial_frames(&self) -> bool {
@@ -191,11 +187,31 @@ impl Compositor<App> for ViewerCompositor {
     }
 }
 
+/// The viewer's effect slot in window pixels. Keep the packed fade and corner words intact.
+type SceneUniform = [[[u8; 4]; 4]; 4];
+
+fn scene_uniform(
+    rect: [f32; 4],
+    clip: [f32; 4],
+    fade: [u32; 4],
+    [x, y]: [f32; 2],
+    [lo, hi]: [f32; 2],
+) -> SceneUniform {
+    [
+        rect.map(f32::to_ne_bytes),
+        clip.map(f32::to_ne_bytes),
+        fade.map(u32::to_ne_bytes),
+        [x, y, lo, hi].map(f32::to_ne_bytes),
+    ]
+}
+
 /// Samples scene textures into their effect slots; each slot index binds its own texture.
 struct Blit {
     slot: SlotPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    scene: wgpu::Buffer,
+    inputs: SceneUniform,
     bindings: Vec<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
@@ -220,12 +236,22 @@ impl Blit {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let slot = SlotPipeline::new(
             device,
             "schematic viewport blit",
-            include_str!("viewport.wgsl"),
+            &[rune::render::CLIP_WGSL, "\n", include_str!("viewport.wgsl")].concat(),
             &layout,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -233,10 +259,19 @@ impl Blit {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // Preference previews leave this zero-initialized and use their per-slot crop.
+        let scene = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer effect slot"),
+            size: size_of::<SceneUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             slot,
             layout,
             sampler,
+            scene,
+            inputs: Default::default(),
             bindings: Vec::new(),
         }
     }
@@ -263,9 +298,38 @@ impl Blit {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.scene.as_entire_binding(),
+                },
             ],
         });
         self.bindings[index] = Some((view.clone(), bind));
+    }
+
+    fn draw_scene(&mut self, frame: &mut Frame<'_, App>) {
+        frame.prepare_ui();
+        // Resolve the pass origin before drawing so the upload uses Rune's staging memory.
+        if let Some(slot) = frame.effect_slot(SCENE_EFFECT)
+            && let Some((target, _)) = frame.ui.effect_target(slot.index)
+        {
+            let (origin, _) = frame.ui.target_frame(target);
+            let inputs = scene_uniform(
+                slot.rect,
+                slot.instance.clip,
+                slot.instance.fade,
+                origin,
+                frame.fade_stops(),
+            );
+            if inputs != self.inputs {
+                frame.write_buffer(&self.scene, 0, inputs.as_flattened().as_flattened());
+                self.inputs = inputs;
+            }
+        }
+        let (_, binding) = self.bindings[0].as_ref().expect("bound preview texture");
+        self.slot.draw_prepared(frame, |mark, _| {
+            (mark == SCENE_EFFECT).then_some((binding, 0))
+        });
     }
 }
 
@@ -287,7 +351,7 @@ impl SlotPipeline {
     fn new(
         device: &wgpu::Device,
         label: &'static str,
-        wgsl: &'static str,
+        wgsl: &str,
         bindings: &wgpu::BindGroupLayout,
     ) -> Self {
         Self {
@@ -309,20 +373,38 @@ impl SlotPipeline {
         frame: &mut Frame<'_, App>,
         layer: impl Fn(u32, u32) -> Option<(&'b wgpu::BindGroup, u32)>,
     ) {
-        let clear = frame.rt.clear_color();
         frame.prepare_ui();
+        self.draw_prepared(frame, layer);
+    }
+
+    fn draw_prepared<'b>(
+        &mut self,
+        frame: &mut Frame<'_, App>,
+        layer: impl Fn(u32, u32) -> Option<(&'b wgpu::BindGroup, u32)>,
+    ) {
+        let clear = frame.rt.clear_color();
         frame
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {
                 let [x, y, width, height] = site.instance.rect;
-                let x = (x - site.origin[0]).max(0.0);
+                let left = x - site.origin[0];
+                let x = left.max(0.0);
                 let top = y - site.origin[1];
                 let y = top.max(0.0);
-                let width = width.min(site.size[0] as f32 - x);
                 let visible = (top + height).min(site.size[1] as f32) - y;
-                if width > 0.0 && visible > 0.0 {
-                    // The GPU viewport must fit its target, so the shader crops the texture instead.
+                if visible <= 0.0 {
+                    return;
+                }
+                // The viewer samples in window pixels. Scrolling previews instead carry
+                // their vertical crop in the instance index.
+                let right = site.size[0] as f32;
+                let (width, crop) = if site.mark == SCENE_EFFECT {
+                    ((left + width).min(right) - x, 0)
+                } else {
                     let crop = crop_margins(y - top, top + height - y - visible, height);
+                    (width.min(right - x), crop)
+                };
+                if width > 0.0 {
                     let Some((binding, index)) = layer(site.mark, crop) else {
                         return;
                     };
@@ -410,17 +492,79 @@ mod tests {
 
     #[test]
     fn a_partly_hidden_viewport_shows_only_the_rows_in_view() {
+        let rows = [
+            [10, 0, 0, 255],
+            [20, 0, 0, 255],
+            [30, 0, 0, 255],
+            [40, 0, 0, 255],
+        ];
+        // One row is hidden above the window and one below it.
+        let crop = crop_margins(1.0, 1.0, 4.0);
+        blit_pixels([1, 4], &rows, [1, 2], crop, None, |pixels, stride| {
+            assert_eq!([pixels[0], pixels[stride]], [20, 30]);
+        });
+    }
+
+    #[test]
+    fn viewer_clips_all_four_corners_in_window_pixels_inside_a_layer() {
+        let clip = [12.0, 34.0, 28.0, 50.0];
+        let radii = rune::render::pack_clip_radii(clip, [5.0; 4]);
+        // The layer shows the inner 16x16 of the scene. A stretched texture would expose
+        // its transparent border and a clip in layer coordinates would hide it entirely.
+        let inputs = scene_uniform(
+            [10.0, 32.0, 20.0, 20.0],
+            clip,
+            [0, 0, 0, radii],
+            [12.0, 34.0],
+            [0.0; 2],
+        );
+        let mut scene = [[0; 4]; 400];
+        for row in scene.as_chunks_mut::<20>().0.iter_mut().skip(2).take(16) {
+            row[2..18].fill([128, 0, 0, 128]);
+        }
+        blit_pixels(
+            [20, 20],
+            &scene,
+            [16, 16],
+            0,
+            Some(inputs),
+            |pixels, stride| {
+                let pixel = |x: usize, y: usize| {
+                    let offset = y * stride + x * 4;
+                    &pixels[offset..offset + 4]
+                };
+                for x in [0, 15] {
+                    for y in [0, 15] {
+                        assert_eq!(pixel(x, y), [0; 4]);
+                    }
+                    let edge = pixel(x, 2);
+                    assert!((1..128).contains(&edge[3]));
+                    assert_eq!(edge[0], edge[3]);
+                    assert_eq!(pixel(x, 8), [128, 0, 0, 128]);
+                    assert_eq!(pixel(8, x), [128, 0, 0, 128]);
+                }
+            },
+        );
+    }
+
+    fn blit_pixels(
+        size: [u32; 2],
+        pixels: &[[u8; 4]],
+        output: [u32; 2],
+        crop: u32,
+        inputs: Option<SceneUniform>,
+        inspect: impl FnOnce(&[u8], usize),
+    ) {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
         const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-        const ROWS: u32 = 4;
         let (device, queue) = (&gpu.device, &gpu.queue);
-        let texture = |height, usage| {
+        let texture = |[width, height]: [u32; 2], usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
-                    width: 1,
+                    width,
                     height,
                     depth_or_array_layers: 1,
                 },
@@ -433,21 +577,15 @@ mod tests {
             })
         };
         let scene = texture(
-            ROWS,
+            size,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
-        let rows = [
-            [10, 0, 0, 255],
-            [20, 0, 0, 255],
-            [30, 0, 0, 255],
-            [40, 0, 0, 255],
-        ];
         queue.write_texture(
             scene.as_image_copy(),
-            rows.as_flattened(),
+            pixels.as_flattened(),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4),
+                bytes_per_row: Some(4 * size[0]),
                 rows_per_image: None,
             },
             scene.size(),
@@ -455,16 +593,17 @@ mod tests {
         let mut blit = Blit::new(device);
         blit.bind(device, 0, &scene.create_view(&Default::default()));
 
-        // One row is hidden above the window and one below it.
-        let crop = crop_margins(1.0, 1.0, ROWS as f32);
+        if let Some(inputs) = inputs {
+            queue.write_buffer(&blit.scene, 0, inputs.as_flattened().as_flattened());
+        }
         let target = texture(
-            2,
+            output,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(stride) * 2,
+            size: u64::from(stride) * u64::from(output[1]),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -506,6 +645,6 @@ mod tests {
             .expect("the copy finished");
         let pixels = buffer.get_mapped_range(..).unwrap();
 
-        assert_eq!([pixels[0], pixels[stride as usize]], [20, 30]);
+        inspect(&pixels, stride as usize);
     }
 }

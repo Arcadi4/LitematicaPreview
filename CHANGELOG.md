@@ -3,6 +3,7 @@
 ## Features
 
 - Light previews with Iris and OptiFine shader packs, tested with MakeUp Ultra Fast, Complementary Reimagined and Photon. Import a pack's ZIP on the new Shader Packs page, change its options and choose the time of day. Copied and saved images use the pack too. Packs need the perspective view, and some fade large builds into fog as they do in the game. Colored block light from packs works only on macOS.
+- Download recommended texture and shader packs from Modrinth with the new Recommended menu on the Texture Packs and Shader Packs pages. It includes XK Redstone Display, which shows signal strength and the way machine blocks face. Each pack lists its author and license and links to its page. The app connects to Modrinth only when you download a pack.
 - Open a folder to browse every schematic and world below it as a tree. Find one by name with Ctrl+F (⌘F on macOS), and choose a folder to open at launch in Preferences → Library ([#77](https://github.com/Arcadi4/LitematicaPreview/issues/77)).
 - Hide everything above a height in a streamed world to look into caves and buildings. Drag or scroll the layer rail, which marks the highest loaded layer and sticks to it as you drag past. Cut ground turns into flat, dark areas with one colour per material and a white outline, at any zoom and in copied and saved images. Turn that off with Highlight Cut in the View options.
 - Hide water or lava in worlds and schematics with the new View options button.
@@ -10,6 +11,8 @@
 ## Improvements
 
 - See each world as one entry and one tab named after its save, instead of a list of region files.
+- Drag texture packs to change their order, and see the Minecraft textures they fall back to at the end of the list.
+- Import several texture or shader packs at once, or drop their ZIPs on the page. A new shader pack is used right away.
 - See how many items a closed folder holds in a pill beside its name. The pill next to the sidebar title counts everything listed, or the matches while you filter.
 - See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.

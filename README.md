@@ -59,8 +59,8 @@ Worlds load around the camera, so you can look around before all of the land is 
 ### And more
 
 - **Large builds appear piece by piece.** You can turn the camera while the rest still loads.
-- **Your textures.** Import Java resource packs and put them in order. A block that is missing in the first pack comes from the next one, and at last from the included textures.
-- **Shader packs.** Light the preview with an Iris or OptiFine shader pack. Import its ZIP under **Shader Packs**, adjust the pack's own options and choose the time of day. Packs draw the perspective view.
+- **Your textures.** Import Java resource packs and put them in order. A block that is missing in the first pack comes from the next one, and at last from the included textures. The **Recommended** menu under **Texture Packs** downloads picks from Modrinth, such as XK Redstone Display for redstone builds.
+- **Shader packs.** Light the preview with an Iris or OptiFine shader pack. Download one from the **Recommended** menu under **Shader Packs** or import a ZIP, adjust the pack's own options and choose the time of day. Packs draw the perspective view.
 - **Pictures.** Copy the view or save it as PNG with a transparent background, or as JPEG.
 - **Views.** Orthographic or perspective, with buttons for the isometric, top and front view.
 - **Your settings.** Light or dark theme, 17 key bindings, mouse direction, field of view and worker threads.

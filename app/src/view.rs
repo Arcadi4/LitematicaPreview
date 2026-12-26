@@ -9,16 +9,17 @@ use rune_kit::shell::{
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    Placement, Spinner, Switch, TextInput, Toast, ToastRegion,
+    Placement, Spinner, TextInput, Toast, ToastRegion,
 };
 
 use crate::app::{App, Capture, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
 use crate::formats;
 use crate::icons::Icon;
+use crate::packs_ui::PackKind;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
-use crate::{library_ui, preferences_ui, preview, shader_packs_ui, update};
+use crate::{library_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -76,7 +77,10 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     let base = match s.page {
         Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
-        Page::TexturePacks => page_shell(cx, &kit, "Texture Packs", texture_packs(s, &kit)),
+        Page::TexturePacks => {
+            let body = texture_packs_ui::view(s, &kit, &mut layers);
+            page_shell(cx, &kit, "Texture Packs", body)
+        }
         Page::ShaderPacks => {
             let body = shader_packs_ui::view(s, &kit, &mut layers);
             page_shell(cx, &kit, "Shader Packs", body)
@@ -88,12 +92,17 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     .on_drop_hover(|s: &mut App, inside, _| s.dropping = inside)
     .on_drop_files(|s: &mut App, paths, _| {
         s.dropping = false;
-        s.open_paths(paths.to_vec());
+        let paths = paths.to_vec();
+        match s.page {
+            Page::TexturePacks => s.drop_on_packs(PackKind::Texture, paths),
+            Page::ShaderPacks => s.drop_on_packs(PackKind::Shader, paths),
+            Page::Viewer | Page::Preferences => s.open_paths(paths),
+        }
     });
     rune_kit::root(base, layers)
 }
 
-fn drop_overlay(kit: &Kit) -> El {
+pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: &str) -> El {
     col()
         .key("drop-overlay")
         .transition(Transition::opacity().springs(OVERLAY_SPRINGS))
@@ -109,16 +118,8 @@ fn drop_overlay(kit: &Kit) -> El {
                 .color(kit.c.icon_muted)
                 .a11y_hidden(),
         )
-        .child(
-            text("Drop schematics or a folder")
-                .font(kit.ty.body_medium)
-                .color(kit.c.text_base),
-        )
-        .child(
-            text("Files open in tabs. A folder opens in the sidebar.")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        )
+        .child(text(title).font(kit.ty.body_medium).color(kit.c.text_base))
+        .child(text(detail).font(kit.ty.small).color(kit.c.text_muted))
 }
 
 fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -234,7 +235,11 @@ fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         );
     }
     if s.dropping {
-        viewer = viewer.child(drop_overlay(kit));
+        viewer = viewer.child(drop_overlay(
+            kit,
+            "Drop schematics or a folder",
+            "Files open in tabs. A folder opens in the sidebar.",
+        ));
     }
     viewer
 }
@@ -1286,162 +1291,6 @@ fn back(kit: &Kit) -> El {
         .on_press(|s: &mut App| s.open_page(Page::Viewer))
         .build(kit)
         .key("back")
-}
-
-fn texture_packs(s: &App, kit: &Kit) -> El {
-    let mut content = col().w_full().max_w(640.0).gap(12.0).child(
-        text("Enabled packs are applied from top to bottom. Bundled textures are used for missing blocks.")
-            .font(kit.ty.small)
-            .color(kit.c.text_muted)
-            .wrap()
-            .w_full(),
-    );
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new("Import Pack…")
-                    .icon(Icon::OpenFiles.glyph())
-                    .disabled(s.pack_busy)
-                    .on_press(App::show_texture_picker)
-                    .build(kit)
-                    .key("import-pack"),
-            )
-            .child(el().grow(1.0).a11y_hidden()),
-    );
-    if s.packs.is_empty() {
-        content = content.child(
-            col()
-                .key("no-packs")
-                .transition(replace())
-                .w_full()
-                .padding(18.0)
-                .gap(4.0)
-                .center()
-                .radius(kit.radius.lg)
-                .fill(kit.c.layer_01)
-                .border(1.0, kit.c.border_base)
-                .child(
-                    text("No texture packs installed")
-                        .font(kit.ty.ui_medium)
-                        .color(kit.c.text_base),
-                )
-                .child(
-                    text("Import a resource pack ZIP to use its blocks.")
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted),
-                ),
-        );
-    }
-    for (index, pack) in s.packs.iter().enumerate() {
-        let id = pack.id.clone();
-        let name = pack.name.clone();
-        let remove_id = id.clone();
-        let mut order: Vec<_> = s.packs.iter().map(|pack| pack.id.clone()).collect();
-        let mut down = order.clone();
-        if index > 0 {
-            order.swap(index, index - 1);
-        }
-        if index + 1 < down.len() {
-            down.swap(index, index + 1);
-        }
-        content = content.child(
-            row()
-                .key(&pack.id)
-                .transition(replace())
-                .w_full()
-                .padding(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(kit.radius.lg)
-                .fill(kit.c.layer_01)
-                .border(1.0, kit.c.border_base)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(&name)
-                                .font(kit.ty.ui)
-                                .color(kit.c.text_base)
-                                .truncate(),
-                        )
-                        .child(
-                            text(format!("Priority {}", index + 1))
-                                .font(kit.ty.small)
-                                .color(kit.c.text_faint),
-                        ),
-                )
-                .child(
-                    Switch::new(pack.enabled)
-                        .label(name.clone())
-                        .disabled(s.pack_busy)
-                        .on_toggle(move |s: &mut App| {
-                            let id = id.clone();
-                            let enabled = !s.packs[index].enabled;
-                            s.change_packs(move |lib| {
-                                lib.set_enabled(&id, enabled, |layers| {
-                                    preview::validate_texture_library(layers, |layer| {
-                                        std::fs::read(&layer.path).map_err(|e| e.to_string())
-                                    })
-                                })
-                                .map(|_| ())
-                            });
-                        })
-                        .build(kit),
-                )
-                .child(
-                    IconButton::new(Icon::ArrowUp.glyph())
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .label(format!("Move {name} up"))
-                        .disabled(index == 0 || s.pack_busy)
-                        .on_press(move |s: &mut App| {
-                            let order = order.clone();
-                            s.change_packs(move |lib| lib.set_order(&order).map(|_| ()));
-                        })
-                        .build(kit),
-                )
-                .child(
-                    IconButton::new(Icon::ChevronDown.glyph())
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .label(format!("Move {name} down"))
-                        .disabled(index + 1 == s.packs.len() || s.pack_busy)
-                        .on_press(move |s: &mut App| {
-                            let down = down.clone();
-                            s.change_packs(move |lib| lib.set_order(&down).map(|_| ()));
-                        })
-                        .build(kit),
-                )
-                .child(
-                    IconButton::new(Icon::Delete.glyph())
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .label(format!("Remove {}", s.packs[index].name))
-                        .disabled(s.pack_busy)
-                        .on_press(move |s: &mut App| {
-                            let id = remove_id.clone();
-                            s.change_packs(move |lib| lib.remove(&id).map(|_| ()));
-                        })
-                        .build(kit),
-                ),
-        );
-    }
-    col()
-        .key("texture-packs")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .padding(16.0)
-        .items_center()
-        .scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
 }
 
 pub(crate) fn thumbnail(image: &rune::Image) -> El {

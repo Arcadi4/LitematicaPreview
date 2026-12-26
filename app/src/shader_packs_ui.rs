@@ -1,6 +1,5 @@
 //! The Shader Packs page, and how the active pack reaches [`App::shader_pack`].
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,15 +9,16 @@ use litematica_shaderpack::pack::{self, Pack, Request};
 use litematica_shaderpack::source::World;
 use litematica_shaderpack::translate::Backend;
 use litematica_shaderpack::types::PackError;
-use rune::{Align, El, Tx, col, el, icon, row, text};
+use rune::{Align, El, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit,
-    RadioItem, RadioSurface, Select, SelectOption, SelectState, Slider, Spinner, Switch,
+    RadioItem, RadioSurface, Select, SelectOption, SelectState, Slider, Switch,
 };
 use uuid::Uuid;
 
 use crate::app::App;
 use crate::icons::Icon;
+use crate::packs_ui::{self, PackKind, PackUi};
 use crate::preferences::MAX_SHADER_TIME;
 use crate::preferences_ui::{group, note, setting};
 use crate::render::pack::shader_host;
@@ -63,7 +63,7 @@ struct Loaded {
 /// What the page and its loads keep between frames.
 #[derive(Default)]
 pub(crate) struct ShaderUi {
-    importing: bool,
+    pub(crate) packs: PackUi,
     /// Sub-screens opened from the main one, innermost last.
     path: Vec<String>,
     warnings_open: bool,
@@ -99,7 +99,7 @@ fn describe(error: &PackError, id: &str) -> String {
     }
 }
 
-fn validate(name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn validate(name: &str, bytes: &[u8]) -> Result<(), String> {
     let id = format!("litematica-preview-{}", Uuid::new_v4());
     let path = std::env::temp_dir().join(format!("{id}.zip"));
     let result = std::fs::write(&path, bytes)
@@ -132,51 +132,8 @@ impl App {
             .unwrap_or(&DEFAULTS)
     }
 
-    fn show_shader_picker(&mut self, tx: &mut Tx) {
-        tx.open_file(
-            rune::FileDialogOptions {
-                title: "Import a Minecraft shader pack".into(),
-                ..Default::default()
-            }
-            .filter("Shader pack ZIP", &["zip"]),
-            |s: &mut App, result, _| match result {
-                Ok(Some(path)) => s.import_shader_pack(path),
-                Ok(None) => (),
-                Err(error) => s.notice = Some(error.to_string()),
-            },
-        );
-    }
-
-    fn import_shader_pack(&mut self, path: PathBuf) {
-        if self.shader_ui.importing {
-            return;
-        }
-        self.shader_ui.importing = true;
-        let library = self.shader_library.clone();
-        self.background(
-            move || {
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                library
-                    .import(&name, &bytes, |bytes| validate(&name, bytes))
-                    .map(drop)
-            },
-            |s, result, _| {
-                s.shader_ui.importing = false;
-                match result {
-                    // The library may have changed since the import read it.
-                    Ok(()) => {
-                        s.update_shader_library(ShaderPackLibrary::state);
-                    }
-                    Err(error) => s.notice = Some(error),
-                }
-            },
-        );
-    }
-
     /// False when the library could not be changed, which the user is told.
-    fn update_shader_library(
+    pub(crate) fn update_shader_library(
         &mut self,
         update: impl FnOnce(&ShaderPackLibrary) -> Result<ShaderPackState, String>,
     ) -> bool {
@@ -193,7 +150,7 @@ impl App {
     }
 
     /// `None` returns to the built-in lighting.
-    fn choose_shader_pack(&mut self, id: Option<&str>) {
+    pub(crate) fn choose_shader_pack(&mut self, id: Option<&str>) {
         if self.shader_packs.active.as_deref() != id
             && self.update_shader_library(|library| library.set_active(id))
         {
@@ -299,7 +256,7 @@ impl App {
     }
 
     fn load_shader_pack(&mut self, generation: u64, world: World) {
-        let Some(ShaderPack { id, name }) = self.active_shader_pack().cloned() else {
+        let Some(ShaderPack { id, name, .. }) = self.active_shader_pack().cloned() else {
             return;
         };
         let path = self.shader_library.path(&id);
@@ -483,47 +440,20 @@ pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .w_full()
         .max_w(640.0)
         .gap(12.0)
-        .child(
-            text("The selected pack lights the preview. Its options are saved for each pack.")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap()
-                .w_full(),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    Button::new("Import Pack…")
-                        .icon(Icon::OpenFiles.glyph())
-                        .disabled(s.shader_ui.importing)
-                        .on_press(App::show_shader_picker)
-                        .build(kit)
-                        .key("import-shader-pack"),
-                )
-                .child(el().grow(1.0).a11y_hidden()),
-        )
+        .child(packs_ui::intro(
+            kit,
+            "The selected pack lights the preview. Its options are saved for each pack.",
+        ))
+        .child(packs_ui::toolbar(s, kit, PackKind::Shader, layers))
         .child(library(s, kit));
     if s.shader_packs.active.is_some() {
         content = content
-            .children(status(s, kit))
+            .children(problems(s, kit))
             .children(projection(s, kit))
             .child(time_of_day(s, kit))
             .children(options(s, kit, layers));
     }
-    col()
-        .key(PAGE)
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .padding(16.0)
-        .items_center()
-        .scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
+    packs_ui::page(s, kit, PAGE, content, |scroll| scroll)
 }
 
 fn library(s: &App, kit: &Kit) -> El {
@@ -532,7 +462,7 @@ fn library(s: &App, kit: &Kit) -> El {
         .role("radiogroup")
         .label("Shader pack")
         .w_full()
-        .gap(12.0)
+        .gap(8.0)
         .child(choice(s, kit, None))
         .children(
             s.shader_packs
@@ -541,28 +471,11 @@ fn library(s: &App, kit: &Kit) -> El {
                 .map(|pack| choice(s, kit, Some(pack))),
         );
     if s.shader_packs.packs.is_empty() {
-        list = list.child(
-            col()
-                .key("no-shader-packs")
-                .transition(replace())
-                .w_full()
-                .padding(18.0)
-                .gap(4.0)
-                .center()
-                .radius(kit.radius.lg)
-                .fill(kit.c.layer_01)
-                .border(1.0, kit.c.border_base)
-                .child(
-                    text("No shader packs installed")
-                        .font(kit.ty.ui_medium)
-                        .color(kit.c.text_base),
-                )
-                .child(
-                    text("Import a shader pack ZIP to use its lighting.")
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted),
-                ),
-        );
+        list = list.child(packs_ui::empty(
+            kit,
+            "no-shader-packs",
+            "No shader packs installed",
+        ));
     }
     list
 }
@@ -571,71 +484,47 @@ fn library(s: &App, kit: &Kit) -> El {
 fn choice(s: &App, kit: &Kit, pack: Option<&ShaderPack>) -> El {
     let id = pack.map(|pack| pack.id.clone());
     let name = pack.map_or("Built-in lighting", |pack| pack.name.as_str());
-    let card = row()
-        .key(id.as_deref().unwrap_or("built-in-lighting"))
-        .transition(replace())
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .center_y()
-        .radius(kit.radius.lg)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_base);
+    let active = s.shader_packs.active == id;
+    let status = match &s.shader_status {
+        ShaderStatus::Loading => Some(packs_ui::busy(kit, "Loading…")),
+        ShaderStatus::Ready { .. } => Some(packs_ui::done(kit, "Ready")),
+        ShaderStatus::Off | ShaderStatus::Failed(_) => None,
+    };
+    let status = status
+        .filter(|_| active)
+        .map(|status| status.key("shader-status").role("status"));
     let remove = id.clone().map(|id| {
-        IconButton::new(Icon::Delete.glyph())
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label(format!("Remove {name}"))
+        packs_ui::remove_button(name)
             .on_press(move |s: &mut App| s.remove_shader_pack(&id))
             .build(kit)
     });
-    card.child(
-        RadioItem::new(name, s.shader_packs.active == id)
-            .surface(RadioSurface::Layer1)
-            .on_select(move |s: &mut App| s.choose_shader_pack(id.as_deref()))
-            .build(kit)
-            .grow(1.0)
-            .min_w(0.0),
-    )
-    .children(remove)
+    packs_ui::card(kit)
+        .key(id.as_deref().unwrap_or("built-in-lighting"))
+        .transition(replace())
+        .child(
+            RadioItem::new(name, active)
+                .surface(RadioSurface::Layer1)
+                .on_select(move |s: &mut App| s.choose_shader_pack(id.as_deref()))
+                .build(kit)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(status)
+        .children(remove)
 }
 
-fn status(s: &App, kit: &Kit) -> Option<El> {
-    let line = |mark: El, copy: &str| {
-        row()
-            .key("shader-status")
-            .role("status")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(mark)
-            .child(text(copy).font(kit.ty.small).color(kit.c.text_muted))
-    };
-    Some(match &s.shader_status {
-        ShaderStatus::Off => return None,
-        ShaderStatus::Loading => line(
-            Spinner::new().size(12.0).color(kit.c.icon_muted).build(kit),
-            "Loading the shader pack…",
-        ),
-        ShaderStatus::Ready { warnings } if warnings.is_empty() => line(
-            icon(Icon::Checkmark.glyph(), 12.0)
-                .color(kit.c.success.fg)
-                .a11y_hidden(),
-            "The shader pack is ready.",
-        ),
-        ShaderStatus::Ready { warnings } => {
+fn problems(s: &App, kit: &Kit) -> Option<El> {
+    match &s.shader_status {
+        ShaderStatus::Ready { warnings } if !warnings.is_empty() => {
             let count = warnings.len();
             let noun = if count == 1 { "warning" } else { "warnings" };
             let open = s.shader_ui.warnings_open;
-            let mut list = Collapsible::new(
-                format!("The shader pack is ready, with {count} {noun}."),
-                open,
-            )
-            .key("shader-warnings")
-            .arrow_always()
-            .on_toggle(|s: &mut App| {
-                s.shader_ui.warnings_open = !s.shader_ui.warnings_open;
-            });
+            let mut list = Collapsible::new(format!("{count} {noun} from the shader pack"), open)
+                .key("shader-warnings")
+                .arrow_always()
+                .on_toggle(|s: &mut App| {
+                    s.shader_ui.warnings_open = !s.shader_ui.warnings_open;
+                });
             if open {
                 for warning in warnings {
                     list = list.child(
@@ -648,21 +537,24 @@ fn status(s: &App, kit: &Kit) -> Option<El> {
                     );
                 }
             }
-            list.build(kit)
+            Some(list.build(kit))
         }
-        ShaderStatus::Failed(error) => Callout::danger()
-            .role("alert")
-            .title("The shader pack could not be loaded.")
-            .description(error.as_str())
-            .wrap_anywhere()
-            .child(
-                text("Using built-in lighting.")
-                    .font(kit.ty.ui)
-                    .color(kit.c.text_base),
-            )
-            .build(kit)
-            .key("shader-status"),
-    })
+        ShaderStatus::Failed(error) => Some(
+            Callout::danger()
+                .role("alert")
+                .title("The shader pack could not be loaded.")
+                .description(error.as_str())
+                .wrap_anywhere()
+                .child(
+                    text("Using built-in lighting.")
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_base),
+                )
+                .build(kit)
+                .key("shader-problem"),
+        ),
+        ShaderStatus::Off | ShaderStatus::Loading | ShaderStatus::Ready { .. } => None,
+    }
 }
 
 fn projection(s: &App, kit: &Kit) -> Option<El> {
@@ -1044,6 +936,7 @@ fn stepper(
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
+    use std::path::PathBuf;
     use std::time::Instant;
 
     use zip::ZipWriter;
@@ -1096,7 +989,7 @@ mod tests {
             }
         }
 
-        fn import(&mut self, name: &str, fragment: &str) -> String {
+        fn archive(fragment: &str) -> Vec<u8> {
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             for (path, text) in [
                 ("shaders/gbuffers_terrain.vsh", VERTEX),
@@ -1108,11 +1001,15 @@ mod tests {
                     .unwrap();
                 writer.write_all(text.as_bytes()).unwrap();
             }
-            let bytes = writer.finish().unwrap().into_inner();
+            writer.finish().unwrap().into_inner()
+        }
+
+        fn import(&mut self, name: &str, fragment: &str) -> String {
+            let bytes = Self::archive(fragment);
             let pack = self
                 .app
                 .shader_library
-                .import(name, &bytes, |bytes| validate(name, bytes))
+                .add(name, None, &bytes, |bytes| validate(name, bytes))
                 .unwrap();
             assert!(self.app.update_shader_library(ShaderPackLibrary::state));
             pack.id
@@ -1182,6 +1079,33 @@ mod tests {
             texture_count: 1,
             part_count: 1,
         })
+    }
+
+    #[test]
+    fn dropped_packs_import_past_a_broken_one_and_the_last_one_draws() {
+        let mut fixture = Fixture::new();
+        std::fs::create_dir_all(&fixture.root).unwrap();
+        let paths = ["Dawn.zip", "Dusk.ZIP", "Notes.zip"].map(|name| fixture.root.join(name));
+        for path in &paths[..2] {
+            std::fs::write(path, Fixture::archive(FRAGMENT)).unwrap();
+        }
+        std::fs::write(&paths[2], b"not a pack").unwrap();
+
+        fixture.app.drop_on_packs(PackKind::Shader, paths.to_vec());
+        let start = Instant::now();
+        while fixture.app.shader_packs.packs.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60), "timed out");
+            fixture.app.poll(0.0, &mut Tx::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fixture.settle();
+
+        let app = &fixture.app;
+        let packs = app.shader_packs.packs.iter();
+        let names: Vec<_> = packs.map(|pack| pack.name.as_str()).collect();
+        assert_eq!(names, ["Dawn", "Dusk"]);
+        assert_eq!(app.shader_pack.as_ref().unwrap().name, "Dusk");
+        assert!(app.notice.as_ref().unwrap().contains("“Notes”"));
     }
 
     /// A loaded pack and tabs 0 to 3: a schematic, an Overworld and two Nethers.

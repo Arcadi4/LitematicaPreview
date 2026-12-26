@@ -725,6 +725,20 @@ mod tests {
     }
 
     #[test]
+    fn the_nether_and_end_demos_open_separate_tabs_at_the_same_coordinates() {
+        let files = Files::new(&[]);
+        let mut window = files.window();
+        window.0.update(App::open_world_demo);
+        window.draw();
+        window.click("Nether");
+        window.click("The End");
+        window.click("Nether");
+        assert_eq!(window.tabs(), ["Overworld", "Nether", "The End"]);
+        assert_eq!(window.active().as_deref(), Some("Nether"));
+        assert_eq!(window.highlighted(), Some("Nether"));
+    }
+
+    #[test]
     fn a_world_keeps_one_tab_and_a_region_file_moves_it() {
         let files = Files::new(&[
             "saves/Survival/region/r.0.0.mca",

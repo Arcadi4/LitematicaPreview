@@ -282,7 +282,7 @@ impl Tab {
     pub(crate) fn is_schematic(&self) -> bool {
         match &self.source {
             Source::Demo(_) => true,
-            Source::Woodlands(_) => false,
+            Source::Woodlands(..) => false,
             // A loose region or one opened without streaming has no world.
             Source::File(path) => path
                 .extension()
@@ -1089,10 +1089,14 @@ impl App {
     }
 
     pub(crate) fn open_world_demo(&mut self, tx: &mut Tx) {
+        self.list(Library::woodlands(self.preferences.world.enabled));
+        self.open_demo_dimension(ShaderWorld::Overworld, tx);
+    }
+
+    fn open_demo_dimension(&mut self, dimension: ShaderWorld, tx: &mut Tx) {
+        let start = Source::Woodlands(dimension, resources::woodlands_start(dimension));
         let streaming = self.preferences.world.enabled;
-        self.list(Library::woodlands(streaming));
-        let start = Source::Woodlands(resources::WOODLANDS_START);
-        let id = self.add_tab(start, streaming.then_some(World::Woodlands));
+        let id = self.add_tab(start, streaming.then_some(World::Woodlands(dimension)));
         self.activate(id, tx);
     }
 
@@ -1405,7 +1409,7 @@ impl App {
                 self.library.reveal(&source, tx);
                 return;
             }
-            Source::Woodlands(_) => {
+            Source::Woodlands(..) => {
                 self.list(Library::woodlands(streaming));
                 self.library.reveal(&source, tx);
                 return;
@@ -2405,14 +2409,19 @@ impl App {
     }
 
     pub(crate) fn can_select_dimension(&self) -> bool {
-        self.active_tab().is_some_and(Tab::is_schematic)
+        self.active_tab()
+            .is_some_and(|tab| matches!(tab.source, Source::Woodlands(..)) || tab.is_schematic())
     }
 
-    pub(crate) fn select_dimension(&mut self, dimension: ShaderWorld, _: &mut Tx) {
-        if let Some(tab) = self.active_tab_mut()
-            && tab.is_schematic()
-            && tab.schematic_dimension != dimension
-        {
+    pub(crate) fn select_dimension(&mut self, dimension: ShaderWorld, tx: &mut Tx) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if let Source::Woodlands(current, _) = tab.source {
+            if current != dimension {
+                self.open_demo_dimension(dimension, tx);
+            }
+        } else if tab.is_schematic() && tab.schematic_dimension != dimension {
             tab.schematic_dimension = dimension;
             self.follow_dimension();
         }
@@ -3142,6 +3151,56 @@ mod tests {
     }
 
     #[test]
+    fn demo_dimensions_keep_separate_tabs_for_the_same_region_coordinates() {
+        for streaming in [false, true] {
+            let mut app = App::new();
+            app.shader_packs = Default::default();
+            app.preferences.world.enabled = streaming;
+            app.world_enabled = streaming;
+            let mut tx = Tx::default();
+            app.open_world_demo(&mut tx);
+            let start = app.active_tab().unwrap();
+            assert_eq!(
+                start.source,
+                Source::Woodlands(ShaderWorld::Overworld, (1, 0))
+            );
+            let overworld = start.id;
+            assert!(app.can_select_dimension());
+            assert_eq!(app.shader_world(), ShaderWorld::Overworld);
+
+            let [nether, end] = [ShaderWorld::Nether, ShaderWorld::End].map(|dimension| {
+                let source = Source::Woodlands(dimension, (0, 0));
+                let row = app.library.find(&source).unwrap().to_owned();
+                app.select_dimension(dimension, &mut tx);
+                assert_eq!(app.shader_world(), dimension);
+                let tab = app.active_tab().unwrap();
+                assert_eq!(tab.source, source);
+                assert_eq!(tab.world, streaming.then_some(World::Woodlands(dimension)));
+                assert_eq!(app.library.tree.cursor(), Some(row.as_str()));
+                tab.id
+            });
+            assert_ne!(nether, end);
+            app.select_dimension(ShaderWorld::Nether, &mut tx);
+            assert_eq!(app.shader_world(), ShaderWorld::Nether);
+            assert_eq!(app.active, Some(nether));
+
+            let region = Source::Woodlands(ShaderWorld::Overworld, (0, 0));
+            let row = app.library.find(&region).unwrap().to_owned();
+            app.open_row(&row, &mut tx);
+            if streaming {
+                assert_eq!(app.active, Some(overworld));
+            } else {
+                assert_eq!(app.active_tab().unwrap().source, region);
+                assert_ne!(app.active, Some(overworld));
+            }
+            let selected = app.active;
+            app.select_dimension(ShaderWorld::Overworld, &mut tx);
+            assert_eq!(app.active, selected);
+            assert_eq!(app.shader_world(), ShaderWorld::Overworld);
+        }
+    }
+
+    #[test]
     fn a_single_file_scan_still_populates_the_folder_after_leaving_the_viewer() {
         let mut app = ready_app(None);
         app.library = Library::folder("folder".into(), false);
@@ -3511,7 +3570,7 @@ mod tests {
         let mut app = ready_app(None);
         let factory = LiveScene::new(&gpu.device, &gpu.queue);
         let mut world = parked(&factory, 3, 1, 1);
-        world.key = CacheKey::World(World::Woodlands);
+        world.key = CacheKey::World(World::Woodlands(ShaderWorld::Overworld));
         app.gpu.lock().park(world);
         app.gpu.lock().park(parked(&factory, 2, 1, 1));
         app.gpu
@@ -3933,7 +3992,9 @@ mod tests {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let region = root.join("region");
         std::fs::create_dir_all(&region).unwrap();
-        let mut bytes = resources::woodlands(resources::WOODLANDS_START).unwrap();
+        let dimension = ShaderWorld::Overworld;
+        let start = resources::woodlands_start(dimension);
+        let mut bytes = resources::woodlands(dimension, start).unwrap();
         for (chunk, location) in bytes[..4096].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if chunk % 32 >= 4 || chunk / 32 < 28 {
                 *location = [0; 4];

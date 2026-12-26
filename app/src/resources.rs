@@ -88,22 +88,37 @@ impl Demo {
     }
 }
 
-/// The regions of the embedded Woodlands world.
-pub(crate) const WOODLANDS: [(i32, i32); 6] = [(0, -1), (0, 0), (1, -1), (1, 0), (2, -1), (2, 0)];
-/// The Woodlands region that opens first.
-pub(crate) const WOODLANDS_START: (i32, i32) = (1, 0);
+pub(crate) fn woodlands_regions(dimension: ShaderWorld) -> &'static [(i32, i32)] {
+    match dimension {
+        ShaderWorld::Overworld => &[(0, -1), (0, 0), (1, -1), (1, 0), (2, -1), (2, 0)],
+        ShaderWorld::Nether | ShaderWorld::End => &[(0, 0)],
+    }
+}
 
-/// Unpacks one of the [`WOODLANDS`] regions.
-pub(crate) fn woodlands((x, z): (i32, i32)) -> Result<Vec<u8>, String> {
+pub(crate) fn woodlands_start(dimension: ShaderWorld) -> (i32, i32) {
+    match dimension {
+        ShaderWorld::Overworld => (1, 0),
+        ShaderWorld::Nether | ShaderWorld::End => (0, 0),
+    }
+}
+
+pub(crate) fn woodlands(dimension: ShaderWorld, (x, z): (i32, i32)) -> Result<Vec<u8>, String> {
     let unpack = || -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let archive = asset!("fixtures/demos/Woodlands.zip");
+        let archive: &[u8] = match dimension {
+            ShaderWorld::Overworld => asset!("fixtures/demos/Woodlands.zip"),
+            ShaderWorld::Nether => asset!("fixtures/demos/Nether.zip"),
+            ShaderWorld::End => asset!("fixtures/demos/End.zip"),
+        };
         let mut archive = zip::ZipArchive::new(Cursor::new(archive))?;
         let mut file = archive.by_name(&format!("r.{x}.{z}.mca"))?;
         let mut bytes = Vec::with_capacity(file.size() as usize);
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
     };
-    unpack().map_err(|error| format!("Unable to unpack Woodlands region ({x}, {z}): {error}"))
+    unpack().map_err(|error| {
+        let name = dimension_name(dimension);
+        format!("Unable to unpack {name} region ({x}, {z}): {error}")
+    })
 }
 
 #[cfg(test)]
@@ -112,8 +127,10 @@ mod tests {
 
     #[test]
     fn every_woodlands_region_unpacks() {
-        for region in WOODLANDS {
-            assert!(woodlands(region).unwrap().len() > 8192);
+        for dimension in DIMENSIONS {
+            for &region in woodlands_regions(dimension) {
+                assert!(woodlands(dimension, region).unwrap().len() > 8192);
+            }
         }
     }
 }

@@ -224,7 +224,7 @@ fn has_picture(source: &Source) -> bool {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("mca")),
         Source::Demo(_) => true,
-        Source::Woodlands(_) => false,
+        Source::Woodlands(..) => false,
     }
 }
 

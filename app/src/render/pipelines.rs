@@ -3,17 +3,18 @@
 //! Pipeline families selected by `scene.rs`:
 //! * `grid` — depth-tested, no blending;
 //! * `terrain` — instanced opaque greedy quads with back-face culling;
-//! * `compact_*` / `float_*` — opaque with back-face culling, cutout without
-//!   culling, transparent with back-face culling, blending and no depth
-//!   writes. Every translucent face is wound outward — two-sided sprites are
-//!   emitted as reversed duplicates — so culling draws each surface once and
-//!   translucent layers still stack in blend order.
+//! * one [`MeshPipelines`] per [`MeshLayout`] — opaque with back-face culling,
+//!   cutout without culling, transparent with back-face culling, blending and
+//!   no depth writes. Every translucent face is wound outward — two-sided
+//!   sprites are emitted as reversed duplicates — so culling draws each surface
+//!   once and translucent layers still stack in blend order.
 
 use crate::preferences::WorldSettings;
 use crate::render::camera::{Camera, FrameCamera};
 use crate::render::daylight::Daylight;
 use crate::render::scene::ColumnTransition;
 use crate::render::sun::{SHADOW_SIDE, ShadowView};
+use litematica_preview_core::{SHADER_VERTEX_STRIDE, VERTEX_STRIDE};
 use rune::wgpu;
 use std::sync::{Arc, OnceLock};
 
@@ -85,6 +86,63 @@ const FLOAT_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffe
         },
     ],
 };
+
+/// The [`SHADER_VERTEX_STRIDE`] vertex as far as the built-in lighting reads it: the compact
+/// attributes, then UNORM8x4 block light, sky light and ambient occlusion.
+const SHADED_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: SHADER_VERTEX_STRIDE as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &[
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Unorm16x4,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 8,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Snorm8x4,
+            offset: 16,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Unorm8x4,
+            offset: 20,
+            shader_location: 3,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Unorm8x4,
+            offset: 24,
+            shader_location: 4,
+        },
+    ],
+};
+
+/// The vertex layout of a Core batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshLayout {
+    /// Positions normalized within the batch.
+    Compact,
+    /// Absolute positions.
+    Float,
+    /// [`Self::Compact`] followed by the attributes shader packs read.
+    Shaded,
+}
+
+impl MeshLayout {
+    pub(crate) fn of_stride(stride: u32) -> Option<Self> {
+        const FLOAT_STRIDE: usize = FLOAT_VERTEX_LAYOUT.array_stride as usize;
+        match stride as usize {
+            VERTEX_STRIDE => Some(Self::Compact),
+            FLOAT_STRIDE => Some(Self::Float),
+            SHADER_VERTEX_STRIDE => Some(Self::Shaded),
+            _ => None,
+        }
+    }
+}
 
 /// Grid vertex: a bare float3 position.
 const GRID_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -227,6 +285,187 @@ impl Views {
     }
 }
 
+/// The pipelines that draw one [`MeshLayout`].
+#[derive(Clone)]
+struct MeshPipelines {
+    /// By alpha mode.
+    scene: [wgpu::RenderPipeline; 3],
+    /// Opaque and cutout casters.
+    shadow: [wgpu::RenderPipeline; 2],
+}
+
+/// Compiles the pipelines that share `model.wgsl` and the scene layout.
+#[derive(Clone)]
+struct SceneCompiler {
+    model: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    samples: u32,
+    surface_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+}
+
+impl SceneCompiler {
+    fn mesh(&self, device: &wgpu::Device, layout: MeshLayout) -> MeshPipelines {
+        let (name, entry_point, vertices) = match layout {
+            MeshLayout::Compact => ("compact", "vertex_compact", COMPACT_VERTEX_LAYOUT),
+            MeshLayout::Float => ("float", "vertex_float", FLOAT_VERTEX_LAYOUT),
+            MeshLayout::Shaded => ("shaded", "vertex_shaded", SHADED_VERTEX_LAYOUT),
+        };
+        let back = Some(wgpu::Face::Back);
+        MeshPipelines {
+            scene: [
+                ("opaque", back, 0),
+                ("cutout", None, 1),
+                ("transparent", back, 2),
+            ]
+            .map(|(kind, cull, alpha_mode)| {
+                let label = format!("{kind} {name} mesh");
+                self.scene(
+                    device,
+                    &label,
+                    entry_point,
+                    vertices.clone(),
+                    cull,
+                    alpha_mode,
+                )
+            }),
+            shadow: [0, 1].map(|alpha_mode| {
+                let label = format!("{name} mesh shadow");
+                self.shadow(device, &label, entry_point, vertices.clone(), alpha_mode)
+            }),
+        }
+    }
+
+    fn scene(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        entry_point: &str,
+        vertices: wgpu::VertexBufferLayout<'static>,
+        cull: Option<wgpu::Face>,
+        alpha_mode: u32,
+    ) -> wgpu::RenderPipeline {
+        let blended = alpha_mode == 2;
+        let blend = if blended {
+            // Straight-alpha source-over: stored RGB is premultiplied and alpha
+            // is coverage, so the view composites over any backdrop.
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }
+        } else {
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        };
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.model,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertices)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: cull,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                depth_write_enabled: Some(!blended),
+                ..depth_stencil(self.depth_format)
+            }),
+            multisample: multisample(self.samples),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.model,
+                entry_point: Some("fragment_scene"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("alpha_mode", f64::from(alpha_mode))],
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.surface_format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn shadow(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        entry_point: &str,
+        vertices: wgpu::VertexBufferLayout<'static>,
+        alpha_mode: u32,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.model,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(vertices)],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                // Depth is reversed, so a negative slope pushes casters away from the sun.
+                bias: wgpu::DepthBiasState {
+                    constant: 0,
+                    slope_scale: -1.5,
+                    clamp: 0.0,
+                },
+                ..depth_stencil(self.depth_format)
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.model,
+                entry_point: Some("fragment_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("alpha_mode", f64::from(alpha_mode))],
+                    ..Default::default()
+                },
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+fn depth_stencil(format: wgpu::TextureFormat) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::Greater),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+fn multisample(samples: u32) -> wgpu::MultisampleState {
+    wgpu::MultisampleState {
+        count: samples,
+        mask: !0,
+        alpha_to_coverage_enabled: false,
+    }
+}
+
 /// Compiled pipelines and the state they share, cheap to clone.
 #[derive(Clone)]
 pub struct Pipelines {
@@ -237,8 +476,6 @@ pub struct Pipelines {
     camera_layout: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
     terrain_shadow: wgpu::RenderPipeline,
-    compact_shadow: [wgpu::RenderPipeline; 2],
-    float_shadow: [wgpu::RenderPipeline; 2],
     part_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     /// Terrain carries its own transform per instance, but shares the part layout.
@@ -250,12 +487,11 @@ pub struct Pipelines {
     grid_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_interior: wgpu::RenderPipeline,
-    compact_back: wgpu::RenderPipeline,
-    compact_nocull: wgpu::RenderPipeline,
-    compact_blend: wgpu::RenderPipeline,
-    float_back: wgpu::RenderPipeline,
-    float_nocull: wgpu::RenderPipeline,
-    float_blend: wgpu::RenderPipeline,
+    compiler: SceneCompiler,
+    compact: MeshPipelines,
+    float: MeshPipelines,
+    /// Compiled by [`Self::prepare`]; most sessions never use a shader pack.
+    shaded: Arc<OnceLock<MeshPipelines>>,
 }
 
 impl Pipelines {
@@ -431,221 +667,38 @@ impl Pipelines {
             bind_group_layouts: &[Some(&camera_layout)],
             immediate_size: 0,
         });
-        let depth_stencil = wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+        let compiler = SceneCompiler {
+            model,
+            layout: scene_layout,
+            samples,
+            surface_format,
+            depth_format,
         };
-        let multisample = wgpu::MultisampleState {
-            count: samples,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        };
-        // Straight-alpha source-over: stored RGB is premultiplied and alpha
-        // is coverage, so the view composites over any backdrop.
-        let blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let target = wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        };
-        let blend_target = wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(blend),
-            write_mask: wgpu::ColorWrites::ALL,
-        };
-        let scene_pipeline = |label: &'static str,
-                              layout: &wgpu::PipelineLayout,
-                              entry_point: &'static str,
-                              vertex_layout: wgpu::VertexBufferLayout<'static>,
-                              cull: Option<wgpu::Face>,
-                              alpha_mode: u32,
-                              multisample: wgpu::MultisampleState| {
-            let blended = alpha_mode == 2;
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &model,
-                    entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(vertex_layout)],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: cull,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    depth_write_enabled: Some(!blended),
-                    ..depth_stencil.clone()
-                }),
-                multisample,
-                fragment: Some(wgpu::FragmentState {
-                    module: &model,
-                    entry_point: Some("fragment_scene"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("alpha_mode", f64::from(alpha_mode))],
-                        ..Default::default()
-                    },
-                    targets: &[Some(if blended {
-                        blend_target.clone()
-                    } else {
-                        target.clone()
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let compact_back = scene_pipeline(
-            "opaque compact mesh",
-            &scene_layout,
-            "vertex_compact",
-            COMPACT_VERTEX_LAYOUT,
-            Some(wgpu::Face::Back),
-            0,
-            multisample,
-        );
-        let compact_nocull = scene_pipeline(
-            "cutout compact mesh",
-            &scene_layout,
-            "vertex_compact",
-            COMPACT_VERTEX_LAYOUT,
-            None,
-            1,
-            multisample,
-        );
-        let compact_blend = scene_pipeline(
-            "transparent compact mesh",
-            &scene_layout,
-            "vertex_compact",
-            COMPACT_VERTEX_LAYOUT,
-            Some(wgpu::Face::Back),
-            2,
-            multisample,
-        );
-        let float_back = scene_pipeline(
-            "opaque float mesh",
-            &scene_layout,
-            "vertex_float",
-            FLOAT_VERTEX_LAYOUT,
-            Some(wgpu::Face::Back),
-            0,
-            multisample,
-        );
-        let float_nocull = scene_pipeline(
-            "cutout float mesh",
-            &scene_layout,
-            "vertex_float",
-            FLOAT_VERTEX_LAYOUT,
-            None,
-            1,
-            multisample,
-        );
-        let float_blend = scene_pipeline(
-            "transparent float mesh",
-            &scene_layout,
-            "vertex_float",
-            FLOAT_VERTEX_LAYOUT,
-            Some(wgpu::Face::Back),
-            2,
-            multisample,
-        );
-        let terrain_pipeline = scene_pipeline(
+        let compact = compiler.mesh(device, MeshLayout::Compact);
+        let float = compiler.mesh(device, MeshLayout::Float);
+        let terrain_pipeline = compiler.scene(
+            device,
             "opaque terrain",
-            &scene_layout,
             "vertex_terrain",
             TERRAIN_INSTANCE_LAYOUT,
             Some(wgpu::Face::Back),
             0,
-            multisample,
         );
-        let terrain_interior = scene_pipeline(
+        let terrain_interior = compiler.scene(
+            device,
             "opaque terrain interior",
-            &scene_layout,
             "vertex_terrain",
             TERRAIN_INSTANCE_LAYOUT,
             None,
             0,
-            multisample,
         );
-        let shadow_pipeline = |label: &'static str,
-                               entry_point: &'static str,
-                               vertex_layout: wgpu::VertexBufferLayout<'static>,
-                               alpha_mode: u32| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&scene_layout),
-                vertex: wgpu::VertexState {
-                    module: &model,
-                    entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(vertex_layout)],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    // Depth is reversed, so a negative slope pushes casters away from the sun.
-                    bias: wgpu::DepthBiasState {
-                        constant: 0,
-                        slope_scale: -1.5,
-                        clamp: 0.0,
-                    },
-                    ..depth_stencil.clone()
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &model,
-                    entry_point: Some("fragment_shadow"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("alpha_mode", f64::from(alpha_mode))],
-                        ..Default::default()
-                    },
-                    targets: &[],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let terrain_shadow = shadow_pipeline(
+        let terrain_shadow = compiler.shadow(
+            device,
             "terrain shadow",
             "vertex_terrain",
             TERRAIN_INSTANCE_LAYOUT,
             0,
         );
-        let compact_shadow = [0, 1].map(|alpha_mode| {
-            shadow_pipeline(
-                "compact mesh shadow",
-                "vertex_compact",
-                COMPACT_VERTEX_LAYOUT,
-                alpha_mode,
-            )
-        });
-        let float_shadow = [0, 1].map(|alpha_mode| {
-            shadow_pipeline(
-                "float mesh shadow",
-                "vertex_float",
-                FLOAT_VERTEX_LAYOUT,
-                alpha_mode,
-            )
-        });
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&grid_layout),
@@ -664,18 +717,16 @@ impl Pipelines {
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                depth_write_enabled: Some(true),
-                ..depth_stencil
-            }),
-            multisample,
+            depth_stencil: Some(depth_stencil(depth_format)),
+            multisample: multisample(samples),
             fragment: Some(wgpu::FragmentState {
                 module: &grid,
                 entry_point: Some("fragment_grid"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
                     blend: None,
-                    ..target
+                    write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
@@ -689,8 +740,6 @@ impl Pipelines {
             views: Arc::new(views),
             daylight: Arc::default(),
             terrain_shadow,
-            compact_shadow,
-            float_shadow,
             part_layout,
             texture_layout,
             terrain_part,
@@ -701,12 +750,10 @@ impl Pipelines {
             grid_pipeline,
             terrain_pipeline,
             terrain_interior,
-            compact_back,
-            compact_nocull,
-            compact_blend,
-            float_back,
-            float_nocull,
-            float_blend,
+            compiler,
+            compact,
+            float,
+            shaded: Arc::default(),
         }
     }
 
@@ -850,14 +897,32 @@ impl Pipelines {
         &self.terrain_shadow
     }
 
-    /// The shadow pipeline for a part's vertex stride and opaque or cutout alpha mode.
-    pub(crate) fn shadow_pipeline(&self, compact: bool, alpha_mode: u32) -> &wgpu::RenderPipeline {
-        let pipelines = if compact {
-            &self.compact_shadow
-        } else {
-            &self.float_shadow
-        };
-        &pipelines[usize::from(alpha_mode != 0)]
+    /// Compiles what drawing batches of `layout` needs. Call before the first such draw.
+    pub(crate) fn prepare(&self, device: &wgpu::Device, layout: MeshLayout) {
+        if layout == MeshLayout::Shaded {
+            self.shaded
+                .get_or_init(|| self.compiler.mesh(device, layout));
+        }
+    }
+
+    fn mesh(&self, layout: MeshLayout) -> &MeshPipelines {
+        match layout {
+            MeshLayout::Compact => &self.compact,
+            MeshLayout::Float => &self.float,
+            MeshLayout::Shaded => self
+                .shaded
+                .get()
+                .expect("uploading a shaded batch prepares its pipelines"),
+        }
+    }
+
+    /// The shadow pipeline for a batch's layout and a part's opaque or cutout alpha mode.
+    pub(crate) fn shadow_pipeline(
+        &self,
+        layout: MeshLayout,
+        alpha_mode: u32,
+    ) -> &wgpu::RenderPipeline {
+        &self.mesh(layout).shadow[usize::from(alpha_mode != 0)]
     }
 
     pub(crate) fn terrain_part(&self) -> &wgpu::BindGroup {
@@ -920,16 +985,13 @@ impl Pipelines {
         &self.terrain_interior
     }
 
-    /// The scene pipeline for a part's vertex stride and alpha mode.
-    pub(crate) fn scene_pipeline(&self, compact: bool, alpha_mode: u32) -> &wgpu::RenderPipeline {
-        match (compact, alpha_mode) {
-            (true, 2) => &self.compact_blend,
-            (true, 0) => &self.compact_back,
-            (true, _) => &self.compact_nocull,
-            (false, 2) => &self.float_blend,
-            (false, 0) => &self.float_back,
-            (false, _) => &self.float_nocull,
-        }
+    /// The scene pipeline for a batch's layout and a part's alpha mode.
+    pub(crate) fn scene_pipeline(
+        &self,
+        layout: MeshLayout,
+        alpha_mode: u32,
+    ) -> &wgpu::RenderPipeline {
+        &self.mesh(layout).scene[alpha_mode as usize]
     }
 }
 

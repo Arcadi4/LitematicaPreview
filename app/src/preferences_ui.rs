@@ -201,7 +201,13 @@ pub fn view(s: &App, k: &Kit) -> El {
 
 /// Rows on one outlined surface, ruled apart, under an optional title and over an optional
 /// note.
-fn group(k: &Kit, key: &str, title: Option<&str>, rows: Vec<El>, note: Option<El>) -> El {
+pub(crate) fn group(
+    k: &Kit,
+    key: &str,
+    title: Option<&str>,
+    rows: Vec<El>,
+    note: Option<El>,
+) -> El {
     let mut surface = col()
         .key("rows")
         .w_full()
@@ -234,7 +240,7 @@ fn group(k: &Kit, key: &str, title: Option<&str>, rows: Vec<El>, note: Option<El
 }
 
 /// Muted copy under a group: what its rows share, or how to use them.
-fn note(k: &Kit, copy: &str) -> El {
+pub(crate) fn note(k: &Kit, copy: &str) -> El {
     text(copy)
         .key("note")
         .w_full()
@@ -279,7 +285,13 @@ fn setting_row(key: &str, copy: El, control: Option<El>) -> El {
 
 /// One setting. The copy is hidden from accessibility because the control owns its name and
 /// description.
-fn setting(k: &Kit, key: &str, label: &str, description: Option<&str>, control: El) -> El {
+pub(crate) fn setting(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    description: Option<&str>,
+    control: El,
+) -> El {
     setting_row(
         key,
         copy(k, label, description).a11y_hidden(),

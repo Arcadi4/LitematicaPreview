@@ -260,6 +260,33 @@ fn vertex_float(
     return mesh_vertex(position, tex_uv, normal, tint);
 }
 
+// `IndexedBatch::draws` in scene.rs draws the liquids of shaded batches as this instance.
+const INSTANCE_SHADED_LIQUID: u32 = 1u;
+// Core darkens the sides of liquids in the other layouts, by the axis they face.
+const LIQUID_X: f32 = 0.6;
+const LIQUID_Z: f32 = 0.8;
+const LIQUID_DOWN: f32 = 0.5;
+
+// The compact layout with light kept apart from the tint. Only ambient occlusion matters here:
+// `light` holds block light, sky light and ambient occlusion.
+@vertex
+fn vertex_shaded(
+    @builtin(instance_index) instance: u32,
+    @location(0) packed_position: vec4<f32>,
+    @location(1) tex_uv: vec2<f32>,
+    @location(2) normal: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) light: vec4<f32>,
+) -> VertexOutput {
+    var shade = light.z;
+    if instance == INSTANCE_SHADED_LIQUID {
+        let facing = normal.xyz * normal.xyz;
+        shade *= dot(facing, vec3<f32>(LIQUID_X, select(LIQUID_DOWN, 1.0, normal.y > 0.0), LIQUID_Z));
+    }
+    let shaded = vec4<f32>(tint.rgb * shade, tint.a);
+    return mesh_vertex(packed_position.xyz * part.extent, tex_uv, normal, shaded);
+}
+
 // Core's tiled UV orientation, with both triangles wound outwards.
 const TERRAIN_UV = array<vec2<f32>, 6>(
     vec2<f32>(0, 0), vec2<f32>(1, 1), vec2<f32>(1, 0),

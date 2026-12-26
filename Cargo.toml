@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "xtask"]
+members = ["app", "shaderpack", "xtask"]
 resolver = "2"
 
 [workspace.package]
@@ -23,3 +23,7 @@ codegen-units = 1
 panic = "unwind"
 strip = "symbols"
 
+
+# Until 0.5.0 is on crates.io: https://github.com/Arcadi4/litematica-preview-core/pull/14
+[patch.crates-io]
+litematica-preview-core = { git = "https://github.com/Arcadi4/litematica-preview-core", rev = "b955796c82905ba7bb5208e82d0c950cc3d797de" }

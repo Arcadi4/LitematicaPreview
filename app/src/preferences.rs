@@ -35,6 +35,10 @@ pub const MAX_FOV_DEGREES: f32 = 120.0;
 /// Narrowest and widest accepted spectator look multiplier, matching the camera's own clamp.
 pub const MIN_SENSITIVITY: f32 = 0.05;
 pub const MAX_SENSITIVITY: f32 = 10.0;
+/// The shipped [`Preferences::shader_time`].
+pub const DEFAULT_SHADER_TIME: u32 = 10 * 60;
+/// The last minute of the day.
+pub const MAX_SHADER_TIME: u32 = 24 * 60 - 1;
 
 /// The appearance the app paints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +627,9 @@ pub struct Preferences {
     pub preview: PreviewSettings,
     #[serde(default)]
     pub world: WorldSettings,
+    /// Minute of the day that lights schematics under a shader pack. Worlds use
+    /// [`WorldSettings::sun_minute`].
+    pub shader_time: u32,
     /// The folder that opens in the sidebar at launch.
     pub library_folder: Option<PathBuf>,
     bindings: BTreeMap<String, Binding>,
@@ -646,6 +653,7 @@ impl Default for Preferences {
             update_source: crate::update::Source::default(),
             preview: PreviewSettings::default(),
             world: WorldSettings::default(),
+            shader_time: DEFAULT_SHADER_TIME,
             library_folder: None,
             bindings,
         }
@@ -819,6 +827,10 @@ impl Preferences {
             memory_mb.clamp(WorldSettings::MIN_MEMORY_MB, WorldSettings::MAX_MEMORY_MB);
     }
 
+    pub fn set_shader_time(&mut self, minute: u32) {
+        self.shader_time = minute.min(MAX_SHADER_TIME);
+    }
+
     /// The worker preset for the preview pipeline, in the core crate's shape. The configured
     /// count is capped at the machine's available worker count so a preset written on a larger
     /// machine stays valid here.
@@ -845,6 +857,7 @@ impl Preferences {
         self.set_fov(self.fov);
         self.preview = self.preview.sanitized();
         self.world = self.world.sanitized();
+        self.set_shader_time(self.shader_time);
         for action in ALL_ACTIONS {
             self.bindings
                 .entry(action.key().to_owned())
@@ -1203,5 +1216,19 @@ mod tests {
         assert_eq!(loaded.world.render_distance, defaults.world.render_distance);
         assert_eq!(loaded.world.memory_mb, defaults.world.memory_mb);
         assert_eq!(loaded.world.enabled, defaults.world.enabled);
+    }
+
+    #[test]
+    fn shader_time_from_disk_defaults_and_stays_within_the_day() {
+        let load = |json: &str| {
+            serde_json::from_str::<Preferences>(json)
+                .unwrap()
+                .normalized()
+                .shader_time
+        };
+        assert_eq!(load(r#"{"theme":"dark"}"#), 10 * 60);
+        assert_eq!(load(r#"{"shaderTime":0}"#), 0);
+        assert_eq!(load(r#"{"shaderTime":1439}"#), 1439);
+        assert_eq!(load(r#"{"shaderTime":1440}"#), 1439);
     }
 }

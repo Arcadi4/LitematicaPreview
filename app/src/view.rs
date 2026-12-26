@@ -18,7 +18,7 @@ use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
-use crate::{library_ui, preferences_ui, preview, update};
+use crate::{library_ui, preferences_ui, preview, shader_packs_ui, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -43,7 +43,7 @@ pub(crate) fn instant_exit(enter: Transition) -> Transition {
     }
 }
 
-fn replace() -> Transition {
+pub(crate) fn replace() -> Transition {
     instant_exit(reveal())
 }
 
@@ -70,12 +70,17 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         Page::Viewer => "page-viewer",
         Page::Preferences => "page-preferences",
         Page::TexturePacks => "page-texture-packs",
+        Page::ShaderPacks => "page-shader-packs",
     };
     let mut layers = vec![toasts(s, &kit)];
     let base = match s.page {
         Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
         Page::TexturePacks => page_shell(cx, &kit, "Texture Packs", texture_packs(s, &kit)),
+        Page::ShaderPacks => {
+            let body = shader_packs_ui::view(s, &kit, &mut layers);
+            page_shell(cx, &kit, "Shader Packs", body)
+        }
     }
     .key(page_key)
     .transition(instant_exit(Transition::opacity().springs(PAGE_SPRINGS)))
@@ -140,6 +145,15 @@ fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
                     .on_press(|s: &mut App| s.open_page(Page::TexturePacks))
                     .build(kit)
                     .key("texture-packs"),
+            )
+            .trailing(
+                IconButton::new(Icon::Color.glyph())
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Shader Packs")
+                    .help("Manage shader packs")
+                    .on_press(|s: &mut App| s.open_page(Page::ShaderPacks))
+                    .build(kit)
+                    .key("shader-packs"),
             )
             .trailing(
                 IconButton::new(Icon::Settings.glyph())
@@ -676,6 +690,22 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) 
     readout
 }
 
+/// Backed like the toolbars, because a scene may be as light as the text.
+fn section_end_label(kit: &Kit, key: &'static str, top: f32, layer: i32) -> El {
+    text(layer.to_string())
+        .key(key)
+        .absolute(section::TRACK_X + 13.0, top)
+        .px(3.0)
+        .radius(3.0)
+        .fill(kit.alpha(kit.c.bg_base, 0.9))
+        .font(TextStyle {
+            line_height: 14.0,
+            ..kit.ty.small
+        })
+        .color(kit.c.text_muted)
+        .a11y_hidden()
+}
+
 fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     if !matches!(s.preview, Preview::Ready(_)) {
         return None;
@@ -816,30 +846,13 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     }
     rail = rail
         .child(press)
-        .child(
-            text(format!("{max}"))
-                .key("section-max-label")
-                .absolute(section::TRACK_X + 16.0, 0.0)
-                .font(TextStyle {
-                    line_height: 14.0,
-                    ..kit.ty.small
-                })
-                .color(kit.c.text_faint)
-                .group_opacity(0.6, 1.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(format!("{min}"))
-                .key("section-min-label")
-                .absolute(section::TRACK_X + 16.0, section::RAIL_HEIGHT - 14.0)
-                .font(TextStyle {
-                    line_height: 14.0,
-                    ..kit.ty.small
-                })
-                .color(kit.c.text_faint)
-                .group_opacity(0.6, 1.0)
-                .a11y_hidden(),
-        );
+        .child(section_end_label(kit, "section-max-label", 0.0, max))
+        .child(section_end_label(
+            kit,
+            "section-min-label",
+            section::RAIL_HEIGHT - 14.0,
+            min,
+        ));
 
     let editing = s.section_entry.is_some();
     match model.overlay(section, s.section_hover, s.section_drag, editing) {
@@ -949,7 +962,8 @@ fn viewport_overlay(kit: &Kit) -> El {
 /// The menu stays open while options are picked, so several can change at once.
 fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let hidden = s.hidden_liquids();
-    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
+    let highlights =
+        s.active_tab().is_some_and(|tab| tab.camera.is_world()) && !s.pack_lights_view();
     let trigger = IconButton::new(Icon::Eye.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -976,7 +990,7 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .on_close(|s: &mut App| s.view_menu = false)
         .item(item("hide-water", "Hide Water", Liquid::Water))
         .item(item("hide-lava", "Hide Lava", Liquid::Lava));
-    if world {
+    if highlights {
         menu = menu.separator().item(
             MenuItem::new("Highlight Cut")
                 .key("highlight-cut")

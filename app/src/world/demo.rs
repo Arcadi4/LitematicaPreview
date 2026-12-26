@@ -107,9 +107,11 @@ impl Sample {
                 limits: preview::decode_limits(),
                 max_texture_side: preview::MAX_ATLAS_SIDE,
                 solid: false,
+                rules: None,
             },
             &preview::PackCache::new(),
             || Ok(()),
+            |_, _| Ok(()),
             |_, _| Ok(()),
             |batch| {
                 batches.push(batch);
@@ -142,6 +144,7 @@ impl Sample {
             },
             limits: preview::stream_decode_limits(),
             caps: false,
+            rules: None,
         };
         let mut session = RegionSession::open_columns([source], &pack, atlas, options, &|| Ok(()))
             .map_err(|error| error.to_string())?;
@@ -210,6 +213,7 @@ fn copy(batch: &MeshBatch) -> MeshBatch {
         vertex_stride: batch.vertex_stride,
         parts: batch.parts.clone(),
         caps: batch.caps.clone(),
+        shaded_caps: batch.shaded_caps.clone(),
         textures: Vec::new(),
         origin: batch.origin,
         extent: batch.extent,

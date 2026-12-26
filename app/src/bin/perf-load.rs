@@ -111,6 +111,7 @@ fn measure(fixture: &Path, options: PreviewOptions, packs: &PackCache) -> Result
             limits: preview::decode_limits(),
             max_texture_side: MAX_ATLAS_SIDE,
             solid: false,
+            rules: None,
         },
         packs,
         || Ok(()),
@@ -118,6 +119,7 @@ fn measure(fixture: &Path, options: PreviewOptions, packs: &PackCache) -> Result
             decode_at = Some(start.elapsed());
             Ok(())
         },
+        |_, _| Ok(()),
         |_| {
             if first_batch_at.is_none() {
                 first_batch_at = Some(start.elapsed());

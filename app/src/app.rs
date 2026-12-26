@@ -6,6 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use litematica_preview_core::Liquid;
+use litematica_shaderpack::options::Options;
+use litematica_shaderpack::pack::Pack;
 use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
 
@@ -20,6 +22,8 @@ use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
 use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange, Mode, Rail};
+use crate::shader_packs::{ShaderPackLibrary, ShaderPackState};
+use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
@@ -244,6 +248,7 @@ pub(crate) enum Page {
     Viewer,
     Preferences,
     TexturePacks,
+    ShaderPacks,
 }
 
 pub(crate) struct Tab {
@@ -386,6 +391,14 @@ pub(crate) struct App {
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
     pub(crate) pack_busy: bool,
+    pub(crate) shader_library: ShaderPackLibrary,
+    pub(crate) shader_packs: ShaderPackState,
+    /// What the active pack offers, once it has been read.
+    pub(crate) shader_options: Option<Arc<Options>>,
+    /// Draws the preview. `None` is the built-in lighting.
+    pub(crate) shader_pack: Option<Arc<Pack>>,
+    pub(crate) shader_status: ShaderStatus,
+    pub(crate) shader_ui: ShaderUi,
     pub(crate) choosing: bool,
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
@@ -426,7 +439,7 @@ pub(crate) struct App {
     load_cost: Duration,
     last_poll: Option<f64>,
     movement: HashSet<Action>,
-    started: bool,
+    pub(crate) started: bool,
     auto_check_pending: bool,
     update_choice: (bool, update::Source),
     update_epoch: u64,
@@ -456,6 +469,11 @@ impl App {
                 notice = Some(error);
                 Vec::new()
             });
+        let shader_library = ShaderPackLibrary::new(data_dir.join("Shader Packs"));
+        let shader_packs = shader_library.state().unwrap_or_else(|error| {
+            notice = Some(error);
+            ShaderPackState::default()
+        });
         let (send, receive) = mpsc::channel();
         let parsed_packs = preview::PackCache::new();
         let auto_check_pending = preferences.auto_update && !cfg!(debug_assertions);
@@ -507,6 +525,12 @@ impl App {
             capture: None,
             packs,
             pack_busy: false,
+            shader_library,
+            shader_packs,
+            shader_options: None,
+            shader_pack: None,
+            shader_status: ShaderStatus::default(),
+            shader_ui: ShaderUi::default(),
             choosing: false,
             dropping: false,
             spectator: false,
@@ -595,6 +619,7 @@ impl App {
                 self.open_library(folder, false);
             }
             self.pending_paths.extend(crate::initial_paths());
+            self.apply_shader_pack();
             if self.auto_check_pending && self.update_mode == update::Mode::SelfUpdate {
                 self.auto_check_pending = false;
                 self.check_update();
@@ -607,6 +632,7 @@ impl App {
             changed = true;
         }
         changed |= self.expire_notice(now, tx);
+        changed |= self.poll_shader_options(now, tx);
         let dt = self
             .last_poll
             .replace(now)
@@ -710,7 +736,7 @@ impl App {
         true
     }
 
-    fn background<T: Send + 'static>(
+    pub(crate) fn background<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
         apply: impl FnOnce(&mut App, Result<T, String>, &mut Tx) + Send + 'static,
@@ -1446,6 +1472,7 @@ impl App {
         self.park_preview();
         self.active = Some(id);
         self.start_preview(cached);
+        self.follow_dimension();
     }
 
     fn begin_preview(&mut self) {
@@ -1702,6 +1729,7 @@ impl App {
         let rejected = self.oversized.get(&source).copied();
         // The window owns the scene, so a busy loader cannot hold on to a lost device.
         let scene = Arc::downgrade(&scene);
+        let rules = self.pack_rules();
         self.loader.submit(move |packs, current| {
             let check = || current();
             let scene = || {
@@ -1732,10 +1760,22 @@ impl App {
                 limits: preview::decode_limits(),
                 max_texture_side,
                 solid: true,
+                rules: rules.clone(),
             };
             let mut first_visible = true;
-            let mut total = 0_usize;
-            let mut oversized = None;
+            let total = Cell::new(0_usize);
+            let oversized = Cell::new(None);
+            // Stops a preload that would not fit the cache, before the bytes are uploaded.
+            let admit = |bytes: usize| -> Result<(), String> {
+                total.set(total.get().saturating_add(bytes));
+                if total.get() > crate::memory::parked_budget()
+                    && gpu.lock().discard_loading(load_id)
+                {
+                    oversized.set(Some(version));
+                    return Err("The preview does not fit the cache.".into());
+                }
+                Ok(())
+            };
             let result = preview::decode(
                 request,
                 packs,
@@ -1753,6 +1793,15 @@ impl App {
                     });
                     Ok(())
                 },
+                |pack, maps| {
+                    admit(preview::material_bytes(maps))?;
+                    let scene = scene()?;
+                    let mut scene = scene.lock();
+                    scene.set_resource_pack(pack);
+                    scene
+                        .upload_materials(maps)
+                        .map_err(|error| error.to_string())
+                },
                 |batch| {
                     let bytes = batch
                         .textures
@@ -1760,12 +1809,7 @@ impl App {
                         .fold(batch.geometry.len(), |size, texture| {
                             size.saturating_add(texture.pixels.len())
                         });
-                    total = total.saturating_add(bytes);
-                    if total > crate::memory::parked_budget() && gpu.lock().discard_loading(load_id)
-                    {
-                        oversized = Some(version);
-                        return Err("The preview does not fit the cache.".into());
-                    }
+                    admit(bytes + preview::cap_bytes(&batch))?;
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
                     scene()?
@@ -1794,7 +1838,7 @@ impl App {
                     });
                 },
             );
-            if let Some(version) = oversized {
+            if let Some(version) = oversized.get() {
                 let source = source.clone();
                 dispatch.update(move |s, _| {
                     s.oversized.insert(source, version);
@@ -1954,6 +1998,13 @@ impl App {
         self.streamer.is_some() && self.preferences.world.fog
     }
 
+    /// Block and entity IDs for geometry that the active shader pack will draw.
+    fn pack_rules(&self) -> Option<Arc<preview::PackRules>> {
+        self.shader_pack
+            .clone()
+            .map(|pack| Arc::new(preview::PackRules(pack)))
+    }
+
     pub(crate) fn world_sun(&self) -> Option<f32> {
         self.streamer
             .is_some()
@@ -2006,6 +2057,7 @@ impl App {
             atlas_side,
             thread_count: options.thread_count,
             packs: self.parsed_packs.clone(),
+            rules: self.pack_rules(),
         };
         match world::Streamer::start(start) {
             Ok(streamer) => self.streamer = Some(streamer),
@@ -2615,13 +2667,20 @@ impl App {
                 match result {
                     Ok(packs) => {
                         s.packs = packs;
-                        s.clear_parked();
-                        s.begin_preview();
+                        s.reload_previews();
                     }
                     Err(error) => s.notice = Some(error),
                 }
             },
         );
+    }
+
+    /// Builds the open previews again from what the packs now provide.
+    pub(crate) fn reload_previews(&mut self) {
+        self.clear_parked();
+        if self.active.is_some() {
+            self.begin_preview();
+        }
     }
 
     pub(crate) fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -4160,7 +4219,7 @@ mod tests {
         camera.preset(crate::render::camera::Preset::Top);
         camera.zoom_at(8.0 / camera.span(), camera.viewport_center(), None);
         app.set_section(LayerRange::new(-64, 5));
-        let image = capture(&scene, &app.tabs[0].camera);
+        let image = capture(&mut scene, &app.tabs[0].camera);
         let floor = |block: u32| {
             let pixel = (block - 4) * 32;
             image[((pixel * SIDE + pixel) * 4) as usize]

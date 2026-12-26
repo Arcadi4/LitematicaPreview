@@ -6,6 +6,7 @@ pub mod preview;
 pub mod preview_image;
 pub mod render;
 pub mod resources;
+pub mod shader_packs;
 pub mod source;
 pub mod texture_packs;
 pub mod update;
@@ -19,6 +20,7 @@ mod library_ui;
 mod memory;
 mod preferences_ui;
 mod section;
+mod shader_packs_ui;
 mod thumbnails;
 mod view;
 mod world;
@@ -82,8 +84,9 @@ pub fn run() -> Result<(), String> {
     let mut argv = std::env::args_os().skip(1).peekable();
     if argv.peek().is_some_and(|arg| arg == "--licenses") {
         println!(
-            "Fluent UI System Icons\n\n{}",
-            include_str!("../icons/LICENSE")
+            "Fluent UI System Icons\n\n{}\n\nglslang\n\n{}",
+            include_str!("../icons/LICENSE"),
+            include_str!("../../shaderpack/licenses/glslang.txt")
         );
         return Ok(());
     }
@@ -147,6 +150,19 @@ pub fn run() -> Result<(), String> {
             for path in paths {
                 s.queue_open(path.clone());
             }
+        })
+        .gpu_limits(|adapter, limits| {
+            // OptiFine gives packs 24 texture units, and some store large voxel volumes.
+            limits.max_sampled_textures_per_shader_stage =
+                adapter.max_sampled_textures_per_shader_stage;
+            limits.max_samplers_per_shader_stage = adapter.max_samplers_per_shader_stage;
+            limits.max_storage_textures_per_shader_stage =
+                adapter.max_storage_textures_per_shader_stage;
+            limits.max_storage_buffers_per_shader_stage =
+                adapter.max_storage_buffers_per_shader_stage;
+            limits.max_storage_buffer_binding_size = adapter.max_storage_buffer_binding_size;
+            limits.max_color_attachment_bytes_per_sample =
+                adapter.max_color_attachment_bytes_per_sample;
         })
         .compositor(ViewerCompositor::default());
     app.try_run()

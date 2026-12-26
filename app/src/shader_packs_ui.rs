@@ -68,6 +68,8 @@ pub(crate) struct ShaderUi {
     path: Vec<String>,
     warnings_open: bool,
     profiles: SelectState,
+    /// The option whose values are listed.
+    choosing: Option<String>,
     /// The option slider under the pointer and the index it shows.
     sliding: Option<(String, usize)>,
     /// Counts loads. A load of an older generation is cancelled and its result ignored.
@@ -255,6 +257,7 @@ impl App {
         self.shader_ui.path.clear();
         self.shader_ui.warnings_open = false;
         self.shader_ui.profiles.close();
+        self.shader_ui.choosing = None;
         self.shader_ui.sliding = None;
         self.reset_confirming = false;
         self.apply_shader_pack();
@@ -823,14 +826,14 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
             ScreenItem::Option(name) => rows.extend(
                 options
                     .entry(name)
-                    .map(|entry| option_row(s, kit, options, entry)),
+                    .map(|entry| option_row(s, kit, options, entry, layers)),
             ),
             ScreenItem::Screen(name) => rows.push(screen_row(kit, options, name)),
             ScreenItem::Profile => rows.extend(profile_row(s, kit, options, layers)),
             ScreenItem::Rest => rows.extend(
                 options
                     .rest()
-                    .map(|entry| option_row(s, kit, options, entry)),
+                    .map(|entry| option_row(s, kit, options, entry, layers)),
             ),
             // The rows are a list, so there is no grid to keep in shape.
             ScreenItem::Empty => {}
@@ -910,7 +913,13 @@ fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> O
     Some(setting(kit, "shader-profile", "Profile", None, control).help(tooltip))
 }
 
-fn option_row(s: &App, kit: &Kit, options: &Options, entry: &OptionEntry) -> El {
+fn option_row(
+    s: &App,
+    kit: &Kit,
+    options: &Options,
+    entry: &OptionEntry,
+    layers: &mut Vec<El>,
+) -> El {
     let label = label(options, "option", &entry.name);
     let tooltip = translation(options, &format!("option.{}.comment", entry.name))
         .unwrap_or_else(|| plain(&entry.comment));
@@ -928,12 +937,12 @@ fn option_row(s: &App, kit: &Kit, options: &Options, entry: &OptionEntry) -> El 
                 .build(kit)
         }
         OptionKind::Value { allowed, .. } => {
-            let index = allowed.iter().position(|entry| entry == value);
-            let index = index.expect("the value in effect is allowed");
             if allowed.len() > 1 && options.sliders().contains(&entry.name) {
+                let index = allowed.iter().position(|entry| entry == value);
+                let index = index.expect("the value in effect is allowed");
                 slider(s, kit, options, &entry.name, &label, allowed, index)
             } else {
-                stepper(kit, options, &entry.name, &label, allowed, index)
+                dropdown(s, kit, options, &entry.name, &label, allowed, value, layers)
             }
         }
     }
@@ -987,58 +996,36 @@ fn slider(
     with_readout(kit, slider, &readout)
 }
 
-fn stepper(
+#[allow(clippy::too_many_arguments)]
+fn dropdown(
+    s: &App,
     kit: &Kit,
     options: &Options,
     name: &str,
     label: &str,
     allowed: &[String],
-    index: usize,
+    value: &str,
+    layers: &mut Vec<El>,
 ) -> El {
-    let step = |key: &str, glyph, action: &str, target: Option<&String>| {
-        let choice = target.map(|value| (name.to_owned(), value.clone()));
-        IconButton::new(glyph)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label(format!("{action} value of {label}"))
-            .disabled(target.is_none())
-            .on_press(move |s: &mut App, tx: &mut Tx| {
-                if let Some((name, value)) = &choice {
-                    s.set_shader_option(name, value, tx);
-                }
-            })
-            .build(kit)
-            .key(key)
-    };
-    let previous = index.checked_sub(1).and_then(|index| allowed.get(index));
-    row()
-        .key(format!("shader-option-{name}"))
-        .role("group")
+    let choices = allowed
+        .iter()
+        .map(|value| SelectOption::new(value.as_str(), value_label(options, name, value)));
+    let open = s.shader_ui.choosing.as_deref() == Some(name);
+    let (toggled, chosen) = (name.to_owned(), name.to_owned());
+    Select::options(format!("shader-option-{name}"), choices)
         .label(label)
-        .gap(4.0)
-        .center_y()
-        .child(step(
-            "previous",
-            kit.glyph.chevron_down,
-            "Previous",
-            previous,
-        ))
-        .child(
-            text(value_label(options, name, &allowed[index]))
-                .key("value")
-                .min_w(72.0)
-                .max_w(200.0)
-                .truncate()
-                .align(Align::Center)
-                .font(kit.ty.ui)
-                .color(kit.c.text_base),
-        )
-        .child(step(
-            "next",
-            kit.glyph.chevron_up,
-            "Next",
-            allowed.get(index + 1),
-        ))
+        .current(Some(value))
+        .disabled(allowed.len() < 2)
+        .open(open)
+        .on_toggle(move |s: &mut App| {
+            s.shader_ui.choosing = (!open).then(|| toggled.clone());
+        })
+        .on_close(|s: &mut App| s.shader_ui.choosing = None)
+        .on_choose(move |s: &mut App, value: &str, tx: &mut Tx| {
+            s.shader_ui.choosing = None;
+            s.set_shader_option(&chosen, value, tx);
+        })
+        .build(kit, layers)
 }
 
 #[cfg(test)]

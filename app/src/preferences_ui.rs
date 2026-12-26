@@ -1128,8 +1128,8 @@ fn assign(s: &mut App, action: Action, key: KeyChord, tx: &mut Tx) {
             s.save_preferences();
             tx.announce(message, LiveRegion::Polite);
         }
-        Err(Conflict { action: used }) => {
-            let message = format!("{} is already used by {}.", key.label(), used.title());
+        Err(Conflict { used_by }) => {
+            let message = format!("{} is already used by {used_by}.", key.label());
             s.notice = Some(message.clone());
             tx.announce(message, LiveRegion::Assertive);
         }

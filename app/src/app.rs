@@ -2809,51 +2809,41 @@ impl App {
     }
 
     fn tab_shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        use rune::{Chord, ChordKey, ChordMod, KeyPlatform};
+        use crate::preferences::TabShortcut;
 
-        if self.tabs.is_empty()
-            || !(event.mods.cmd
-                || event.mods.ctrl
-                || event.mods.logo
-                || matches!(event.key, Key::Command(_)))
-        {
+        if self.tabs.is_empty() || !(event.mods.cmd || event.mods.ctrl || event.mods.logo) {
             return false;
         }
-        let primary = |key| Chord::new(ChordKey::Char(key)).with(ChordMod::Primary);
-        let command = |key| {
-            primary(key).matches_tx(event, tx) || (event.mods.is_empty() && event.is_command(key))
+        let Some(shortcut) = self.preferences.tab_shortcut(event, tx) else {
+            return false;
         };
-        if command('w')
-            && let Some(id) = self.active
-        {
-            // Control can be held to descend even when W is no longer bound to forward.
-            if !self.spectator && !tx.key_repeat() {
-                self.close_tab(id, tx);
+        let tab = match shortcut {
+            TabShortcut::Close => {
+                // Control can be held to descend even when W is no longer bound to forward.
+                if !self.spectator
+                    && !tx.key_repeat()
+                    && let Some(id) = self.active
+                {
+                    self.close_tab(id, tx);
+                }
+                return true;
             }
-            return true;
-        }
-        if self.spectator {
-            return false;
-        }
-
-        // Rune handles plain Tab traversal but passes Control-Tab to the window.
-        let cycle = Chord::new(ChordKey::Tab).with(ChordMod::Ctrl);
-        let bracket = |key| {
-            tx.key_platform() == KeyPlatform::Mac
-                && primary(key).with(ChordMod::Shift).matches_tx(event, tx)
-        };
-        let previous = cycle.with(ChordMod::Shift).matches_tx(event, tx) || bracket('[');
-        let tab = if previous || cycle.matches_tx(event, tx) || bracket(']') {
-            let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) else {
-                return false;
-            };
-            let count = self.tabs.len();
-            let step = if previous { count - 1 } else { 1 };
-            self.tabs.get((index + step) % count)
-        } else if command('9') {
-            self.tabs.last()
-        } else {
-            ('1'..='8').position(command).and_then(|i| self.tabs.get(i))
+            _ if self.spectator => return false,
+            TabShortcut::Previous | TabShortcut::Next => {
+                let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active)
+                else {
+                    return false;
+                };
+                let count = self.tabs.len();
+                let step = if matches!(shortcut, TabShortcut::Previous) {
+                    count - 1
+                } else {
+                    1
+                };
+                self.tabs.get((index + step) % count)
+            }
+            TabShortcut::Last => self.tabs.last(),
+            TabShortcut::Index(index) => self.tabs.get(index),
         };
         let Some(tab) = tab else {
             return false;
@@ -2888,6 +2878,17 @@ impl App {
             }
             return true;
         }
+        let normalized;
+        let event = match event.key {
+            Key::Command(key) if event.mods.is_empty() => {
+                normalized = KeyEvent {
+                    key: Key::Command(key),
+                    mods: rune::Mods::CMD,
+                };
+                &normalized
+            }
+            _ => event,
+        };
         if self.page == Page::Viewer && self.tab_shortcut(event, tx) {
             return true;
         }
@@ -3660,6 +3661,55 @@ mod tests {
         rt.on_key = Some(App::key);
         draw(&mut rt);
         rt
+    }
+
+    #[test]
+    fn tab_chords_are_reserved_when_recording_but_saved_preview_bindings_win() {
+        for count in [1, 3] {
+            let mut rt = tab_runtime(count);
+            rt.set_system_reduced_motion(true);
+            let id = rt.state.tabs.last().unwrap().id;
+            rt.update(|s, tx| s.activate(id, tx));
+            let saved = rt.state.preferences.binding(Action::Fit);
+            rt.state.recording = Some(Action::Fit);
+            for (key, mods, text) in [
+                (rune::PhysicalKeyCode::Digit1, Mods::CMD, Some("1".into())),
+                (rune::PhysicalKeyCode::Digit1, Mods::CMD, None),
+                (rune::PhysicalKeyCode::Digit9, Mods::CMD, None),
+                (rune::PhysicalKeyCode::Tab, Mods::CTRL, None),
+                (rune::PhysicalKeyCode::Tab, Mods::CTRL | Mods::SHIFT, None),
+                (rune::PhysicalKeyCode::KeyW, Mods::CMD, None),
+            ] {
+                let input = PhysicalInput::Key {
+                    key,
+                    mods,
+                    text,
+                    pressed: true,
+                    repeat: false,
+                    consumed_mods: Mods::NONE,
+                };
+                rt.update(|s, tx| {
+                    preferences_ui::record_physical_input(s, &input, tx);
+                });
+                assert_eq!(rt.state.recording, Some(Action::Fit));
+                assert_eq!(rt.state.preferences.binding(Action::Fit), saved);
+                assert!(rt.state.notice.as_deref().unwrap().contains("tabs"));
+            }
+
+            rt.state.recording = None;
+            let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::write(&path, r#"{"bindings":{"fit":"mod+1"}}"#).unwrap();
+            rt.state.preferences = Preferences::load(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            rt.state.active_tab_mut().unwrap().finish_file(&metadata(0));
+            draw(&mut rt);
+            let fitted = camera_projection(&rt.state);
+            rt.state.camera_mut().unwrap().zoom(0.5);
+            assert!(!projections_match(fitted, camera_projection(&rt.state)));
+            press_with(&mut rt, Key::Command('1'), Mods::CMD);
+            assert_eq!(rt.state.active, Some(id));
+            assert!(projections_match(fitted, camera_projection(&rt.state)));
+        }
     }
 
     #[test]

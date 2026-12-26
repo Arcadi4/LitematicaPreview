@@ -621,16 +621,45 @@ impl WorldSettings {
     }
 }
 
+pub(crate) enum TabShortcut {
+    Close,
+    Previous,
+    Next,
+    Last,
+    Index(usize),
+}
+
+impl TabShortcut {
+    fn find(platform: KeyPlatform, matches: impl Fn(Chord) -> bool) -> Option<Self> {
+        let primary = |key| Chord::new(ChordKey::Char(key)).with(ChordMod::Primary);
+        let cycle = Chord::new(ChordKey::Tab).with(ChordMod::Ctrl);
+        let bracket =
+            |key| platform == KeyPlatform::Mac && matches(primary(key).with(ChordMod::Shift));
+        if matches(primary('w')) {
+            Some(Self::Close)
+        } else if matches(cycle.with(ChordMod::Shift)) || bracket('[') {
+            Some(Self::Previous)
+        } else if matches(cycle) || bracket(']') {
+            Some(Self::Next)
+        } else if matches(primary('9')) {
+            Some(Self::Last)
+        } else {
+            ('1'..='8')
+                .position(|key| matches(primary(key)))
+                .map(Self::Index)
+        }
+    }
+}
+
 /// Why a binding could not be assigned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conflict {
-    /// The action that already uses the key.
-    pub action: Action,
+    pub used_by: &'static str,
 }
 
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "That key is already used by {}.", self.action.title())
+        write!(f, "That key is already used by {}.", self.used_by)
     }
 }
 
@@ -752,6 +781,18 @@ impl Preferences {
             .is_some_and(|binding| binding.matches(event, tx))
     }
 
+    pub(crate) fn tab_shortcut(&self, event: &KeyEvent, tx: &Tx) -> Option<TabShortcut> {
+        let shortcut = TabShortcut::find(tx.key_platform(), |chord| chord.matches_tx(event, tx))?;
+        // Explicit bindings saved before tab shortcuts existed take precedence.
+        if PREVIEW_ACTIONS
+            .iter()
+            .any(|&action| self.matches_binding(action, event, tx))
+        {
+            return None;
+        }
+        Some(shortcut)
+    }
+
     pub(crate) fn flight_action(&self, event: &KeyEvent, tx: &Tx) -> Option<Action> {
         if matches!(event.key, Key::Escape) {
             return Some(Action::FlyExit);
@@ -812,6 +853,19 @@ impl Preferences {
         {
             return Ok(());
         }
+        if action.mode() == Mode::Preview
+            && let KeyChord::Chord(chord) = key
+        {
+            let platform = KeyPlatform::current();
+            if TabShortcut::find(platform, |reserved| {
+                chord.same_keys(&reserved, platform)
+                    || chord.with(ChordMod::Shift).same_keys(&reserved, platform)
+            })
+            .is_some()
+            {
+                return Err(Conflict { used_by: "tabs" });
+            }
+        }
         for other in Action::all(action.mode()) {
             if *other == action {
                 continue;
@@ -822,7 +876,9 @@ impl Preferences {
                 .iter()
                 .any(|bound| bound.conflicts(key))
             {
-                return Err(Conflict { action: *other });
+                return Err(Conflict {
+                    used_by: other.title(),
+                });
             }
         }
         self.bindings

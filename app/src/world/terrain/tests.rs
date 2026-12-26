@@ -1,4 +1,5 @@
 use super::*;
+use crate::world::surface::tests::{Unmapped, mesh};
 use litematica_preview_core::{
     CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo,
     PreviewOptions, SHADER_VERTEX_STRIDE, Texture, VERTEX_STRIDE, load_chunks,
@@ -224,6 +225,24 @@ fn cap_only_columns_draw_one_layer_and_release_all_storage() {
     assert_eq!((info.triangle_count, info.part_count), (0, 0));
     terrain.remove(&[coord]);
     assert_eq!(terrain.resident_bytes(0), initial);
+}
+
+#[test]
+fn a_column_for_shader_packs_reserves_its_largest_cut() {
+    let mut cells: Vec<_> = (0..3).map(|y| [1, y, 1]).collect();
+    cells.extend([[2, 0, 1], [2, 1, 1]]);
+    let mut batch = mesh(&[("stone", cells)], Some(&Unmapped));
+    let caps = batch.shaded_caps.clone().unwrap();
+    // Two blocks lie under others at the lowest layer, and one above it.
+    let reserve = caps.expose(i32::MIN, 0).geometry.len();
+    assert!(reserve > caps.expose(i32::MIN, 1).geometry.len());
+    let (coord, core) = ((0, 0, 0), batch_bytes(&batch));
+    let mut terrain = Terrain::default();
+    terrain.insert(coord, &mut batch);
+    assert_eq!(terrain.geometry_bytes(coord, core), core + reserve);
+    assert_eq!(terrain.resident_bytes(core), core + reserve);
+    terrain.remove(&[coord]);
+    assert_eq!(terrain.resident_bytes(0), 0);
 }
 
 #[test]

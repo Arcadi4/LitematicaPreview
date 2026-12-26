@@ -42,8 +42,9 @@ const SORT_STEP: f32 = 0.5;
 /// Batches [`Scene::sort_blended`] sorts per frame.
 const SORT_BATCHES: usize = 4;
 
-/// Bytes of exposed caps that share a buffer.
-const CAP_BUFFER: usize = 32 << 20;
+/// Bytes of exposed caps that share a buffer. It stays until the last of their batches is gone,
+/// so larger ones would outlive unloaded columns.
+const CAP_BUFFER: usize = 1 << 20;
 
 /// One mesh part.
 struct Part {

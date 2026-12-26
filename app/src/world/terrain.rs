@@ -150,7 +150,7 @@ impl Terrain {
     pub fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> TerrainUpdate {
         let (chunk, caps) = Chunk::extract(coord, batch);
         let isolated = chunk.isolated();
-        if isolated && caps.instances.is_empty() {
+        if isolated && chunk.cap_bytes == 0 {
             return TerrainUpdate::default();
         }
         self.replaced.add(chunk.replaced);
@@ -614,12 +614,18 @@ impl Chunk {
                 });
             }
         }
+        // Core counts the rows. The faces of a cut change with every layer, and counting those would
+        // unload columns while a cut moves. A cut through a world only has a top.
+        let exposed = batch
+            .shaded_caps
+            .as_ref()
+            .map_or(0, |caps| caps.largest_cut()[0]);
         let chunk = Self {
             faces: faces.into_boxed_slice(),
             cuts,
             cut_masks,
             cut_parts,
-            cap_bytes: caps.instances.len() + size_of_val(caps.draws.as_slice()),
+            cap_bytes: caps.instances.len() + size_of_val(caps.draws.as_slice()) + exposed,
             replaced,
         };
         (chunk, caps)

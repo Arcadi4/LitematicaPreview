@@ -365,6 +365,33 @@ fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     viewer
 }
 
+fn tab_number(kit: &Kit, digits: String, active: bool) -> El {
+    let surface = if active {
+        rune_kit::over(kit.c.pressed, kit.c.bg_base)
+    } else {
+        kit.c.bg_base
+    };
+    // Rune lets long titles use the close button's space until hover or keyboard focus.
+    row()
+        .key("tab-number")
+        .pin(None, Some(3.0), Some(6.0), Some(3.0))
+        .pl(20.0)
+        .pr(5.0)
+        .center_y()
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, surface.alpha(0.0)), (0.4, surface), (1.0, surface)],
+        )
+        .group_opacity(1.0, 0.0)
+        .inert()
+        .a11y_hidden()
+        .child(
+            text(digits)
+                .font(kit.ty.caption().features("'tnum' 1"))
+                .color(kit.alpha(kit.c.text_muted, 0.7)),
+        )
+}
+
 fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
     let active = s.active_tab().map(|tab| tab.tab_token.as_str());
     let (surface, edge) = (kit.c.bg_base, kit.c.border_muted);
@@ -376,9 +403,10 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
     let items = s.tabs.iter().enumerate().map(|(index, tab)| {
         let number = index + 1;
         let title = tab.title();
-        let mut item = TabItem::new(tab.tab_token.as_str(), format!("{number} · {title}"))
+        let close_label = format!("Close tab {number}: {title}");
+        let mut item = TabItem::new(tab.tab_token.as_str(), title)
             .help_detail(tab.location())
-            .close_label(format!("Close tab {number}: {title}"));
+            .close_label(close_label);
         item = if tab.world.is_some() {
             item.icon(Icon::Globe.glyph())
         } else if let Some(image) = s.thumbnails.get(&tab.source) {
@@ -387,21 +415,22 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
             item.icon(Icon::Cube.glyph())
         };
         item.decorate(move |mut slot, _| {
+            let digits = number.to_string();
+            let selected = s.active == Some(tab.id);
             if number <= 8 {
-                slot = slot
-                    .help_row("Select tab")
-                    .help_keys([primary, &number.to_string()]);
+                slot = slot.help_row("Select tab").help_keys([primary, &digits]);
             }
             if number == s.tabs.len() {
                 slot = slot.help_row("Select last tab").help_keys([primary, "9"]);
             }
-            if s.active == Some(tab.id) {
+            if selected {
                 slot = slot.help_row("Close tab").help_keys([primary, "W"]);
             }
             slot.radius(TAB_RADIUS)
                 .fill(surface)
                 .border(1.0, edge)
                 .clip_rounded(TAB_RADIUS)
+                .child(tab_number(kit, digits, selected))
         })
     });
     TabStrip::new("tab-strip", TabOrientation::Horizontal)

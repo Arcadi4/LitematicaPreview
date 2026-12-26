@@ -1125,6 +1125,9 @@ mod tests {
             fixture.app.poll(0.0, &mut Tx::default());
             std::thread::sleep(Duration::from_millis(2));
         }
+        // It times out on the clock that `settle` moves.
+        let notice = fixture.app.notice.take().unwrap();
+        assert!(notice.contains("“Notes”"));
         fixture.settle();
 
         let app = &fixture.app;
@@ -1132,7 +1135,6 @@ mod tests {
         let names: Vec<_> = packs.map(|pack| pack.name.as_str()).collect();
         assert_eq!(names, ["Dawn", "Dusk"]);
         assert_eq!(app.shader_pack.as_ref().unwrap().name, "Dusk");
-        assert!(app.notice.as_ref().unwrap().contains("“Notes”"));
     }
 
     /// A loaded pack and tabs 0 to 3: a schematic, an Overworld and two Nethers.

@@ -117,7 +117,8 @@ brew install --cask Arcadi4/tap/litematica-preview
 | 按编号切换标签页 | <kbd>Ctrl</kbd>+<kbd>1</kbd> 至 <kbd>8</kbd>，<kbd>Ctrl</kbd>+<kbd>9</kbd> 切到最后一个                                                        |
 | 关闭当前标签页   | <kbd>Ctrl</kbd>+<kbd>W</kbd>                                                                                                                  |
 | 重置视角         | <kbd>F</kbd>                                                                                                                                   |
-| 飞行             | 按 <kbd>V</kbd>，用 <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> 移动，<kbd>Space</kbd> 上升，<kbd>Ctrl</kbd> 下降，<kbd>Esc</kbd> 退出 |
+| 飞行             | 按 <kbd>V</kbd>，用 <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> 移动，<kbd>Esc</kbd> 退出                                              |
+| 上升、下降       | <kbd>Space</kbd> 上升，<kbd>Ctrl</kbd> 或 <kbd>Shift</kbd> 下降                                                                                |
 
 在 macOS 上，用 <kbd>⌥</kbd> 代替 <kbd>Alt</kbd>。按编号切换或关闭标签页时，用 <kbd>⌘</kbd> 代替 <kbd>Ctrl</kbd>。循环切换标签页仍用 <kbd>Ctrl</kbd>+<kbd>Tab</kbd>。镜头、浏览和飞行按键可以在 **Preferences → Controls** 中修改。
 

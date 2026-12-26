@@ -18,6 +18,7 @@
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.
 - Drag a schematic from the sidebar into a folder or another app to copy it there.
 - Previews use the faster graphics card on computers with two.
+- When one part of the window fails to draw, it shows an error with a Try Again button and the rest keeps working, where the app used to close.
 
 # v1.0.0-rc.4
 

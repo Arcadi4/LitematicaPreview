@@ -1,3 +1,5 @@
+use std::hash::Hash;
+
 use litematica_preview_core::Liquid;
 use rune::{
     Cursor, Cx, Edge, Effect, El, Key, Phase, PointerButton, Spring, SpringPair, Stagger,
@@ -78,11 +80,15 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
         Page::TexturePacks => {
-            let body = texture_packs_ui::view(s, &kit, &mut layers);
+            let body = contained(&kit, "texture-packs-body", (), &mut layers, |layers| {
+                texture_packs_ui::view(s, &kit, layers)
+            });
             page_shell(cx, &kit, "Texture Packs", body)
         }
         Page::ShaderPacks => {
-            let body = shader_packs_ui::view(s, &kit, &mut layers);
+            let body = contained(&kit, "shader-packs-body", (), &mut layers, |layers| {
+                shader_packs_ui::view(s, &kit, layers)
+            });
             page_shell(cx, &kit, "Shader Packs", body)
         }
     }
@@ -100,6 +106,63 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
     });
     rune_kit::root(base, layers)
+}
+
+/// What `build` draws, or an error in its place if it panics, so that the rest of the window
+/// keeps working. It draws again when `retry` changes or the user asks for it. The menus it
+/// opens go to `layers`.
+fn contained(
+    kit: &Kit,
+    key: &'static str,
+    retry: impl Hash,
+    layers: &mut Vec<El>,
+    build: impl FnOnce(&mut Vec<El>) -> El,
+) -> El {
+    let mut menus = Vec::new();
+    let mut failed = false;
+    let part = rune::panic_boundary(
+        key,
+        retry,
+        || build(&mut menus),
+        |report| {
+            failed = true;
+            crashed(kit, key, report.message())
+        },
+    );
+    if !failed {
+        layers.append(&mut menus);
+    }
+    part
+}
+
+fn crashed(kit: &Kit, key: &'static str, message: &str) -> El {
+    col()
+        .key(format!("{key}-crashed"))
+        .role("alert")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(8.0)
+        .center()
+        .child(
+            text("This part of the app stopped working.")
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .wrap(),
+        )
+        .child(
+            text(message)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap_anywhere(),
+        )
+        .child(
+            Button::new("Try Again")
+                .on_press(move |_: &mut App, tx: &mut Tx| tx.recover_panic_at(key))
+                .build(kit)
+                .key("try-again"),
+        )
 }
 
 pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: &str) -> El {
@@ -123,7 +186,9 @@ pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: &str) -> El {
 }
 
 fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let main = viewer(s, kit, layers);
+    let main = contained(kit, "viewer-body", s.active, layers, |layers| {
+        viewer(s, kit, layers)
+    });
     let mut toolbar = Toolbar::new();
     if !s.tabs.is_empty() {
         let mut strip = tabs(s, cx, kit);
@@ -172,7 +237,9 @@ fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(library_ui::sidebar(s, kit, layers));
+        .child(contained(kit, "sidebar-body", (), layers, |layers| {
+            library_ui::sidebar(s, kit, layers)
+        }));
     if !s.tabs.is_empty() {
         sidebar = sidebar.child(home_button(kit));
     }
@@ -1233,7 +1300,11 @@ fn toasts(s: &App, kit: &Kit) -> El {
 fn preferences(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
     let mut pane = s.sidebar;
     pane.set_open(true);
-    SplitView::new(preferences_ui::view(s, kit))
+    let section = s.preferences_section.title();
+    let body = contained(kit, "preferences-body", section, &mut Vec::new(), |_| {
+        preferences_ui::view(s, kit)
+    });
+    SplitView::new(body)
         .sidebar(
             &pane,
             |s: &mut App| &mut s.sidebar,

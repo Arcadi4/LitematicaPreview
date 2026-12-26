@@ -1,6 +1,7 @@
 use std::hash::Hash;
 
 use litematica_preview_core::Liquid;
+use litematica_shaderpack::source::World as ShaderWorld;
 use rune::{
     Cursor, Cx, Effect, El, Key, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
     Transition, Tx, WheelEvent, col, el, icon, row, text,
@@ -20,6 +21,7 @@ use crate::icons::Icon;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
+use crate::resources::{DIMENSIONS, dimension_name};
 use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
@@ -347,14 +349,6 @@ fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .child(content);
-    if s.active.is_some() {
-        viewer = viewer.child(
-            stage_caption(s, kit)
-                .transition(instant_exit(Transition::opacity().springs(OVERLAY_SPRINGS)))
-                .instant_changes()
-                .absolute(8.0, 8.0),
-        );
-    }
     if s.dropping {
         viewer = viewer.child(drop_overlay(
             kit,
@@ -649,7 +643,21 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         preview = preview.child(load_placeholder(image));
     }
     let mut preview = preview
-        .child(export_controls(s, kit))
+        .child(
+            row()
+                .key("preview-header")
+                .pin(Some(8.0), Some(8.0), Some(8.0), None)
+                .gap(4.0)
+                .child(
+                    stage_caption(s, kit)
+                        .shrink()
+                        .min_w(0.0)
+                        .transition(instant_exit(Transition::opacity().springs(OVERLAY_SPRINGS)))
+                        .instant_changes(),
+                )
+                .child(el().grow(1.0).inert())
+                .child(export_controls(s, kit, layers)),
+        )
         .child(view_controls(s, kit, layers));
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
@@ -1116,6 +1124,9 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
                 .child(
                     text(label)
                         .key("load-progress")
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap()
                         .font(kit.ty.small)
                         .color(kit.c.text_base),
                 )
@@ -1137,6 +1148,7 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
             .child(
                 text(error)
                     .key("preview-error")
+                    .shrink()
                     .min_w(0.0)
                     .font(kit.ty.small)
                     .color(kit.c.text_base)
@@ -1463,12 +1475,47 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .child(appearance)
 }
 
-fn export_controls(s: &App, kit: &Kit) -> El {
+fn dimension_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let current = s.shader_world();
+    let trigger = Button::new(dimension_name(current))
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .trailing(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted))
+        .help("Choose the preview dimension")
+        .expanded(s.dimension_menu.is_open())
+        .build(kit);
+    let mut menu = Menu::new("dimension-menu")
+        .label("Dimension")
+        .placement(Placement::BottomEnd)
+        .trigger(trigger)
+        .open_state(&s.dimension_menu, |s: &mut App| &mut s.dimension_menu);
+    if s.dimension_menu.is_open() {
+        for dimension in DIMENSIONS {
+            let key = match dimension {
+                ShaderWorld::Overworld => "dimension-overworld",
+                ShaderWorld::Nether => "dimension-nether",
+                ShaderWorld::End => "dimension-end",
+            };
+            menu = menu.item(
+                MenuItem::new(dimension_name(dimension))
+                    .key(key)
+                    .radio(dimension == current)
+                    .on_select_tx(move |s: &mut App, tx| s.select_dimension(dimension, tx)),
+            );
+        }
+    }
+    menu.build(kit, layers)
+}
+
+fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     viewport_overlay(kit)
         .key("export-controls")
-        .pin(None, Some(8.0), Some(8.0), None)
         .gap(2.0)
+        .children(
+            s.can_select_dimension()
+                .then(|| dimension_menu(s, kit, layers)),
+        )
         .child(
             CopyButton::on_press_tx(|s: &mut App, _| s.copy_image())
                 .icon(Icon::Copy.glyph())
@@ -1498,10 +1545,14 @@ fn export_controls(s: &App, kit: &Kit) -> El {
 }
 
 fn preview_metadata(kit: &Kit, counts: String) -> El {
-    viewport_overlay(kit)
-        .key("preview-metadata")
-        .inert()
-        .child(text(counts).font(kit.ty.small).color(kit.c.text_muted))
+    viewport_overlay(kit).key("preview-metadata").inert().child(
+        text(counts)
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .shrink()
+            .min_w(0.0)
+            .wrap(),
+    )
 }
 
 fn toast_entry(toast: El) -> El {

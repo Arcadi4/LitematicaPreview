@@ -34,6 +34,8 @@ See your build in the light of an Iris or OptiFine shader pack, at any time of d
 
 Download Photon, Complementary, BSL and other recommended packs from Modrinth inside the app, or import a ZIP. Select a pack to use it in perspective view.
 
+Use the dimension menu in the preview to see the same schematic in the Overworld, the Nether or The End. Each tab remembers its own dimension.
+
 ### Cut builds and worlds open
 
 Drag the layer rail down to look into rooms and caves. In a world, cut ground is flat, dark and outlined, so you can tell it from a cave floor at any distance. Hide water and lava to see what is below them. In a schematic, you can show a single layer and build along.

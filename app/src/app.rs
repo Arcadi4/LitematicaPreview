@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use litematica_preview_core::Liquid;
 use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
+use litematica_shaderpack::source::World as ShaderWorld;
 use parking_lot::Mutex;
 use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
 
@@ -264,6 +265,7 @@ pub(crate) struct Tab {
     pub id: u64,
     pub tab_token: String,
     pub source: Source,
+    pub schematic_dimension: ShaderWorld,
     pub camera: Camera,
     pub interacted: bool,
     /// Whether the first preview payload has framed this tab.
@@ -277,6 +279,17 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn is_schematic(&self) -> bool {
+        match &self.source {
+            Source::Demo(_) => true,
+            Source::Woodlands(_) => false,
+            // A loose region or one opened without streaming has no world.
+            Source::File(path) => path
+                .extension()
+                .is_some_and(|extension| !extension.eq_ignore_ascii_case("mca")),
+        }
+    }
+
     pub(crate) fn title(&self) -> String {
         self.world
             .as_ref()
@@ -376,6 +389,7 @@ pub(crate) struct App {
     pub(crate) library_menu: rune_kit::MenuState,
     pub(crate) camera_menu: rune_kit::MenuState,
     pub(crate) view_menu: rune_kit::MenuState,
+    pub(crate) dimension_menu: rune_kit::MenuState,
     /// The tree row whose menu is open, and where.
     pub(crate) row_menu: Option<(String, PointerPress)>,
     browse_direction: isize,
@@ -549,6 +563,7 @@ impl App {
             library_menu: rune_kit::MenuState::default(),
             camera_menu: rune_kit::MenuState::new(),
             view_menu: rune_kit::MenuState::new(),
+            dimension_menu: rune_kit::MenuState::new(),
             row_menu: None,
             browse_direction: 1,
             capture: None,
@@ -1257,6 +1272,7 @@ impl App {
             id,
             tab_token: id.to_string(),
             source,
+            schematic_dimension: ShaderWorld::Overworld,
             camera,
             interacted: false,
             loaded: false,
@@ -1591,6 +1607,7 @@ impl App {
         for menu in [
             &mut self.camera_menu,
             &mut self.view_menu,
+            &mut self.dimension_menu,
             &mut self.texture_ui.picker,
             &mut self.shader_ui.packs.picker,
         ] {
@@ -2387,6 +2404,20 @@ impl App {
         );
     }
 
+    pub(crate) fn can_select_dimension(&self) -> bool {
+        self.active_tab().is_some_and(Tab::is_schematic)
+    }
+
+    pub(crate) fn select_dimension(&mut self, dimension: ShaderWorld, _: &mut Tx) {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.is_schematic()
+            && tab.schematic_dimension != dimension
+        {
+            tab.schematic_dimension = dimension;
+            self.follow_dimension();
+        }
+    }
+
     pub(crate) fn toggle_grid(&mut self) {
         self.grid = !self.grid;
         for tab in &mut self.tabs {
@@ -3017,6 +3048,7 @@ mod tests {
             id: 0,
             tab_token: "0".into(),
             source,
+            schematic_dimension: ShaderWorld::Overworld,
             camera,
             interacted: false,
             loaded: true,
@@ -4903,6 +4935,73 @@ mod tests {
         draw(&mut rt);
         assert_eq!(copy_label(&rt), "Copy image");
         assert_ne!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+    }
+
+    #[test]
+    fn choosing_a_dimension_keeps_the_cut_and_camera_and_leaves_room_for_export() {
+        let cut = LayerRange::new(4, 12);
+        let mut app = ready_app(Some(cut));
+        let mut counts = metadata(0);
+        counts.block_count = 1_234_567_890;
+        counts.triangle_count = 12_345_678_901;
+        app.preview = Preview::Ready(counts);
+        app.sidebar.set_open(true);
+        let camera = app.camera_mut().unwrap();
+        camera.orbit(31.0, -17.0);
+        camera.set_orthographic(true);
+        let mut rt = runtime(app);
+        rt.set_viewport((680.0, 480.0), 1.0);
+        draw(&mut rt);
+        let projection = camera_projection(&rt.state);
+        let (stats, _) = rt.presented("preview-metadata").unwrap();
+        let (controls, _) = rt.presented("export-controls").unwrap();
+        assert!(stats[0] + stats[2] <= controls[0]);
+        click(&mut rt, "dimension-menu-trigger");
+        click(&mut rt, "dimension-nether");
+        assert!(!rt.state.dimension_menu.is_open());
+        assert_eq!(rt.state.shader_world(), ShaderWorld::Nether);
+        assert_eq!(rt.state.section(), Some(cut));
+        assert!(projections_match(projection, camera_projection(&rt.state)));
+        click(&mut rt, "copy-image");
+        assert!(matches!(rt.state.capture, Some(Capture::Copy)));
+    }
+
+    #[test]
+    fn schematic_demos_keep_independent_dimensions_across_tab_switches() {
+        let mut app = App::new();
+        let tx = &mut Tx::default();
+        app.open_demos(tx);
+        let first = app.active.unwrap();
+        let second = app.tabs[1].id;
+        app.select_dimension(ShaderWorld::End, tx);
+        app.activate(second, tx);
+        assert_eq!(app.shader_world(), ShaderWorld::Overworld);
+        app.select_dimension(ShaderWorld::Nether, tx);
+        app.activate(first, tx);
+        assert_eq!(app.shader_world(), ShaderWorld::End);
+        app.activate(second, tx);
+        assert_eq!(app.shader_world(), ShaderWorld::Nether);
+    }
+
+    #[test]
+    fn regions_keep_their_source_dimension_even_without_streaming() {
+        let mut app = App::new();
+        app.preferences.world.enabled = false;
+        let mut rt = runtime(app);
+        for (path, expected) in [
+            ("/tmp/loose.MCA", ShaderWorld::Overworld),
+            ("/tmp/save/DIM-1/region/r.0.0.mca", ShaderWorld::Nether),
+        ] {
+            rt.update(|app, tx| {
+                let id = app.add_tab(file(path), None);
+                app.activate(id, tx);
+                app.select_dimension(ShaderWorld::End, tx);
+                app.preview = Preview::Ready(metadata(0));
+            });
+            draw(&mut rt);
+            assert_eq!(rt.state.shader_world(), expected);
+            assert!(rt.find("dimension-menu-trigger").is_none());
+        }
     }
 
     #[test]

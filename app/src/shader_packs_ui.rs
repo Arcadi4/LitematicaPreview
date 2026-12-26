@@ -225,8 +225,13 @@ impl App {
 
     /// The dimension of the active tab.
     pub(crate) fn shader_world(&self) -> World {
-        self.active_tab()
-            .map_or(World::Overworld, |tab| tab.source.shader_world())
+        self.active_tab().map_or(World::Overworld, |tab| {
+            if tab.is_schematic() {
+                tab.schematic_dimension
+            } else {
+                tab.source.shader_world()
+            }
+        })
     }
 
     /// Loads the active pack for the dimension of the active tab, unless the newest load is
@@ -1278,6 +1283,7 @@ mod tests {
             id,
             tab_token: id.to_string(),
             source: Source::File(path.into()),
+            schematic_dimension: World::Overworld,
             camera: Camera::new(),
             interacted: false,
             loaded: true,
@@ -1669,6 +1675,32 @@ mod tests {
         app.fit_camera(&mut Tx::default());
         assert!(app.pack_lights_view());
         assert!(app.preferences.schematic_orthographic);
+    }
+
+    #[test]
+    fn a_schematic_changes_dimension_without_drawing_the_previous_pack_or_reloading_geometry() {
+        let mut fixture = dimensions();
+        let app = &mut fixture.app;
+        let tx = &mut Tx::default();
+        app.activate(0, tx);
+        app.preview = preview();
+        assert!(app.pack_lights_view());
+        app.select_dimension(World::Nether, tx);
+        assert!(!app.pack_lights_view());
+        app.select_dimension(World::End, tx);
+        assert_eq!(app.shader_world(), World::End);
+        fixture.settle();
+
+        let app = &mut fixture.app;
+        let pack = app.shader_pack.clone().unwrap();
+        assert_eq!(pack.world, World::End);
+        assert!(app.pack_lights_view());
+        assert!(matches!(app.preview, Preview::Ready(_)));
+        app.activate(1, tx);
+        assert!(!app.pack_lights_view());
+        app.activate(0, tx);
+        assert!(app.pack_lights_view());
+        assert!(Arc::ptr_eq(&pack, app.shader_pack.as_ref().unwrap()));
     }
 
     #[test]

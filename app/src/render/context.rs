@@ -104,6 +104,7 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     fog: bool,
+    world: World,
     /// Minute of the day that places the sun over a streamed world.
     sun: Option<f32>,
     /// Whether cut ground stands out from the rest.
@@ -204,6 +205,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            world: World::Overworld,
             sun: None,
             highlight_cut: false,
             sky: None,
@@ -238,6 +240,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            world: World::Overworld,
             sun: None,
             highlight_cut: false,
             sky: None,
@@ -420,7 +423,9 @@ impl LiveScene {
     pub(crate) fn set_world_sun(&mut self, minute: Option<f32>) {
         if self.sun != minute {
             self.sun = minute;
-            self.revision = self.revision.wrapping_add(1);
+            if self.world == World::Overworld {
+                self.revision = self.revision.wrapping_add(1);
+            }
         }
     }
 
@@ -431,9 +436,9 @@ impl LiveScene {
         }
     }
 
-    /// Draws `background` at `minute` of the day behind the built-in render, in captures too.
-    /// [`WorldBackground::Original`] or no minute leaves the background transparent. Shader
-    /// packs draw their own sky.
+    /// Draws `background` behind the built-in Overworld render, in captures too. Other
+    /// dimensions, [`WorldBackground::Original`] and no minute leave the background transparent.
+    /// Shader packs draw their own sky.
     pub(crate) fn set_world_sky(&mut self, minute: Option<f32>, background: WorldBackground) {
         let floating_islands = match background {
             WorldBackground::Original => None,
@@ -448,8 +453,12 @@ impl LiveScene {
         self.diorama = Some(frame);
     }
 
+    fn sky_settings(&self) -> Option<(f32, bool)> {
+        self.sky.filter(|_| self.world == World::Overworld)
+    }
+
     fn world_sky(&self, camera: &Camera) -> Option<DaylightFrame> {
-        self.sky.map(|(minute, floating_islands)| {
+        self.sky_settings().map(|(minute, floating_islands)| {
             DaylightFrame::world(camera, minute, floating_islands)
         })
     }
@@ -468,11 +477,11 @@ impl LiveScene {
         }
     }
 
-    /// Draws perspective views with `pack`, lit at `minute` of the day. It takes over once all
-    /// geometry has the vertex layout packs read, and only if it was loaded for `world`, the
-    /// dimension of this scene.
+    /// Sets the dimension for both built-in and pack lighting. A matching pack takes over
+    /// perspective views once all geometry has the vertex layout packs read.
     pub(crate) fn set_shader_pack(&mut self, pack: Option<Arc<Pack>>, world: World, minute: f32) {
-        if self.pack.set(pack, world, minute) {
+        if self.pack.set(pack, minute) || self.world != world {
+            self.world = world;
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -559,7 +568,7 @@ impl LiveScene {
         let scene_frame = self.scene_frame(camera, size.1);
         let grid_visible = camera.grid_visible();
         let hidden_liquids = camera.hidden_liquids();
-        let pack = self.pack.drawing(camera, self.scene.as_ref());
+        let pack = self.pack.drawing(self.world, camera, self.scene.as_ref());
         let mut daylight = self.diorama;
         if daylight.is_none() && pack.is_none() {
             daylight = self.world_sky(camera);
@@ -644,6 +653,7 @@ impl LiveScene {
         let sun = self.encode_shadow(encoder, &mut targets.shadow, camera, true);
         self.pipelines.write_environment(
             &self.queue,
+            self.world,
             self.fog.then_some(camera),
             self.transition,
             sun.as_ref().map(|(view, frame)| (view, frame)),
@@ -727,7 +737,7 @@ impl LiveScene {
         if let Some(scene) = &mut self.scene {
             scene.expose(camera.drawn_layers());
         }
-        let pack = self.pack.drawing(camera, self.scene.as_ref());
+        let pack = self.pack.drawing(self.world, camera, self.scene.as_ref());
         if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
             scene.sort_blended(camera.eye_position());
             let frame = self
@@ -793,6 +803,7 @@ impl LiveScene {
         let sun = self.encode_shadow(encoder, &mut self.targets.lock().shadow, camera, false);
         self.pipelines.write_environment(
             &self.queue,
+            self.world,
             None,
             ColumnTransition::default(),
             sun.as_ref().map(|(view, frame)| (view, frame)),
@@ -809,6 +820,9 @@ impl LiveScene {
         camera: &Camera,
         animate: bool,
     ) -> Option<(ShadowView, FrameCamera)> {
+        if self.world != World::Overworld {
+            return None;
+        }
         let scene = self.scene.as_ref()?;
         let view = ShadowView::new(self.sun?, camera)?;
         let frame = view.frame(camera.frame_camera(false));
@@ -896,7 +910,8 @@ impl LiveScene {
             multiview_mask: None,
         });
         let diorama = self.diorama.as_ref().filter(|_| animate);
-        let daylight = (diorama.is_some() || self.sky.is_some()).then(|| self.daylight());
+        let daylight =
+            (diorama.is_some() || self.sky_settings().is_some()).then(|| self.daylight());
         if let Some(daylight) = daylight {
             daylight.draw_behind(&mut pass);
         }
@@ -1386,6 +1401,7 @@ pub(crate) mod tests {
     use litematica_preview_core::{
         CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
     };
+    use litematica_shaderpack::source::World;
     use rune::wgpu;
 
     pub(crate) const SIDE: u32 = 256;
@@ -1693,6 +1709,69 @@ pub(crate) mod tests {
         });
         assert!(encode_once(&gpu.device, &mut scene, &camera).1);
         assert!(!encode_once(&gpu.device, &mut scene, &camera).1);
+    }
+
+    #[test]
+    fn switching_dimensions_relights_translucent_blocks_without_a_pack() {
+        use crate::world::terrain::tests::animated_frame;
+
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut batch = column((0, 0), &[([4.0, 12.0], 2)]);
+        batch.parts[0].alpha_mode = 2;
+        batch.textures[0].pixels[3] = 160;
+        let mut scene = load(&gpu, &batch, Caps::default());
+        scene.advance_terrain(1.0, true);
+        let mut camera = Camera::new();
+        camera.resize(128.0, 128.0);
+        camera.set_model_bounds(batch.info.min, batch.info.max);
+        camera.preset(Preset::Top);
+        let mut render = |world| {
+            scene.set_shader_pack(None, world, 720.0);
+            let image = capture(&mut scene, &camera);
+            let live =
+                animated_frame(&gpu.device, &gpu.queue, &mut scene, &camera, 0.0).into_rgba();
+            let pixel = middle(&image, SIDE);
+            assert_eq!(pixel, middle(&live, 128), "{world:?}");
+            assert_eq!(&image[..4], &[0; 4]);
+            assert_eq!(&live[..4], &[0; 4]);
+            assert!(pixel[3].abs_diff(160) <= 1, "{world:?}: {pixel:?}");
+            pixel
+        };
+        let neutral = render(World::Overworld);
+        assert_eq!(neutral[0], neutral[1]);
+        assert_eq!(neutral[1], neutral[2]);
+        let [red, green, blue, _] = render(World::Nether);
+        assert!(red > green && green > blue, "Nether: {red} {green} {blue}");
+        let [red, green, blue, _] = render(World::End);
+        assert!(blue > red && red > green, "End: {red} {green} {blue}");
+        assert_eq!(render(World::Overworld), neutral);
+    }
+
+    #[test]
+    fn sunless_worlds_ignore_the_sky_and_changes_to_the_time() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let batch = column((0, 0), &[([0.0, 16.0], 0)]);
+        let mut scene = load(&gpu, &batch, Caps::default());
+        let camera = overhead((0, 0), 32.0);
+        for world in [World::Nether, World::End] {
+            scene.set_shader_pack(None, world, 600.0);
+            scene.set_world_sun(Some(600.0));
+            scene.set_world_sky(Some(600.0), WorldBackground::Sky);
+            assert!(encode_once(&gpu.device, &mut scene, &camera).1);
+            let morning = capture(&mut scene, &camera);
+            assert_eq!(&morning[..4], &[0; 4]);
+            scene.set_world_sun(Some(1020.0));
+            scene.set_world_sky(Some(1020.0), WorldBackground::FloatingIslands);
+            scene.set_shader_pack(None, world, 1020.0);
+            assert!(!encode_once(&gpu.device, &mut scene, &camera).1);
+            assert!(capture(&mut scene, &camera) == morning);
+        }
+        scene.set_shader_pack(None, World::Overworld, 1020.0);
+        assert_eq!(capture(&mut scene, &camera)[3], 255);
     }
 
     #[test]

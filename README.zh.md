@@ -4,7 +4,7 @@
   <h1>Litematica Preview</h1>
   <p><strong>不用启动游戏，就能以 3D 方式查看 Minecraft 投影和存档。</strong></p>
 
-[![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?include_prereleases&style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
+[![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
 
 **[下载 Windows、macOS 和 Linux 版](https://github.com/Arcadi4/LitematicaPreview/releases)**
 
@@ -18,13 +18,14 @@
 
 <!-- README-I18N:END -->
 
+> [!WARNING]
+> **还在使用 Windows 版 v0.7.x 或更早版本？** 旧版无法自动升级到 v1.0.0。请[下载最新版](https://github.com/Arcadi4/LitematicaPreview/releases/latest)并手动安装。材质包和应用配置将会丢失。
+
 <p align="center">
   <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/shaders.webp" alt="应用窗口中的金色塔楼和绿色圆顶宫殿，由 Photon 光影包渲染，太阳低垂" width="100%"/>
 </p>
 
 免费的桌面应用，可以离线使用，自带 Minecraft 原版材质。支持 `.litematic`、`.schem`、`.schematic`、`.nbt`、`.snbt`、`.mcstructure`、`.nusn` 文件，以及 Java 版世界（`.mca`）。
-
-*光影包、推荐包、切开世界、隐藏水和岩浆、天空、文件夹树将随下一个版本推出，v1.0.0-rc.4 尚不包含。*
 
 ## 功能
 
@@ -85,7 +86,7 @@
 <details>
 <summary><strong>macOS</strong></summary>
 
-打开适用于 Apple 芯片（`aarch64`）或 Intel（`x86_64`）的 `.dmg`，把应用拖进“应用程序”。从 1.0.0 正式版起，也可以用 Homebrew 安装：
+打开适用于 Apple 芯片（`aarch64`）或 Intel（`x86_64`）的 `.dmg`，把应用拖进“应用程序”。也可以用 Homebrew 安装：
 
 ```bash
 brew install --cask Arcadi4/tap/litematica-preview

@@ -4,7 +4,7 @@
   <h1>Litematica Preview</h1>
   <p><strong>Open your Minecraft builds and worlds in 3D, without starting the game.</strong></p>
 
-[![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?include_prereleases&style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
+[![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
 
 **[Download for Windows, macOS and Linux](https://github.com/Arcadi4/LitematicaPreview/releases)**
 
@@ -18,13 +18,14 @@
 
 <!-- README-I18N:END -->
 
+> [!WARNING]
+> **Using v0.7.x or earlier on Windows?** The old updater cannot install v1.0.0. [Download the latest release](https://github.com/Arcadi4/LitematicaPreview/releases/latest) manually to make a fresh install. You will lose your preferences and configured texture packs.
+
 <p align="center">
   <img src="https://www.github.com/Arcadi4/LitematicaPreview/raw/main/assets/readme/shaders.webp" alt="A palace with golden towers and green domes in the app window, lit by a low sun under the Photon shader pack" width="100%"/>
 </p>
 
 A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
-
-*Coming in the next release, not in v1.0.0-rc.4: shader packs, recommended packs, world cuts, hidden water and lava, skies, and the folder tree.*
 
 ## Features
 
@@ -85,7 +86,7 @@ Download the file for your system from the [release page](https://github.com/Arc
 <details>
 <summary><strong>macOS</strong></summary>
 
-Open the `.dmg` for Apple silicon (`aarch64`) or Intel (`x86_64`) and drag the app to Applications. From the stable 1.0.0 release on, Homebrew works too:
+Open the `.dmg` for Apple silicon (`aarch64`) or Intel (`x86_64`) and drag the app to Applications. Or install with Homebrew:
 
 ```bash
 brew install --cask Arcadi4/tap/litematica-preview

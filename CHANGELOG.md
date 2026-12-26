@@ -16,6 +16,7 @@
 - See how many items a closed folder holds in a pill beside its name. The pill next to the sidebar title counts everything listed, or the matches while you filter.
 - See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.
+- Drag a schematic from the sidebar into a folder or another app to copy it there.
 - Previews use the faster graphics card on computers with two.
 
 # v1.0.0-rc.4

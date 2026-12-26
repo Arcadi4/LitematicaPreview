@@ -1,7 +1,7 @@
 //! The viewer's sidebar: the open [`Library`](crate::library::Library) as a tree, or the ways
 //! to open one.
 
-use rune::{Color, El, Key, Transition, Tx, col, el, icon, row, text};
+use rune::{Color, DragItem, El, Key, Transition, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{
     ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Spinner, State, TextInput,
@@ -419,7 +419,14 @@ fn tree(s: &App, kit: &Kit) -> El {
                 .size(GLYPH, GLYPH)
                 .a11y_hidden()
                 .child(glyph);
-            watched(built.child(thumbnail), row.id)
+            let built = watched(built.child(thumbnail), row.id);
+            match item.path() {
+                Some(path) => {
+                    let path = path.to_owned();
+                    built.drag_out(move |_: &App| Some(DragItem::new().file(&path)))
+                }
+                None => built,
+            }
         }
         None => built,
     })

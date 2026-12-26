@@ -4851,6 +4851,87 @@ mod tests {
     }
 
     #[test]
+    fn preview_time_moves_the_world_sun_without_orbiting() {
+        let mut app = world_app(None);
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        app.preferences_path = path.clone();
+        app.preferences = Preferences::default();
+        app.apply_preview_preferences();
+        app.streamer = Some(world::Streamer::idle(app.load_id, &[(64.5, false)]));
+        let shader_time = app.preferences.shader_time;
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        rt.set_viewport((680.0, 480.0), 1.0);
+        draw(&mut rt);
+
+        let camera = camera_projection(&rt.state);
+        let ([x, y, w, h], _) = rt.presented("preview-time").expect("world time slider");
+        let (start, end, y) = (x + w * 0.25, x + w * 0.75, y + h * 0.5);
+        rt.pointer_move(start, y);
+        rt.pointer_down(start, y);
+        rt.frame(0.0);
+        assert!(rt.state.world_sun().unwrap() < 720.0);
+        rt.pointer_move(end, y);
+        rt.frame(0.0);
+        let afternoon = rt.state.world_sun().unwrap();
+        assert!(afternoon > 720.0);
+        rt.state.preference_writer.flush();
+        assert!(!path.exists(), "dragging is a live preview");
+        rt.pointer_up(end, y);
+        draw(&mut rt);
+        rt.state.preference_writer.flush();
+        let saved = Preferences::load(&path).unwrap();
+        assert_eq!(saved.world.sun_minute as f32, afternoon);
+
+        rt.update(|_, tx| tx.focus("preview-time", true));
+        draw(&mut rt);
+        press(&mut rt, Key::Right);
+        rt.state.preference_writer.flush();
+        let saved = Preferences::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(rt.state.world_sun(), Some(afternoon + 15.0));
+        assert_eq!(saved.world.sun_minute as f32, afternoon + 15.0);
+        assert_eq!(saved.shader_time, shader_time);
+        assert!(projections_match(camera, camera_projection(&rt.state)));
+    }
+
+    #[test]
+    fn preview_time_leaves_room_for_the_camera_and_hides_during_flight() {
+        let mut app = world_app(None);
+        app.preferences = Preferences::default();
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        rt.set_viewport((680.0, 480.0), 1.0);
+        draw(&mut rt);
+        assert!(rt.find("preview-time").is_none());
+        rt.update(|s, _| {
+            s.streamer = Some(world::Streamer::idle(s.load_id, &[(64.5, false)]));
+        });
+        draw(&mut rt);
+        let (stats, _) = rt.presented("preview-metadata").unwrap();
+        let (time, _) = rt.presented("time-controls").unwrap();
+        let (rail, _) = rt.presented("section-rail").unwrap();
+        assert!(stats[1] + stats[3] <= time[1]);
+        let x = time[0] + time[2] + 12.0;
+        let y = time[1] + time[3] * 0.5;
+        assert!(x < rail[0]);
+        let camera = camera_projection(&rt.state);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 24.0, y);
+        rt.frame(0.0);
+        rt.pointer_up(x + 24.0, y);
+        draw(&mut rt);
+        assert!(!projections_match(camera, camera_projection(&rt.state)));
+
+        click(&mut rt, "spectator");
+        assert!(rt.state.spectator && rt.find("preview-time").is_none());
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("preview-time").is_some());
+    }
+
+    #[test]
     fn camera_angles_and_projection_change_independently_in_the_viewer() {
         let mut rt = runtime(ready_app(Some(LayerRange::new(4, 12))));
         rt.set_system_reduced_motion(true);

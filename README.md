@@ -30,7 +30,7 @@ A free desktop app that works offline, with Minecraft's textures included. It op
 
 ### Light it with a shader pack
 
-See your build in the light of an Iris or OptiFine shader pack, at any time of day. The picture above uses Photon.
+See your build in the light of an Iris or OptiFine shader pack. The picture above uses Photon. In the Overworld, drag the time slider in the preview to change the lighting. Streamed worlds have their own slider even without a shader pack.
 
 Download Photon, Complementary, BSL and other recommended packs from Modrinth inside the app, or import a ZIP. Select a pack to use it in perspective view.
 

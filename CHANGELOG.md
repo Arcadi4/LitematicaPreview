@@ -23,6 +23,7 @@
 - See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
 - See schematics appear, change and disappear in the sidebar while other apps work in the opened folder, and get the offer to reload an open schematic as soon as it is saved.
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.
+- Adjust the time of day in the preview for streamed Overworld terrain and for Overworld schematics lit by a shader pack.
 - Drag a schematic from the sidebar into a folder or another app to copy it there.
 - Previews use the faster graphics card on computers with two.
 - When one part of the window fails to draw, it shows an error with a Try Again button and the rest keeps working, where the app used to close.

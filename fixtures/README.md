@@ -28,8 +28,9 @@
   Each archive contains one Java Edition Anvil region, `r.0.0.mca`
   (`DataVersion` 5023). It spans chunks X and Z 0–31, with the first view
   centred at block X 256, Z 256.
-  - The Nether (Y 0–102) has an open roof to expose the lava basin, caves,
-    glowstone and giant fungi around the fortress bridge.
+  - The Nether (Y 0–127) has a vaulted netherrack ceiling capped with bedrock.
+    Set the top visible layer to Y 102 to see the fortress bridge, lava basin
+    and giant fungi below it.
   - The End (Y 9–113) has a central island with an exit portal and ten
     obsidian pillars. Smaller islands across the void carry chorus plants
     and End cities.

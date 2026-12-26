@@ -32,7 +32,7 @@
 
 用 Iris 或 OptiFine 光影包渲染你的建筑，时间可以随意选择。上图使用的是 Photon。
 
-可在应用内从 Modrinth 下载 Photon、Complementary、BSL 等推荐光影包，也可导入 ZIP 文件。光影在透视视角下生效。
+可在应用内从 Modrinth 下载 Photon、Complementary、BSL 等推荐光影包，也可导入 ZIP 文件。选中光影包后，它会在透视视角下生效。
 
 ### 切开建筑和世界
 
@@ -63,7 +63,8 @@
 - 大型投影分块加载，加载时就可以转动视角。
 - 下载推荐的材质包，或导入自己的资源包，拖动即可调整顺序。
 - 复制当前画面，或保存为 PNG、JPEG。
-- 切换透视和正交视角，或直接跳到等轴测、俯视角度。
+- 切换镜头角度时，投影方式保持不变。可以在 **Camera** 菜单中切换透视和正交视角。
+- 点击 **Textures** 或 **Shaders**，对比原版材质或内置光照下的效果。已选的材质包和光影包会保留。
 
 ## 安装
 
@@ -106,10 +107,15 @@ brew install --cask Arcadi4/tap/litematica-preview
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | 打开             | 把文件或文件夹拖进窗口                                                                                                                         |
 | 旋转、平移、缩放 | 左键拖动、右键拖动、滚轮                                                                                                                       |
+| 旋转、平移视角   | 方向键旋转，按住 <kbd>Shift</kbd> 再按方向键平移                                                                                              |
+| 切换文件         | 在预览区按 <kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>Alt</kbd>+<kbd>→</kbd>                                                                           |
+| 循环切换标签页   | <kbd>Ctrl</kbd>+<kbd>Tab</kbd>，加按 <kbd>Shift</kbd> 反向切换                                                                                 |
+| 按编号切换标签页 | <kbd>Ctrl</kbd>+<kbd>1</kbd> 至 <kbd>8</kbd>，<kbd>Ctrl</kbd>+<kbd>9</kbd> 切到最后一个                                                        |
+| 关闭当前标签页   | <kbd>Ctrl</kbd>+<kbd>W</kbd>                                                                                                                  |
 | 重置视角         | <kbd>F</kbd>                                                                                                                                   |
 | 飞行             | 按 <kbd>V</kbd>，用 <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> 移动，<kbd>Space</kbd> 上升，<kbd>Ctrl</kbd> 下降，<kbd>Esc</kbd> 退出 |
 
-按键可以在偏好设置中修改。
+在 macOS 上，用 <kbd>⌥</kbd> 代替 <kbd>Alt</kbd>。按编号切换或关闭标签页时，用 <kbd>⌘</kbd> 代替 <kbd>Ctrl</kbd>。循环切换标签页仍用 <kbd>Ctrl</kbd>+<kbd>Tab</kbd>。镜头、浏览和飞行按键可以在 **Preferences → Controls** 中修改。
 
 ## 限制
 

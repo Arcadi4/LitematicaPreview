@@ -14,6 +14,7 @@ pub(super) struct Sky {
     bodies: wgpu::TextureView,
     sampler: wgpu::Sampler,
     horizon: Option<Horizon>,
+    twilight: Twilight,
     aim: [f32; 2],
     pub(super) moving: bool,
     inputs: Option<SkyInputs>,
@@ -30,58 +31,96 @@ struct SkyInputs {
     nav: [f32; 4],
 }
 
+const HORIZON_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 struct Horizon {
     size: [u32; 2],
-    night: Option<bool>,
-    write: wgpu::BindGroup,
     read: wgpu::BindGroup,
+}
+
+#[derive(Default)]
+struct Twilight {
+    night: Option<bool>,
+    phase: f32,
+}
+
+impl Twilight {
+    fn advance(&mut self, night: bool, animate: bool, dt: f64) -> f32 {
+        let previous = self.night.replace(night);
+        let target = f32::from(night);
+        if !animate || previous.is_none() {
+            self.phase = target;
+        } else if previous == Some(night) && self.phase != target {
+            // The change frame's elapsed time belongs to the previous theme. On reversal,
+            // retrace the same curve from the last painted phase.
+            let step = (dt / 0.35) as f32;
+            self.phase = (self.phase + if night { step } else { -step }).clamp(0.0, 1.0);
+        }
+        let t = self.phase;
+        t * t * (3.0 - 2.0 * t)
+    }
 }
 
 impl Sky {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility,
             ty,
             count: None,
+        };
+        let uniform = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
         };
         let sampled = |sample_type| wgpu::BindingType::Texture {
             sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let color = |filterable| sampled(wgpu::TextureSampleType::Float { filterable });
+        let fragment = wgpu::ShaderStages::FRAGMENT;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("celestial scene"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ..entry(
-                        0,
-                        wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                    )
-                },
-                entry(
-                    1,
-                    sampled(wgpu::TextureSampleType::Float { filterable: false }),
-                ),
-                entry(
-                    4,
-                    sampled(wgpu::TextureSampleType::Float { filterable: true }),
-                ),
+                entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, uniform),
+                entry(1, fragment, color(false)),
+                entry(4, fragment, color(true)),
                 entry(
                     5,
+                    fragment,
                     wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 ),
             ],
         });
         let slot = SlotPipeline::new(device, "celestial scene", include_str!("sky.wgsl"), &layout);
+        // Rune's direct Metal backend treats a missing pipeline layout as zero bind groups.
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let bake_bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("overworld horizon"),
+            entries: &[
+                entry(0, compute, uniform),
+                entry(2, compute, sampled(wgpu::TextureSampleType::Uint)),
+                entry(
+                    3,
+                    compute,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HORIZON_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
+            ],
+        });
+        let bake_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overworld horizon"),
+            bind_group_layouts: &[Some(&bake_bindings)],
+            immediate_size: 0,
+        });
         let bake = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("overworld horizon"),
-            layout: None,
+            layout: Some(&bake_layout),
             module: &slot.shader,
             entry_point: Some("bake_horizon"),
             compilation_options: Default::default(),
@@ -151,6 +190,7 @@ impl Sky {
                 ..Default::default()
             }),
             horizon: None,
+            twilight: Twilight::default(),
             aim: [0.0; 2],
             moving: false,
             inputs: None,
@@ -202,7 +242,7 @@ impl Sky {
                 [
                     inputs.window[0],
                     inputs.window[1],
-                    f32::from(night),
+                    self.twilight.advance(night, self.moving, frame.dt),
                     if self.moving { rt.t as f32 } else { 0.0 },
                 ],
                 pane,
@@ -218,19 +258,7 @@ impl Sky {
                 (pane[3] * 0.375).ceil().max(1.0) as u32,
             ];
             if self.horizon.as_ref().is_none_or(|h| h.size != size) {
-                self.horizon = Some(self.horizon_target(frame.device, size));
-            }
-            let horizon = self.horizon.as_mut().unwrap();
-            if horizon.night.replace(night) != Some(night) {
-                let mut pass = frame
-                    .encoder
-                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("overworld horizon"),
-                        timestamp_writes: None,
-                    });
-                pass.set_pipeline(&self.bake);
-                pass.set_bind_group(0, &horizon.write, &[]);
-                pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+                self.horizon = Some(self.bake_horizon(frame, size));
             }
         }
         let horizon = &self
@@ -245,19 +273,20 @@ impl Sky {
         });
     }
 
-    fn horizon_target(&self, device: &wgpu::Device, size: [u32; 2]) -> Horizon {
+    fn bake_horizon(&self, frame: &mut Frame<'_, App>, size: [u32; 2]) -> Horizon {
+        let device = frame.device;
         let view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("overworld horizon"),
                 size: wgpu::Extent3d {
                     width: size[0],
-                    height: size[1],
+                    height: 2 * size[1], // Day above night, one dispatch for both.
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: HORIZON_FORMAT,
                 usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
@@ -270,24 +299,32 @@ impl Sky {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
         };
-        let bind = |layout, entries| {
+        let bind = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("overworld horizon"),
                 layout,
                 entries,
             })
         };
+        let write = bind(
+            &self.bake.get_bind_group_layout(0),
+            &[
+                uniform.clone(),
+                texture(2, &self.heights),
+                texture(3, &view),
+            ],
+        );
+        let mut pass = frame
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("overworld horizon"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&self.bake);
+        pass.set_bind_group(0, &write, &[]);
+        pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         Horizon {
             size,
-            night: None,
-            write: bind(
-                &self.bake.get_bind_group_layout(0),
-                &[
-                    uniform.clone(),
-                    texture(2, &self.heights),
-                    texture(3, &view),
-                ],
-            ),
             read: bind(
                 &self.layout,
                 &[
@@ -345,4 +382,27 @@ fn terrain() -> [[u8; 2]; MAP_SIZE * MAP_SIZE] {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Twilight;
+
+    #[test]
+    fn twilight_reverses_from_the_painted_sky_and_respects_reduced_motion() {
+        let mut sky = Twilight::default();
+        assert_eq!(sky.advance(true, true, 0.0), 1.0);
+        assert_eq!(sky.advance(false, true, 1.0), 1.0);
+        let dawn = sky.advance(false, true, 0.14);
+        assert!(dawn > 0.0 && dawn < 1.0);
+        assert_eq!(sky.advance(true, true, 0.016), dawn);
+        let dusk = sky.advance(true, true, 0.07);
+        assert!(dusk > dawn && dusk < 1.0);
+        assert_eq!(sky.advance(true, true, 0.08), 1.0);
+
+        sky.advance(false, true, 0.016);
+        sky.advance(false, true, 0.1);
+        assert_eq!(sky.advance(false, false, 0.016), 0.0);
+        assert_eq!(sky.advance(false, true, 0.016), 0.0);
+    }
 }

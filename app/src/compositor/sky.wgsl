@@ -1,5 +1,5 @@
 struct Layout {
-    window: vec4f, // width, height, night, animation time
+    window: vec4f, // width, height, night blend, animation time
     pane: vec4f,
     dock: vec4f,
     selection: vec4f,
@@ -15,6 +15,8 @@ struct Layout {
 
 const SKYLINE: f32 = 0.625;
 const MAX_PAN: vec2f = vec2f(20.0, 14.0);
+const SUN: vec3f = vec3f(1.0, 0.81, 0.44);
+const MOON: vec3f = vec3f(0.60, 0.78, 1.0);
 
 struct Vertex {
     @builtin(position) pos: vec4f,
@@ -44,7 +46,10 @@ fn hash(p: vec2f) -> f32 {
     v += dot(v, v.yzx + 33.33);
     return fract((v.x + v.y) * v.z);
 }
-fn light_color() -> vec3f { return palette(vec3f(1.0, 0.81, 0.44), vec3f(0.60, 0.78, 1.0)); }
+fn twilight() -> f32 { return 4.0 * ui.window.z * (1.0 - ui.window.z); }
+fn light_color() -> vec3f {
+    return mix(palette(SUN, MOON), linear(vec3f(1.0, 0.58, 0.34)), 0.55*twilight());
+}
 
 fn stars(p: vec2f) -> f32 {
     let tile = floor(p / 30.0);
@@ -56,8 +61,7 @@ fn stars(p: vec2f) -> f32 {
     return core * smoothstep(0.62, 1.0, seed) * twinkle;
 }
 
-fn shafts(angle: f32) -> f32 {
-    let t = ui.window.w * mix(1.0,0.65,ui.window.z);
+fn shafts_at(angle: f32, t: f32) -> f32 {
     let drift = 0.040*sin(0.34*t + 2.0*angle) + 0.019*sin(0.46*t - 3.0*angle);
     let a = angle + drift;
     let fan = 0.5 + 0.5 * sin(17.0*a + 2.8*sin(5.0*a) + 1.1*cos(9.0*a));
@@ -66,12 +70,25 @@ fn shafts(angle: f32) -> f32 {
     return transmission * (0.54*pow(fan, 2.8) + 0.28*pow(streak, 7.0));
 }
 
+// Blend the two drift patterns, not their clock rates: changing the rate of an
+// absolute clock would sweep the rays faster the longer the app has been open.
+fn shafts(angle: f32) -> f32 {
+    let t = ui.window.w;
+    let night = ui.window.z;
+    let rays = shafts_at(angle, select(t, 0.65*t, night == 1.0));
+    if night > 0.0 && night < 1.0 {
+        return mix(rays, shafts_at(angle, 0.65*t), night);
+    }
+    return rays;
+}
+
 fn sky(uv: vec2f, p: vec2f, body_size: f32) -> vec3f {
     let night = ui.window.z;
     let horizon = smoothstep(0.0, 0.74, uv.y);
     let zenith = palette(vec3f(0.32, 0.56, 0.68), vec3f(0.028, 0.038, 0.098));
     let mist = palette(vec3f(0.94, 0.78, 0.60), vec3f(0.23, 0.30, 0.46));
-    var color = mix(zenith, mist, horizon * horizon);
+    let glow = mix(mist, linear(vec3f(0.99, 0.49, 0.31)), 0.56*twilight());
+    var color = mix(zenith, glow, horizon * horizon);
     let r = length(p) / body_size;
     let angle = atan2(p.y, p.x + 0.0001);
     let beams = shafts(angle) * exp(-0.63*r);
@@ -79,19 +96,26 @@ fn sky(uv: vec2f, p: vec2f, body_size: f32) -> vec3f {
     let warm = palette(vec3f(1.0, 0.69, 0.26), vec3f(0.53, 0.65, 0.91));
     color += warm * (scatter + beams * mix(1.6, 0.32, night));
     color = mix(color, vec3f(1.0, 0.99, 0.93), (1.0-night) * 0.62 * exp(-1.7*r));
-    if night > 0.5 {
-        color += vec3f(0.63,0.77,1.0) * stars(p) * smoothstep(1.0,3.0,r) * (1.0 - 0.85*horizon);
+    if night > 0.0 {
+        color += vec3f(0.63,0.77,1.0) * night * stars(p) * smoothstep(1.0,3.0,r) * (1.0 - 0.85*horizon);
     }
     let texel = p / body_size + 0.5;
     if all(texel >= vec2f(0.0)) && all(texel < vec2f(1.0)) {
-        let coord = vec2i(texel * 8.0) + vec2i(i32(night) * 8, 0);
-        color = textureLoad(bodies, coord, 0).rgb + night*vec3f(0.060,0.072,0.11);
+        let coord = vec2i(texel * 8.0);
+        let sun = textureLoad(bodies, coord, 0).rgb;
+        let moon = textureLoad(bodies, coord + vec2i(8, 0), 0).rgb + vec3f(0.060,0.072,0.11);
+        color = mix(sun, moon, night);
     }
     return color;
 }
 
+struct Landscape {
+    day: vec4f,
+    night: vec4f,
+}
+
 // Separate ground and crown slabs leave open space under the overhanging branches.
-fn landscape(uv: vec2f) -> vec4f {
+fn landscape(uv: vec2f) -> Landscape {
     let down = uv.y - SKYLINE;
     let x = (uv.x - 0.5) * ui.pane.z / ui.pane.w;
     let ray = vec3f(x * 0.97 + 0.26, -down, 1.06 - x * 0.24);
@@ -123,10 +147,13 @@ fn landscape(uv: vec2f) -> vec4f {
             let shadow_column = textureLoad(heights, (cell + vec2i(1,2)) & (vec2i(textureDimensions(heights))-1), 0).rg;
             let blocker = f32(max(shadow_column.x, shadow_column.y & 127u));
             let visibility = smoothstep(-0.6, 1.4, pos.y + 1.0 - blocker);
-            let irradiance = palette(vec3f(0.68,0.71,0.74), vec3f(0.30,0.39,0.59)) + light_color()*sunward*visibility;
-            let shaded = linear(albedo) * irradiance * (0.88 + grain*0.22);
+            // Raycast once per size. Both lighting endpoints share the same coverage.
+            let direct = sunward * visibility;
+            let day = linear(vec3f(0.68,0.71,0.74)) + linear(SUN)*direct;
+            let night = linear(vec3f(0.30,0.39,0.59)) + linear(MOON)*direct;
             let opacity = exp(-hit * hit * 0.00013) * (1.0-smoothstep(116.0,138.0,hit));
-            return vec4f(shaded * opacity, opacity);
+            let surface = linear(albedo) * (0.88 + grain*0.22) * opacity;
+            return Landscape(vec4f(surface * day, opacity), vec4f(surface * night, opacity));
         }
         if next.x < next.y {
             t = next.x; next.x += stride.x; cell.x += step_dir.x;
@@ -136,7 +163,7 @@ fn landscape(uv: vec2f) -> vec4f {
             face = vec3f(0,0,-f32(step_dir.y));
         }
     }
-    return vec4f(0);
+    return Landscape(vec4f(0), vec4f(0));
 }
 
 // Overscan keeps camera turns inside the cached terrain, including at the corners.
@@ -148,11 +175,13 @@ fn horizon_rect() -> vec4f {
 
 @compute @workgroup_size(8, 8)
 fn bake_horizon(@builtin(global_invocation_id) id: vec3u) {
-    let size = textureDimensions(horizon_out);
+    let size = textureDimensions(horizon_out) / vec2u(1u, 2u);
     if any(id.xy >= size) { return; }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
     let rect = horizon_rect();
-    textureStore(horizon_out, id.xy, landscape((rect.xy + uv*rect.zw)/ui.pane.zw));
+    let land = landscape((rect.xy + uv*rect.zw)/ui.pane.zw);
+    textureStore(horizon_out, id.xy, land.day);
+    textureStore(horizon_out, id.xy + vec2u(0u, size.y), land.night);
 }
 
 fn rounded(p: vec2f, r: vec4f, radius: f32) -> f32 {
@@ -231,7 +260,16 @@ fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f 
     var color = sky(world_px/size,centered,body_size);
     let rect = horizon_rect();
     if world_px.y >= rect.y {
-        let land = textureSampleLevel(horizon,horizon_sampler,(world_px-rect.xy)/rect.zw,0.0);
+        let uv = (world_px-rect.xy)/rect.zw;
+        // Keep the linear filter footprint inside each half of the baked texture.
+        let inset = 0.5 / f32(textureDimensions(horizon).y);
+        let day_uv = vec2f(uv.x, clamp(0.5*uv.y, inset, 0.5-inset));
+        let night_uv = day_uv + vec2f(0.0, 0.5);
+        let night = ui.window.z;
+        var land = textureSampleLevel(horizon,horizon_sampler,select(day_uv,night_uv,night == 1.0),0.0);
+        if night > 0.0 && night < 1.0 {
+            land = mix(land, textureSampleLevel(horizon,horizon_sampler,night_uv,0.0), night);
+        }
         color = land.rgb + (1.0-land.a) * color;
     }
     color *= 1.0 - 0.60*smoothstep(0.76, 1.0, v.uv.y);

@@ -136,6 +136,8 @@ pub fn run() -> Result<(), String> {
         })
         .modifier_keys()
         .srgb_blend(false)
+        // Rune's fast exit runs quit hooks but can skip dropping the window state.
+        .on_quit(|s, _| s.preference_writer.flush())
         .on_focus(|s, focused, _| {
             if focused {
                 s.check_source();

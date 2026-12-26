@@ -32,6 +32,8 @@ use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
+mod preference_writer;
+
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
 pub(crate) const SECTION_ENTRY: &str = "section-entry";
 /// Rows above and below the ones on screen that get thumbnails too.
@@ -122,6 +124,10 @@ fn source_version(source: &Source) -> Result<FileVersion, String> {
         .version()
         .map_err(|error| format!("Unable to inspect {}: {error}", source.location()))?
         .ok_or_else(|| format!("{} was not found.", source.location()))
+}
+
+fn texture_layers(library: Option<&TexturePackLibrary>) -> Result<Vec<preview::PackLayer>, String> {
+    library.map_or_else(|| Ok(Vec::new()), TexturePackLibrary::layers)
 }
 
 struct ParkedPreview {
@@ -351,9 +357,12 @@ pub(crate) struct SectionEntry {
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) preferences_path: PathBuf,
+    pub(crate) preference_writer: preference_writer::PreferenceWriter,
     pub(crate) update_mode: update::Mode,
     pub(crate) update_state: update::State,
+    pub(crate) dismissed_update: Option<String>,
     pub(crate) recording: Option<Action>,
+    pub(crate) recording_modifier: Option<rune::PhysicalKeyCode>,
     pub(crate) reset_confirming: bool,
     pub(crate) notice: Option<String>,
     pub(crate) reduced_motion: Cell<bool>,
@@ -363,12 +372,15 @@ pub(crate) struct App {
     pub(crate) sidebar: rune_kit::shell::PaneState,
     pub(crate) library: Library,
     pub(crate) library_filter: Option<TextEdit>,
-    pub(crate) library_menu: bool,
-    pub(crate) view_menu: bool,
+    pub(crate) library_menu: rune_kit::MenuState,
+    pub(crate) camera_menu: rune_kit::MenuState,
+    pub(crate) view_menu: rune_kit::MenuState,
     /// The tree row whose menu is open, and where.
     pub(crate) row_menu: Option<(String, PointerPress)>,
     browse_direction: isize,
     pub(crate) page: Page,
+    /// Only the latest open, tab selection or page change may take focus.
+    navigation_epoch: u64,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
@@ -392,9 +404,10 @@ pub(crate) struct App {
     pub(crate) scene_size: Option<(u32, u32)>,
     pub(crate) capture: Option<Capture>,
     pub(crate) packs: Vec<TexturePack>,
+    pub(crate) textures_bypassed: bool,
     pub(crate) pack_order: rune_kit::SortableState,
     pub(crate) texture_ui: PackUi,
-    pub(crate) pack_busy: bool,
+    pub(crate) pack_busy: Option<String>,
     pub(crate) shader_library: ShaderPackLibrary,
     pub(crate) shader_packs: ShaderPackState,
     /// What the active pack offers, once it has been read.
@@ -443,7 +456,7 @@ pub(crate) struct App {
     load_started: Option<Instant>,
     load_cost: Duration,
     last_poll: Option<f64>,
-    movement: HashSet<Action>,
+    movement: HashSet<(Action, Option<rune::PhysicalKeyCode>)>,
     pub(crate) started: bool,
     auto_check_pending: bool,
     update_choice: (bool, update::Source),
@@ -496,14 +509,18 @@ impl App {
             ],
             preferences,
             preferences_path,
+            preference_writer: Default::default(),
             update_mode: update::Mode::current(),
             update_state: update::State::Idle,
+            dismissed_update: None,
             recording: None,
+            recording_modifier: None,
             reset_confirming: false,
             notice,
             reduced_motion: Cell::new(false),
             notice_shown: None,
             page: Page::Viewer,
+            navigation_epoch: 0,
             tabs: Vec::new(),
             active: None,
             preview: Preview::None,
@@ -523,15 +540,17 @@ impl App {
             sidebar: rune_kit::shell::PaneState::new(232.0).range(200.0, 440.0),
             library: Library::default(),
             library_filter: None,
-            library_menu: false,
-            view_menu: false,
+            library_menu: rune_kit::MenuState::default(),
+            camera_menu: rune_kit::MenuState::new(),
+            view_menu: rune_kit::MenuState::new(),
             row_menu: None,
             browse_direction: 1,
             capture: None,
             packs,
+            textures_bypassed: false,
             pack_order: rune_kit::SortableState::new(),
             texture_ui: PackUi::default(),
-            pack_busy: false,
+            pack_busy: None,
             shader_library,
             shader_packs,
             shader_options: None,
@@ -671,9 +690,8 @@ impl App {
                 || self.active_tab().is_some_and(|tab| tab.camera.coasting()))
         {
             use Action::*;
-            let axis = |plus, minus| {
-                f32::from(self.movement.contains(&plus)) - f32::from(self.movement.contains(&minus))
-            };
+            let held = |action| self.movement.iter().any(|(key, _)| *key == action);
+            let axis = |plus, minus| f32::from(held(plus)) - f32::from(held(minus));
             let (forward, right, up) = (
                 axis(FlyForward, FlyBackward),
                 axis(FlyRight, FlyLeft),
@@ -804,6 +822,9 @@ impl App {
 
     pub(crate) fn camera_mut(&mut self) -> Option<&mut Camera> {
         let tab = self.active_tab_mut()?;
+        if !tab.camera.has_bounds() {
+            return None;
+        }
         tab.interacted = true;
         Some(&mut tab.camera)
     }
@@ -939,12 +960,10 @@ impl App {
     pub(crate) fn fit_camera(&mut self, tx: &mut Tx) {
         self.stop_flying();
         self.resolve_home(false);
-        let projection = self.projection();
         let reduced = self.reduced_motion.get();
         let Some(camera) = self.camera_mut() else {
             return;
         };
-        camera.set_orthographic(projection);
         if reduced {
             camera.fit();
         } else {
@@ -971,6 +990,7 @@ impl App {
         if self.choosing {
             return;
         }
+        self.release_flight(tx);
         self.choosing = true;
         tx.open_files(
             rune::FileDialogOptions {
@@ -1006,6 +1026,7 @@ impl App {
         if self.choosing {
             return;
         }
+        self.release_flight(tx);
         self.choosing = true;
         tx.open_folder(
             rune::FileDialogOptions {
@@ -1051,17 +1072,24 @@ impl App {
     }
 
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        self.navigation_epoch += 1;
+        let epoch = self.navigation_epoch;
         self.background(
             move || library::resolve(paths),
-            |s, request, tx| match request {
-                Ok(Request::Folder(root)) => s.show_folder(root),
-                Ok(Request::Files { open, list }) => s.open_files(open, list, tx),
+            move |s, request, tx| match request {
+                Ok(Request::Folder(root)) => {
+                    if s.navigation_epoch == epoch {
+                        s.show_folder(root);
+                    }
+                }
+                Ok(Request::Files { open, list }) => s.open_files(open, list, epoch, tx),
                 Err(error) => s.notice = Some(error),
             },
         );
     }
 
-    fn open_files(&mut self, open: Vec<PathBuf>, list: Vec<PathBuf>, tx: &mut Tx) {
+    fn open_files(&mut self, open: Vec<PathBuf>, list: Vec<PathBuf>, epoch: u64, tx: &mut Tx) {
+        let current = self.navigation_epoch == epoch;
         let streaming = self.preferences.world.enabled;
         let library = Library::files(list, streaming);
         let mut first = None;
@@ -1075,11 +1103,16 @@ impl App {
             {
                 continue;
             }
-            let id = self.open_region_or_tab(source, world);
-            first.get_or_insert(id);
+            if current {
+                let id = self.open_region_or_tab(source, world);
+                first.get_or_insert(id);
+            } else {
+                // A late request must not move an already open world to another region.
+                self.add_tab(source, world);
+            }
         }
-        self.list(library);
         if let Some(id) = first {
+            self.list(library);
             self.activate(id, tx);
         }
     }
@@ -1094,7 +1127,7 @@ impl App {
 
     /// Opens a folder someone asked for, where they can see it.
     fn show_folder(&mut self, root: PathBuf) {
-        self.page = Page::Viewer;
+        self.open_page(Page::Viewer);
         self.sidebar.set_open(true);
         self.open_library(root, true);
     }
@@ -1146,11 +1179,12 @@ impl App {
             return;
         };
         let cancelled = Arc::clone(&token);
+        let auto_open = open_single.then_some(self.navigation_epoch);
         self.background(
             move || library::scan(&root, &cancelled),
             move |s, found, tx| {
                 if s.library.finish_scan(&token) {
-                    s.finish_scan(found, open_single, tx);
+                    s.finish_scan(found, auto_open, tx);
                     if s.library.is_outdated() {
                         s.rescan_library();
                     }
@@ -1162,7 +1196,7 @@ impl App {
     fn finish_scan(
         &mut self,
         found: Result<library::Scan, String>,
-        open_single: bool,
+        auto_open: Option<u64>,
         tx: &mut Tx,
     ) {
         let found = match found {
@@ -1177,7 +1211,7 @@ impl App {
             let active = self.tabs.iter().find(|tab| Some(tab.id) == self.active);
             let listed = active.is_some_and(|tab| self.library.reveal(&tab.source, tx));
             if !listed
-                && open_single
+                && auto_open == Some(self.navigation_epoch)
                 && let Some(item) = self.library.single().cloned()
             {
                 self.open_item(&item, tx);
@@ -1259,11 +1293,11 @@ impl App {
     }
 
     pub(crate) fn activate(&mut self, id: u64, tx: &mut Tx) {
-        self.page = Page::Viewer;
+        self.open_page(Page::Viewer);
         if self.active != Some(id) {
             self.switch_preview(id);
         }
-        tx.scroll_into_view_in("tab-strip", format!("tab-{id}"));
+        tx.scroll_into_view_in("tab-strip", format!("t-{id}"));
         self.follow_tab(tx);
         tx.focus(VIEWPORT, false);
     }
@@ -1299,12 +1333,12 @@ impl App {
 
     pub(crate) fn home(&mut self) {
         self.tabs.clear();
-        self.page = Page::Viewer;
         self.leave_viewer();
     }
 
     /// Returns to the welcome page. An opened folder stays.
     fn leave_viewer(&mut self) {
+        self.open_page(Page::Viewer);
         self.active = None;
         self.clear_parked();
         if self.library.root().is_some() {
@@ -1345,7 +1379,7 @@ impl App {
             Source::File(path) => path.clone(),
         };
         self.background(
-            move || library::siblings(&path),
+            move || Ok(library::siblings(&path)),
             move |s, files, tx| {
                 if s.active_tab().is_some_and(|tab| tab.source == source)
                     && let Ok(files) = files
@@ -1358,11 +1392,13 @@ impl App {
     }
 
     pub(crate) fn open_filter(&mut self, tx: &mut Tx) {
-        if self.library.place().is_none() {
+        if matches!(self.library.place(), None | Some(library::Place::Demos)) {
             return;
         }
+        self.release_flight(tx);
         self.sidebar.set_open(true);
         self.library_filter.get_or_insert_with(|| TextEdit::new(""));
+        self.library.reveal_first(tx);
         tx.focus_when_shown(library_ui::FILTER, false);
     }
 
@@ -1380,12 +1416,10 @@ impl App {
         }
     }
 
-    pub(crate) fn apply_filter(&mut self) {
+    pub(crate) fn apply_filter(&mut self, tx: &mut Tx) {
         if let Some(edit) = &self.library_filter {
             self.library.filter(&edit.text);
-            if let Some(tab) = self.tabs.iter().find(|tab| Some(tab.id) == self.active) {
-                self.library.select(&tab.source);
-            }
+            self.library.reveal_first(tx);
         }
     }
 
@@ -1529,7 +1563,8 @@ impl App {
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
         self.section_entry = None;
-        self.view_menu = false;
+        self.camera_menu.close();
+        self.view_menu.close();
     }
 
     fn start_preview(&mut self, cached: Option<ParkedPreview>) {
@@ -1689,6 +1724,17 @@ impl App {
         self.thumbnails.get(&self.active_tab()?.source)
     }
 
+    fn reveal_scene(&mut self, tx: &mut Tx) {
+        if !self.scene_visible
+            && matches!(self.preview, Preview::Loading(..))
+            && self.page == Page::Viewer
+            && !self.reduced_motion.get()
+        {
+            tx.animated();
+        }
+        self.scene_visible = true;
+    }
+
     fn schedule_preload(&mut self) {
         if self.loader_job.is_some() || self.dispatch.is_none() {
             return;
@@ -1713,6 +1759,10 @@ impl App {
         self.submit_file(candidate.clone(), true);
     }
 
+    fn preview_texture_library(&self) -> Option<&TexturePackLibrary> {
+        self.texture_packs_on().then_some(&self.pack_library)
+    }
+
     fn submit_file(&mut self, source: Source, preload: bool) {
         let Some(dispatch) = self.dispatch.clone() else {
             return;
@@ -1729,7 +1779,7 @@ impl App {
                 scene.upload_window(usize::from(options.thread_count.unwrap_or(1))),
             )
         };
-        let library = self.pack_library.clone();
+        let library = self.preview_texture_library().cloned();
         let started = Instant::now();
         let load_id = if preload {
             self.fresh_load()
@@ -1775,20 +1825,21 @@ impl App {
                     .upgrade()
                     .ok_or_else(|| String::from("The preview was closed."))
             };
-            let sources = source_version(&source)
-                .and_then(|version| library.layers().map(|layers| (version, layers)));
+            let sources = source_version(&source).and_then(|version| {
+                texture_layers(library.as_ref()).map(|layers| (version, layers))
+            });
             let (version, layers) = match sources {
                 Ok(sources) => sources,
                 Err(error) => {
                     if check().is_ok() {
-                        dispatch.update(move |s, _| s.finish_load(load_id, Err(error)));
+                        dispatch.update(move |s, tx| s.finish_load(load_id, Err(error), tx));
                     }
                     return;
                 }
             };
             if rejected == Some(version) && gpu.lock().discard_loading(load_id) {
                 let error = Err("The preview does not fit the cache.".into());
-                dispatch.update(move |s, _| s.finish_load(load_id, error));
+                dispatch.update(move |s, tx| s.finish_load(load_id, error, tx));
                 return;
             }
             let request = PreviewRequest {
@@ -1856,11 +1907,11 @@ impl App {
                         .map_err(|error| error.to_string())?;
                     if first_visible && !batch.parts.is_empty() {
                         first_visible = false;
-                        dispatch.update(move |s, _| {
+                        dispatch.update(move |s, tx| {
                             if s.load_id != load_id {
                                 return false;
                             }
-                            s.scene_visible = true;
+                            s.reveal_scene(tx);
                             true
                         });
                     }
@@ -1891,11 +1942,16 @@ impl App {
             if check().is_err() {
                 return;
             }
-            dispatch.update(move |s, _| s.finish_load(load_id, result));
+            dispatch.update(move |s, tx| s.finish_load(load_id, result, tx));
         });
     }
 
-    fn finish_load(&mut self, id: u64, result: Result<(Metadata, FileVersion), String>) -> bool {
+    fn finish_load(
+        &mut self,
+        id: u64,
+        result: Result<(Metadata, FileVersion), String>,
+        tx: &mut Tx,
+    ) -> bool {
         if self.loader_job == Some(id) {
             self.loader_job = None;
         }
@@ -1904,7 +1960,7 @@ impl App {
                 Ok((metadata, version)) => {
                     self.source = Some(version);
                     self.load_cost = self.load_started.take().unwrap().elapsed();
-                    self.scene_visible = true;
+                    self.reveal_scene(tx);
                     if let Some(tab) = self.active_tab_mut() {
                         tab.finish_file(&metadata);
                     }
@@ -1941,14 +1997,6 @@ impl App {
         drop(gpu);
         self.reap_loader();
         false
-    }
-
-    fn projection(&self) -> bool {
-        if self.streamer.is_some() {
-            self.preferences.world_orthographic
-        } else {
-            self.preferences.schematic_orthographic
-        }
     }
 
     fn resolve_home(&mut self, initial: bool) {
@@ -2057,7 +2105,7 @@ impl App {
         let (Some(forked), Some(dispatch)) = (forked, self.dispatch.clone()) else {
             return;
         };
-        let layers = match self.pack_library.layers() {
+        let layers = match texture_layers(self.preview_texture_library()) {
             Ok(layers) => layers,
             Err(error) => {
                 self.fail_preview(error);
@@ -2103,7 +2151,7 @@ impl App {
         }
     }
 
-    pub(crate) fn stream_event(&mut self, load_id: u64, event: Event) -> bool {
+    pub(crate) fn stream_event(&mut self, load_id: u64, event: Event, tx: &mut Tx) -> bool {
         if self
             .streamer
             .as_ref()
@@ -2152,7 +2200,7 @@ impl App {
                         self.queue_thumbnails();
                     }
                 }
-                self.scene_visible |= info.part_count > 0;
+                self.reveal_scene(tx);
                 let metadata = Metadata {
                     block_count: info.block_count,
                     block_entity_count: info.block_entity_count,
@@ -2230,10 +2278,19 @@ impl App {
             },
             |s, result, tx| match result {
                 Ok(Some(png)) => {
-                    if let Some(png) = rune::ClipboardImage::from_png(png) {
-                        tx.copy_rich(rune::ClipboardContent::default().with_image(png));
-                        s.notice = Some("Preview image copied.".into());
-                    }
+                    let Some(image) = rune::ClipboardImage::from_png(png) else {
+                        s.notice = Some("Cannot copy this preview. Save the image instead.".into());
+                        return;
+                    };
+                    tx.copy_rich_then(
+                        rune::ClipboardContent::default().with_image(image),
+                        |s: &mut App, result, _| {
+                            s.notice = Some(match result {
+                                Ok(()) => "Preview image copied.".into(),
+                                Err(error) => format!("Could not copy the preview image: {error}"),
+                            });
+                        },
+                    );
                 }
                 Ok(None) => s.notice = Some("Preview image saved.".into()),
                 Err(error) => s.notice = Some(error),
@@ -2245,6 +2302,7 @@ impl App {
         if !matches!(self.preview, Preview::Ready(_)) {
             return;
         }
+        self.release_flight(tx);
         let name = self
             .active_tab()
             .map_or_else(|| "Schematic".into(), |tab| tab.title());
@@ -2479,7 +2537,7 @@ impl App {
 
     pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
         if self.spectator {
-            self.stop_flying();
+            self.release_flight(tx);
         } else if matches!(self.preview, Preview::Ready(_)) {
             let fov = self.preferences.fov;
             let sensitivity = self.preferences.sensitivity;
@@ -2490,9 +2548,17 @@ impl App {
             camera.enter_flight(fov);
             tx.set_pointer_mode(rune::PointerMode::locked());
             self.spectator = true;
-            self.view_menu = false;
+            self.camera_menu.close();
+            self.view_menu.close();
             self.look_previous = None;
             tx.focus(VIEWPORT, false);
+        }
+    }
+
+    fn release_flight(&mut self, tx: &mut Tx) {
+        if self.spectator {
+            self.stop_flying();
+            tx.set_pointer_mode(rune::PointerMode::FREE);
         }
     }
 
@@ -2512,11 +2578,16 @@ impl App {
     }
 
     pub(crate) fn open_page(&mut self, page: Page) {
+        self.navigation_epoch += 1;
         self.stop_flying();
         self.page = page;
         self.recording = None;
+        self.recording_modifier = None;
         self.reset_confirming = false;
-        self.view_menu = false;
+        self.camera_menu.close();
+        self.view_menu.close();
+        self.library_menu.close();
+        self.row_menu = None;
         self.close_pack_menus();
     }
 
@@ -2612,7 +2683,11 @@ impl App {
                 self.update_state = update::State::Idle;
             }
         }
-        if let Err(error) = self.preferences.save(&self.preferences_path) {
+        if let Err(error) = self.preference_writer.submit(
+            &self.preferences_path,
+            &self.preferences,
+            self.dispatch.as_ref(),
+        ) {
             self.notice = Some(error);
         }
     }
@@ -2672,8 +2747,75 @@ impl App {
         }
     }
 
+    fn tab_shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        use rune::{Chord, ChordKey, ChordMod, KeyPlatform};
+
+        if self.tabs.is_empty()
+            || !(event.mods.cmd
+                || event.mods.ctrl
+                || event.mods.logo
+                || matches!(event.key, Key::Command(_)))
+        {
+            return false;
+        }
+        let primary = |key| Chord::new(ChordKey::Char(key)).with(ChordMod::Primary);
+        let command = |key| {
+            primary(key).matches_tx(event, tx) || (event.mods.is_empty() && event.is_command(key))
+        };
+        if command('w')
+            && let Some(id) = self.active
+        {
+            // Control can be held to descend even when W is no longer bound to forward.
+            if !self.spectator && !tx.key_repeat() {
+                self.close_tab(id, tx);
+            }
+            return true;
+        }
+        if self.spectator {
+            return false;
+        }
+
+        // Rune handles plain Tab traversal but passes Control-Tab to the window.
+        let cycle = Chord::new(ChordKey::Tab).with(ChordMod::Ctrl);
+        let bracket = |key| {
+            tx.key_platform() == KeyPlatform::Mac
+                && primary(key).with(ChordMod::Shift).matches_tx(event, tx)
+        };
+        let previous = cycle.with(ChordMod::Shift).matches_tx(event, tx) || bracket('[');
+        let tab = if previous || cycle.matches_tx(event, tx) || bracket(']') {
+            let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) else {
+                return false;
+            };
+            let count = self.tabs.len();
+            let step = if previous { count - 1 } else { 1 };
+            self.tabs.get((index + step) % count)
+        } else if command('9') {
+            self.tabs.last()
+        } else {
+            ('1'..='8').position(command).and_then(|i| self.tabs.get(i))
+        };
+        let Some(tab) = tab else {
+            return false;
+        };
+        self.activate(tab.id, tx);
+        true
+    }
+
     pub(crate) fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         use Action::*;
+        if self.spectator
+            && let Some(action) = self.preferences.flight_action(event, tx)
+        {
+            if action == FlyExit {
+                self.release_flight(tx);
+            } else {
+                if self.movement.is_empty() {
+                    self.last_poll = Some(tx.clock());
+                }
+                self.movement.insert((action, tx.physical_key()));
+            }
+            return true;
+        }
         if self.recording.is_some() {
             return preferences_ui::recording_key(self, event, tx);
         }
@@ -2685,11 +2827,7 @@ impl App {
             }
             return true;
         }
-        if event.is_command('w')
-            && self.page == Page::Viewer
-            && let Some(id) = self.active
-        {
-            self.close_tab(id, tx);
+        if self.page == Page::Viewer && self.tab_shortcut(event, tx) {
             return true;
         }
         if event.is_command(',') {
@@ -2709,31 +2847,14 @@ impl App {
             self.open_filter(tx);
             return true;
         }
-        if matches!(event.key, Key::Escape) && self.library_filter.is_some() && !self.spectator {
+        if matches!(event.key, Key::Escape) && self.library_filter.is_some() {
             self.clear_filter(tx);
             return true;
         }
-        if self.active.is_none() || tx.text_focused() {
+        if self.spectator || self.active.is_none() || tx.text_focused() {
             return false;
         }
-        let bound = |action| self.preferences.binding(action).matches(event, tx);
-        if self.spectator {
-            if bound(FlyExit) {
-                self.stop_flying();
-                tx.set_pointer_mode(rune::PointerMode::FREE);
-                return true;
-            }
-            for action in [FlyForward, FlyBackward, FlyLeft, FlyRight, FlyUp, FlyDown] {
-                if bound(action) {
-                    if self.movement.is_empty() {
-                        self.last_poll = Some(tx.clock());
-                    }
-                    self.movement.insert(action);
-                    return true;
-                }
-            }
-            return false;
-        }
+        let bound = |action| self.preferences.matches_binding(action, event, tx);
         if bound(ToggleSpectator) {
             self.toggle_flying(tx);
             return true;
@@ -2765,13 +2886,11 @@ impl App {
             self.step_section(if bound(LayerUp) { step } else { -step });
             return true;
         }
-        if !event.mods.shift && !event.mods.alt && !event.mods.cmd && !event.mods.ctrl {
-            if matches!(event.key, Key::Left) && self.browse_step(-1, tx) {
-                return true;
-            }
-            if matches!(event.key, Key::Right) && self.browse_step(1, tx) {
-                return true;
-            }
+        if bound(PreviousFile) {
+            return self.browse_step(-1, tx);
+        }
+        if bound(NextFile) {
+            return self.browse_step(1, tx);
         }
         for (action, dx, dy) in [
             (OrbitLeft, -18.0, 0.0),
@@ -2779,7 +2898,7 @@ impl App {
             (OrbitUp, 0.0, -18.0),
             (OrbitDown, 0.0, 18.0),
         ] {
-            if self.preferences.binding(action).matches(event, tx) {
+            if bound(action) {
                 if let Some(camera) = self.camera_mut() {
                     camera.arrow(dx, dy, event.mods.shift);
                 }
@@ -2788,10 +2907,14 @@ impl App {
         }
         false
     }
-    pub(crate) fn key_up(&mut self, event: &KeyEvent, _: &mut Tx) -> bool {
+
+    pub(crate) fn key_up(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         let before = self.movement.len();
         self.movement
-            .retain(|action| !self.preferences.binding(*action).matches_release(event));
+            .retain(|(action, pressed)| match (*pressed, tx.physical_key()) {
+                (Some(down), Some(up)) => down != up,
+                _ => !self.preferences.binding(*action).matches_release(event),
+            });
         self.movement.len() != before
     }
 }
@@ -2900,6 +3023,40 @@ mod tests {
     }
 
     #[test]
+    fn late_files_open_in_background_without_replacing_the_selected_library() {
+        let mut app = ready_app(None);
+        let mut tx = Tx::default();
+        let epoch = app.navigation_epoch;
+        app.open_demos(&mut tx);
+        let selected = app.active;
+        let path = PathBuf::from("late.schem");
+        app.open_files(vec![path.clone()], vec![path.clone()], epoch, &mut tx);
+        assert_eq!(app.active, selected);
+        assert!(matches!(app.library.place(), Some(library::Place::Demos)));
+        let source = Source::File(path);
+        assert!(app.tabs.iter().any(|tab| tab.source == source));
+    }
+
+    #[test]
+    fn a_single_file_scan_still_populates_the_folder_after_leaving_the_viewer() {
+        let mut app = ready_app(None);
+        app.library = Library::folder("folder".into(), false);
+        let epoch = app.navigation_epoch;
+        app.open_page(Page::Preferences);
+        let scan = library::Scan {
+            files: vec!["folder/only.schem".into()],
+            incomplete: false,
+        };
+        app.finish_scan(Ok(scan), Some(epoch), &mut Tx::default());
+        assert!(app.page == Page::Preferences);
+        assert_eq!(app.active, Some(0));
+        assert_eq!(
+            app.library.single().unwrap().source(),
+            &file("folder/only.schem")
+        );
+    }
+
+    #[test]
     fn oversized_scene_does_not_displace_smaller_scenes() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
@@ -2959,6 +3116,77 @@ mod tests {
     }
 
     #[test]
+    fn comparing_textures_keeps_the_stack_camera_and_cut() {
+        let cut = Some(LayerRange::new(3, 9));
+        let mut app = ready_app(cut);
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        app.pack_library = TexturePackLibrary::new(root.clone());
+        let saved = ["High", "Low"].map(|name| {
+            app.pack_library
+                .import(name, name.as_bytes(), |_| Ok(()))
+                .unwrap()
+        });
+        app.packs = saved.to_vec();
+        let layers = app.pack_library.layers().unwrap();
+        let target = app.tabs[0].camera.look_target();
+        let load = app.load_id;
+        app.toggle_preview_textures();
+        assert_ne!(app.load_id, load);
+        assert!(!app.texture_packs_on());
+        let bundled = texture_layers(app.preview_texture_library()).unwrap();
+        assert!(bundled.is_empty());
+        assert_eq!(app.packs, saved);
+        assert_eq!(app.pack_library.state().unwrap().packs, saved);
+        app.tabs[0].finish_file(&Metadata {
+            max: [24.0; 3],
+            ..metadata(0)
+        });
+        assert_eq!(app.tabs[0].camera.look_target(), target);
+        assert_eq!(app.section(), cut);
+
+        let load = app.load_id;
+        app.update_packs(TexturePackLibrary::state);
+        assert_eq!(app.load_id, load);
+        app.toggle_preview_textures();
+        assert_ne!(app.load_id, load);
+        let restored = texture_layers(app.preview_texture_library()).unwrap();
+        assert_eq!(restored, layers);
+
+        app.toggle_preview_textures();
+        let load = app.load_id;
+        let [high, low] = saved;
+        app.update_packs(|library| library.set_order(&[low.id, high.id]));
+        assert_ne!(app.load_id, load);
+        assert!(app.texture_packs_on());
+        assert_eq!(app.packs[0].name, "Low");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disabling_the_last_bypassed_pack_keeps_the_built_in_preview() {
+        let mut app = ready_app(None);
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        app.pack_library = TexturePackLibrary::new(root.clone());
+        let pack = app.pack_library.import("Sky", b"sky", |_| Ok(())).unwrap();
+        let id = pack.id.clone();
+        app.packs = vec![pack];
+        let load = app.load_id;
+        app.pack_busy = Some(id.clone());
+        app.toggle_preview_textures();
+        assert_eq!(app.load_id, load);
+        assert!(app.texture_packs_on());
+
+        app.pack_busy = None;
+        app.toggle_preview_textures();
+        let load = app.load_id;
+        app.update_packs(|library| library.set_enabled(&id, false, |_| unreachable!()));
+        app.toggle_preview_textures();
+        assert!(app.page == Page::TexturePacks);
+        assert_eq!(app.load_id, load);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hidden_liquids_belong_to_the_tab_and_outlive_its_camera() {
         let water = HiddenLiquids {
             water: true,
@@ -3015,10 +3243,11 @@ mod tests {
         app.gpu.lock().park(entry);
         app.loader_job = Some(id);
         let version = version();
-        assert!(!app.finish_load(id + 1, Ok((metadata(123), version))));
+        let mut tx = Tx::default();
+        assert!(!app.finish_load(id + 1, Ok((metadata(123), version)), &mut tx));
         assert_eq!(app.loader_job, Some(id));
         assert!(app.gpu.lock().parked[0].loading);
-        assert!(!app.finish_load(id, Ok((metadata(456), version))));
+        assert!(!app.finish_load(id, Ok((metadata(456), version)), &mut tx));
         assert_eq!(app.loader_job, None);
         {
             let gpu = app.gpu.lock();
@@ -3329,6 +3558,202 @@ mod tests {
     }
 
     #[test]
+    fn early_camera_input_does_not_skip_framing_or_block_partial_preview_navigation() {
+        let mut app = App::new();
+        app.preferences = Preferences::default();
+        let id = app.add_tab(file("large.schem"), None);
+        app.switch_preview(id);
+        scroll(&mut app, 48.0);
+        assert!(!app.tabs[0].interacted);
+
+        let mut model = metadata(0);
+        model.min = [500.0; 3];
+        model.max = [600.0; 3];
+        app.tabs[0].apply_bounds(model.min, model.max);
+        assert_eq!(app.tabs[0].camera.focus(), [550.0; 3]);
+        let framed = camera_projection(&app);
+        scroll(&mut app, 48.0);
+        let zoomed = camera_projection(&app);
+        assert!(!projections_match(framed, zoomed));
+        app.tabs[0].finish_file(&model);
+        assert!(projections_match(zoomed, camera_projection(&app)));
+    }
+
+    fn tab_runtime(count: usize) -> Runtime<App> {
+        let mut app = App::new();
+        app.preferences = Preferences::default();
+        let files: Vec<_> = (1..=count)
+            .map(|index| PathBuf::from(format!("tab-{index}.nbt")))
+            .collect();
+        app.open_files(
+            files.clone(),
+            files,
+            app.navigation_epoch,
+            &mut Tx::default(),
+        );
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        draw(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn numbered_shortcuts_use_current_positions_and_nine_selects_the_last_tab() {
+        let mut rt = tab_runtime(10);
+        let eighth = rt.state.tabs[7].id;
+        let last = rt.state.tabs[9].id;
+        press_with(&mut rt, Key::Command('8'), Mods::CMD);
+        assert_eq!(rt.state.active, Some(eighth));
+        press_with(&mut rt, Key::Command('9'), Mods::CMD);
+        assert_eq!(rt.state.active, Some(last));
+
+        let first = rt.state.tabs[0].id;
+        let third = rt.state.tabs[2].id;
+        press_with(&mut rt, Key::Command('1'), Mods::CMD);
+        assert_eq!(rt.state.active, Some(first));
+        press_with(&mut rt, Key::Command('w'), Mods::CMD);
+        assert!(!rt.state.tabs.iter().any(|tab| tab.id == first));
+        press_with(&mut rt, Key::Command('2'), Mods::CMD);
+        assert_eq!(rt.state.active, Some(third));
+    }
+
+    #[test]
+    fn control_tab_wraps_from_the_active_tab_instead_of_traversing_focus() {
+        let mut rt = tab_runtime(3);
+        let first = rt.state.tabs[0].id;
+        let last = rt.state.tabs[2].id;
+        rt.update(|_, tx| tx.focus("t-0", true));
+        draw(&mut rt);
+        let tab_focused =
+            |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.role == "tab");
+        assert!(tab_focused(&rt));
+        press_with(&mut rt, Key::Command('8'), Mods::CMD);
+        assert_eq!(rt.state.active, Some(first));
+        assert!(tab_focused(&rt));
+        press(&mut rt, Key::Tab);
+        assert!(!tab_focused(&rt));
+        assert_eq!(rt.state.active, Some(first));
+
+        press_with(&mut rt, Key::Tab, Mods::CTRL | Mods::SHIFT);
+        assert_eq!(rt.state.active, Some(last));
+        assert_eq!(rt.presented_focus_key(), Some(VIEWPORT));
+        press_with(&mut rt, Key::Tab, Mods::CTRL);
+        assert_eq!(rt.state.active, Some(first));
+        assert_eq!(rt.presented_focus_key(), Some(VIEWPORT));
+    }
+
+    #[test]
+    fn mac_shifted_brackets_cycle_tabs_but_recording_never_switches_tabs() {
+        let mut rt = tab_runtime(3);
+        rt.set_key_platform(rune::KeyPlatform::Mac);
+        let first = rt.state.tabs[0].id;
+        let last = rt.state.tabs[2].id;
+        press_with(&mut rt, Key::Command('{'), Mods::CMD | Mods::SHIFT);
+        assert_eq!(rt.state.active, Some(last));
+        press_with(&mut rt, Key::Command('}'), Mods::CMD | Mods::SHIFT);
+        assert_eq!(rt.state.active, Some(first));
+
+        rt.state.open_page(Page::Preferences);
+        rt.state.recording = Some(Action::Fit);
+        press_with(&mut rt, Key::Tab, Mods::CTRL);
+        press_with(&mut rt, Key::Command('9'), Mods::CMD);
+        assert_eq!(rt.state.active, Some(first));
+        assert!(rt.state.page == Page::Preferences);
+    }
+
+    #[test]
+    fn descending_and_moving_forward_does_not_close_the_tab() {
+        let mut app = ready_app(None);
+        app.preferences = Preferences::default();
+        let mut tx = Tx::default();
+        app.toggle_flying(&mut tx);
+        let mods = Mods {
+            ctrl: true,
+            cmd: true,
+            ..Default::default()
+        };
+        let down = Key::Modifier {
+            modifier: rune::Modifier::ControlLeft,
+            pressed: true,
+        };
+        assert!(app.key(&KeyEvent { key: down, mods }, &mut tx));
+        assert!(app.key(
+            &KeyEvent {
+                key: Key::Command('w'),
+                mods
+            },
+            &mut tx
+        ));
+        assert!(app.spectator);
+        assert!(app.movement.contains(&(Action::FlyForward, None)));
+        assert!(app.movement.contains(&(Action::FlyDown, None)));
+        app.preferences.clear_binding(Action::FlyForward);
+        assert!(app.key(
+            &KeyEvent {
+                key: Key::Command('w'),
+                mods: Mods::CMD,
+            },
+            &mut tx
+        ));
+        assert!(app.spectator && app.active.is_some());
+        app.preferences.clear_binding(Action::FlyExit);
+        assert!(app.key(&KeyEvent::from(Key::Escape), &mut tx));
+        assert!(!app.spectator);
+        assert!(app.movement.is_empty());
+    }
+
+    #[test]
+    fn find_during_flight_only_transfers_focus_to_an_available_filter() {
+        let mut app = ready_app(None);
+        app.preferences = Preferences::default();
+        let mut tx = Tx::default();
+        app.toggle_flying(&mut tx);
+        let find = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        app.library = Library::demos();
+        app.key(&find, &mut tx);
+        assert!(app.spectator && app.library_filter.is_none());
+        app.library = Library::files(vec!["file.schem".into()], false);
+        app.key(&find, &mut tx);
+        assert!(!app.spectator && app.library_filter.is_some());
+    }
+
+    #[test]
+    fn a_non_latin_flight_key_stops_movement_on_physical_release() {
+        let mut app = ready_app(None);
+        app.preferences = Preferences::default();
+        let mut rt = runtime(app);
+        rt.on_key = Some(App::key);
+        draw(&mut rt);
+        press(&mut rt, Key::Text("v".into()));
+        let key = rune::PhysicalKeyCode::KeyW;
+        let event = KeyEvent::from(Key::Text("ц".into()));
+        rt.key_with(event.clone(), key, Some('ц'));
+        rt.frame(0.0);
+        assert!(rt.state.movement.contains(&(Action::FlyForward, Some(key))));
+        rt.physical_key_input(
+            PhysicalInput::Key {
+                key,
+                mods: Mods::default(),
+                pressed: false,
+                repeat: false,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            event,
+            Some('ц'),
+        );
+        rt.frame(0.0);
+        assert!(rt.state.movement.is_empty());
+    }
+
+    #[test]
     fn spectator_scroll_changes_speed_without_zooming_or_moving_the_eye() {
         let mut app = ready_app(None);
         let mut tx = Tx::default();
@@ -3632,7 +4057,7 @@ mod tests {
         rt.state.preferences.set_invert_scroll(false);
         rt.frame(0.0);
         let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
-        let x = rail[0] + rail[2] * 0.5;
+        let x = rail[0] + section::TRACK_X;
         let y = rail[1] + rail[3] * 0.5;
 
         rt.wheel_event(
@@ -3642,6 +4067,33 @@ mod tests {
         );
         rt.frame(0.0);
         assert_eq!(rt.state.section(), Some(LayerRange::new(0, 62)));
+    }
+
+    #[test]
+    fn wheeling_beside_the_track_zooms_and_flying_over_it_changes_speed() {
+        let mut rt = runtime(ready_app(None));
+        rt.state.preferences = Preferences::default();
+        rt.on_key = Some(App::key);
+        draw(&mut rt);
+        let (rail, _) = rt.presented("section-rail").expect("rail is drawn");
+        let y = rail[1] + rail[3] * 0.5;
+        let wheel = |x| {
+            WheelEvent::new(0.0, -48.0)
+                .at(x, y)
+                .phase(rune::GesturePhase::Moved)
+        };
+        let before = camera_projection(&rt.state);
+        rt.wheel_event(wheel(rail[0] + 40.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), None);
+        assert!(!projections_match(before, camera_projection(&rt.state)));
+
+        press(&mut rt, Key::Text("v".into()));
+        let speed = rt.state.tabs[0].camera.flight_speed();
+        rt.wheel_event(wheel(rail[0] + section::TRACK_X));
+        rt.frame(0.0);
+        assert_eq!(rt.state.section(), None);
+        assert!(rt.state.tabs[0].camera.flight_speed() < speed);
     }
 
     #[test]
@@ -3922,10 +4374,11 @@ mod tests {
     }
 
     fn press(rt: &mut Runtime<App>, key: Key) {
-        rt.key(KeyEvent {
-            key,
-            mods: Mods::default(),
-        });
+        press_with(rt, key, Mods::NONE);
+    }
+
+    fn press_with(rt: &mut Runtime<App>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
         draw(rt);
     }
 
@@ -4131,12 +4584,12 @@ mod tests {
             app.tabs[0].camera.set_orthographic(ortho);
             app.streamer = Some(world::Streamer::idle(7, &[(64.5, false), (-49.5, true)]));
             app.tabs[0].interacted = false;
-            app.stream_event(7, info(1, 1, true));
+            app.stream_event(7, info(1, 1, true), &mut Tx::default());
             assert_eq!(app.tabs[0].camera.focus()[1], 64.5);
             let before = picture(&app);
             app.set_section(LayerRange::new(-64, -50));
             assert_same_picture(before, &app);
-            app.stream_event(7, info(1, 1, true));
+            app.stream_event(7, info(1, 1, true), &mut Tx::default());
             assert_same_picture(before, &app);
             // The view leaves the only loaded column on its way down, so nothing is hit.
             assert!((app.tabs[0].camera.focus()[1] + 49.5).abs() < 1e-3);
@@ -4156,7 +4609,7 @@ mod tests {
             app.tabs[0].interacted = false;
             hide(&mut app);
             app.streamer = Some(world::Streamer::idle(7, &[(150.5, false)]));
-            app.stream_event(7, info(1, 1, true));
+            app.stream_event(7, info(1, 1, true), &mut Tx::default());
             assert_eq!(app.tabs[0].camera.focus()[1], 150.5);
         }
     }
@@ -4224,15 +4677,43 @@ mod tests {
     fn terrain_with_only_cut_faces_still_marks_its_highest_layer() {
         let mut app = world_app(None);
         app.streamer = Some(world::Streamer::idle(7, &[(64.5, false)]));
-        app.stream_event(7, info(0, 0, false));
+        app.stream_event(7, info(0, 0, false), &mut Tx::default());
         assert_eq!(app.tabs[0].highest, None);
         app.step_section(-1);
         assert_eq!(app.section(), Some(LayerRange::new(-64, 318)));
         app.reset_section();
-        app.stream_event(7, info(5, 0, true));
+        app.stream_event(7, info(5, 0, true), &mut Tx::default());
         assert_eq!(app.tabs[0].highest, Some(90));
         app.step_section(-1);
         assert_eq!(app.section(), Some(LayerRange::new(-64, 90)));
+    }
+
+    #[test]
+    fn camera_angles_and_projection_change_independently_in_the_viewer() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(4, 12))));
+        rt.set_system_reduced_motion(true);
+        rt.set_viewport((680.0, 480.0), 1.0);
+        draw(&mut rt);
+        let original = camera_projection(&rt.state);
+        click(&mut rt, "camera-menu-trigger");
+        click(&mut rt, "view-Front");
+        let front = camera_projection(&rt.state);
+        assert!(!projections_match(original, front));
+        assert!(!rt.state.tabs[0].camera.is_orthographic());
+
+        click(&mut rt, "camera-menu-trigger");
+        click(&mut rt, "view-orthographic");
+        assert!(rt.state.tabs[0].camera.is_orthographic());
+        click(&mut rt, "camera-menu-trigger");
+        click(&mut rt, "view-Top");
+        assert!(rt.state.tabs[0].camera.is_orthographic());
+        click(&mut rt, "camera-menu-trigger");
+        click(&mut rt, "view-perspective");
+        assert!(!rt.state.tabs[0].camera.is_orthographic());
+        click(&mut rt, "camera-menu-trigger");
+        click(&mut rt, "view-Front");
+        assert!(projections_match(front, camera_projection(&rt.state)));
+        assert_eq!(rt.state.section(), Some(LayerRange::new(4, 12)));
     }
 
     #[test]
@@ -4242,7 +4723,7 @@ mod tests {
         click(&mut rt, "view-options-trigger");
         click(&mut rt, "hide-water");
         click(&mut rt, "hide-lava");
-        assert!(rt.state.view_menu);
+        assert!(rt.state.view_menu.is_open());
         assert_eq!(
             rt.state.hidden_liquids(),
             HiddenLiquids {
@@ -4256,7 +4737,7 @@ mod tests {
         rt.update(App::toggle_flying);
         draw(&mut rt);
         assert!(rt.find("view-options-trigger").is_none());
-        assert!(!rt.state.view_menu);
+        assert!(!rt.state.view_menu.is_open());
     }
 
     #[test]
@@ -4274,6 +4755,7 @@ mod tests {
         draw(&mut rt);
         click(&mut rt, "view-options-trigger");
         click(&mut rt, "highlight-cut");
+        rt.state.preference_writer.flush();
         let saved = Preferences::load(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(!saved.world.highlight_cut);

@@ -361,7 +361,7 @@ fn worker(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) {
 fn emit(state: &State, event: Event) {
     let load_id = state.load_id;
     let dispatch = state.dispatch.clone();
-    dispatch.update(move |s, _| s.stream_event(load_id, event));
+    dispatch.update(move |s, tx| s.stream_event(load_id, event, tx));
 }
 
 fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> Result<(), String> {

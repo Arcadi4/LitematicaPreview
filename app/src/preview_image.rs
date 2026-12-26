@@ -77,34 +77,47 @@ impl PreviewImage {
     }
 }
 
-/// Saves `image` next to a name chosen in a save dialog. A missing extension
-/// selects PNG; other extensions must name a supported format. The file is
-/// written beside the target and renamed, so a failed encode cannot destroy an
-/// existing image.
+/// A missing extension selects PNG but never authorizes replacing the inferred file.
+/// An explicitly chosen file is replaced only after the image has been encoded.
 pub fn save(image: &PreviewImage, path: PathBuf) -> Result<(), String> {
-    let (path, format) = image_format(path)?;
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let mut temp_name = path.as_os_str().to_owned();
-    temp_name.push(format!(".{}-{sequence}.tmp", std::process::id()));
-    let temp = PathBuf::from(temp_name);
-    let result = write_file(image, &temp, format).and_then(|()| {
-        std::fs::rename(&temp, &path)
-            .map_err(|error| format!("Unable to replace {}: {error}", path.display()))
+    let (path, format, inferred) = image_format(path)?;
+    let temp = (!inferred).then(|| {
+        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}-{sequence}.tmp", std::process::id()));
+        PathBuf::from(name)
+    });
+    let output = temp.as_ref().unwrap_or(&path);
+    let file = File::create_new(output).map_err(|error| {
+        if inferred && error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{} already exists. Choose the full file name including .png to replace it.",
+                path.display()
+            )
+        } else {
+            format!("Unable to create {}: {error}", output.display())
+        }
+    })?;
+    let result = write_file(image, file, output, format).and_then(|()| {
+        if let Some(temp) = &temp {
+            std::fs::rename(temp, &path)
+                .map_err(|error| format!("Unable to replace {}: {error}", path.display()))?;
+        }
+        Ok(())
     });
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(output);
     }
     result
 }
 
 fn write_file(
     image: &PreviewImage,
+    file: File,
     path: &std::path::Path,
     format: ImageFormat,
 ) -> Result<(), String> {
-    let file = File::create(path)
-        .map_err(|error| format!("Unable to create {}: {error}", path.display()))?;
     let mut writer = BufWriter::new(file);
     match format {
         ImageFormat::Png => PngEncoder::new(&mut writer)
@@ -147,11 +160,12 @@ enum ImageFormat {
     Jpeg,
 }
 
-fn image_format(mut path: PathBuf) -> Result<(PathBuf, ImageFormat), String> {
+fn image_format(mut path: PathBuf) -> Result<(PathBuf, ImageFormat, bool), String> {
     let extension = path
         .extension()
         .and_then(OsStr::to_str)
         .filter(|extension| !extension.is_empty());
+    let inferred = extension.is_none();
     let format = match extension {
         None => {
             path.set_extension("png");
@@ -169,7 +183,7 @@ fn image_format(mut path: PathBuf) -> Result<(PathBuf, ImageFormat), String> {
             ));
         }
     };
-    Ok((path, format))
+    Ok((path, format, inferred))
 }
 
 #[cfg(test)]
@@ -224,6 +238,18 @@ mod tests {
                 .to_rgba8()
                 .as_raw(),
             image.rgba()
+        );
+
+        let inferred = directory.join("untitled.png");
+        assert!(save(&solid, directory.join("untitled")).is_err());
+        assert_eq!(
+            image::open(&inferred).unwrap().to_rgba8().as_raw(),
+            image.rgba()
+        );
+        save(&solid, inferred.clone()).unwrap();
+        assert_eq!(
+            image::open(inferred).unwrap().to_rgba8().as_raw(),
+            solid.rgba()
         );
 
         let unsupported = directory.join("existing.bmp");

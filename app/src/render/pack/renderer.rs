@@ -2618,6 +2618,7 @@ impl Settling {
 #[derive(Default)]
 pub(crate) struct ScenePack {
     pack: Option<Arc<Pack>>,
+    pub(crate) paused: bool,
     /// The dimension the scene shows.
     world: Option<World>,
     minute: f32,
@@ -2659,7 +2660,8 @@ impl ScenePack {
     /// The pack that draws `scene`, unless the built-in lighting has to. While the pack loads for
     /// another dimension, the old one stays set but only draws its own.
     pub(crate) fn drawing(&self, camera: &Camera, scene: Option<&Scene>) -> Option<Arc<Pack>> {
-        let is_ready = self.error.is_none()
+        let is_ready = !self.paused
+            && self.error.is_none()
             && !camera.is_orthographic()
             && scene.is_some_and(|scene| scene.has_visible_batch() && scene.pack_ready());
         let pack = self.pack.as_ref()?;
@@ -3143,14 +3145,24 @@ void main() {
         camera.orbit(10.0, 0.0);
         assert_eq!(draw(&camera), (true, true));
 
-        // A tab of another dimension keeps the compiled pack for the way back, but neither the
-        // view nor an export may use it.
+        // Neither a pause nor a tab in another dimension should discard the compiled pack.
         let holders = Arc::strong_count(&pack);
         let lit = export(&mut scene, &camera);
+        scene.set_shader_paused(true);
+        assert!(draw_live(&gpu, &mut scene, &camera));
+        assert!(!scene.pack_settling());
+        let paused = export(&mut scene, &camera);
+        assert_eq!(Arc::strong_count(&pack), holders);
+        scene.set_shader_paused(false);
+        assert!(draw_live(&gpu, &mut scene, &camera));
+        assert!(scene.pack_settling());
+        assert_eq!(export(&mut scene, &camera), lit);
+
         scene.set_shader_pack(Some(Arc::clone(&pack)), World::Nether, 720.0);
         draw_live(&gpu, &mut scene, &camera);
         assert!(!scene.pack_settling());
         let elsewhere = export(&mut scene, &camera);
+        assert_eq!(paused, elsewhere);
         assert_eq!(Arc::strong_count(&pack), holders);
         scene.set_shader_pack(Some(Arc::clone(&pack)), World::Overworld, 720.0);
         assert_eq!(export(&mut scene, &camera), lit);

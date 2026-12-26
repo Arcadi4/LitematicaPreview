@@ -76,8 +76,7 @@ impl Mode {
     }
 }
 
-/// A configurable viewer action. Preview actions drive the orbit camera; spectator actions
-/// drive the free-flight camera.
+/// A configurable action for previewing files or flying in spectator mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Action {
@@ -95,6 +94,8 @@ pub enum Action {
     LayerUp,
     /// Lower the section's upper cut.
     LayerDown,
+    PreviousFile,
+    NextFile,
     /// Leave spectator mode.
     FlyExit,
     FlyForward,
@@ -116,6 +117,8 @@ pub const PREVIEW_ACTIONS: &[Action] = &[
     Action::OrbitDown,
     Action::LayerUp,
     Action::LayerDown,
+    Action::PreviousFile,
+    Action::NextFile,
 ];
 
 pub const SPECTATOR_ACTIONS: &[Action] = &[
@@ -139,6 +142,8 @@ pub const ALL_ACTIONS: &[Action] = &[
     Action::OrbitDown,
     Action::LayerUp,
     Action::LayerDown,
+    Action::PreviousFile,
+    Action::NextFile,
     Action::FlyExit,
     Action::FlyForward,
     Action::FlyBackward,
@@ -167,7 +172,9 @@ impl Action {
             | Action::OrbitUp
             | Action::OrbitDown
             | Action::LayerUp
-            | Action::LayerDown => Mode::Preview,
+            | Action::LayerDown
+            | Action::PreviousFile
+            | Action::NextFile => Mode::Preview,
             Action::FlyExit
             | Action::FlyForward
             | Action::FlyBackward
@@ -191,6 +198,8 @@ impl Action {
             Action::OrbitDown => "orbitDown",
             Action::LayerUp => "layerUp",
             Action::LayerDown => "layerDown",
+            Action::PreviousFile => "previousFile",
+            Action::NextFile => "nextFile",
             Action::FlyExit => "flyExit",
             Action::FlyForward => "flyForward",
             Action::FlyBackward => "flyBackward",
@@ -213,6 +222,8 @@ impl Action {
             Action::OrbitDown => "Orbit down",
             Action::LayerUp => "Raise layer cut",
             Action::LayerDown => "Lower layer cut",
+            Action::PreviousFile => "Previous file",
+            Action::NextFile => "Next file",
             Action::FlyExit => "Leave spectator",
             Action::FlyForward => "Fly forward",
             Action::FlyBackward => "Fly back",
@@ -735,6 +746,60 @@ impl Preferences {
         self.bindings.get(action.key()).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn matches_binding(&self, action: Action, event: &KeyEvent, tx: &Tx) -> bool {
+        self.bindings
+            .get(action.key())
+            .is_some_and(|binding| binding.matches(event, tx))
+    }
+
+    pub(crate) fn flight_action(&self, event: &KeyEvent, tx: &Tx) -> Option<Action> {
+        if matches!(event.key, Key::Escape) {
+            return Some(Action::FlyExit);
+        }
+        let find = |event: &KeyEvent| {
+            SPECTATOR_ACTIONS
+                .iter()
+                .copied()
+                .find(|&action| self.matches_binding(action, event, tx))
+        };
+        if let Some(action) = find(event) {
+            return Some(action);
+        }
+
+        // A held movement key can also be the platform's command modifier.
+        let mut mods = event.mods;
+        for &action in SPECTATOR_ACTIONS {
+            if action == Action::FlyExit {
+                continue;
+            }
+            let Some(binding) = self.bindings.get(action.key()) else {
+                continue;
+            };
+            for key in &binding.keys {
+                match key {
+                    KeyChord::Hold(HoldKey::Control) if mods.ctrl => {
+                        mods.ctrl = false;
+                        mods.cmd &= mods.logo;
+                    }
+                    KeyChord::Hold(HoldKey::Super) if mods.logo => {
+                        mods.logo = false;
+                        mods.cmd &= mods.ctrl;
+                    }
+                    KeyChord::Hold(HoldKey::Alt) => mods.alt = false,
+                    KeyChord::Hold(HoldKey::Shift) => mods.shift = false,
+                    _ => {}
+                }
+            }
+        }
+        if mods == event.mods {
+            return None;
+        }
+        find(&KeyEvent {
+            key: event.key.clone(),
+            mods,
+        })
+    }
+
     /// Binds `action` to `key`, refusing a key already used by another action in the same mode.
     /// Re-recording a key the action already accepts is a no-op, so the shipped aliases (F and
     /// Home for Fit, for example) survive.
@@ -910,6 +975,8 @@ fn default_binding(action: Action) -> Binding {
         Action::OrbitDown => "down",
         Action::LayerUp => "pageup",
         Action::LayerDown => "pagedown",
+        Action::PreviousFile => "alt+left",
+        Action::NextFile => "alt+right",
         Action::FlyExit => "escape",
         Action::FlyForward => "w",
         Action::FlyBackward => "s",
@@ -1163,6 +1230,33 @@ mod tests {
             loaded.binding(Action::ZoomOut),
             preferences.binding(Action::ZoomOut)
         );
+    }
+
+    #[test]
+    fn new_file_shortcuts_yield_to_saved_keys_and_stay_cleared_after_reload() {
+        let old: Preferences =
+            serde_json::from_str(r#"{"bindings":{"orbitLeft":"alt+left"}}"#).unwrap();
+        let mut preferences = old.normalized();
+        let tx = Tx::default();
+        let arrow = |key| KeyEvent {
+            key,
+            mods: Mods::ALT,
+        };
+        assert!(preferences.matches_binding(Action::OrbitLeft, &arrow(Key::Left), &tx));
+        assert!(preferences.binding(Action::PreviousFile).is_empty());
+        assert!(preferences.matches_binding(Action::NextFile, &arrow(Key::Right), &tx));
+
+        preferences.clear_binding(Action::NextFile);
+        let key = event(Key::Text("j".into()));
+        preferences
+            .assign_binding(Action::PreviousFile, key_chord(&key).unwrap())
+            .unwrap();
+        let saved = serde_json::to_vec(&preferences).unwrap();
+        let loaded = serde_json::from_slice::<Preferences>(&saved)
+            .unwrap()
+            .normalized();
+        assert!(loaded.matches_binding(Action::PreviousFile, &key, &tx));
+        assert!(loaded.binding(Action::NextFile).is_empty());
     }
 
     #[test]

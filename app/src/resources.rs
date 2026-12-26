@@ -1,5 +1,7 @@
 use std::io::{Cursor, Read};
 
+use litematica_shaderpack::source::World as ShaderWorld;
+
 /// Embeds a repository asset independently of the source file's location.
 macro_rules! asset {
     ($path:literal) => {
@@ -17,6 +19,20 @@ pub const VANILLA_PACK: &[u8] = asset!("assets/pack.zip");
 pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
 pub(crate) const APP_ICON: &[u8] = asset!("assets/icon.png");
+
+pub(crate) const DIMENSIONS: [ShaderWorld; 3] = [
+    ShaderWorld::Overworld,
+    ShaderWorld::Nether,
+    ShaderWorld::End,
+];
+
+pub(crate) fn dimension_name(dimension: ShaderWorld) -> &'static str {
+    match dimension {
+        ShaderWorld::Overworld => "Overworld",
+        ShaderWorld::Nether => "Nether",
+        ShaderWorld::End => "The End",
+    }
+}
 
 /// A schematic embedded in the executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

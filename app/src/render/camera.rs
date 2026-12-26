@@ -377,7 +377,7 @@ impl Camera {
     pub fn animate_zoom(&mut self, factor: f32, now: f64) {
         let from = self.pose();
         if let Some(motion) = self.motion
-            && motion.command == Command::Zoom
+            && matches!(motion.command, Command::Zoom | Command::Preset)
         {
             self.apply_pose(motion.to);
         }
@@ -1391,6 +1391,30 @@ mod tests {
         camera.advance(FIT_DURATION);
         assert_vec_near(camera.forward(), [0.0, 0.0, -1.0]);
         assert!(!camera.is_orthographic());
+    }
+
+    #[test]
+    fn zoom_during_a_preset_keeps_the_destination_until_dragged() {
+        let mut camera = model_camera();
+        let mut expected = camera.clone();
+        expected.preset(Preset::Top);
+        expected.zoom(0.88);
+        let midway = FIT_DURATION * 0.5;
+        camera.animate_preset(Preset::Top, 0.0);
+        camera.advance(midway);
+        let shown = camera.pose();
+        camera.animate_zoom(0.88, midway);
+        assert_pose_eq(camera.pose(), shown);
+
+        let mut dragged = camera.clone();
+        dragged.advance(midway + ZOOM_DURATION * 0.5);
+        dragged.orbit(20.0, -10.0);
+        let released = dragged.pose();
+        assert!(!dragged.advance(1.0));
+        assert_pose_eq(dragged.pose(), released);
+
+        camera.advance(1.0);
+        assert_pose_eq(camera.pose(), expected.pose());
     }
 
     #[test]

@@ -5017,6 +5017,38 @@ mod tests {
     }
 
     #[test]
+    fn top_view_survives_a_zoom_key_or_button_during_the_turn() {
+        for keyboard in [false, true] {
+            let mut app = ready_app(None);
+            app.preferences = Preferences::default();
+            let mut rt = runtime(app);
+            rt.on_key = Some(App::key);
+            rt.set_system_reduced_motion(false);
+            draw(&mut rt);
+            let mut expected = rt.state.tabs[0].camera.clone();
+            expected.preset(crate::render::camera::Preset::Top);
+            expected.zoom(ZOOM_STEP);
+            click(&mut rt, "camera-menu-trigger");
+            click(&mut rt, "view-Top");
+            rt.update(|s, tx| {
+                let camera = &mut s.tabs[0].camera;
+                camera.advance(tx.clock() + 0.1);
+                assert!(camera.is_animating());
+            });
+            if keyboard {
+                press(&mut rt, Key::Text("=".into()));
+            } else {
+                click(&mut rt, "zoom-in");
+            }
+            rt.state.tabs[0].camera.settle_motion();
+            assert_eq!(
+                rt.state.tabs[0].camera.frame_camera(false),
+                expected.frame_camera(false)
+            );
+        }
+    }
+
+    #[test]
     fn camera_angles_and_projection_change_independently_in_the_viewer() {
         let mut rt = runtime(ready_app(Some(LayerRange::new(4, 12))));
         rt.set_system_reduced_motion(true);

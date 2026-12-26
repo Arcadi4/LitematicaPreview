@@ -24,6 +24,8 @@ fluent_icons! {
     OpenFiles => "document_add",
     OpenFolder => "folder_open",
     Open => "open",
+    Search => "search",
+    More => "more_horizontal",
     Dismiss => "dismiss",
     ChevronDown => "chevron_down",
     ArrowUp => "arrow_up",

@@ -1,3 +1,15 @@
+# Unreleased
+
+## Features
+
+- Open a folder to browse every schematic and world below it as a tree. Find one by name with Ctrl+F (⌘F on macOS), and choose a folder to open at launch in Preferences → Library ([#77](https://github.com/Arcadi4/LitematicaPreview/issues/77)).
+
+## Improvements
+
+- See each world as one entry and one tab named after its save, instead of a list of region files.
+- See how many items a closed folder holds in a pill beside its name. The pill next to the sidebar title counts everything listed, or the matches while you filter.
+- See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
+
 # v1.0.0-rc.4
 
 ## Features

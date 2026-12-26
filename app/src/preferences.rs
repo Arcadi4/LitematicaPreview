@@ -620,6 +620,8 @@ pub struct Preferences {
     pub preview: PreviewSettings,
     #[serde(default)]
     pub world: WorldSettings,
+    /// The folder that opens in the sidebar at launch.
+    pub library_folder: Option<PathBuf>,
     bindings: BTreeMap<String, Binding>,
 }
 
@@ -641,6 +643,7 @@ impl Default for Preferences {
             update_source: crate::update::Source::default(),
             preview: PreviewSettings::default(),
             world: WorldSettings::default(),
+            library_folder: None,
             bindings,
         }
     }

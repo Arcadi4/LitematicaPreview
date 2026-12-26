@@ -71,7 +71,7 @@ fn hash_checked(
 }
 
 /// Cheap identity used to detect a source changing underneath a job.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FileVersion {
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -84,6 +84,10 @@ impl FileVersion {
             len,
             modified: None,
         }
+    }
+
+    pub(crate) fn size(self) -> u64 {
+        self.len
     }
 
     /// One identity for two sources: their total size and newest modification time.
@@ -116,6 +120,7 @@ pub(crate) fn file_version(path: &Path) -> io::Result<Option<FileVersion>> {
 pub struct ThumbnailSource {
     source: Source,
     key: String,
+    version: FileVersion,
 }
 
 impl ThumbnailSource {
@@ -139,7 +144,11 @@ impl ThumbnailSource {
             };
             let key = hash_checked(&source, &current)?;
             if source.version().map_err(inspect)? == Some(before) {
-                return Ok(Some(Self { source, key }));
+                return Ok(Some(Self {
+                    source,
+                    key,
+                    version: before,
+                }));
             }
         }
         Ok(None)
@@ -148,6 +157,11 @@ impl ThumbnailSource {
     /// Lowercase 64-character SHA-256 of the source bytes.
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The version of the file that was hashed.
+    pub(crate) fn version(&self) -> FileVersion {
+        self.version
     }
 
     /// Re-hashes the source and confirms its version and content still match.

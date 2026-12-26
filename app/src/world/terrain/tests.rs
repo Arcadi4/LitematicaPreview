@@ -1,7 +1,8 @@
 use super::*;
+use crate::world::surface::tests::{Unmapped, mesh};
 use litematica_preview_core::{
-    CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PreviewInfo, PreviewOptions, Texture,
-    VERTEX_STRIDE, load_chunks,
+    CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo,
+    PreviewOptions, SHADER_VERTEX_STRIDE, Texture, VERTEX_STRIDE, load_chunks,
 };
 
 fn stone([x, y, z]: [i32; 3]) -> MeshBatch {
@@ -17,6 +18,29 @@ fn stone([x, y, z]: [i32; 3]) -> MeshBatch {
     ).unwrap();
     let mut batch = batch.unwrap();
     batch.origin = [x, y, z].map(|p| p as f32 - 0.5);
+    batch
+}
+
+/// A default batch in the shader layout: open to the sky, with every other attribute zero.
+pub(crate) fn shaded(mut batch: MeshBatch) -> MeshBatch {
+    let mut geometry = Vec::new();
+    for part in &mut batch.parts {
+        let vertices = &batch.geometry[part.vertex_offset..part.index_offset];
+        let end = part.index_offset + (part.index_count * part.index_size) as usize;
+        let indices = &batch.geometry[part.index_offset..end];
+        part.vertex_offset = geometry.len();
+        for vertex in vertices.as_chunks::<VERTEX_STRIDE>().0 {
+            let start = geometry.len();
+            geometry.extend_from_slice(vertex);
+            geometry.extend_from_slice(&[0, 255, 255, 0]);
+            geometry.resize(start + SHADER_VERTEX_STRIDE, 0);
+        }
+        part.index_offset = geometry.len();
+        geometry.extend_from_slice(indices);
+        geometry.resize(geometry.len().next_multiple_of(4), 0);
+    }
+    batch.geometry = geometry;
+    batch.vertex_stride = SHADER_VERTEX_STRIDE as u32;
     batch
 }
 
@@ -159,6 +183,7 @@ fn append_caps(batch: &mut MeshBatch, texture: u32, layers: &[i32]) {
         cut_group: CutGroup::None,
         liquid: None,
         cap: true,
+        class: PartClass::Terrain,
         min: batch.info.min,
         max: batch.info.max,
     });
@@ -200,6 +225,24 @@ fn cap_only_columns_draw_one_layer_and_release_all_storage() {
     assert_eq!((info.triangle_count, info.part_count), (0, 0));
     terrain.remove(&[coord]);
     assert_eq!(terrain.resident_bytes(0), initial);
+}
+
+#[test]
+fn a_column_for_shader_packs_reserves_its_largest_cut() {
+    let mut cells: Vec<_> = (0..3).map(|y| [1, y, 1]).collect();
+    cells.extend([[2, 0, 1], [2, 1, 1]]);
+    let mut batch = mesh(&[("stone", cells)], Some(&Unmapped));
+    let caps = batch.shaded_caps.clone().unwrap();
+    // Two blocks lie under others at the lowest layer, and one above it.
+    let reserve = caps.expose(i32::MIN, 0).geometry.len();
+    assert!(reserve > caps.expose(i32::MIN, 1).geometry.len());
+    let (coord, core) = ((0, 0, 0), batch_bytes(&batch));
+    let mut terrain = Terrain::default();
+    terrain.insert(coord, &mut batch);
+    assert_eq!(terrain.geometry_bytes(coord, core), core + reserve);
+    assert_eq!(terrain.resident_bytes(core), core + reserve);
+    terrain.remove(&[coord]);
+    assert_eq!(terrain.resident_bytes(0), 0);
 }
 
 #[test]
@@ -391,10 +434,12 @@ fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
             cut_group: group,
             liquid: (group == CutGroup::Water).then_some(Liquid::Water),
             cap: false,
+            class: PartClass::Terrain,
             min: info.min,
             max: info.max,
         }],
         caps: Vec::new(),
+        shaded_caps: None,
         textures: vec![Texture {
             index: 0,
             pixels: vec![255; 4],
@@ -413,14 +458,16 @@ fn cut_batch(coord: Coord, side: CutSide, group: CutGroup) -> MeshBatch {
     }
 }
 
-fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -> MeshBatch {
+/// One blended face per height, side by side along Z on the column's +X boundary.
+pub(crate) fn cut_cells(coord: Coord, group: CutGroup, heights: &[f32]) -> MeshBatch {
     let plane = ((coord.0 + 1) * WIDTH) as f32 - 0.5;
     let base_z = (coord.2 * WIDTH) as f32;
     let origin = [plane, -0.5, base_z - 0.5];
-    let extent = [0.0, 1.0, 2.0];
+    let extent = [0.0, 1.0, heights.len() as f32];
+    let count = heights.len() as u32;
     let normal = [127u8, 0, 0, 0];
     let mut geometry = Vec::new();
-    for (cell, height) in heights.into_iter().enumerate() {
+    for (cell, &height) in heights.iter().enumerate() {
         let z = base_z + cell as f32;
         let corners = [
             [plane, -0.5, z - 0.5],
@@ -446,13 +493,13 @@ fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -
         }
     }
     let index_offset = geometry.len();
-    for quad in 0..2u16 {
+    for quad in 0..count as u16 {
         for index in [0u16, 1, 2, 0, 2, 3] {
             geometry.extend_from_slice(&(quad * 4 + index).to_le_bytes());
         }
     }
     let info = PreviewInfo {
-        triangle_count: 4,
+        triangle_count: u64::from(count) * 2,
         part_count: 1,
         min: origin,
         max: [
@@ -468,8 +515,8 @@ fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -
         parts: vec![MeshPart {
             vertex_offset: 0,
             index_offset,
-            vertex_count: 8,
-            index_count: 12,
+            vertex_count: count * 4,
+            index_count: count * 6,
             index_size: 2,
             alpha_mode: 2,
             texture_index: 0,
@@ -477,10 +524,12 @@ fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -
             cut_group: group,
             liquid: (group == CutGroup::Water).then_some(Liquid::Water),
             cap: false,
+            class: PartClass::Terrain,
             min: info.min,
             max: info.max,
         }],
         caps: Vec::new(),
+        shaded_caps: None,
         textures: vec![Texture {
             index: 0,
             pixels: vec![255; 4],
@@ -493,8 +542,8 @@ fn cut_batch_two_pos_x_cells(coord: Coord, group: CutGroup, heights: [f32; 2]) -
         source_min: origin,
         source_max: info.max,
         chunk_coord: Some(coord),
-        vertex_count: 8,
-        index_count: 12,
+        vertex_count: count * 4,
+        index_count: count * 6,
         info,
     }
 }
@@ -531,7 +580,7 @@ fn inward_facing_cut_quad_still_cancels_with_its_neighbour() {
 #[test]
 fn invalid_cut_quad_stays_visible_without_disabling_its_part() {
     let mut terrain = Terrain::default();
-    let mut left = cut_batch_two_pos_x_cells((0, 0, 0), CutGroup::Water, [1.0, 0.1]);
+    let mut left = cut_cells((0, 0, 0), CutGroup::Water, &[1.0, 0.1]);
     let first = terrain.insert((0, 0, 0), &mut left);
     assert_eq!(cut_index_count(&first, (0, 0, 0)), 12);
     let mut right = cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Water);
@@ -573,6 +622,41 @@ fn opaque_cut_mask_covers_translucent_cut_faces() {
     assert_eq!(cut_index_count(&joined, (0, 0, 0)), 0);
     let removed = terrain.remove(&[(1, 0, 0)]);
     assert_eq!(cut_index_count(&removed, (0, 0, 0)), 6);
+}
+
+#[test]
+fn shader_batches_keep_their_geometry_while_cut_faces_cancel_across_columns() {
+    let mut terrain = Terrain::default();
+    let mut water = shaded(cut_cells((0, 0, 0), CutGroup::Water, &[1.0; 2]));
+    let mut stone = shaded(stone([16, 0, 0]));
+    let mut more = shaded(cut_batch((1, 0, 0), CutSide::NegX, CutGroup::Water));
+    let originals = [&water, &stone, &more].map(|batch| batch.geometry.clone());
+
+    terrain.insert((0, 0, 0), &mut water);
+    for neighbour in [&mut stone, &mut more] {
+        let joined = terrain.insert((1, 0, 0), neighbour);
+        assert!(joined.patches.is_empty() && joined.caps.instances.is_empty());
+        let cut = joined.cuts.iter().find(|cut| cut.coord == (0, 0, 0));
+        let kept = &cut.unwrap().parts[0].indices;
+        assert_eq!(kept[..], originals[0][water.parts[0].index_offset + 12..]);
+        let alone = terrain.remove(&[(1, 0, 0)]);
+        assert_eq!(cut_index_count(&alone, (0, 0, 0)), 12);
+    }
+    assert_eq!([water, stone, more].map(|batch| batch.geometry), originals);
+    terrain.remove(&[(0, 0, 0)]);
+    assert_eq!(terrain.resident_bytes(0), 0);
+}
+
+#[test]
+fn a_partial_opaque_face_leaves_the_water_beside_it_visible() {
+    let mut terrain = Terrain::default();
+    let mut water = shaded(cut_cells((0, 0, 0), CutGroup::Water, &[1.0]));
+    let mut slab = shaded(stone([16, 0, 0]));
+    slab.extent[1] = 0.9375;
+    terrain.insert((0, 0, 0), &mut water);
+    let joined = terrain.insert((1, 0, 0), &mut slab);
+    assert!(joined.patches.is_empty());
+    assert_ne!(cut_index_count(&joined, (0, 0, 0)), 0);
 }
 
 #[test]
@@ -961,7 +1045,7 @@ fn a_cut_change_leaves_a_frame_recorded_before_it_alone() {
         scene.advance_terrain(1.0, true);
     };
     let cover = || cut_batch(right, CutSide::NegX, CutGroup::Ice);
-    let cells = cut_batch_two_pos_x_cells(left, CutGroup::Ice, [1.0; 2]);
+    let cells = cut_cells(left, CutGroup::Ice, &[1.0; 2]);
     show(&mut scene, &mut terrain, left, cells);
     show(&mut scene, &mut terrain, right, cover());
 

@@ -107,6 +107,11 @@ impl Transitions {
                 .is_some_and(|motion| motion.columns.iter().any(|column| column.coord == coord))
     }
 
+    /// How far the column is from settled: 0 at rest, 1 out of sight.
+    pub fn displacement(&self, coord: Coord) -> f32 {
+        self.travel.get(&coord).copied().unwrap_or(0.0)
+    }
+
     /// Whether this column or one of its horizontal neighbours is in flight.
     pub fn near(&self, (x, y, z): Coord) -> bool {
         self.moving((x, y, z))

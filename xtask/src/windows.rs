@@ -137,6 +137,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
         stage.join("Fluent-UI-System-Icons-LICENSE.txt"),
     )
     .context("stage the Fluent UI System Icons license")?;
+    fs::copy(
+        root.join("shaderpack/licenses/glslang.txt"),
+        stage.join("glslang-LICENSE.txt"),
+    )
+    .context("stage the glslang license")?;
 
     step("Writing the portable ZIP");
     write_zip(&stage, &portable)?;

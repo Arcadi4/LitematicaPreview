@@ -1,11 +1,15 @@
 //! Reversible batching of Core's opaque, tiled block faces. Atlas, cutout and
-//! blended geometry stays in its original per-chunk draw order.
+//! blended geometry stays in its original per-chunk draw order, and so does
+//! everything in the shader layout, which has no tiled faces.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use litematica_preview_core::{CutGroup, CutSide, MeshBatch, MeshPart, PreviewInfo, VERTEX_STRIDE};
+use litematica_preview_core::{
+    CutGroup, CutSide, MeshBatch, MeshPart, PartClass, PreviewInfo, SHADER_VERTEX_STRIDE,
+    VERTEX_STRIDE,
+};
 
 use super::surface::Cells;
 use super::{Coord, WIDTH, WORLD_LAYERS};
@@ -145,8 +149,8 @@ impl Terrain {
 
     pub fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> TerrainUpdate {
         let (chunk, caps) = Chunk::extract(coord, batch);
-        let isolated = chunk.faces.is_empty() && chunk.cut_parts.is_empty();
-        if isolated && caps.instances.is_empty() {
+        let isolated = chunk.isolated();
+        if isolated && chunk.cap_bytes == 0 {
             return TerrainUpdate::default();
         }
         self.replaced.add(chunk.replaced);
@@ -213,7 +217,7 @@ impl Terrain {
             if let Some(chunk) = self.chunks.remove(&coord) {
                 self.replaced.subtract(chunk.replaced);
                 self.retained -= chunk.bytes();
-                if chunk.faces.is_empty() && chunk.cut_parts.is_empty() {
+                if chunk.isolated() {
                     continue;
                 }
                 if !chunk.faces.is_empty() {
@@ -409,7 +413,7 @@ impl Caps {
                 .as_chunks::<{ 4 * VERTEX_STRIDE }>()
                 .0
             {
-                Quad::decode(vertices, batch.origin, batch.extent, texture)
+                Quad::decode(vertices, VERTEX_STRIDE, batch.origin, batch.extent, texture)
                     .pack(coord, &mut instances);
             }
             if let Some((layer, (slot, draw))) = draws.last_mut()
@@ -474,9 +478,15 @@ impl Chunk {
                 .sum::<usize>()
     }
 
+    /// Whether no neighbour changes when this column loads or leaves.
+    fn isolated(&self) -> bool {
+        self.faces.is_empty()
+            && self.cut_parts.is_empty()
+            && self.cuts.iter().all(|mask| mask.is_empty())
+    }
+
     fn extract(coord: Coord, batch: &mut MeshBatch) -> (Self, Caps) {
         let mut faces = Vec::new();
-        let mut cuts: [Vec<u16>; 4] = Default::default();
         let mut kept = 0;
         let mut replaced = Counts::default();
         let stride = batch.vertex_stride as usize;
@@ -490,10 +500,16 @@ impl Chunk {
             .chain(&batch.info.max)
             .all(|p| p.abs() < 8_388_608.0);
         let compact = aligned && stride == VERTEX_STRIDE;
+        let shaded = aligned && stride == SHADER_VERTEX_STRIDE;
         let caps = if compact {
             Caps::extract(coord, batch)
         } else {
             Caps::default()
+        };
+        let mut cuts = if shaded {
+            closed_walls(coord, batch)
+        } else {
+            Default::default()
         };
         batch.parts.retain_mut(|part| {
             let start = part.vertex_offset;
@@ -505,7 +521,13 @@ impl Chunk {
                 }
                 let vertices = &batch.geometry[start..part.index_offset];
                 for bytes in vertices.as_chunks::<{ 4 * VERTEX_STRIDE }>().0 {
-                    let face = Quad::decode(bytes, batch.origin, batch.extent, part.texture_index);
+                    let face = Quad::decode(
+                        bytes,
+                        VERTEX_STRIDE,
+                        batch.origin,
+                        batch.extent,
+                        part.texture_index,
+                    );
                     if let Some((side, base)) = face.cut(coord) {
                         let mask = &mut cuts[side];
                         if mask.is_empty() {
@@ -538,7 +560,7 @@ impl Chunk {
         replaced.bytes = original - batch_bytes(batch);
         let mut cut_masks: [HashMap<CutGroup, Vec<u16>>; 4] = Default::default();
         let mut cut_parts = Vec::new();
-        if compact {
+        if compact || shaded {
             for (part_index, part) in batch.parts.iter().enumerate() {
                 if part.cap {
                     break;
@@ -561,15 +583,17 @@ impl Chunk {
                 let first = part.vertex_offset;
                 let mut quads = Vec::with_capacity((part.vertex_count / 4) as usize);
                 for quad in 0..(part.vertex_count / 4) as usize {
-                    let at = first + quad * 4 * VERTEX_STRIDE;
-                    let cell = batch
-                        .geometry
-                        .get(at..at + 4 * VERTEX_STRIDE)
-                        .and_then(|bytes| {
-                            let face =
-                                Quad::decode(bytes, batch.origin, batch.extent, part.texture_index);
-                            cut_cell(&face, coord, expected_side)
-                        });
+                    let at = first + quad * 4 * stride;
+                    let cell = batch.geometry.get(at..at + 4 * stride).and_then(|bytes| {
+                        let face = Quad::decode(
+                            bytes,
+                            stride,
+                            batch.origin,
+                            batch.extent,
+                            part.texture_index,
+                        );
+                        cut_cell(&face, coord, expected_side)
+                    });
                     let Some((row, bits)) = cell else {
                         quads.push(CutQuad { row: 0, bits: 0 });
                         continue;
@@ -590,12 +614,18 @@ impl Chunk {
                 });
             }
         }
+        // Core counts the rows. The faces of a cut change with every layer, and counting those would
+        // unload columns while a cut moves. A cut through a world only has a top.
+        let exposed = batch
+            .shaded_caps
+            .as_ref()
+            .map_or(0, |caps| caps.largest_cut()[0]);
         let chunk = Self {
             faces: faces.into_boxed_slice(),
             cuts,
             cut_masks,
             cut_parts,
-            cap_bytes: caps.instances.len() + size_of_val(caps.draws.as_slice()),
+            cap_bytes: caps.instances.len() + size_of_val(caps.draws.as_slice()) + exposed,
             replaced,
         };
         (chunk, caps)
@@ -648,14 +678,20 @@ struct Quad {
 }
 
 impl Quad {
-    fn decode(bytes: &[u8], origin: [f32; 3], extent: [f32; 3], texture: u32) -> Self {
+    /// `bytes` holds four compact vertices `stride` bytes apart; whatever follows the compact
+    /// attributes is ignored.
+    fn decode(
+        bytes: &[u8],
+        stride: usize,
+        origin: [f32; 3],
+        extent: [f32; 3],
+        texture: u32,
+    ) -> Self {
         let normal = bytes[16..20].try_into().unwrap();
         let tint = bytes[20..24].try_into().unwrap();
         let [axis, u, v] = axes(normal);
         let position = |corner: usize, axis: usize| {
-            let i = corner * VERTEX_STRIDE + axis * 2;
-            let p = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-            (origin[axis] + f32::from(p) * (extent[axis] / 65535.0) + 0.5).round() as i32
+            grid_position(&bytes[corner * stride..], origin, extent, axis).round() as i32
         };
         let a = [position(0, u), position(0, v)];
         let b = [position(2, u), position(2, v)];
@@ -737,6 +773,62 @@ fn axes(normal: [u8; 4]) -> [usize; 3] {
     } else {
         [2, 0, 1]
     }
+}
+
+/// Where a compact vertex lies along `axis`, with whole numbers at block edges.
+fn grid_position(vertex: &[u8], origin: [f32; 3], extent: [f32; 3], axis: usize) -> f32 {
+    let i = axis * 2;
+    let p = u16::from_le_bytes([vertex[i], vertex[i + 1]]);
+    origin[axis] + f32::from(p) * (extent[axis] / 65535.0) + 0.5
+}
+
+/// The boundary cells that opaque faces of a batch in the shader layout close completely, by
+/// side. They hide a neighbour's translucent faces as tiled terrain does.
+fn closed_walls(coord: Coord, batch: &MeshBatch) -> [Vec<u16>; 4] {
+    let mut cuts: [Vec<u16>; 4] = Default::default();
+    for part in &batch.parts {
+        if part.alpha_mode != 0 || part.liquid.is_some() || part.class != PartClass::Terrain {
+            continue;
+        }
+        let vertices = &batch.geometry[part.vertex_offset..part.index_offset];
+        for bytes in vertices.as_chunks::<{ 4 * SHADER_VERTEX_STRIDE }>().0 {
+            let Some((side, row, bits)) = closed_cell(bytes, batch, coord) else {
+                continue;
+            };
+            let mask = &mut cuts[side];
+            if mask.is_empty() {
+                mask.resize(HEIGHT as usize, 0);
+            }
+            mask[row] |= bits;
+        }
+    }
+    cuts
+}
+
+/// The side, row and bits of the boundary cell that a quad covers from edge to edge.
+fn closed_cell(bytes: &[u8], batch: &MeshBatch, coord: Coord) -> Option<(usize, usize, u16)> {
+    // Wider than a quantization step of the tallest column, narrower than a model pixel.
+    const TOLERANCE: f32 = 1.0 / 64.0;
+    // SNORM8 stores -1 as 129.
+    if !matches!(bytes[16..19], [127 | 129, 0, 0] | [0, 0, 127 | 129]) {
+        return None;
+    }
+    let (origin, extent) = (batch.origin, batch.extent);
+    let face = Quad::decode(bytes, SHADER_VERTEX_STRIDE, origin, extent, 0);
+    let (side, [first, _]) = face.cut(coord)?;
+    let vertices = bytes.as_chunks::<SHADER_VERTEX_STRIDE>().0;
+    let whole = vertices.iter().all(|vertex| {
+        (0..3).all(|axis| {
+            let position = grid_position(vertex, origin, extent, axis);
+            (position - position.round()).abs() < TOLERANCE
+        })
+    });
+    // Models may reach out of their own column.
+    if !whole || face.lo[0] < first || face.hi[0] > first + WIDTH {
+        return None;
+    }
+    let (row, bits) = cut_cell(&face, coord, side)?;
+    Some((side, row, bits))
 }
 
 fn cut_side_index(side: CutSide) -> Option<usize> {

@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use litematica_shaderpack::source::World as ShaderWorld;
+
 use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::preview;
 use crate::resources::{self, Demo};
@@ -63,6 +65,14 @@ impl Source {
             Self::Demo(_) => None,
             Self::Woodlands(_) => Some(World::Woodlands),
         }
+    }
+
+    /// The dimension whose shader programs draw this source.
+    pub(crate) fn shader_world(&self) -> ShaderWorld {
+        self.world()
+            .as_ref()
+            .and_then(World::dimension)
+            .map_or(ShaderWorld::Overworld, |dimension| dimension.shader_world)
     }
 
     /// `None` when the file is gone. Built-in sources never change.
@@ -137,18 +147,23 @@ impl World {
             return None;
         };
         let folder = regions.parent()?;
-        let in_save = |save, name| {
+        let in_save = |save, name, shader_world| {
             Some(Dimension {
                 save,
                 name,
                 region: regions.strip_prefix(save).ok()?,
+                shader_world,
             })
         };
         let id = folder.file_name();
         let parent = folder.parent();
         match (parent, id.and_then(OsStr::to_str)) {
-            (Some(save), Some("DIM-1")) => return in_save(save, "Nether".into()),
-            (Some(save), Some("DIM1")) => return in_save(save, "The End".into()),
+            (Some(save), Some("DIM-1")) => {
+                return in_save(save, "Nether".into(), ShaderWorld::Nether);
+            }
+            (Some(save), Some("DIM1")) => {
+                return in_save(save, "The End".into(), ShaderWorld::End);
+            }
             _ => {}
         }
         // `<save>/dimensions/<namespace>/<dimension>/region`
@@ -157,6 +172,12 @@ impl World {
             && let Some(save) = dimensions.parent()
         {
             let name = id?.to_string_lossy();
+            let vanilla = parent.and_then(Path::file_name) == Some(OsStr::new("minecraft"));
+            let shader_world = match &*name {
+                "the_nether" if vanilla => ShaderWorld::Nether,
+                "the_end" if vanilla => ShaderWorld::End,
+                _ => ShaderWorld::Overworld,
+            };
             return in_save(
                 save,
                 match &*name {
@@ -165,9 +186,10 @@ impl World {
                     "the_end" => "The End".into(),
                     _ => name,
                 },
+                shader_world,
             );
         }
-        in_save(folder, OVERWORLD.into())
+        in_save(folder, OVERWORLD.into(), ShaderWorld::Overworld)
     }
 
     pub(crate) fn location(&self) -> String {
@@ -205,6 +227,8 @@ pub(crate) struct Dimension<'a> {
     pub(crate) name: Cow<'a, str>,
     /// The region folder, relative to the save.
     pub(crate) region: &'a Path,
+    /// Dimensions from data packs use the Overworld's programs.
+    pub(crate) shader_world: ShaderWorld,
 }
 
 /// The `region` folder that `path` is a region of.
@@ -233,4 +257,46 @@ pub(crate) fn region_coord(path: &Path) -> Option<(i32, i32)> {
         return None;
     }
     Some((x, z))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_vanilla_nether_and_end_have_shader_programs_of_their_own() {
+        for (path, expected) in [
+            ("save/region/r.0.0.mca", ShaderWorld::Overworld),
+            ("save/DIM-1/region/r.0.0.mca", ShaderWorld::Nether),
+            ("save/DIM1/region/r.0.0.mca", ShaderWorld::End),
+            (
+                "save/dimensions/minecraft/overworld/region/r.0.0.mca",
+                ShaderWorld::Overworld,
+            ),
+            (
+                "save/dimensions/minecraft/the_nether/region/r.0.0.mca",
+                ShaderWorld::Nether,
+            ),
+            (
+                "save/dimensions/minecraft/the_end/region/r.0.0.mca",
+                ShaderWorld::End,
+            ),
+            (
+                "save/dimensions/example/caves/region/r.0.0.mca",
+                ShaderWorld::Overworld,
+            ),
+            (
+                "save/dimensions/example/the_end/region/r.0.0.mca",
+                ShaderWorld::Overworld,
+            ),
+            ("save/DIM-1/r.0.0.mca", ShaderWorld::Overworld),
+            ("save/DIM-1/region/house.schem", ShaderWorld::Overworld),
+        ] {
+            assert_eq!(Source::File(path.into()).shader_world(), expected, "{path}");
+        }
+        assert_eq!(
+            Source::Woodlands((0, 0)).shader_world(),
+            ShaderWorld::Overworld
+        );
+    }
 }

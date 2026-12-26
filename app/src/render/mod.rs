@@ -4,6 +4,7 @@ pub mod capture;
 pub mod context;
 pub(crate) mod daylight;
 pub mod math;
+pub(crate) mod pack;
 pub mod pipelines;
 pub mod scene;
 pub(crate) mod sun;

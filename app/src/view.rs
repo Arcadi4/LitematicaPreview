@@ -3,8 +3,8 @@ use rune::{
     Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{
-    Page as ShellPage, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, TabItem,
-    TabOrientation, TabOverflow, TabStrip, Toolbar,
+    Page as ShellPage, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation, TabOverflow,
+    TabStrip, Toolbar,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner, Switch, Toast,
@@ -12,14 +12,12 @@ use rune_kit::{
 };
 
 use crate::app::{App, Capture, Page, Preview, VIEWPORT, ZOOM_STEP};
-use crate::browse::{self, BrowseRow};
 use crate::formats;
 use crate::icons::Icon;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay};
-use crate::source::Source;
-use crate::{preferences_ui, preview, update};
+use crate::{library_ui, preferences_ui, preview, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -48,17 +46,17 @@ fn replace() -> Transition {
     instant_exit(reveal())
 }
 
-const OPEN_SHORTCUT: &str = if cfg!(target_os = "macos") {
+pub(crate) const OPEN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘O"
 } else {
     "Ctrl+O"
 };
-const OPEN_FOLDER_SHORTCUT: &str = if cfg!(target_os = "macos") {
+pub(crate) const OPEN_FOLDER_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⇧⌘O"
 } else {
     "Ctrl+Shift+O"
 };
-const SETTINGS_SHORTCUT: &str = if cfg!(target_os = "macos") {
+pub(crate) const SETTINGS_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘,"
 } else {
     "Ctrl+,"
@@ -72,8 +70,9 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         Page::Preferences => "page-preferences",
         Page::TexturePacks => "page-texture-packs",
     };
+    let mut layers = vec![toasts(s, &kit)];
     let base = match s.page {
-        Page::Viewer => split(s, cx, &kit),
+        Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
         Page::TexturePacks => page_shell(cx, &kit, "Texture Packs", texture_packs(s, &kit)),
     }
@@ -85,7 +84,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         s.dropping = false;
         s.open_paths(paths.to_vec());
     });
-    rune_kit::root(base, [toasts(s, &kit)])
+    rune_kit::root(base, layers)
 }
 
 fn drop_overlay(kit: &Kit) -> El {
@@ -105,18 +104,18 @@ fn drop_overlay(kit: &Kit) -> El {
                 .a11y_hidden(),
         )
         .child(
-            text("Drop schematics to open them")
+            text("Drop schematics or a folder")
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base),
         )
         .child(
-            text("They open in a tab beside this one")
+            text("Files open in tabs. A folder opens in the sidebar.")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
         )
 }
 
-fn split(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
+fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let main = viewer(s, kit);
     let mut toolbar = Toolbar::new();
     if !s.tabs.is_empty() {
@@ -152,7 +151,15 @@ fn split(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
                     .key("preferences"),
             );
     }
-    let sidebar = sidebar(s, kit);
+    let mut sidebar = col()
+        .key("viewer-sidebar")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(library_ui::sidebar(s, kit, layers));
+    if !s.tabs.is_empty() {
+        sidebar = sidebar.child(home_button(kit));
+    }
     let mut split = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar)
         .toolbar(toolbar)
@@ -172,6 +179,24 @@ fn split(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
         split = split.toolbar_in_panel();
     }
     split.build(kit)
+}
+
+/// Sits in the title bar, beside the sidebar toggle.
+fn home_button(kit: &Kit) -> El {
+    IconButton::new(Icon::Home.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .label("Home")
+        .help("Close all tabs and return to home")
+        .on_press(|s: &mut App| s.home())
+        .build(kit)
+        .key("sidebar-home")
+        .pin(
+            None,
+            Some(-(TITLEBAR_HEIGHT + TOGGLE_SIZE) / 2.0),
+            Some(TOGGLE_SIZE + TOGGLE_GAP),
+            None,
+        )
 }
 
 fn viewer(s: &App, kit: &Kit) -> El {
@@ -203,15 +228,17 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
     let active = s.active_tab().map(|tab| tab.tab_token.as_str());
     let (surface, edge) = (kit.c.bg_base, kit.c.border_muted);
     let items = s.tabs.iter().map(|tab| {
-        let label = tab.source.title();
-        let help = tab.source.location();
+        let label = tab.title();
+        let help = tab.location();
         let key = format!("tab-{}", tab.id);
         let mut item = TabItem::new(tab.tab_token.as_str(), label).closable(true);
-        if let Some(image) = s.thumbnails.get(&tab.source) {
-            item = item.avatar(thumbnail(image));
+        item = if tab.world.is_some() {
+            item.icon(Icon::Globe.glyph())
+        } else if let Some(image) = s.thumbnails.get(&tab.source) {
+            item.avatar(thumbnail(image))
         } else {
-            item = item.icon(Icon::Cube.glyph());
-        }
+            item.icon(Icon::Cube.glyph())
+        };
         item.decorate(move |slot, _| {
             slot.key(key)
                 .help(help)
@@ -252,6 +279,11 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
 
 fn welcome(s: &App, kit: &Kit) -> El {
     let extensions = formats::EXTENSIONS.join("    ");
+    let hint = if s.library.count().total() > 0 {
+        "Choose from the sidebar, or drop files anywhere"
+    } else {
+        "Drop schematics or worlds anywhere to preview them offline"
+    };
     let stagger = Stagger::new(0.05);
     let logo = s.logo.as_ref().expect("logo is loaded in setup");
     let mark = el()
@@ -306,11 +338,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
                         })
                         .color(kit.c.text_base),
                 )
-                .child(
-                    text("Drop schematics or worlds anywhere to preview them offline")
-                        .font(kit.ty.ui)
-                        .color(kit.c.text_muted),
-                ),
+                .child(text(hint).font(kit.ty.ui).color(kit.c.text_muted)),
         )
         .transition(reveal())
         .enter_delay(stagger.delay(1, 5))
@@ -358,190 +386,6 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .color(kit.c.text_faint)
                 .mt(24.0),
         )
-}
-
-fn sidebar(s: &App, kit: &Kit) -> El {
-    let mut sidebar = Sidebar::new()
-        .label("Nearby schematics")
-        .inset(0.0)
-        .header_gap(2.0)
-        .header_padding(0.0, 8.0)
-        .row_gap(2.0);
-    if let (Some((all, _)), Some((label, detail))) = (s.nearby(), s.nearby_heading()) {
-        sidebar = sidebar.header(
-            SidebarHeader::new(label.to_owned())
-                .count(all.len())
-                .build(kit)
-                .help(detail.to_owned()),
-        );
-        let count = if s.browse_rows.is_empty() {
-            all.len()
-        } else {
-            s.browse_rows.len()
-        };
-        let rows_kit = kit.clone();
-        let height = if matches!(all.first(), Some(Source::Demo(_))) {
-            48.0
-        } else {
-            32.0
-        };
-        sidebar = sidebar.row_height(height).virtual_rows(
-            count,
-            |s: &App, at| match s.browse_rows.get(at) {
-                Some(BrowseRow::Group(id)) => browse::group_key(&s.nearby_groups()[*id]).into(),
-                Some(BrowseRow::File { index, .. }) => format!("browse-{index}").into(),
-                None => format!("browse-{at}").into(),
-            },
-            move |s: &App, at| match s.browse_rows.get(at) {
-                Some(BrowseRow::Group(id)) => {
-                    region_group_row(s, &s.nearby_groups()[*id], &rows_kit)
-                }
-                Some(BrowseRow::File { index, grouped }) => {
-                    browse_file_row(s, *index, *grouped, height, &rows_kit)
-                }
-                None => browse_file_row(s, at, false, height, &rows_kit),
-            },
-        );
-    } else {
-        sidebar = sidebar
-            .header(
-                SidebarRow::new("Open Files…")
-                    .icon(Icon::OpenFiles.glyph())
-                    .detail(OPEN_SHORTCUT)
-                    .height(32.0)
-                    .on_select(|s: &mut App, tx: &mut Tx| s.open_dialog(tx))
-                    .build(kit)
-                    .key("sidebar-open-files"),
-            )
-            .header(
-                SidebarRow::new("Open Folder…")
-                    .icon(Icon::OpenFolder.glyph())
-                    .detail(OPEN_FOLDER_SHORTCUT)
-                    .height(32.0)
-                    .on_select(|s: &mut App, tx| s.open_folder(tx))
-                    .build(kit)
-                    .key("sidebar-open-folder"),
-            );
-    }
-    sidebar = sidebar
-        .footer(
-            SidebarRow::new("Texture Packs")
-                .icon(Icon::BoxMultiple.glyph())
-                .height(32.0)
-                .on_select(|s: &mut App, _| s.open_page(Page::TexturePacks))
-                .build(kit)
-                .key("sidebar-texture-packs"),
-        )
-        .footer(
-            SidebarRow::new("Preferences")
-                .icon(Icon::Settings.glyph())
-                .detail(SETTINGS_SHORTCUT)
-                .height(32.0)
-                .on_select(|s: &mut App, _| s.open_page(Page::Preferences))
-                .build(kit)
-                .key("sidebar-preferences"),
-        );
-    let mut browser = col()
-        .key("schematic-browser")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(sidebar.build(kit));
-    if s.nearby().is_some() {
-        browser = browser.child(
-            IconButton::new(Icon::Home.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .label("Home")
-                .help("Return to home")
-                .on_press(|s: &mut App| s.home())
-                .build(kit)
-                .key("sidebar-home")
-                .pin(
-                    None,
-                    Some(-(TITLEBAR_HEIGHT + TOGGLE_SIZE) / 2.0),
-                    Some(TOGGLE_SIZE + TOGGLE_GAP),
-                    None,
-                ),
-        );
-    }
-    browser
-}
-
-fn browse_file_row(s: &App, at: usize, grouped: bool, height: f32, kit: &Kit) -> El {
-    let Some((sources, selected)) = s.nearby() else {
-        return col();
-    };
-    let Some(source) = sources.get(at) else {
-        return col();
-    };
-    let mut row = if let Source::Demo(demo) = source {
-        let demo = demo.info();
-        SidebarRow::new(demo.name)
-            .subtitle(format!("by {}", demo.author))
-            .trailing(
-                IconButton::new(Icon::Open.glyph())
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(format!("Open credits for {}", demo.name))
-                    .help(demo.url)
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        if let Err(error) = tx.open_url(demo.url) {
-                            s.notice = Some(error.to_string());
-                        }
-                    })
-                    .build(kit)
-                    .key(format!("demo-credit-{at}")),
-            )
-    } else {
-        SidebarRow::new(source.title())
-    }
-    .height(height - 2.0)
-    .depth(u8::from(grouped))
-    .selected(at == selected)
-    .on_select(move |s: &mut App, tx: &mut Tx| s.browse_at(at, tx));
-    if grouped {
-        // A region file's whole-file thumbnail would misrepresent the streamed world.
-        row = row.icon(Icon::Cube.glyph());
-    } else if let Some(image) = s.thumbnails.get(source) {
-        row = row.avatar(thumbnail(image));
-    } else {
-        row = row.icon(Icon::Cube.glyph());
-    }
-    col()
-        .w_full()
-        .h(height)
-        .pb(2.0)
-        .child(row.build(kit).w_full().help(source.location()))
-}
-
-fn region_group_row(s: &App, group: &browse::RegionGroup, kit: &Kit) -> El {
-    let collapsed = !s.region_group_expanded(&group.world);
-    let active = s
-        .nearby()
-        .is_some_and(|(_, selected)| group.members.binary_search(&selected).is_ok());
-    let world = group.world.clone();
-    let help = format!(
-        "{} · {} regions",
-        group.world.location(),
-        group.members.len()
-    );
-    let header = SidebarHeader::new(group.world.title())
-        .count(group.members.len())
-        .collapsed(collapsed)
-        .on_toggle(move |s: &mut App, tx: &mut Tx| {
-            s.toggle_region_group(world.clone());
-            if active && let Some(key) = s.browse_selection_key() {
-                tx.scroll_into_view_in("schematic-browser", key);
-            }
-        })
-        .build(kit);
-    let header = if collapsed && active {
-        header.fill(kit.c.pressed)
-    } else {
-        header
-    };
-    col().w_full().h(32.0).center_y().child(header.help(help))
 }
 
 fn stage(s: &App, kit: &Kit) -> El {
@@ -1403,7 +1247,7 @@ fn texture_packs(s: &App, kit: &Kit) -> El {
         .child(content)
 }
 
-fn thumbnail(image: &rune::Image) -> El {
+pub(crate) fn thumbnail(image: &rune::Image) -> El {
     el().size(16.0, 16.0)
         .radius(3.0)
         .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)

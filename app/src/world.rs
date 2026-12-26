@@ -120,9 +120,29 @@ pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
     }
 }
 
+/// The world `source` streams as, by the same rules as [`detect`].
+pub(crate) fn world_of(source: &Source) -> Option<World> {
+    let world = source.world()?;
+    match source {
+        Source::File(path) => sibling_regions(path).map(|_| world),
+        _ => Some(world),
+    }
+}
+
 fn detect_folder(source: &Source, path: &Path) -> Option<Layout> {
     let world = source.world()?;
-    let mut paths: Vec<PathBuf> = fs::read_dir(path.parent()?)
+    let mut paths = sibling_regions(path)?;
+    paths.sort_by_cached_key(|path| region_coord(path));
+    Some(Layout {
+        world,
+        regions: paths.into_iter().map(RegionSource::File).collect(),
+        focus: start_focus(source)?,
+    })
+}
+
+/// Every region in the folder of `path`, itself included. None when it has no sibling.
+fn sibling_regions(path: &Path) -> Option<Vec<PathBuf>> {
+    let paths: Vec<PathBuf> = fs::read_dir(path.parent()?)
         .ok()?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -132,15 +152,7 @@ fn detect_folder(source: &Source, path: &Path) -> Option<Layout> {
             (kind.is_file() || (kind.is_symlink() && path.is_file())).then_some(path)
         })
         .collect();
-    paths.sort_by_cached_key(|path| region_coord(path));
-    if paths.len() < 2 || !paths.iter().any(|entry| entry == path) {
-        return None;
-    }
-    Some(Layout {
-        world,
-        regions: paths.into_iter().map(RegionSource::File).collect(),
-        focus: start_focus(source)?,
-    })
+    (paths.len() >= 2 && paths.iter().any(|entry| entry == path)).then_some(paths)
 }
 
 pub(crate) enum Event {

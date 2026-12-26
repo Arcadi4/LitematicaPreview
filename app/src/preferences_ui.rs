@@ -42,6 +42,7 @@ const SLIDER_KNOB: f32 = 16.0;
 pub(crate) enum PreferencesSection {
     #[default]
     Appearance,
+    Library,
     WorldPreviews,
     Controls,
     Performance,
@@ -49,8 +50,9 @@ pub(crate) enum PreferencesSection {
 }
 
 impl PreferencesSection {
-    const ALL: [PreferencesSection; 5] = [
+    const ALL: [PreferencesSection; 6] = [
         PreferencesSection::Appearance,
+        PreferencesSection::Library,
         PreferencesSection::WorldPreviews,
         PreferencesSection::Controls,
         PreferencesSection::Performance,
@@ -60,6 +62,7 @@ impl PreferencesSection {
     pub(crate) fn title(self) -> &'static str {
         match self {
             PreferencesSection::Appearance => "Appearance",
+            PreferencesSection::Library => "Library",
             PreferencesSection::Controls => "Controls",
             PreferencesSection::WorldPreviews => "World Previews",
             PreferencesSection::Performance => "Performance",
@@ -70,6 +73,7 @@ impl PreferencesSection {
     fn glyph(self) -> &'static rune::Icon {
         match self {
             PreferencesSection::Appearance => Icon::Color.glyph(),
+            PreferencesSection::Library => Icon::OpenFolder.glyph(),
             PreferencesSection::Controls => Icon::Keyboard.glyph(),
             PreferencesSection::WorldPreviews => Icon::Globe.glyph(),
             PreferencesSection::Performance => Icon::Gauge.glyph(),
@@ -162,6 +166,7 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let groups = match s.preferences_section {
         PreferencesSection::Appearance => return appearance(s, k),
+        PreferencesSection::Library => vec![library(s, k)],
         PreferencesSection::WorldPreviews => world_previews(s, k),
         PreferencesSection::Controls => controls(s, k),
         PreferencesSection::Performance => performance(s, k),
@@ -353,6 +358,46 @@ fn appearance(s: &App, k: &Kit) -> El {
                 .items_center()
                 .child(footer),
         )
+}
+
+fn library(s: &App, k: &Kit) -> El {
+    let folder = s.preferences.library_folder.as_ref();
+    let place = folder.map_or_else(|| "None".to_owned(), |folder| folder.display().to_string());
+    let mut actions = row().gap(8.0).center_y();
+    if folder.is_some() {
+        actions = actions.child(
+            Button::new("Clear")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut App, _: &mut Tx| s.set_launch_folder(None))
+                .build(k)
+                .key("clear-launch-folder")
+                .description("Start without a folder"),
+        );
+    }
+    actions = actions.child(
+        Button::new("Choose…")
+            .disabled(s.choosing)
+            .on_press(App::choose_launch_folder)
+            .build(k)
+            .key("choose-launch-folder")
+            .description(format!("Folder to open at launch: {place}")),
+    );
+    group(
+        k,
+        "library",
+        None,
+        vec![setting(
+            k,
+            "launch-folder",
+            "Open at launch",
+            Some(&place),
+            actions,
+        )],
+        Some(note(
+            k,
+            "This folder opens in the sidebar with everything below it each time the app starts.",
+        )),
+    )
 }
 
 pub(crate) const PREVIEW_EFFECT: u32 = 4;

@@ -17,7 +17,8 @@ use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::view::{drop_overlay, replace};
 use crate::{preview, shader_packs_ui};
 
-const MENU_WIDTH: f32 = 460.0;
+const MENU_WIDTH: f32 = 500.0;
+const PACK_ICON: f32 = 40.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackKind {
@@ -44,6 +45,12 @@ impl PackKind {
             Self::Shader => &SHADERS,
         }
     }
+
+    fn projects(self) -> impl Iterator<Item = &'static Project> {
+        self.recommended()
+            .iter()
+            .flat_map(|(_, projects)| *projects)
+    }
 }
 
 /// What a page keeps between frames for the controls above its packs.
@@ -56,6 +63,10 @@ pub(crate) struct PackUi {
     downloading: Vec<&'static str>,
     /// Why projects could not be downloaded, by ID. Only for the open menu.
     failed: Vec<(&'static str, String)>,
+    /// The icons of recommended projects, by ID.
+    icons: Vec<(&'static str, rune::Image)>,
+    /// Requests for icons under way.
+    icon_requests: usize,
 }
 
 /// The index at which a downloaded texture pack joins the stack: add-ons on top, and a full
@@ -245,6 +256,52 @@ impl App {
         );
     }
 
+    fn open_pack_menu(&mut self, kind: PackKind) {
+        self.pack_ui_mut(kind).menu_open = true;
+        self.request_icons(kind);
+    }
+
+    /// Asks for the icons that are missing. One that fails is asked for when the menu opens again.
+    fn request_icons(&mut self, kind: PackKind) {
+        let ui = self.pack_ui_mut(kind);
+        if ui.icon_requests > 0 {
+            return;
+        }
+        let missing: Vec<_> = kind
+            .projects()
+            .filter(|project| !ui.icons.iter().any(|(id, _)| *id == project.id))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        ui.icon_requests += 1;
+        self.background(
+            move || modrinth::icon_urls(&missing),
+            move |s, urls, _| {
+                s.pack_ui_mut(kind).icon_requests -= 1;
+                for (id, url) in urls.unwrap_or_default() {
+                    s.request_icon(kind, id, url);
+                }
+            },
+        );
+    }
+
+    fn request_icon(&mut self, kind: PackKind, id: &'static str, url: String) {
+        self.pack_ui_mut(kind).icon_requests += 1;
+        self.background(
+            move || modrinth::icon(&url),
+            move |s, bytes, _| {
+                let images = s.images.as_ref();
+                let image = images
+                    .zip(bytes.ok())
+                    .map(|(images, bytes)| images.load_scaled(bytes, PACK_ICON, 2.0));
+                let ui = s.pack_ui_mut(kind);
+                ui.icon_requests -= 1;
+                ui.icons.extend(image.map(|image| (id, image)));
+            },
+        );
+    }
+
     /// False when no Recommended menu was open.
     pub(crate) fn close_pack_menus(&mut self) -> bool {
         let mut closed = false;
@@ -396,7 +453,7 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
         )
         .on_press(move |s: &mut App| {
             if !s.close_pack_menus() {
-                s.pack_ui_mut(kind).menu_open = true;
+                s.open_pack_menu(kind);
             }
         })
         .build(kit)
@@ -451,6 +508,25 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
         .build(kit, layers)
 }
 
+fn pack_icon(s: &App, kit: &Kit, kind: PackKind, project: &Project) -> El {
+    let icons = &s.pack_ui(kind).icons;
+    let image = icons
+        .iter()
+        .find(|(id, image)| *id == project.id && image.error().is_none());
+    let tile = row()
+        .key("icon")
+        .size(PACK_ICON, PACK_ICON)
+        .center()
+        .radius(kit.radius.md)
+        .a11y_hidden();
+    match image {
+        Some((_, image)) => tile.pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        None => tile
+            .fill(kit.c.layer_01)
+            .child(icon(Icon::BoxMultiple.glyph(), 20.0).color(kit.c.icon_muted)),
+    }
+}
+
 fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project) -> El {
     let failed = &s.pack_ui(kind).failed;
     let error = failed.iter().find(|(id, _)| *id == project.id);
@@ -471,8 +547,9 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
         .key(format!("recommended-{}", project.id))
         .w_full()
         .py(8.0)
-        .gap(8.0)
+        .gap(12.0)
         .center_y()
+        .child(pack_icon(s, kit, kind, project))
         .child(
             col()
                 .grow(1.0)

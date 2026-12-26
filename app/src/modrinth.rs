@@ -1,4 +1,4 @@
-//! Packs the app recommends, and their download from Modrinth.
+//! Packs the app recommends, and their icons and download from Modrinth.
 //!
 //! Archives always come unmodified from the file host Modrinth names, on the user's request.
 //! Most licenses here forbid anyone else to distribute the pack, so never bundle or mirror one.
@@ -15,6 +15,8 @@ use crate::preview::MAX_TEXTURE_PACK_BYTES;
 const API: &str = "https://api.modrinth.com/v2";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Many times what Modrinth's scaled icons take.
+const MAX_ICON_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Project {
     /// Stays the same when the author renames the project.
@@ -162,6 +164,12 @@ struct Hashes {
     sha512: String,
 }
 
+#[derive(Deserialize)]
+struct Listing {
+    id: String,
+    icon_url: Option<String>,
+}
+
 impl Project {
     pub(crate) fn page(&self) -> String {
         format!("https://modrinth.com/project/{}", self.id)
@@ -199,6 +207,33 @@ impl Project {
             bytes,
         })
     }
+}
+
+/// Where the icons of `projects` are, by project ID. Leaves out projects without an icon.
+pub(crate) fn icon_urls(projects: &[&Project]) -> Result<Vec<(&'static str, String)>, String> {
+    let ids: Vec<_> = projects
+        .iter()
+        .map(|project| format!("%22{}%22", project.id))
+        .collect();
+    let listings = fetch(
+        &format!("{API}/projects?ids=%5B{}%5D", ids.join(",")),
+        "application/json",
+        METADATA_TIMEOUT,
+        MAX_METADATA_BYTES,
+    )?;
+    let listings: Vec<Listing> =
+        serde_json::from_slice(&listings).map_err(|error| error.to_string())?;
+    Ok(listings
+        .into_iter()
+        .filter_map(|listing| {
+            let project = projects.iter().find(|project| project.id == listing.id)?;
+            Some((project.id, listing.icon_url?))
+        })
+        .collect())
+}
+
+pub(crate) fn icon(url: &str) -> Result<Vec<u8>, String> {
+    fetch(url, "image/*", METADATA_TIMEOUT, MAX_ICON_BYTES)
 }
 
 /// `versions` is in Modrinth's order, newest first.

@@ -39,6 +39,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98
   "text-edit",
   "tt-hinting",
   "virtual-list",
+  "webp",
   "wgsl-compiler",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false, features = [

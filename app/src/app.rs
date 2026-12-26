@@ -427,7 +427,7 @@ pub(crate) struct App {
     loader_job: Option<u64>,
     /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
     oversized: HashMap<Source, FileVersion>,
-    images: Option<rune::ImageCache>,
+    pub(crate) images: Option<rune::ImageCache>,
     pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
     pub(crate) pack_library: TexturePackLibrary,

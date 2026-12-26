@@ -87,7 +87,7 @@ impl Daylight {
         color: wgpu::TextureFormat,
         depth: wgpu::TextureFormat,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("daylight.wgsl"));
+        let shader = super::shader(device, "daylight shaders", include_str!("daylight.wgsl"));
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("daylight"),
             entries: &[wgpu::BindGroupLayoutEntry {

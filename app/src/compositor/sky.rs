@@ -1,6 +1,5 @@
 use rune::compose::Frame;
 use rune::wgpu;
-use rune::wgpu::util::DeviceExt;
 
 use super::SlotPipeline;
 use crate::app::App;
@@ -95,27 +94,32 @@ impl Sky {
             mapped_at_creation: false,
         });
         let texture = |label, width, height, format, data: &[u8]| {
-            device
-                .create_texture_with_data(
-                    queue,
-                    &wgpu::TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    data,
-                )
-                .create_view(&Default::default())
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                texture.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(data.len() as u32 / height),
+                    rows_per_image: None,
+                },
+                size,
+            );
+            texture.create_view(&Default::default())
         };
         let atlas = image::load_from_memory(crate::resources::SKY_BODIES)
             .expect("bundled sky sprites are a PNG")

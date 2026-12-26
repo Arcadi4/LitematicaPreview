@@ -17,7 +17,6 @@ const WAIT_LIMIT: Duration = Duration::from_secs(10);
 pub struct CaptureJob {
     device: wgpu::Device,
     buffer: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
     width: u32,
     height: u32,
     stride: u32,
@@ -28,7 +27,6 @@ impl CaptureJob {
     pub(crate) fn new(
         device: wgpu::Device,
         buffer: wgpu::Buffer,
-        submission: wgpu::SubmissionIndex,
         width: u32,
         height: u32,
         stride: u32,
@@ -37,7 +35,6 @@ impl CaptureJob {
         Self {
             device,
             buffer,
-            submission,
             width,
             height,
             stride,
@@ -76,8 +73,10 @@ impl CaptureJob {
                     "The preview image could not be read back in time.",
                 )));
             }
+            // Rune's Vulkan backend maps after the newest submission, which can be later than the
+            // one that wrote this buffer.
             match self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(self.submission.clone()),
+                submission_index: None,
                 timeout: Some(WAIT_SLICE),
             }) {
                 Ok(_) | Err(wgpu::PollError::Timeout) => {}

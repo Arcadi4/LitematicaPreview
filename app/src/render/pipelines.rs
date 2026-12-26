@@ -156,6 +156,7 @@ struct Views {
 impl Views {
     fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         depth_format: wgpu::TextureFormat,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
@@ -171,12 +172,12 @@ impl Views {
         let grid_camera_buffer = create_camera("grid camera uniform");
         let scene_camera_buffer = create_camera("scene camera uniform");
         let sun_camera_buffer = create_camera("sun camera uniform");
-        let environment_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene environment uniform"),
-            size: ENVIRONMENT_UNIFORM_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let environment_buffer = written_uniform(
+            device,
+            queue,
+            "scene environment uniform",
+            &[0; ENVIRONMENT_UNIFORM_BYTES as usize],
+        );
         // The layout needs a map even when nothing samples it.
         let unshadowed = shadow_map(device, depth_format, 1);
         let bind_camera = |label, camera| {
@@ -248,16 +249,8 @@ impl Pipelines {
         surface_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
-        let model = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene shaders"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "model.wgsl"
-            ))),
-        });
-        let grid = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("grid shaders"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("grid.wgsl"))),
-        });
+        let model = super::shader(device, "scene shaders", include_str!("model.wgsl"));
+        let grid = super::shader(device, "grid shaders", include_str!("grid.wgsl"));
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera layout"),
             entries: &[
@@ -342,19 +335,14 @@ impl Pipelines {
             compare: Some(wgpu::CompareFunction::GreaterEqual),
             ..Default::default()
         });
-        let views = Views::new(device, depth_format, &camera_layout, &shadow_sampler);
-        let terrain_part_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("terrain part uniform"),
-            size: PART_UNIFORM_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let views = Views::new(device, queue, depth_format, &camera_layout, &shadow_sampler);
         let mut terrain_part_bytes = [0u8; PART_UNIFORM_BYTES as usize];
         for axis in 0..3 {
             let at = 16 + axis * 4;
             terrain_part_bytes[at..at + 4].copy_from_slice(&1.0f32.to_le_bytes());
         }
-        queue.write_buffer(&terrain_part_buffer, 0, &terrain_part_bytes);
+        let terrain_part_buffer =
+            written_uniform(device, queue, "terrain part uniform", &terrain_part_bytes);
         let terrain_part = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain part bind group"),
             layout: &part_layout,
@@ -397,7 +385,7 @@ impl Pipelines {
                 count: None,
             }],
         });
-        let (_, settled) = column_uniform(device, &motion_layout);
+        let (_, settled) = column_uniform(device, queue, &motion_layout);
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[
@@ -693,9 +681,10 @@ impl Pipelines {
     }
 
     /// The same pipelines with cameras, environment and shadow map of their own.
-    pub(super) fn sibling(&self, device: &wgpu::Device) -> Self {
+    pub(super) fn sibling(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let views = Views::new(
             device,
+            queue,
             self.depth_format,
             &self.camera_layout,
             &self.shadow_sampler,
@@ -717,8 +706,12 @@ impl Pipelines {
             .sibling(device)
     }
 
-    pub(super) fn column_motion(&self, device: &wgpu::Device) -> (wgpu::Buffer, wgpu::BindGroup) {
-        column_uniform(device, &self.motion_layout)
+    pub(super) fn column_motion(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        column_uniform(device, queue, &self.motion_layout)
     }
 
     /// Uploads both camera uniforms, including the grid's zero offset.
@@ -943,16 +936,35 @@ fn camera_bindings(
     })
 }
 
-fn column_uniform(
+/// A uniform holding `bytes`. Rune's Vulkan backend leaves old memory in new buffers, unlike
+/// WebGPU, so one that may be read before its first update has to start here.
+fn written_uniform(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-) -> (wgpu::Buffer, wgpu::BindGroup) {
+    queue: &wgpu::Queue,
+    label: &str,
+    bytes: &[u8],
+) -> wgpu::Buffer {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("column motion"),
-        size: super::scene::transition::UNIFORM_BYTES as u64,
+        label: Some(label),
+        size: bytes.len() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
+fn column_uniform(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = written_uniform(
+        device,
+        queue,
+        "column motion",
+        &[0; super::scene::transition::UNIFORM_BYTES],
+    );
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("column motion"),
         layout,

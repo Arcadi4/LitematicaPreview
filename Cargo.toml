@@ -23,10 +23,3 @@ codegen-units = 1
 panic = "unwind"
 strip = "symbols"
 
-# Rune's native backends require the patches from the same revision as its crates.
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "64fbbd4bf19c34c543c0d89c9ea85a7636829e9b" }

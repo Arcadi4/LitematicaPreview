@@ -195,7 +195,7 @@ pub(crate) fn image_target(name: &str) -> Option<Target> {
 
 /// A set of colour buffers. Indices that no buffer name can spell are never members.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Buffers(u64);
+pub(super) struct Buffers(u64);
 
 impl Buffers {
     fn bit(target: Target) -> u64 {
@@ -206,16 +206,21 @@ impl Buffers {
         }
     }
 
-    fn contains(self, target: Target) -> bool {
+    pub(super) fn contains(self, target: Target) -> bool {
         self.0 & Self::bit(target) != 0
     }
 
-    fn set(&mut self, target: Target, member: bool) {
+    pub(super) fn set(&mut self, target: Target, member: bool) {
         if member {
             self.0 |= Self::bit(target);
         } else {
             self.0 &= !Self::bit(target);
         }
+    }
+
+    /// Only outputs swapped to the read side can replace a stage's initial textures.
+    pub(super) fn record_draw(&mut self, role: Role, settings: &ProgramSettings) {
+        self.0 |= role.written(settings).0 & role.flipped(settings).0;
     }
 
     fn iter(self) -> impl Iterator<Item = Target> {

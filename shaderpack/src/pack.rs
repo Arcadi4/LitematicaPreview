@@ -612,6 +612,15 @@ fn is_scene(program: &str) -> bool {
     Stage::of_program(program) == Some(Stage::Gbuffers)
 }
 
+/// `gcolor` names texture unit zero: the draw texture in geometry, a colour buffer in post-processing.
+pub fn sampler_name<'a>(program: &str, name: &'a str) -> &'a str {
+    if name == "gcolor" && is_scene(program) {
+        "gtexture"
+    } else {
+        name
+    }
+}
+
 fn reads_shadow(layout: &Layout) -> bool {
     let is_sampled = layout.textures.iter().any(|slot| {
         matches!(slot.name.as_str(), "shadow" | "watershadow")
@@ -1129,7 +1138,8 @@ impl Compiler<'_> {
                         .map(|&index| target_format(self.targets, kind(index)))
                         .collect()
                 });
-                let mipmapped = |sampler: &str| match Target::from_name(sampler) {
+                let mipmapped = |sampler: &str| match Target::from_name(sampler_name(name, sampler))
+                {
                     Some(Target::Shadow(index)) => {
                         self.shadow.color_mipmaps.get(usize::from(index)) == Some(&true)
                     }
@@ -1199,7 +1209,7 @@ impl<'a> Uses<'a> {
         });
         let sampled = self
             .textures()
-            .filter_map(|(_, slot)| Target::from_name(&slot.name));
+            .filter_map(|(name, slot)| Target::from_name(sampler_name(name, &slot.name)));
         let stored = self
             .layouts
             .iter()
@@ -1331,7 +1341,12 @@ impl<'a> TextureLoader<'a> {
         let is_noise = slot.name == "noisetex" && !is_volume;
         let staged = properties
             .textures_for(program)
-            .filter(|texture| same_unit(&texture.name, &slot.name))
+            .filter(|texture| {
+                same_unit(
+                    sampler_name(program, &texture.name),
+                    sampler_name(program, &slot.name),
+                )
+            })
             .map(|texture| &texture.source);
         let named = properties.named_textures.get(&slot.name);
         let noise = properties.noise.as_ref().filter(|_| is_noise);

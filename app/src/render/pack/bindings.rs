@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use litematica_shaderpack::pack::Pack;
+use litematica_shaderpack::pack::{Pack, sampler_name};
 use litematica_shaderpack::textures::{PackTexture, TextureOrigin};
 use litematica_shaderpack::types::{Access, Dimension, Format, Layout, Sampling, TextureSlot};
 use nucleation::meshing::ResourcePackSource;
 use rune::wgpu;
 
-use super::targets::{self, Resource, Side, Targets, Usage, gpu_format, resolve};
+use super::targets::{self, Buffers, Resource, Side, Targets, Usage, gpu_format, resolve};
 use crate::preview::vanilla_pack;
 use crate::render::math::Vec3;
 
@@ -93,8 +93,17 @@ pub(super) enum Source {
 impl Source {
     /// The pack's own textures win over its images, and those over the tables of shaders.txt.
     /// See [`resolve`] for `water_shadow`.
-    pub(super) fn of(pack: &Pack, program: &str, slot: &TextureSlot, water_shadow: bool) -> Self {
-        if let Some(origin) = pack.texture(program, slot) {
+    pub(super) fn of(
+        pack: &Pack,
+        program: &str,
+        slot: &TextureSlot,
+        water_shadow: bool,
+        written: Buffers,
+    ) -> Self {
+        let resource = resolve(sampler_name(program, &slot.name), water_shadow);
+        let replaced = slot.dimension == Dimension::D2
+            && matches!(resource, Some(Resource::Target(target)) if written.contains(target));
+        if !replaced && let Some(origin) = pack.texture(program, slot) {
             return match **origin {
                 TextureOrigin::Pixels(_) | TextureOrigin::Resource { .. } => {
                     let mut textures = pack.textures.iter();
@@ -110,7 +119,7 @@ impl Source {
         if pack.images.iter().any(|image| image.sampler == slot.name) {
             return Self::Image;
         }
-        match resolve(&slot.name, water_shadow) {
+        match resource {
             Some(Resource::Atlas) => Self::Draw,
             Some(Resource::Lightmap) => Self::Lightmap,
             Some(Resource::Normals) => Self::Normals,
@@ -189,6 +198,7 @@ impl Host<'_> {
         program: &str,
         layout: &Layout,
         stages: Stages<'_>,
+        written: Buffers,
     ) -> Result<Bindings, String> {
         let create = |group: u32, types: &[(u32, wgpu::BindingType)]| {
             let entries: Vec<_> = types
@@ -219,7 +229,7 @@ impl Host<'_> {
         let mut sources = Vec::with_capacity(layout.textures.len());
         let mut types = Vec::with_capacity(2 * layout.textures.len());
         for slot in &layout.textures {
-            let (source, binding) = self.source(program, slot);
+            let (source, binding) = self.source(program, slot, written);
             sources.push(source);
             let texture = wgpu::BindingType::Texture {
                 sample_type: binding.texture,
@@ -280,8 +290,13 @@ impl Host<'_> {
         })
     }
 
-    fn source(&self, program: &str, slot: &TextureSlot) -> (Source, targets::Binding) {
-        let source = Source::of(self.pack, program, slot, self.water_shadow);
+    fn source(
+        &self,
+        program: &str,
+        slot: &TextureSlot,
+        written: Buffers,
+    ) -> (Source, targets::Binding) {
+        let source = Source::of(self.pack, program, slot, self.water_shadow, written);
         let features = self.device.features();
         let of_format = |format| targets::binding(format, slot.sampling, features);
         let flat = wgpu::TextureViewDimension::D2;

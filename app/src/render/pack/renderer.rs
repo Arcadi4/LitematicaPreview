@@ -18,12 +18,12 @@ use std::{panic, thread};
 use litematica_preview_core::{PartClass, SHADER_VERTEX_STRIDE};
 use litematica_shaderpack::expr::{self, CustomUniforms, Inputs};
 use litematica_shaderpack::options::render_stage;
-use litematica_shaderpack::pack::{FullProgram, Pack, SceneSlot};
-use litematica_shaderpack::properties::{BackFaces, BufferObject};
+use litematica_shaderpack::pack::{FullProgram, Pack, SceneSlot, sampler_name};
+use litematica_shaderpack::properties::{BackFaces, BufferObject, Stage};
 use litematica_shaderpack::source::World;
 use litematica_shaderpack::translate;
 use litematica_shaderpack::types::{
-    Blend, ComputeModule, DrawModules, Factor, Layout, ProgramSettings, Scalar, Target,
+    Access, Blend, ComputeModule, DrawModules, Factor, Layout, ProgramSettings, Scalar, Target,
     TextureSlot, UniformType, Viewport, WorkGroups,
 };
 use rune::wgpu;
@@ -34,7 +34,8 @@ use super::bindings::{
 };
 use super::sky::{self, SkyDraw, SkyFlags, SkyFrame, SkyPart};
 use super::targets::{
-    Demand, DepthCopy, FlipState, Resource, Role, Side, Sides, Targets, image_target, own_blend,
+    Buffers, Demand, DepthCopy, FlipState, Resource, Role, Side, Sides, Targets, image_target,
+    own_blend,
 };
 use super::uniforms::{self, FrameInput, StandardUniforms, Value};
 use crate::render::camera::{Camera, FrameCamera, Frustum};
@@ -47,8 +48,8 @@ use crate::render::shader;
 const SETTLE_FRAMES: u32 = 60;
 /// Frames drawn before the one a capture keeps.
 const WARM_UP_FRAMES: u32 = 48;
-/// `frameTime` while there is no history. Exposure adapts to the first picture at once.
-const WARM_UP_SECONDS: f32 = 10.0;
+/// Large `frameTime` steps overshoot in packs that interpolate exposure linearly.
+const WARM_UP_SECONDS: f32 = 0.25;
 /// Shortest `frameTime` of an unchanged picture, so that exposure is done once it settles.
 const SETTLE_SECONDS: f32 = 0.05;
 /// Shortest and longest `frameTime`. Packs divide by it.
@@ -208,8 +209,8 @@ enum Place {
     /// The first slot of a scene program.
     Scene(SceneSlot),
     /// A program of a family and one of its compute modules.
-    Compute(Family, usize, usize),
-    Screen(Family, usize),
+    Compute(Family, usize, usize, Buffers),
+    Screen(Family, usize, Buffers),
 }
 
 enum Modules<'a> {
@@ -218,6 +219,13 @@ enum Modules<'a> {
 }
 
 impl Place {
+    fn written(self) -> Buffers {
+        match self {
+            Self::Scene(_) => Buffers::default(),
+            Self::Compute(_, _, _, written) | Self::Screen(_, _, written) => written,
+        }
+    }
+
     /// The name by which the pack binds textures, and the modules.
     fn modules(self, pack: &Pack) -> (&str, Modules<'_>) {
         match self {
@@ -225,11 +233,11 @@ impl Place {
                 let program = &pack.scene[&slot];
                 (&program.name, Modules::Draw(&program.modules))
             }
-            Self::Compute(family, index, module) => {
+            Self::Compute(family, index, module, _) => {
                 let module = &family.programs(pack)[index].compute[module];
                 (&module.name, Modules::Compute(module))
             }
-            Self::Screen(family, index) => {
+            Self::Screen(family, index, _) => {
                 let program = &family.programs(pack)[index];
                 let modules = program.draw.as_ref().expect("it has a fragment stage");
                 (&program.name, Modules::Draw(modules))
@@ -249,7 +257,7 @@ impl Place {
     fn settings(self, pack: &Pack) -> &ProgramSettings {
         match self {
             Self::Scene(slot) => &pack.scene[&slot].settings,
-            Self::Compute(family, index, _) | Self::Screen(family, index) => {
+            Self::Compute(family, index, ..) | Self::Screen(family, index, _) => {
                 &family.programs(pack)[index].settings
             }
         }
@@ -260,7 +268,7 @@ impl Place {
             Self::Scene(slot) if slot.is_shadow() => Role::Shadow,
             Self::Scene(_) => Role::Scene,
             Self::Compute(..) => Role::Compute,
-            Self::Screen(family, index) => family.role(&family.programs(pack)[index]),
+            Self::Screen(family, index, _) => family.role(&family.programs(pack)[index]),
         }
     }
 }
@@ -275,14 +283,37 @@ fn places(pack: &Pack, steps: &[Step]) -> (Vec<Place>, Vec<Range<usize>>) {
         }
     }
     let mut runs = Vec::with_capacity(steps.len());
+    let mut stage = None;
+    let mut written = Buffers::default();
+    let record_images = |written: &mut Buffers, layout: &Layout| {
+        for image in &layout.images {
+            if image.access != Access::Read
+                && let Some(target) = image_target(&image.name)
+            {
+                written.set(target, true);
+            }
+        }
+    };
     for &step in steps {
         let start = places.len();
         if let Step::Program(family, index) = step {
             let program = &family.programs(pack)[index];
-            let modules = 0..program.compute.len();
-            places.extend(modules.map(|module| Place::Compute(family, index, module)));
-            if program.draw.is_some() && !program.settings.outputs.is_empty() {
-                places.push(Place::Screen(family, index));
+            // `final` continues the composite stage. A writer still samples the previous input.
+            let next = Stage::of_program(&program.name);
+            if stage != next {
+                stage = next;
+                written = Buffers::default();
+            }
+            for (module, compute) in program.compute.iter().enumerate() {
+                places.push(Place::Compute(family, index, module, written));
+                record_images(&mut written, &compute.layout);
+            }
+            if let Some(draw) = &program.draw
+                && !program.settings.outputs.is_empty()
+            {
+                places.push(Place::Screen(family, index, written));
+                record_images(&mut written, &draw.layout);
+                written.record_draw(family.role(program), &program.settings);
             }
         }
         runs.push(start..places.len());
@@ -334,7 +365,7 @@ fn demand(pack: &Pack, steps: &[Step], places: &[Place]) -> (Demand, bool) {
         let (name, layout) = place.layout(pack);
         let slots = layout.textures.iter();
         for slot in slots.filter(|slot| pack.texture(name, slot).is_none()) {
-            demand.sampler(&slot.name);
+            demand.sampler(sampler_name(name, &slot.name));
             water_shadow |= slot.name == "watershadow";
         }
         for image in &layout.images {
@@ -654,7 +685,9 @@ impl Compiler<'_> {
         let (layout, bindings, outputs, code) = match modules {
             Modules::Compute(module) => {
                 let stages = [(wgpu::ShaderStages::COMPUTE, module.source.as_str())];
-                let bindings = self.host.bind(name, &module.layout, &stages)?;
+                let bindings = self
+                    .host
+                    .bind(name, &module.layout, &stages, place.written())?;
                 let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(name),
                     layout: Some(&pipeline_layout(&bindings, self.empty)),
@@ -675,7 +708,9 @@ impl Compiler<'_> {
                     (wgpu::ShaderStages::VERTEX, modules.vertex.as_str()),
                     (wgpu::ShaderStages::FRAGMENT, modules.fragment.as_str()),
                 ];
-                let bindings = self.host.bind(name, &modules.layout, &stages)?;
+                let bindings = self
+                    .host
+                    .bind(name, &modules.layout, &stages, place.written())?;
                 let outputs = self.outputs(role, settings, modules);
                 let vertex = shader(device, name, &modules.vertex);
                 let fragment = shader(device, name, &modules.fragment);
@@ -2866,7 +2901,7 @@ void main() {
             let program = &pack.scene[&slot];
             let slots = program.modules.layout.textures.iter();
             let sources: Vec<Source> = slots
-                .map(|slot| Source::of(&pack, &program.name, slot, false))
+                .map(|slot| Source::of(&pack, &program.name, slot, false, Buffers::default()))
                 .collect();
             feedback(Role::Scene, &program.settings, &sources)
         };
@@ -2879,6 +2914,110 @@ void main() {
         // The pack's own texture takes the place of the buffer.
         let replaced = "texture.gbuffers.gaux1=minecraft:textures/atlas/blocks.png\n";
         assert_eq!(copied(replaced, SceneSlot::Water), [depth]);
+    }
+
+    #[test]
+    fn gcolor_follows_texture_unit_zero_of_each_stage() {
+        let color = copy("gcolor");
+        let programs = [
+            ("gbuffers_terrain", color.as_str()),
+            ("shadow", &color),
+            ("deferred", &color),
+            ("composite", &copy("shadowtex0")),
+            ("final", &color),
+        ];
+        for (properties, geometry) in [
+            ("", Source::Draw),
+            (
+                "texture.gbuffers.texture=minecraft:textures/atlas/blocks.png\n",
+                Source::Atlas,
+            ),
+        ] {
+            let pack = load(&programs, &[("shaders.properties", properties)]);
+            let sample = |name: &str, layout: &Layout| {
+                Source::of(&pack, name, &layout.textures[0], false, Buffers::default())
+            };
+            for slot in [SceneSlot::TerrainSolid, SceneSlot::ShadowSolid] {
+                let program = &pack.scene[&slot];
+                assert_eq!(sample(&program.name, &program.modules.layout), geometry);
+            }
+            for program in [&pack.deferred[0], pack.last.as_ref().unwrap()] {
+                assert_eq!(
+                    sample(&program.name, &program.draw.as_ref().unwrap().layout),
+                    Source::Buffer(Resource::Target(Target::Color(0)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stage_texture_feeds_the_writer_then_yields_to_its_output() {
+        let writer = format!("/* DRAWBUFFERS:7 */\n{}", copy("gaux4"));
+        let pack = load(
+            &[
+                ("gbuffers_terrain", &copy("texture")),
+                ("deferred", &writer),
+                ("composite", &writer),
+                ("composite1", &copy("colortex7")),
+                ("final", &copy("gaux4")),
+            ],
+            &[(
+                "shaders.properties",
+                "texture.composite.colortex7=minecraft:textures/atlas/blocks.png\n",
+            )],
+        );
+        let (places, _) = places(&pack, &plan(&pack));
+        let sources: Vec<_> = places
+            .iter()
+            .filter(|place| !matches!(place, Place::Scene(_)))
+            .map(|place| {
+                let (name, layout) = place.layout(&pack);
+                Source::of(&pack, name, &layout.textures[0], false, place.written())
+            })
+            .collect();
+        let buffer = Source::Buffer(Resource::Target(Target::Color(7)));
+        assert_eq!(sources, [buffer, Source::Atlas, buffer, buffer]);
+    }
+
+    #[test]
+    fn a_compute_image_write_replaces_only_its_own_stage_texture() {
+        let pack = load(
+            &[
+                ("gbuffers_terrain", &copy("texture")),
+                ("composite", &copy("colortex7")),
+                ("final", &copy("colortex6")),
+            ],
+            &[
+                (
+                    "shaders.properties",
+                    "texture.composite.gaux4=minecraft:textures/atlas/blocks.png\n\
+                    texture.composite.gaux3=minecraft:textures/atlas/blocks.png\n",
+                ),
+                (
+                    "composite.csh",
+                    "#version 430\n\
+                    layout(local_size_x = 1) in;\n\
+                    writeonly uniform image2D colorimg7;\n\
+                    void main() { imageStore(colorimg7, ivec2(0), vec4(1.0)); }\n",
+                ),
+            ],
+        );
+        let (places, _) = places(&pack, &plan(&pack));
+        let sources: Vec<_> = places
+            .iter()
+            .filter(|place| matches!(place, Place::Screen(..)))
+            .map(|place| {
+                let (name, layout) = place.layout(&pack);
+                Source::of(&pack, name, &layout.textures[0], false, place.written())
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                Source::Buffer(Resource::Target(Target::Color(7))),
+                Source::Atlas
+            ]
+        );
     }
 
     #[test]
@@ -3065,6 +3204,37 @@ void main() {
     fn export(scene: &mut LiveScene, camera: &Camera) -> Vec<u8> {
         let job = scene.capture((SIDE, SIDE), camera).unwrap();
         job.finish().unwrap().into_rgba()
+    }
+
+    #[test]
+    fn a_capture_does_not_overshoot_linear_exposure() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let pack = load(
+            &[
+                ("gbuffers_terrain", &copy("texture")),
+                (
+                    "final",
+                    "uniform float frameTime;\n\
+                    void main() {\n\
+                        float exposure = mix(0.0, 1.0, 2.0 * frameTime);\n\
+                        gl_FragColor = vec4(exposure, 0.0, 0.0, 1.0);\n\
+                    }\n",
+                ),
+            ],
+            &[],
+        );
+        let (mut scene, camera) = stage_block(&gpu, &block(0));
+        scene.set_shader_pack(Some(Arc::new(pack)), World::Overworld, 720.0);
+        let image = export(&mut scene, &camera);
+        assert!(
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[0] > 0 && pixel[0] < 255)
+        );
     }
 
     #[test]

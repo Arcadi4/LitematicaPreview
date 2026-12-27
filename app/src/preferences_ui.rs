@@ -567,11 +567,11 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         )),
     );
     vec![
-        world_streaming(s, k),
         sun,
         background,
         projection(s, k, PreviewChoice::World, "World projection"),
         transitions,
+        world_streaming(s, k),
     ]
 }
 
@@ -2063,6 +2063,7 @@ mod tests {
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 520.0), Env::new(true, 1.0));
         runtime.frame(0.0);
+        reveal(&mut runtime, "Render distance");
         runtime.focus_by_role("slider", "Render distance");
         runtime.key(key_event(Key::Left));
         runtime.frame(0.0);

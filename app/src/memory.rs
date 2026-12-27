@@ -88,3 +88,34 @@ fn detect_total_bytes() -> Option<u64> {
 fn detect_total_bytes() -> Option<u64> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_only_request_parallel_work_when_two_workers_are_available() {
+        for (available, expected) in [
+            (0, None),
+            (1, None),
+            (2, Some(2)),
+            (3, Some(3)),
+            (16, Some(4)),
+        ] {
+            let options = options_for_workers(available);
+            assert_eq!(options.chunk_size, Some(32));
+            assert_eq!(options.thread_count, expected);
+            assert_eq!(options.speed_first, expected.is_some());
+        }
+    }
+
+    #[test]
+    fn terrain_budget_scales_with_physical_memory_in_bytes() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(world_budget_for(None), 128 * MIB);
+        assert_eq!(world_budget_for(Some(GIB)), 64 * MIB);
+        assert_eq!(world_budget_for(Some(8 * GIB)), 256 * MIB);
+        assert_eq!(world_budget_for(Some(8 * GIB - 4096)), 256 * MIB - 128);
+        assert_eq!(world_budget_for(Some(32 * GIB)), 512 * MIB);
+    }
+}

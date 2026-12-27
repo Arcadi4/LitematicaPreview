@@ -1068,6 +1068,22 @@ mod tests {
     }
 
     #[test]
+    fn a_column_larger_than_the_budget_stays_visible() {
+        let nearest = [(0, 0), (1, 0)];
+        let mut admission = Admission::default();
+        admission.retarget(&nearest, false, |_| false);
+        admission.loaded((0, 0, 0));
+        admission.loaded((1, 0, 0));
+        let budget = 64 << 20;
+        let column_bytes = 72 << 20;
+        let excess = 2 * column_bytes - budget;
+        let released = admission.evict(&nearest, excess, |_| Some(column_bytes));
+        assert_eq!(released, [(1, 0, 0)]);
+        assert_eq!(admission.order, [(0, 0)]);
+        assert_eq!(admission.limit, 1);
+    }
+
+    #[test]
     fn a_small_turn_does_not_reload_the_column_that_exceeded_the_budget() {
         let mut admission = Admission::default();
         let nearest = [(0, 0), (1, 0), (2, 0)];

@@ -12,6 +12,7 @@
 
 ## Improvements
 
+- Find Stream nearby regions, Render distance and Distance fog in Preferences → World Previews. The app now chooses the chunk size, worker count and world memory budget automatically. Saved manual performance settings no longer apply.
 - Choose an angle or switch projection from the Camera menu. Changing the angle or fitting the view no longer switches off shader packs.
 - Choose texture packs and shaders without leaving the preview. Toggle them off to compare with the built-in look without losing your selections. Turning shaders back on restores perspective if needed.
 - See each world as one entry and one tab named after its save, instead of a list of region files.

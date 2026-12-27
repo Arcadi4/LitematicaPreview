@@ -97,12 +97,13 @@ pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
     match source {
         Source::File(path) => Ok(detect_folder(source, path)),
         Source::Demo(_) => Ok(None),
-        Source::Woodlands(start) => {
+        Source::Woodlands(dimension, start) => {
+            let world = World::Woodlands(*dimension);
             let mut focus = region_focus(*start);
-            let regions = resources::WOODLANDS
-                .into_iter()
-                .map(|region| {
-                    let bytes = resources::woodlands(region)?;
+            let regions = resources::woodlands_regions(*dimension)
+                .iter()
+                .map(|&region| {
+                    let bytes = resources::woodlands(*dimension, region)?;
                     if region == *start
                         && let Some(locations) = bytes.get(..LOCATIONS)
                     {
@@ -115,8 +116,8 @@ pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
                 })
                 .collect::<Result<_, String>>()?;
             Ok(Some(Layout {
-                world: World::Woodlands,
-                layers: height::bounds(&World::Woodlands),
+                layers: height::bounds(&world),
+                world,
                 regions,
                 focus,
             }))
@@ -431,8 +432,13 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let mut planned_focus = view.focus;
     let mut nearest = Vec::new();
     let mut admission = Admission::default();
-    let (min, max) = initial_bounds(view.focus.map(|p| p as f32), settings.block_radius());
-    state.scene()?.lock().prepare(min, max);
+    let [x, _, z] = view.focus.map(|p| p as f32);
+    let radius = settings.block_radius();
+    let (low, high) = state.layout.layers;
+    state.scene()?.lock().prepare(
+        [x - radius, low as f32, z - radius],
+        [x + radius, high as f32, z + radius],
+    );
     if let Some(materials) = materials {
         let scene = state.scene()?;
         let mut scene = scene.lock();
@@ -770,7 +776,7 @@ fn maybe_info(
         return false;
     }
     *last = Instant::now();
-    let (min_layer, max_layer) = session.core.layer_range().unwrap_or(WORLD_LAYERS);
+    let (min_layer, max_layer) = session.core.layer_range().unwrap_or(state.layout.layers);
     emit(
         state,
         Event::Info {
@@ -932,13 +938,6 @@ pub(crate) fn focus_column([x, _, z]: [impl Into<f64>; 3]) -> Column {
     )
 }
 
-pub(crate) fn initial_bounds([x, y, z]: [f32; 3], radius: f32) -> ([f32; 3], [f32; 3]) {
-    (
-        [x - radius, WORLD_LAYERS.0 as f32, z - radius],
-        [x + radius, y + 64.0, z + radius],
-    )
-}
-
 fn budget_bytes(settings: &WorldSettings) -> usize {
     let megabytes = settings.memory_mb.max(WorldSettings::MIN_MEMORY_MB);
     (megabytes as usize).saturating_mul(1024 * 1024)
@@ -1017,6 +1016,27 @@ mod tests {
         let only = region_file(&region, "r.0.0.mca");
         assert!(layout(&only).is_none());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn single_region_demos_stream_their_own_terrain() {
+        use litematica_shaderpack::source::World as ShaderWorld;
+
+        let [nether, end] = [ShaderWorld::Nether, ShaderWorld::End].map(|dimension| {
+            let source = Source::Woodlands(dimension, (0, 0));
+            let mut layout = detect(&source).unwrap().expect("built-in world");
+            assert_eq!(layout.world, World::Woodlands(dimension));
+            assert_eq!(layout.layers, (0, 255));
+            assert_eq!(layout.focus, region_focus((0, 0)));
+            let Some(RegionSource::Memory { region, bytes }) = layout.regions.pop() else {
+                panic!("missing {dimension:?} terrain");
+            };
+            assert!(layout.regions.is_empty());
+            assert_eq!(region, (0, 0));
+            assert!(bytes[..] == *source.read(|| Ok(())).unwrap());
+            bytes
+        });
+        assert!(nether != end);
     }
 
     #[test]

@@ -335,7 +335,16 @@ impl Library {
             let Row { id, label, item } = row;
             (id, Entry::Item { label, item })
         }));
-        if worlds {
+        if self.place == Some(Place::Woodlands) {
+            let key = |node: &Node| match &node.data {
+                Some(Entry::Item { item, .. }) => {
+                    let source = item.source();
+                    Some((source.shader_world(), source.region()))
+                }
+                _ => None,
+            };
+            tree.sort_by(|a, b| key(a).cmp(&key(b)));
+        } else if worlds {
             // Dimensions are named differently from their folders, which set the order so far.
             tree.sort_by(|a, b| {
                 (a.data.is_some().cmp(&b.data.is_some()))
@@ -779,29 +788,32 @@ fn demo_rows() -> Vec<Row> {
 }
 
 fn woodlands_rows(streaming: bool) -> Vec<Row> {
-    let regions = resources::WOODLANDS;
-    if streaming {
-        return vec![Row {
-            id: "Woodlands".into(),
-            label: World::Woodlands.title(),
-            item: Item::World {
-                world: World::Woodlands,
-                start: Source::Woodlands(resources::WOODLANDS_START),
-                regions: regions.len(),
-            },
-        }];
-    }
-    regions
-        .into_iter()
-        .map(|region| {
-            let source = Source::Woodlands(region);
-            Row {
-                id: source.title(),
-                label: source.title(),
-                item: Item::Schematic(source),
+    let mut rows = Vec::new();
+    for dimension in resources::DIMENSIONS {
+        let name = resources::dimension_name(dimension);
+        let regions = resources::woodlands_regions(dimension);
+        if streaming {
+            rows.push(Row {
+                id: name.into(),
+                label: name.into(),
+                item: Item::World {
+                    world: World::Woodlands(dimension),
+                    start: Source::Woodlands(dimension, resources::woodlands_start(dimension)),
+                    regions: regions.len(),
+                },
+            });
+        } else {
+            for &(x, z) in regions {
+                let source = Source::Woodlands(dimension, (x, z));
+                rows.push(Row {
+                    id: format!("{name}:r.{x}.{z}"),
+                    label: source.title(),
+                    item: Item::Schematic(source),
+                });
             }
-        })
-        .collect()
+        }
+    }
+    rows
 }
 
 /// The deepest folder that holds all of `files`. None when they are on different drives.
@@ -1043,6 +1055,22 @@ mod tests {
         assert_eq!(library.count().to_string(), "5 schematics");
         let castles = library.tree.get("castles").unwrap();
         assert!(matches!(&castles.data, Some(Entry::Folder(count)) if count.total() == 2));
+    }
+
+    #[test]
+    fn demo_regions_keep_their_dimension_when_streaming_changes() {
+        let mut library = Library::woodlands(false);
+        let origins = resources::DIMENSIONS.map(|dimension| Source::Woodlands(dimension, (0, 0)));
+        library.filter("r.0.0");
+        assert!(library.matches().map(Item::source).eq(origins.iter()));
+
+        library.filter("");
+        library.set_streaming(true);
+        for origin in &origins {
+            let item = library.item(library.find(origin).unwrap()).unwrap();
+            assert_eq!(item.world(), origin.world().as_ref());
+            assert_eq!(item.source().shader_world(), origin.shader_world());
+        }
     }
 
     #[test]

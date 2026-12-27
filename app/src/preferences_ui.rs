@@ -310,7 +310,6 @@ fn toggle_setting(
     label: &str,
     description: &str,
     checked: bool,
-    disabled: bool,
     toggle: impl Fn(&mut App) + 'static,
 ) -> El {
     // Rune's compact switch uses layer_04 for the off track. In the neutral light
@@ -326,7 +325,6 @@ fn toggle_setting(
     let control = Switch::new(checked)
         .label(label)
         .hide_label()
-        .disabled(disabled)
         .on_toggle(toggle)
         .build(track)
         .description(description);
@@ -437,6 +435,7 @@ pub(crate) enum PreviewPane {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewChoice {
+    Save(bool),
     World(bool),
     Schematic(bool),
     Background(WorldBackground),
@@ -449,6 +448,8 @@ impl PreferencesSection {
         use PreviewPane::*;
         match self {
             Self::WorldPreviews => &[
+                Choice(Save(true)),
+                Choice(Save(false)),
                 Sun,
                 Choice(Background(WorldBackground::Original)),
                 Choice(Background(WorldBackground::Sky)),
@@ -469,6 +470,8 @@ impl PreviewPane {
         use PreviewChoice::*;
         match self {
             Self::Sun => "world-sun",
+            Self::Choice(Save(true)) => "save-whole",
+            Self::Choice(Save(false)) => "save-region-files",
             Self::Choice(World(true)) => "world-orthographic",
             Self::Choice(World(false)) => "world-perspective",
             Self::Choice(Schematic(true)) => "schematic-orthographic",
@@ -499,6 +502,7 @@ impl PreviewPane {
 impl PreviewChoice {
     fn selected(self, s: &App) -> bool {
         match self {
+            Self::Save(enabled) => s.preferences.world.enabled == enabled,
             Self::World(ortho) => s.preferences.world_orthographic == ortho,
             Self::Schematic(ortho) => s.preferences.schematic_orthographic == ortho,
             Self::Background(background) => s.preferences.world.background == background,
@@ -507,10 +511,9 @@ impl PreviewChoice {
     }
 
     fn choose(self, s: &mut App) {
-        if self.selected(s) {
-            return;
-        }
         match self {
+            Self::Save(enabled) => return s.set_save_previews(enabled),
+            _ if self.selected(s) => return,
             Self::World(ortho) => s.preferences.world_orthographic = ortho,
             Self::Schematic(ortho) => s.preferences.schematic_orthographic = ortho,
             Self::Background(background) => s.preferences.world.background = background,
@@ -522,6 +525,36 @@ impl PreviewChoice {
 }
 
 fn world_previews(s: &App, k: &Kit) -> Vec<El> {
+    let enabled = s.preferences.world.enabled;
+    let saves = group(
+        k,
+        "minecraft-saves",
+        Some("Minecraft saves"),
+        vec![
+            toggle_setting(
+                k,
+                "world-streaming",
+                "Enable save previews",
+                "Group region files into one continuous world per dimension.",
+                enabled,
+                |s: &mut App| s.set_save_previews(!s.preferences.world.enabled),
+            ),
+            preview_row(
+                s,
+                k,
+                "Save preview mode",
+                [PreviewChoice::Save(true), PreviewChoice::Save(false)],
+            ),
+        ],
+        Some(note(
+            k,
+            "With save previews off, the library lists each .mca region file separately, like a schematic.",
+        )),
+    );
+    if !enabled {
+        return vec![saves];
+    }
+
     let transitions = group(
         k,
         "transitions",
@@ -567,6 +600,7 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         )),
     );
     vec![
+        saves,
         sun,
         background,
         projection(s, k, PreviewChoice::World, "World projection"),
@@ -577,26 +611,12 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
 
 fn world_streaming(s: &App, k: &Kit) -> El {
     let world = &s.preferences.world;
-    let streaming = toggle_setting(
-        k,
-        "world-streaming",
-        "Stream nearby regions",
-        "Load neighbouring region files as you move through the world.",
-        world.enabled,
-        false,
-        |s: &mut App| {
-            let enabled = !s.preferences.world.enabled;
-            s.preferences.set_world_enabled(enabled);
-            s.save_preferences();
-        },
-    );
     let fog = toggle_setting(
         k,
         "world-fog",
         "Distance fog",
         "Soften distant terrain edges while keeping nearby cut faces clear.",
         world.fog,
-        !world.enabled,
         |s: &mut App| {
             s.preferences.world.fog = !s.preferences.world.fog;
             s.save_preferences();
@@ -609,22 +629,21 @@ fn world_streaming(s: &App, k: &Kit) -> El {
         .gap(16.0)
         .center_y()
         .child(
-            note(k, "Changes apply to the active world.")
+            note(k, "Changes apply to all open worlds.")
                 .grow(1.0)
                 .min_w(0.0),
         )
         .child(
-            Button::new("Reset streaming settings")
+            Button::new("Reset distance and fog")
                 .icon(Icon::Refresh.glyph())
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut App| {
                     let defaults = WorldSettings::default();
                     let world = &mut s.preferences.world;
-                    world.enabled = defaults.enabled;
                     world.render_distance = defaults.render_distance;
                     world.fog = defaults.fog;
-                    s.notice = Some("Streaming settings reset.".to_owned());
+                    s.notice = Some("Render distance and fog reset.".to_owned());
                     s.save_preferences();
                     s.request_frame();
                 })
@@ -634,8 +653,8 @@ fn world_streaming(s: &App, k: &Kit) -> El {
     group(
         k,
         "streaming",
-        Some("World streaming"),
-        vec![streaming, render_distance_setting(k, world), fog],
+        Some("World rendering"),
+        vec![render_distance_setting(k, world), fog],
         Some(footer),
     )
 }
@@ -652,12 +671,11 @@ fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
         "Up to {} blocks around the camera, depending on available memory. Arrow keys adjust by one chunk.",
         distance * WorldSettings::COLUMN_BLOCKS
     );
-    let mut track = Slider::new("slider-world-render-distance", position)
+    let track = Slider::new("slider-world-render-distance", position)
         .label(LABEL)
         .hide_label()
         .value_text(readout.as_str())
         .width(SLIDER_WIDTH)
-        .disabled(!world.enabled)
         .on_change(|s: &mut App, position, done| {
             let chunks = (MIN * RATIO.powf(position)).round() as u32;
             s.preferences.set_world_distance(chunks);
@@ -668,15 +686,12 @@ fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
         .build(k)
         .description(description.as_str())
         .range_value(f64::from(distance), f64::from(MIN), f64::from(MAX))
-        .range_step(1.0);
-    if world.enabled {
-        track = track
-            .on_step(|s: &mut App, steps, _| {
-                let distance = s.preferences.world.render_distance;
-                set_render_distance(s, distance.saturating_add_signed(steps));
-            })
-            .on_set_value(|s: &mut App, value, _| set_render_distance(s, value.round() as u32));
-    }
+        .range_step(1.0)
+        .on_step(|s: &mut App, steps, _| {
+            let distance = s.preferences.world.render_distance;
+            set_render_distance(s, distance.saturating_add_signed(steps));
+        })
+        .on_set_value(|s: &mut App, value, _| set_render_distance(s, value.round() as u32));
     setting(
         k,
         "world-render-distance",
@@ -858,6 +873,8 @@ fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) 
 fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> RadioItem {
     let chosen = choice.selected(s);
     let title = match choice {
+        PreviewChoice::Save(true) => "Whole saves",
+        PreviewChoice::Save(false) => "Region files",
         PreviewChoice::World(true) | PreviewChoice::Schematic(true) => "Orthographic",
         PreviewChoice::World(false) | PreviewChoice::Schematic(false) => "Perspective",
         PreviewChoice::Background(WorldBackground::Original) => "Original",
@@ -867,6 +884,7 @@ fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> RadioItem {
         PreviewChoice::Transition(ColumnTransition::Grow) => "Grow",
     };
     let label = match choice {
+        PreviewChoice::Save(_) => title.to_owned(),
         PreviewChoice::World(_) => format!("{title} view for streamed worlds"),
         PreviewChoice::Schematic(_) => format!("{title} view for schematics"),
         PreviewChoice::Background(_) => format!("{title} background for streamed worlds"),
@@ -924,7 +942,6 @@ fn camera(s: &App, k: &Kit) -> El {
         "Invert mouse input",
         "Reverse the direction of mouse drag and spectator control.",
         s.preferences.invert_mouse,
-        false,
         |s: &mut App| {
             let enabled = !s.preferences.invert_mouse;
             s.preferences.set_invert_mouse(enabled);
@@ -937,7 +954,6 @@ fn camera(s: &App, k: &Kit) -> El {
         "Invert mouse scroll",
         "Reverse scrolling for zoom, layer selection, and flight speed.",
         s.preferences.invert_scroll,
-        false,
         |s: &mut App| {
             let enabled = !s.preferences.invert_scroll;
             s.preferences.set_invert_scroll(enabled);
@@ -1282,7 +1298,6 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
                 "Check for updates automatically",
                 "When off, no update check runs at launch and the download source is hidden.",
                 s.preferences.auto_update,
-                false,
                 |s: &mut App| {
                     let enabled = !s.preferences.auto_update;
                     s.preferences.set_auto_update(enabled);
@@ -1805,6 +1820,10 @@ mod tests {
             .unwrap_or_else(|| panic!("the {label} control is on the page"));
         let y = control.rect[1] + control.rect[3] * 0.5;
         runtime.wheel(700.0, 300.0, 300.0 - y);
+        settle(runtime);
+    }
+
+    fn settle(runtime: &mut rune::Runtime<App>) {
         for _ in 0..30 {
             runtime.frame(1.0 / 60.0);
         }
@@ -1924,6 +1943,7 @@ mod tests {
             Env::new(true, 1.0),
         );
         runtime.frame(0.0);
+        reveal(&mut runtime, TIME_LABEL);
         let pane = runtime
             .elements()
             .into_iter()
@@ -2133,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn world_streaming_saves_changes_disables_dependents_and_resets_only_its_settings() {
+    fn save_previews_hide_world_controls_preserve_choices_and_reset_only_distance_and_fog() {
         use rune::{Env, Runtime};
 
         use crate::app::Page;
@@ -2158,23 +2178,52 @@ mod tests {
         runtime.frame(0.0);
         assert_eq!(saved_preferences(&runtime.state).world.render_distance, 23);
         press(&mut runtime, "Distance fog");
-        press(&mut runtime, "Stream nearby regions");
+        reveal(&mut runtime, "Enable save previews");
+        press(&mut runtime, "Enable save previews");
+        assert!(!runtime.state.preferences.world.enabled);
         let saved = saved_preferences(&runtime.state).world;
         assert!(!saved.enabled);
         assert_eq!(saved.render_distance, 23);
         assert!(!saved.fog);
 
-        press(&mut runtime, "Render distance");
-        press(&mut runtime, "Distance fog");
+        // Rune lists outgoing elements until their exit transitions finish.
+        settle(&mut runtime);
+        let elements = runtime.elements();
+        for label in [
+            TIME_LABEL,
+            "Sky background for streamed worlds",
+            "Perspective view for streamed worlds",
+            "Use the Grow transition",
+            "Render distance",
+            "Distance fog",
+            "Reset distance and fog",
+        ] {
+            assert!(
+                !elements.iter().any(|e| e.label.as_deref() == Some(label)),
+                "{label} should be hidden in region file mode"
+            );
+        }
         assert!(!runtime.accessibility_action(
             "slider-world-render-distance",
             rune::a11y::Action::Increment,
             None,
         ));
-        assert_eq!(runtime.state.preferences.world.render_distance, 23);
-        assert!(!runtime.state.preferences.world.fog);
 
-        press(&mut runtime, "Reset streaming settings");
+        press(&mut runtime, "Whole saves");
+        assert!(saved_preferences(&runtime.state).world.enabled);
+        runtime.focus_by_role("radio", "Whole saves");
+        runtime.key(key_event(Key::Right));
+        runtime.frame(0.0);
+        assert!(!saved_preferences(&runtime.state).world.enabled);
+        runtime.key(key_event(Key::Left));
+        settle(&mut runtime);
+        let restored = saved_preferences(&runtime.state).world;
+        assert!(restored.enabled);
+        assert_eq!(restored.render_distance, 23);
+        assert!(!restored.fog);
+
+        reveal(&mut runtime, "Reset distance and fog");
+        press(&mut runtime, "Reset distance and fog");
         let saved = saved_preferences(&runtime.state);
         remove_preferences(&runtime.state);
         assert!(saved.world.enabled);

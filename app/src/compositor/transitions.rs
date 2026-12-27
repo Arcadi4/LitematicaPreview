@@ -28,7 +28,7 @@ fn pixels(width: f32, height: f32, scale: f32) -> (u32, u32) {
 
 pub(super) struct PreviewStage {
     section: PreferencesSection,
-    previews: Vec<Option<Preview>>,
+    previews: Vec<Option<Preview<'static>>>,
     blit: Blit,
     clock: f32,
     aim: [f32; 2],
@@ -39,7 +39,7 @@ impl PreviewStage {
     pub(super) fn new(device: &wgpu::Device, section: PreferencesSection) -> Self {
         Self {
             section,
-            previews: section.panes().iter().map(|_| None).collect(),
+            previews: Vec::new(),
             blit: Blit::new(device),
             clock: 0.0,
             aim: [0.0; 2],
@@ -53,7 +53,19 @@ impl PreviewStage {
             *self = Self::new(frame.device, section);
         }
         self.moving = false;
-        if let Some(index) = section.panes().iter().position(|p| *p == PreviewPane::Sun) {
+        let mut panes = section.panes();
+        if section == PreferencesSection::WorldPreviews && !frame.rt.state.preferences.world.enabled
+        {
+            let visible = panes.partition_point(|pane| {
+                matches!(pane, PreviewPane::Choice(PreviewChoice::Save(_)))
+            });
+            panes = &panes[..visible];
+            self.clock = 0.0;
+        }
+        // Dropping a scene alone leaves its presentation texture bound to the effect slot.
+        self.previews.resize_with(panes.len(), || None);
+        self.blit.bindings.truncate(panes.len());
+        if let Some(index) = panes.iter().position(|p| *p == PreviewPane::Sun) {
             self.draw_diorama(frame, index, clip);
         }
         let rt = &frame.rt;
@@ -78,7 +90,7 @@ impl PreviewStage {
             }
         }
         let mut cycling = false;
-        for (index, &pane) in section.panes().iter().enumerate() {
+        for (index, &pane) in panes.iter().enumerate() {
             let PreviewPane::Choice(choice) = pane else {
                 continue;
             };
@@ -88,10 +100,11 @@ impl PreviewStage {
             if !overlaps(rect, clip) {
                 continue;
             }
-            let (orthographic, transition) = match choice {
-                PreviewChoice::Schematic(ortho) | PreviewChoice::World(ortho) => (ortho, None),
-                PreviewChoice::Transition(t) => (rt.state.preferences.world_orthographic, Some(t)),
-                PreviewChoice::Background(_) => (false, None),
+            let orthographic = match choice {
+                PreviewChoice::Save(_) => true,
+                PreviewChoice::Schematic(ortho) | PreviewChoice::World(ortho) => ortho,
+                PreviewChoice::Transition(_) => rt.state.preferences.world_orthographic,
+                PreviewChoice::Background(_) => false,
             };
             if self.previews[index].is_none() {
                 let sample = match choice {
@@ -108,7 +121,7 @@ impl PreviewStage {
                 let Some(scene) = scene(rt) else {
                     continue;
                 };
-                match Preview::new(scene, sample, transition) {
+                match Preview::new(scene, sample, pane) {
                     Ok(preview) => self.previews[index] = Some(preview),
                     Err(error) => {
                         eprintln!("Failed to prepare {}: {error}", pane.key());
@@ -120,8 +133,8 @@ impl PreviewStage {
                 .as_mut()
                 .expect("visible pane is ready");
             self.moving |= following;
-            cycling |= transition.is_some() && !reduced_motion;
-            let orbit = if transition.is_some() && !reduced_motion {
+            let orbit = if matches!(choice, PreviewChoice::Transition(_)) && !reduced_motion {
+                cycling = true;
                 self.clock * 0.12
             } else {
                 0.0
@@ -130,6 +143,7 @@ impl PreviewStage {
             // stay above the terrain wherever the pointer is.
             let (pitch, tilt) = match choice {
                 PreviewChoice::Background(_) => (0.24, 0.06),
+                PreviewChoice::Save(_) => (0.72, 0.10),
                 _ => (0.52, 0.16),
             };
             let orientation = [
@@ -188,7 +202,7 @@ impl PreviewStage {
                 let Some(scene) = scene(frame.rt) else {
                     return;
                 };
-                match Preview::new(scene, sample, None) {
+                match Preview::new(scene, sample, PreviewPane::Sun) {
                     Ok(preview) => empty.insert(preview),
                     Err(error) => {
                         eprintln!("Failed to prepare {key}: {error}");

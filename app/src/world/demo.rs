@@ -15,16 +15,18 @@ use super::terrain::Terrain;
 use super::{Coord, WIDTH, focus_column, region_focus};
 use crate::diorama::Diorama;
 use crate::preferences::WorldBackground;
+use crate::preferences_ui::{PreviewChoice, PreviewPane};
 use crate::preview;
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
-use crate::render::scene::ColumnTransition;
 use crate::render::upload::UploadWindow;
 use crate::resources::{self, Demo};
 use crate::section::HiddenLiquids;
 use crate::source::Source;
 
 const RADIUS: i32 = 2;
+/// The central 3×3 columns come first in the ring order.
+const CORE: usize = 9;
 /// Seconds before the outer ring first enters; the centre loads meanwhile.
 const RING_START: f32 = 1.0;
 /// Seconds in one enter, hold, leave, hold loop of the outer ring.
@@ -204,14 +206,13 @@ impl Sample {
     }
 
     fn wanted(index: usize, clock: f32) -> bool {
-        let core = 9;
-        if index < core {
+        if index < CORE {
             return clock >= index as f32 * CORE_STEP;
         }
         if clock < RING_START {
             return false;
         }
-        let ring = (index - core) as f32;
+        let ring = (index - CORE) as f32;
         let t = (clock - RING_START).rem_euclid(PERIOD);
         ring * ENTER_STEP <= t && t < LEAVE_START + ring * LEAVE_STEP
     }
@@ -237,11 +238,11 @@ fn copy(batch: &MeshBatch) -> MeshBatch {
     }
 }
 
-pub(crate) struct Preview {
+pub(crate) struct Preview<'a> {
     scene: LiveScene,
     camera: Camera,
     stage: Option<Stage>,
-    sample: &'static Sample,
+    sample: &'a Sample,
     fitted: Option<(u32, u32)>,
 }
 
@@ -251,11 +252,11 @@ struct Stage {
     window: Arc<UploadWindow>,
 }
 
-impl Preview {
+impl<'a> Preview<'a> {
     pub(crate) fn new(
         mut scene: LiveScene,
-        sample: &'static Sample,
-        transition: Option<ColumnTransition>,
+        sample: &'a Sample,
+        pane: PreviewPane,
     ) -> Result<Self, String> {
         scene.prepare(sample.min, sample.max);
         for texture in &sample.textures {
@@ -271,7 +272,7 @@ impl Preview {
             camera.set_model_bounds(sample.min, sample.max);
         }
         let window = scene.upload_window(4);
-        let stage = if let Some(transition) = transition {
+        let stage = if let PreviewPane::Choice(PreviewChoice::Transition(transition)) = pane {
             scene.set_column_transition(transition);
             Some(Stage {
                 terrain: Terrain::default(),
@@ -279,7 +280,18 @@ impl Preview {
                 window,
             })
         } else {
+            // Keep the same camera and bounds for both save choices. Only the individual
+            // region omits the surrounding columns, without copying or remeshing the sample.
+            let cutout = (pane == PreviewPane::Choice(PreviewChoice::Save(false)))
+                .then(|| &sample.ring.as_ref().expect("Woodlands columns")[..CORE]);
             for batch in &sample.batches {
+                if let Some(columns) = cutout
+                    && !batch
+                        .chunk_coord
+                        .is_some_and(|coord| columns.contains(&coord))
+                {
+                    continue;
+                }
                 let bytes = batch.geometry.len()
                     + batch.textures.iter().map(|t| t.pixels.len()).sum::<usize>();
                 let permit = window.acquire(bytes, &|| Ok(()))?;

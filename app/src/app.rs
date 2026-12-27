@@ -2453,6 +2453,15 @@ impl App {
         self.save_preferences();
     }
 
+    pub(crate) fn set_save_previews(&mut self, enabled: bool) {
+        if self.preferences.world.enabled == enabled {
+            return;
+        }
+        self.preferences.set_world_enabled(enabled);
+        self.save_preferences();
+        self.request_frame();
+    }
+
     pub(crate) fn rail(&self) -> Option<Rail> {
         let tab = self.active_tab()?;
         let (min, max) = tab.layers?;

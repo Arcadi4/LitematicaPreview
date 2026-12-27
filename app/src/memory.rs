@@ -44,9 +44,25 @@ pub(crate) fn parked_budget() -> usize {
     *BUDGET
 }
 
+/// Resident file previews share this allowance, with the active tab taking priority.
+pub(crate) fn resident_budget() -> usize {
+    static BUDGET: LazyLock<usize> = LazyLock::new(|| {
+        total_bytes()
+            .map(|total| usize::try_from(total / 4).unwrap_or(usize::MAX))
+            .unwrap_or_default()
+            .max(1024 * MIB)
+    });
+    *BUDGET
+}
+
 pub(crate) fn total_bytes() -> Option<u64> {
     static TOTAL: LazyLock<Option<u64>> = LazyLock::new(detect_total_bytes);
     *TOTAL
+}
+
+/// Temporary mesh output awaiting upload, separate from resident scenes and GPU staging.
+pub(crate) fn mesh_work_budget() -> usize {
+    (resident_budget() / 16).clamp(64 * MIB, 256 * MIB)
 }
 
 #[cfg(target_os = "macos")]

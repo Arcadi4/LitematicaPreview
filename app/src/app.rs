@@ -168,6 +168,8 @@ pub(crate) struct GpuResources {
     handles: Option<(wgpu::Device, wgpu::Queue)>,
     factory: Option<LiveScene>,
     scene: Option<Arc<Mutex<LiveScene>>>,
+    /// Load id and bytes admitted so far, including uploads not yet submitted.
+    active_file: Option<(u64, usize)>,
     parked: VecDeque<ParkedPreview>,
     inflation: f64,
 }
@@ -181,7 +183,7 @@ impl GpuResources {
     ) {
         self.handles = Some((device.clone(), queue.clone()));
         self.factory = Some(factory);
-        self.scene = None;
+        self.set_scene(None);
         self.parked.clear();
         self.inflation = 0.0;
     }
@@ -206,10 +208,45 @@ impl GpuResources {
             .is_some()
     }
 
+    fn parked_limit(&self) -> usize {
+        let active = self.active_file.map_or(0, |(_, bytes)| bytes);
+        crate::memory::parked_budget().min(crate::memory::resident_budget().saturating_sub(active))
+    }
+
+    fn admit_file(&mut self, id: u64, bytes: usize) -> bool {
+        if let Some((active, total)) = &mut self.active_file
+            && *active == id
+        {
+            *total = total.saturating_add(bytes);
+            if !self.parked.is_empty() && self.parked_limit() < crate::memory::parked_budget() {
+                self.trim_parked();
+            }
+            return true;
+        }
+        let limit = self.parked_limit();
+        let Some(entry) = self
+            .parked
+            .iter_mut()
+            .find(|entry| entry.loading && entry.load_id == id)
+        else {
+            return false;
+        };
+        entry.bytes = entry.bytes.saturating_add(bytes);
+        if entry.bytes > limit {
+            self.discard_loading(id);
+            return false;
+        }
+        self.trim_parked();
+        true
+    }
+
     fn trim_parked(&mut self) {
-        let budget = crate::memory::parked_budget();
-        self.parked
-            .retain(|entry| entry.loading || entry.bytes <= budget);
+        let budget = self.parked_limit();
+        if budget == 0 {
+            self.parked.clear();
+            return;
+        }
+        self.parked.retain(|entry| entry.bytes <= budget);
         let mut bytes: u64 = self.parked.iter().map(|entry| entry.bytes as u64).sum();
         while bytes > budget as u64 {
             let (index, _) = self
@@ -239,6 +276,7 @@ impl GpuResources {
 
     pub(crate) fn set_scene(&mut self, scene: Option<Arc<Mutex<LiveScene>>>) {
         self.scene = scene;
+        self.active_file = None;
     }
 }
 
@@ -1521,23 +1559,32 @@ impl App {
         self.request_frame();
     }
 
-    fn park_preview(&mut self) {
+    fn park_preview(&mut self, gpu: &mut GpuResources) {
         if !self.cacheable || self.active.is_none() {
             return;
         }
         let loading = self.loader_job == Some(self.load_id);
         let bytes = match &self.preview {
             Preview::Ready(metadata) => metadata.byte_length,
-            Preview::Loading(..) if loading || self.streamer.is_some() => 0,
+            Preview::Loading(..) if loading => gpu.active_file.map_or(0, |(_, bytes)| bytes),
+            Preview::Loading(..) if self.streamer.is_some() => 0,
             _ => return,
         };
         let Some(key) = self.active_key.take() else {
             return;
         };
-        let mut gpu = self.gpu.lock();
         let Some(scene) = gpu.scene.take() else {
             return;
         };
+        gpu.active_file = None;
+        if let CacheKey::File(source) = &key
+            && (bytes > crate::memory::parked_budget() || scene.lock().is_paged())
+        {
+            if let Some(version) = self.source {
+                self.oversized.insert(source.clone(), version);
+            }
+            return;
+        }
         if let Some(streamer) = &self.streamer {
             streamer.set_paused(true);
         }
@@ -1576,13 +1623,22 @@ impl App {
             return;
         }
         let cached = {
-            let mut gpu = self.gpu.lock();
-            gpu.take_parked(&key).or_else(|| match key {
+            // A worker must see its reservation either parked or active throughout promotion.
+            let slot = Arc::clone(&self.gpu);
+            let mut gpu = slot.lock();
+            let cached = gpu.take_parked(&key).or_else(|| match key {
                 CacheKey::World(_) => gpu.take_parked(&CacheKey::File(tab.source.clone())),
                 CacheKey::File(_) => None,
-            })
+            });
+            self.park_preview(&mut gpu);
+            gpu.set_scene(cached.as_ref().map(|entry| Arc::clone(&entry.scene)));
+            if let Some(entry) = &cached
+                && entry.streamer.is_none()
+            {
+                gpu.active_file = Some((entry.load_id, entry.bytes));
+            }
+            cached
         };
-        self.park_preview();
         self.active = Some(id);
         self.start_preview(cached);
         self.follow_dimension();
@@ -1727,7 +1783,6 @@ impl App {
                 }
             }
         }
-        self.gpu.lock().set_scene(Some(entry.scene));
         self.preview = entry.preview;
         self.streamer = entry.streamer;
         self.world_layers = entry.world_layers;
@@ -1803,15 +1858,16 @@ impl App {
         else {
             return;
         };
-        if self
-            .gpu
-            .lock()
-            .parked
-            .iter()
-            .any(|entry| matches!(&entry.key, CacheKey::File(source) if source == candidate))
+        let gpu = self.gpu.lock();
+        if gpu.parked_limit() < crate::memory::parked_budget()
+            || gpu
+                .parked
+                .iter()
+                .any(|entry| matches!(&entry.key, CacheKey::File(source) if source == candidate))
         {
             return;
         }
+        drop(gpu);
         self.submit_file(candidate.clone(), true);
     }
 
@@ -1866,6 +1922,7 @@ impl App {
             } else {
                 self.load_started = Some(started);
                 gpu.set_scene(Some(Arc::clone(&scene)));
+                gpu.active_file = Some((load_id, 0));
             }
         }
         self.loader_job = Some(load_id);
@@ -1908,20 +1965,17 @@ impl App {
                 rules: rules.clone(),
             };
             let mut first_visible = true;
-            let total = Cell::new(0_usize);
-            let oversized = Cell::new(None);
-            // Stops a preload that would not fit the cache, before the bytes are uploaded.
+            let limit = crate::memory::resident_budget();
+            let oversized = Cell::new(false);
             let admit = |bytes: usize| -> Result<(), String> {
-                total.set(total.get().saturating_add(bytes));
-                if total.get() > crate::memory::parked_budget()
-                    && gpu.lock().discard_loading(load_id)
-                {
-                    oversized.set(Some(version));
+                check()?;
+                if !gpu.lock().admit_file(load_id, bytes) {
+                    oversized.set(true);
                     return Err("The preview does not fit the cache.".into());
                 }
                 Ok(())
             };
-            let result = preview::decode(
+            let result = preview::decode_live(
                 request,
                 packs,
                 check,
@@ -1939,9 +1993,11 @@ impl App {
                     Ok(())
                 },
                 |pack, maps| {
-                    admit(preview::material_bytes(maps))?;
+                    let bytes = preview::material_bytes(maps);
+                    admit(bytes)?;
                     let scene = scene()?;
                     let mut scene = scene.lock();
+                    scene.reserve_file_materials(bytes, limit)?;
                     scene.set_resource_pack(pack);
                     scene
                         .upload_materials(maps)
@@ -1954,13 +2010,10 @@ impl App {
                         .fold(batch.geometry.len(), |size, texture| {
                             size.saturating_add(texture.pixels.len())
                         });
-                    admit(bytes + preview::cap_bytes(&batch))?;
+                    admit(bytes.saturating_add(preview::cap_bytes(&batch)))?;
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
-                    scene()?
-                        .lock()
-                        .attach(&batch, permit)
-                        .map_err(|error| error.to_string())?;
+                    scene()?.lock().attach_file(&batch, permit, limit)?;
                     if first_visible && !batch.parts.is_empty() {
                         first_visible = false;
                         dispatch.update(move |s, tx| {
@@ -1982,23 +2035,63 @@ impl App {
                         true
                     });
                 },
+                |metadata, stream| {
+                    upload.drain(&check)?;
+                    let requests = {
+                        let scene = scene()?;
+                        let mut scene = scene.lock();
+                        scene.finish(&metadata.info());
+                        scene.is_paged().then(|| {
+                            let (wake, requests) = mpsc::sync_channel(1);
+                            scene.watch_pages(wake);
+                            requests
+                        })
+                    };
+                    let mut pending = Some(metadata);
+                    loop {
+                        check()?;
+                        let missing = if requests.is_some() {
+                            scene()?.lock().missing_page()?
+                        } else {
+                            None
+                        };
+                        if let Some(index) = missing {
+                            let batch = stream.remesh(index, &check)?;
+                            let permit = upload.acquire(batch.geometry.len(), &check)?;
+                            check()?;
+                            scene()?.lock().restore_page(index, &batch, permit)?;
+                            dispatch.update(move |s, _| s.load_id == load_id);
+                            continue;
+                        }
+                        if let Some(metadata) = pending.take() {
+                            dispatch.update(move |s, tx| {
+                                s.finish_load(load_id, Ok((metadata, version)), tx)
+                            });
+                        }
+                        let Some(requests) = &requests else {
+                            return Ok(());
+                        };
+                        loop {
+                            match requests.recv_timeout(Duration::from_millis(100)) {
+                                Ok(()) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => check()?,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                            }
+                        }
+                    }
+                },
             );
-            if let Some(version) = oversized.get() {
-                let source = source.clone();
-                dispatch.update(move |s, _| {
-                    s.oversized.insert(source, version);
-                    false
+            if let Err(error) = result
+                && check().is_ok()
+            {
+                let oversized = oversized.get();
+                dispatch.update(move |s, tx| {
+                    if oversized && s.loader_job == Some(load_id) && s.load_id != load_id {
+                        s.oversized.insert(source, version);
+                    }
+                    s.finish_load(load_id, Err(error), tx)
                 });
             }
-            let result = result.and_then(|metadata| {
-                upload.drain(&check)?;
-                scene()?.lock().finish(&metadata.info());
-                Ok((metadata, version))
-            });
-            if check().is_err() {
-                return;
-            }
-            dispatch.update(move |s, tx| s.finish_load(load_id, result, tx));
         });
     }
 
@@ -2008,7 +2101,14 @@ impl App {
         result: Result<(Metadata, FileVersion), String>,
         tx: &mut Tx,
     ) -> bool {
-        if self.loader_job == Some(id) {
+        let paging = self.load_id == id
+            && result.is_ok()
+            && self
+                .gpu
+                .lock()
+                .scene()
+                .is_some_and(|scene| scene.lock().is_paged());
+        if !paging && self.loader_job == Some(id) {
             self.loader_job = None;
         }
         if self.load_id == id {
@@ -3547,6 +3647,52 @@ mod tests {
     }
 
     #[test]
+    fn promoting_a_preload_keeps_its_charge_and_evicts_parked_scenes_first() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut app = ready_app(None);
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let id = app.fresh_load();
+        let mut loading = parked(&factory, id, 0, 0);
+        loading.loading = true;
+        loading.preview = Preview::Loading("Opening schematic", 0, 0);
+        loading.started = Some(Instant::now());
+        let tab = app.add_tab(file(&format!("{id}.nbt")), None);
+        let bytes = crate::memory::parked_budget() / 2;
+        {
+            let mut gpu = app.gpu.lock();
+            gpu.park(parked(&factory, 3, bytes, 1));
+            gpu.park(loading);
+            assert!(gpu.admit_file(id, bytes));
+        }
+        app.loader_job = Some(id);
+        app.switch_preview(tab);
+        let mut gpu = app.gpu.lock();
+        assert!(gpu.admit_file(id, crate::memory::resident_budget() - 2 * bytes));
+        assert_eq!(gpu.parked.len(), 1);
+        assert!(gpu.admit_file(id, 1));
+        assert!(gpu.parked.is_empty());
+        assert!(gpu.scene.is_some());
+    }
+
+    #[test]
+    fn a_preload_over_budget_releases_its_scene_before_upload() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut resources = GpuResources::default();
+        let mut entry = parked(&factory, 1, 0, 0);
+        let scene = Arc::downgrade(&entry.scene);
+        entry.loading = true;
+        resources.park(entry);
+        assert!(resources.admit_file(1, crate::memory::parked_budget()));
+        assert!(!resources.admit_file(1, 1));
+        assert!(scene.upgrade().is_none());
+    }
+
+    #[test]
     fn closing_the_last_tab_releases_cached_previews() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
@@ -3644,18 +3790,18 @@ mod tests {
         assert!(check(&mut app, saved(1)));
         assert!(!check(&mut app, saved(1)), "closed, then focused again");
 
-        app.park_preview();
-        let entry = app.gpu.lock().parked.pop_back().unwrap();
-        app.start_preview(Some(entry));
+        let other = app.add_tab(file("other.nbt"), None);
+        app.tabs[0].source = file("shown.nbt");
+        app.switch_preview(other);
+        app.switch_preview(0);
         assert!(!check(&mut app, saved(1)), "closed, then shown again");
         assert!(check(&mut app, saved(2)), "saved again");
         assert!(check(&mut app, None), "deleted");
         assert!(!check(&mut app, None));
 
         app.source_changed = true;
-        app.park_preview();
-        let entry = app.gpu.lock().parked.pop_back().unwrap();
-        app.start_preview(Some(entry));
+        app.switch_preview(other);
+        app.switch_preview(0);
         assert!(check(&mut app, None), "left open");
     }
 
@@ -3682,7 +3828,8 @@ mod tests {
         );
         assert_eq!(app.load_id, id);
         assert!(matches!(app.preview, Preview::Ready(_)));
-        app.park_preview();
+        let other = app.add_tab(file("other.nbt"), None);
+        app.switch_preview(other);
         let gpu = app.gpu.lock();
         assert_eq!(gpu.parked.len(), 3);
         assert!(matches!(gpu.parked[0].key, CacheKey::World(_)));

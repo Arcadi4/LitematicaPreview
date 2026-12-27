@@ -336,9 +336,56 @@ pub fn decode(
     current: impl Fn() -> Result<(), String>,
     prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
     pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
+    consume: impl FnMut(MeshBatch) -> Result<(), String>,
+    progress: impl FnMut(&'static str, u64, u64),
+) -> Result<Metadata, String> {
+    decode_stream::<false, _>(
+        request,
+        packs,
+        current,
+        prepared,
+        pack_textures,
+        consume,
+        progress,
+        |metadata, _| Ok(metadata),
+    )
+}
+
+/// Like [`decode`], but `finish` can remesh evicted pages while the source is still borrowed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_live(
+    request: PreviewRequest<'_>,
+    packs: &PackCache,
+    current: impl Fn() -> Result<(), String>,
+    prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
+    pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
+    consume: impl FnMut(MeshBatch) -> Result<(), String>,
+    progress: impl FnMut(&'static str, u64, u64),
+    finish: impl FnOnce(Metadata, &mut MeshStream<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    decode_stream::<true, _>(
+        request,
+        packs,
+        current,
+        prepared,
+        pack_textures,
+        consume,
+        progress,
+        finish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_stream<const LIVE: bool, T>(
+    request: PreviewRequest<'_>,
+    packs: &PackCache,
+    current: impl Fn() -> Result<(), String>,
+    prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
+    pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
     mut consume: impl FnMut(MeshBatch) -> Result<(), String>,
     mut progress: impl FnMut(&'static str, u64, u64),
-) -> Result<Metadata, String> {
+    finish: impl FnOnce(Metadata, &mut MeshStream<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let PreviewRequest {
         source,
         layers,
@@ -353,7 +400,7 @@ pub fn decode(
         progress("decode", 0, 0);
         let data = source.read(&current)?;
         let pack = packs.resolve(layers, &current)?;
-        let source =
+        let mut source =
             litematica_preview_core::decode_with_options(&data, &limits, options, &current)
                 .map_err(|error| error.to_string())?;
         drop(data);
@@ -373,6 +420,9 @@ pub fn decode(
             min[2] + dimensions.2 as f32,
         ];
         prepared(min, max)?;
+        if LIVE && options.chunk_size == Some(32) {
+            source.adapt_for_preview(&current)?;
+        }
         let atlas_side = max_texture_side.min(MAX_ATLAS_SIDE);
         let mut config = litematica_preview_core::mesh_config().with_atlas_max_size(atlas_side);
         if solid && rules.is_none() {
@@ -392,6 +442,9 @@ pub fn decode(
                 error
             }
         })?;
+        if LIVE && matches!(options.chunk_size, Some(16 | 32)) {
+            stream.set_work_budget(crate::memory::mesh_work_budget());
+        }
         let total = stream.batch_count() as u64;
         progress("mesh", 0, total);
         let mut atlas = Some(stream.take_atlas());
@@ -448,7 +501,7 @@ pub fn decode(
             return Err("The schematic contains no visible geometry.".into());
         }
         progress("upload", completed, total);
-        Ok(metadata)
+        finish(metadata, &mut stream)
     }));
     result.unwrap_or_else(|panic| Err(panic_message(panic)))
 }
@@ -656,6 +709,85 @@ pub(crate) mod tests {
         .expect("preview with the texture pack stack");
         assert!(batches > 0);
         assert!(metadata.part_count > 0);
+    }
+
+    #[test]
+    fn live_preview_can_restore_visible_geometry_after_the_initial_upload() {
+        type Triangle<'a> = (u32, u32, bool, [&'a [u8]; 3]);
+
+        fn triangles(batch: &MeshBatch) -> Vec<Triangle<'_>> {
+            let stride = batch.vertex_stride as usize;
+            let mut triangles = Vec::new();
+            for part in &batch.parts {
+                let size = part.index_size as usize;
+                let end = part.index_offset + part.index_count as usize * size;
+                let indices = &batch.geometry[part.index_offset..end];
+                for face in indices.chunks_exact(3 * size) {
+                    let vertices = std::array::from_fn(|corner| {
+                        let bytes = &face[corner * size..(corner + 1) * size];
+                        let index = match size {
+                            2 => u16::from_le_bytes(bytes.try_into().unwrap()) as usize,
+                            4 => u32::from_le_bytes(bytes.try_into().unwrap()) as usize,
+                            _ => panic!("invalid index size"),
+                        };
+                        let start = part.vertex_offset + index * stride;
+                        &batch.geometry[start..start + stride]
+                    });
+                    triangles.push((part.alpha_mode, part.texture_index, part.cap, vertices));
+                }
+            }
+            // Opaque faces can arrive in any order, but blending depends on draw order.
+            triangles.sort_by(|a, b| match (a.0, b.0) {
+                (2, 2) => std::cmp::Ordering::Equal,
+                _ => a.cmp(b),
+            });
+            triangles
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let schematic = Source::from(root.join("../fixtures/formats/Sponge.schem"));
+        let visible = std::cell::Cell::new(None);
+        let mut index = 0;
+        decode_live(
+            PreviewRequest {
+                source: &schematic,
+                layers: &[],
+                options: PreviewOptions {
+                    chunk_size: Some(32),
+                    ..PreviewOptions::default()
+                },
+                limits: decode_limits(),
+                max_texture_side: MAX_ATLAS_SIDE,
+                solid: true,
+                rules: None,
+            },
+            &PackCache::default(),
+            || Ok(()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |mut batch| {
+                if !batch.parts.is_empty() {
+                    batch.textures.clear();
+                    visible.set(Some((index, batch)));
+                }
+                index += 1;
+                Ok(())
+            },
+            |_, _, _| {},
+            |metadata, stream| {
+                let (index, original) = visible.take().expect("a visible page");
+                let restored = stream.remesh(index, &|| Ok(()))?;
+                assert_eq!(restored.origin, original.origin);
+                assert_eq!(restored.extent, original.extent);
+                assert_eq!(restored.info.min, original.info.min);
+                assert_eq!(restored.info.max, original.info.max);
+                assert_eq!(triangles(&restored), triangles(&original));
+                assert!(restored.textures.is_empty());
+                assert!(metadata.geometry_byte_length >= original.geometry.len());
+                Ok(())
+            },
+        )
+        .expect("restore a live preview page");
     }
 
     #[test]

@@ -712,6 +712,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_preview_can_restore_visible_geometry_after_the_initial_upload() {
+        type Triangle<'a> = (u32, u32, bool, [&'a [u8]; 3]);
+
+        fn triangles(batch: &MeshBatch) -> Vec<Triangle<'_>> {
+            let stride = batch.vertex_stride as usize;
+            let mut triangles = Vec::new();
+            for part in &batch.parts {
+                let size = part.index_size as usize;
+                let end = part.index_offset + part.index_count as usize * size;
+                let indices = &batch.geometry[part.index_offset..end];
+                for face in indices.chunks_exact(3 * size) {
+                    let vertices = std::array::from_fn(|corner| {
+                        let bytes = &face[corner * size..(corner + 1) * size];
+                        let index = match size {
+                            2 => u16::from_le_bytes(bytes.try_into().unwrap()) as usize,
+                            4 => u32::from_le_bytes(bytes.try_into().unwrap()) as usize,
+                            _ => panic!("invalid index size"),
+                        };
+                        let start = part.vertex_offset + index * stride;
+                        &batch.geometry[start..start + stride]
+                    });
+                    triangles.push((part.alpha_mode, part.texture_index, part.cap, vertices));
+                }
+            }
+            // Opaque faces can arrive in any order, but blending depends on draw order.
+            triangles.sort_by(|a, b| match (a.0, b.0) {
+                (2, 2) => std::cmp::Ordering::Equal,
+                _ => a.cmp(b),
+            });
+            triangles
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let schematic = Source::from(root.join("../fixtures/formats/Sponge.schem"));
+        let visible = std::cell::Cell::new(None);
+        let mut index = 0;
+        decode_live(
+            PreviewRequest {
+                source: &schematic,
+                layers: &[],
+                options: PreviewOptions {
+                    chunk_size: Some(32),
+                    ..PreviewOptions::default()
+                },
+                limits: decode_limits(),
+                max_texture_side: MAX_ATLAS_SIDE,
+                solid: true,
+                rules: None,
+            },
+            &PackCache::default(),
+            || Ok(()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |mut batch| {
+                if !batch.parts.is_empty() {
+                    batch.textures.clear();
+                    visible.set(Some((index, batch)));
+                }
+                index += 1;
+                Ok(())
+            },
+            |_, _, _| {},
+            |metadata, stream| {
+                let (index, original) = visible.take().expect("a visible page");
+                let restored = stream.remesh(index, &|| Ok(()))?;
+                assert_eq!(restored.origin, original.origin);
+                assert_eq!(restored.extent, original.extent);
+                assert_eq!(restored.info.min, original.info.min);
+                assert_eq!(restored.info.max, original.info.max);
+                assert_eq!(triangles(&restored), triangles(&original));
+                assert!(restored.textures.is_empty());
+                assert!(metadata.geometry_byte_length >= original.geometry.len());
+                Ok(())
+            },
+        )
+        .expect("restore a live preview page");
+    }
+
+    #[test]
     fn saved_layers_reorder_and_refresh_the_preview_when_a_zip_changes() {
         use crate::texture_packs::TexturePackLibrary;
 

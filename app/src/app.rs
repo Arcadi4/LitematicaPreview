@@ -3647,6 +3647,52 @@ mod tests {
     }
 
     #[test]
+    fn promoting_a_preload_keeps_its_charge_and_evicts_parked_scenes_first() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut app = ready_app(None);
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let id = app.fresh_load();
+        let mut loading = parked(&factory, id, 0, 0);
+        loading.loading = true;
+        loading.preview = Preview::Loading("Opening schematic", 0, 0);
+        loading.started = Some(Instant::now());
+        let tab = app.add_tab(file(&format!("{id}.nbt")), None);
+        let bytes = crate::memory::parked_budget() / 2;
+        {
+            let mut gpu = app.gpu.lock();
+            gpu.park(parked(&factory, 3, bytes, 1));
+            gpu.park(loading);
+            assert!(gpu.admit_file(id, bytes));
+        }
+        app.loader_job = Some(id);
+        app.switch_preview(tab);
+        let mut gpu = app.gpu.lock();
+        assert!(gpu.admit_file(id, crate::memory::resident_budget() - 2 * bytes));
+        assert_eq!(gpu.parked.len(), 1);
+        assert!(gpu.admit_file(id, 1));
+        assert!(gpu.parked.is_empty());
+        assert!(gpu.scene.is_some());
+    }
+
+    #[test]
+    fn a_preload_over_budget_releases_its_scene_before_upload() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let factory = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut resources = GpuResources::default();
+        let mut entry = parked(&factory, 1, 0, 0);
+        let scene = Arc::downgrade(&entry.scene);
+        entry.loading = true;
+        resources.park(entry);
+        assert!(resources.admit_file(1, crate::memory::parked_budget()));
+        assert!(!resources.admit_file(1, 1));
+        assert!(scene.upgrade().is_none());
+    }
+
+    #[test]
     fn closing_the_last_tab_releases_cached_previews() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;

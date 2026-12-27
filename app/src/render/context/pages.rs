@@ -343,3 +343,123 @@ impl LiveScene {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::context::tests::column;
+
+    fn view(x: f32, layers: Option<LayerRange>, shadow: Option<ShadowView>) -> View {
+        let mut matrix = [0.0; 16];
+        for i in 0..4 {
+            matrix[i * 5] = 1.0;
+        }
+        View::Camera {
+            frame: FrameCamera {
+                view_projection: matrix,
+                offset: [-x, 0.0, 0.0],
+                section: [0.0; 4],
+            },
+            layers,
+            shadow,
+        }
+    }
+
+    fn page(index: usize, x: f32) -> Option<Page> {
+        Some(Page {
+            index,
+            bounds: ([x, 0.0, 0.0], [x + 0.5, 1.0, 0.5]),
+            casts: true,
+            bytes: 10,
+            resident: true,
+        })
+    }
+
+    #[test]
+    fn skipped_geometry_keeps_its_texture_charge_and_replays_in_its_original_slot() {
+        let mut pages = FilePages {
+            limit: 18,
+            ..FilePages::default()
+        };
+        let mut evicted = Vec::new();
+        let mut evict = |slot| evicted.push(slot);
+        pages.admit(page(0, 0.0), 4, &mut evict).unwrap();
+        pages.admit(None, 0, &mut evict).unwrap();
+        pages.admit(page(2, 4.0), 4, &mut evict).unwrap();
+        assert_eq!(pages.next(&mut evict).unwrap(), None);
+        pages.set_view(view(4.0, None, None));
+        assert_eq!(pages.next(&mut evict).unwrap(), Some(2));
+        assert_eq!(pages.restore(2), Some(1));
+        assert_eq!(pages.next(&mut evict).unwrap(), None);
+        pages.set_view(view(0.0, None, None));
+        assert_eq!(pages.next(&mut evict).unwrap(), Some(0));
+        assert_eq!(pages.restore(0), Some(0));
+        assert_eq!(evicted, [0, 1]);
+        // Both published textures still consume space, even after the round trip.
+        assert!(pages.admit(None, 1, |_| panic!("visible page")).is_err());
+    }
+
+    #[test]
+    fn a_camera_change_during_replay_cannot_install_a_stale_page() {
+        let mut pages = FilePages {
+            limit: 10,
+            ..FilePages::default()
+        };
+        pages.admit(page(0, 0.0), 0, |_| unreachable!()).unwrap();
+        pages.set_view(view(4.0, None, None));
+        let mut evicted = Vec::new();
+        pages
+            .admit(page(1, 4.0), 0, |slot| evicted.push(slot))
+            .unwrap();
+        assert_eq!(evicted, [0]);
+        pages.set_view(view(0.0, None, None));
+        assert_eq!(pages.next(|slot| evicted.push(slot)).unwrap(), Some(0));
+        pages.set_view(view(4.0, None, None));
+        assert_eq!(pages.restore(0), None);
+        assert_eq!(pages.next(|_| unreachable!()).unwrap(), Some(1));
+        assert_eq!(pages.restore(1), Some(1));
+        pages.set_view(View::All);
+        assert!(pages.next(|_| panic!("shader view")).is_err());
+    }
+
+    #[test]
+    fn an_unfit_view_fails_before_replaying_any_geometry() {
+        let mut pages = FilePages {
+            limit: 10,
+            ..FilePages::default()
+        };
+        pages.admit(page(0, 0.0), 0, |_| unreachable!()).unwrap();
+        for index in 1..=2 {
+            pages
+                .admit(page(index, 4.0), 0, |_| unreachable!())
+                .unwrap();
+        }
+        pages.set_view(view(4.0, None, None));
+        let mut evicted = Vec::new();
+        assert!(pages.next(|slot| evicted.push(slot)).is_err());
+        assert_eq!(evicted, [0]);
+    }
+
+    #[test]
+    fn emitted_bounds_drive_layer_and_shadow_residency() {
+        let mut batch = column((8, 0), &[([0.0, 16.0], 0)]);
+        batch.info.min = [0.0; 3];
+        batch.info.max = [0.5; 3];
+        let mut page = Page::new(0, &batch).unwrap();
+        assert!(view(0.0, Some(LayerRange::new(1, 3)), None).required()(
+            &page
+        ));
+        assert!(!view(0.0, Some(LayerRange::new(2, 3)), None).required()(
+            &page
+        ));
+
+        page.bounds = ([4.0, 0.0, 0.0], [4.5, 0.5, 0.5]);
+        let mut camera = Camera::new();
+        camera.resize(512.0, 512.0);
+        camera.set_world([0.0; 3], 64.0, true);
+        let sun = ShadowView::new(720.0, &camera).unwrap();
+        assert!(!view(0.0, None, None).required()(&page));
+        assert!(view(0.0, None, Some(sun)).required()(&page));
+        assert!(!view(0.0, Some(LayerRange::new(2, 3)), Some(sun)).required()(&page));
+    }
+}

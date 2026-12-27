@@ -1541,6 +1541,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_replayed_file_view_matches_resident_pixels_and_never_exports_a_hole() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let mut reference = LiveScene::new(&gpu.device, &gpu.queue);
+        let mut paged = reference.fork();
+        let mut batches = [0, 20].map(|x| column((x, 0), &[([0.0, 16.0], 0)]));
+        batches[1].parts[0].texture_index = 1;
+        batches[1].textures[0].index = 1;
+        batches[1].textures[0].pixels = vec![255, 32, 32, 255];
+        let bounds = PreviewInfo {
+            min: batches[0].info.min,
+            max: batches[1].info.max,
+            ..PreviewInfo::default()
+        };
+        let window = paged.upload_window(4);
+        let permit = |batch: &MeshBatch| {
+            let bytes = batch.geometry.len() + batch.textures.len() * 4;
+            window.acquire(bytes, &|| Ok(())).unwrap()
+        };
+        let limit = batches[0].geometry.len() + 8;
+        for (scene, budget) in [(&mut reference, usize::MAX), (&mut paged, limit)] {
+            scene.prepare(bounds.min, bounds.max);
+            for batch in &batches {
+                scene.attach_file(batch, permit(batch), budget).unwrap();
+            }
+            scene.finish(&bounds);
+        }
+        let cameras = [0, 20].map(|x| overhead((x, 0), 8.0));
+        let expected = cameras
+            .each_ref()
+            .map(|camera| capture(&mut reference, camera));
+        assert!(expected[0] != expected[1]);
+        // Core never republishes first-use pixels, even for the initially deferred page.
+        for batch in &mut batches {
+            batch.textures.clear();
+        }
+        let (sender, requests) = std::sync::mpsc::sync_channel(1);
+        paged.watch_pages(sender);
+        let encode = |scene: &mut LiveScene, camera: &Camera| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let frame = scene.encode(&mut encoder, (SIDE, SIDE), camera).unwrap();
+            gpu.queue.submit(Some(encoder.finish()));
+            frame
+        };
+        let mut shown = None;
+        for index in [1, 0, 1] {
+            let camera = &cameras[index];
+            assert!(paged.capture((SIDE, SIDE), camera).is_err());
+            let (waiting, changed) = encode(&mut paged, camera);
+            if let Some(previous) = shown {
+                assert!(!changed && waiting == previous);
+            }
+            requests.try_recv().unwrap();
+            assert_eq!(paged.missing_page().unwrap(), Some(index));
+            let batch = &batches[index];
+            paged.restore_page(index, batch, permit(batch)).unwrap();
+            assert_eq!(paged.missing_page().unwrap(), None);
+            let (frame, changed) = encode(&mut paged, camera);
+            assert!(changed);
+            shown = Some(frame);
+            assert!(capture(&mut paged, camera) == expected[index]);
+        }
+    }
+
+    #[test]
     fn a_world_cut_keeps_what_lies_below_the_rail() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;

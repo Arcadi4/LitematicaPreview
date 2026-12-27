@@ -11,12 +11,18 @@ use litematica_preview_core::{
 };
 use litematica_shaderpack::ids::Layer;
 use litematica_shaderpack::pack::Pack;
+use lz4_flex::block::decompress_size_prepended;
 use nucleation::formats::limits::DecodeLimits;
 use nucleation::meshing::ResourcePackSource;
+use rayon::prelude::*;
+use schematic_mesher::resource_pack::{BlockstateDefinition, ResourcePack, TextureData};
 use serde::{Deserialize, Serialize};
 
 use crate::resources;
 use crate::source::Source;
+
+mod vanilla;
+use vanilla::{Definition, Namespace};
 
 pub const MAX_ATLAS_SIDE: u32 = 8192;
 pub(crate) const MAX_TEXTURE_PACK_BYTES: u64 = 256 * 1024 * 1024;
@@ -131,16 +137,78 @@ impl ShaderRules for PackRules {
 /// Parses the vanilla pack embedded in the executable. No adjacent asset is
 /// read, so previews work from a relocatable or self-updated install.
 pub fn vanilla_pack() -> Result<Arc<ResourcePackSource>, String> {
-    static BASE: OnceLock<Arc<ResourcePackSource>> = OnceLock::new();
-    if let Some(base) = BASE.get() {
-        return Ok(Arc::clone(base));
+    // Unlike LazyLock, OnceLock lets another loader retry after a panic.
+    static BASE: OnceLock<Result<Arc<ResourcePackSource>, String>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        load_vanilla()
+            .map(Arc::new)
+            .map_err(|error| format!("The bundled block resources are invalid: {error}"))
+    })
+    .clone()
+}
+
+type ArchiveError = Box<dyn std::error::Error + Send + Sync>;
+
+fn load_vanilla() -> Result<ResourcePackSource, ArchiveError> {
+    let archive: Vec<Namespace<&[u8]>> = bincode::deserialize(resources::VANILLA_ARCHIVE)?;
+    let mut pack = ResourcePack::new();
+    for namespace in archive {
+        let (definitions, textures) = rayon::join(
+            || {
+                namespace
+                    .definitions
+                    .into_par_iter()
+                    .map(|bytes| -> Result<Vec<(String, Definition)>, ArchiveError> {
+                        let json = decompress_size_prepended(bytes)?;
+                        Ok(serde_json::from_slice(&json)?)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            },
+            || {
+                namespace
+                    .textures
+                    .into_par_iter()
+                    .map(|texture| {
+                        let data = TextureData {
+                            width: texture.width,
+                            height: texture.height,
+                            is_animated: texture.is_animated,
+                            frame_count: texture.frame_count,
+                            animation: texture.animation.map(Into::into),
+                            pixels: decompress_size_prepended(texture.pixels)?,
+                        };
+                        Ok((texture.path, data))
+                    })
+                    .collect::<Result<_, ArchiveError>>()
+            },
+        );
+        let mut models = std::collections::HashMap::new();
+        let mut states = std::collections::HashMap::new();
+        for (path, definition) in definitions?.into_iter().flatten() {
+            match definition {
+                Definition::Model(model) => {
+                    models.insert(path, model);
+                }
+                Definition::Variants(variants) => {
+                    states.insert(path, BlockstateDefinition::Variants(variants));
+                }
+                Definition::Multipart(cases) => {
+                    states.insert(path, BlockstateDefinition::Multipart(cases));
+                }
+            }
+        }
+        if !models.is_empty() {
+            pack.models.insert(namespace.name.clone(), models);
+        }
+        if !states.is_empty() {
+            pack.blockstates.insert(namespace.name.clone(), states);
+        }
+        let textures: std::collections::HashMap<_, _> = textures?;
+        if !textures.is_empty() {
+            pack.textures.insert(namespace.name, textures);
+        }
     }
-    let base = Arc::new(
-        ResourcePackSource::from_bytes(resources::VANILLA_PACK)
-            .map_err(|error| format!("The bundled block resources are invalid: {error}"))?,
-    );
-    let _ = BASE.set(Arc::clone(&base));
-    Ok(base)
+    Ok(ResourcePackSource::from_resource_pack(pack))
 }
 
 /// Overlays `layers` from lowest to highest on one clone of the parsed base.
@@ -503,8 +571,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_vanilla_pack_parses_without_adjacent_assets() {
-        assert!(vanilla_pack().is_ok());
+    fn embedded_vanilla_matches_zip_including_animation_and_multipart_models() {
+        let zip = ResourcePackSource::from_bytes(resources::VANILLA_PACK).unwrap();
+        let embedded = vanilla_pack().unwrap();
+        let (expected, actual) = (zip.pack(), embedded.pack());
+        assert_eq!(actual.namespaces(), expected.namespaces());
+        assert_eq!(actual.texture_count(), expected.texture_count());
+        for (namespace, textures) in &expected.textures {
+            for (path, texture) in textures {
+                let loaded = &actual.textures[namespace][path];
+                assert_eq!(
+                    (loaded.width, loaded.height),
+                    (texture.width, texture.height)
+                );
+                assert_eq!(loaded.pixels, texture.pixels, "{namespace}:{path}");
+                assert_eq!(loaded.is_animated, texture.is_animated);
+                assert_eq!(loaded.frame_count, texture.frame_count);
+                assert_eq!(
+                    loaded.animation.clone().map(vanilla::Animation::from),
+                    texture.animation.clone().map(vanilla::Animation::from),
+                    "{namespace}:{path}"
+                );
+            }
+        }
+        assert_eq!(actual.model_count(), expected.model_count());
+        for (namespace, models) in &expected.models {
+            for (path, model) in models {
+                assert_eq!(
+                    serde_json::to_value(&actual.models[namespace][path]).unwrap(),
+                    serde_json::to_value(model).unwrap(),
+                    "{namespace}:{path}"
+                );
+            }
+        }
+        assert_eq!(actual.blockstate_count(), expected.blockstate_count());
+        for (namespace, states) in &expected.blockstates {
+            for (path, state) in states {
+                let loaded = &actual.blockstates[namespace][path];
+                use BlockstateDefinition::{Multipart, Variants};
+                match (loaded, state) {
+                    (Variants(a), Variants(b)) => {
+                        assert_eq!(
+                            serde_json::to_value(a).unwrap(),
+                            serde_json::to_value(b).unwrap(),
+                            "{namespace}:{path}"
+                        );
+                    }
+                    (Multipart(a), Multipart(b)) => {
+                        assert_eq!(
+                            serde_json::to_value(a).unwrap(),
+                            serde_json::to_value(b).unwrap(),
+                            "{namespace}:{path}"
+                        );
+                    }
+                    _ => panic!("blockstate kind changed for {namespace}:{path}"),
+                }
+            }
+        }
     }
 
     #[test]

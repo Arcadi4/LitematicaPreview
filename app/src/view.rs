@@ -1272,7 +1272,7 @@ fn camera_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, world: bool) -> El {
     menu.build(kit, layers)
 }
 
-/// The menu stays open while options are picked, so several can change at once.
+/// Keep appearance options open for multiple changes. Switching preview mode reloads the tab.
 fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let hidden = s.hidden_liquids();
     let highlights =
@@ -1306,6 +1306,16 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .checked(s.preferences.world.highlight_cut)
                 .close_on_select(false)
                 .on_select(App::toggle_highlight_cut),
+        );
+    }
+    if s.active_tab()
+        .is_some_and(|tab| tab.source.region().is_some())
+    {
+        menu = menu.separator().item(
+            MenuItem::new("Enable Save Previews")
+                .key("save-previews")
+                .checked(s.preferences.world.enabled)
+                .on_select(|s: &mut App| s.set_save_previews(!s.preferences.world.enabled)),
         );
     }
     menu.build(kit, layers)

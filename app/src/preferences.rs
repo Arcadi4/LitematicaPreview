@@ -560,7 +560,7 @@ impl WorldSettings {
     /// Blocks covered by one render-distance column.
     pub const COLUMN_BLOCKS: u32 = 16;
     pub const MIN_DISTANCE: u32 = 2;
-    pub const MAX_DISTANCE: u32 = 48;
+    pub const MAX_DISTANCE: u32 = 128;
     /// Closer to sunrise and sunset, shadows grow longer than the loaded terrain.
     pub const MIN_SUN_MINUTE: u32 = 7 * 60;
     pub const MAX_SUN_MINUTE: u32 = 17 * 60;
@@ -1306,7 +1306,7 @@ mod tests {
         assert_eq!(loaded.world.render_distance, WorldSettings::MIN_DISTANCE);
         assert_eq!(loaded.world.sun_minute, WorldSettings::MIN_SUN_MINUTE);
 
-        let json = r#"{"world":{"renderDistance":99,"sunMinute":1439}}"#;
+        let json = r#"{"world":{"renderDistance":129,"sunMinute":1439}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();
         let loaded = loaded.normalized();
         assert_eq!(loaded.world.render_distance, WorldSettings::MAX_DISTANCE);

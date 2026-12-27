@@ -424,8 +424,12 @@ const CUT_LINE_SHARE: f32 = 0.3;
 const CUT_TEXELS = array<f32, 4>(1.5 / 16.0, 5.5 / 16.0, 10.5 / 16.0, 14.5 / 16.0);
 
 fn ground_row(block: vec2<i32>) -> u32 {
-    let wrap = vec2<i32>(textureDimensions(cut_ground)) - 1;
-    return textureLoad(cut_ground, vec2<i32>(block.x >> 4u, block.y) & wrap, 0).r;
+    let columns = vec2<i32>(textureDimensions(cut_ground)) / 4;
+    let remainder = (block >> vec2<u32>(4u)) % columns;
+    let tile = select(remainder, remainder + columns, remainder < vec2<i32>(0));
+    let row = block.y & 15;
+    let offset = vec2<i32>(row & 3, row >> 2u);
+    return textureLoad(cut_ground, tile * 4 + offset, 0).r;
 }
 
 fn is_cut(block: vec2<i32>) -> bool {

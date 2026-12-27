@@ -10,7 +10,9 @@ use crate::render::camera::{Camera, Frustum};
 use crate::render::context::RenderError;
 use crate::render::math::dot3;
 use crate::render::pack::sort::QuadSorter;
-use crate::render::pipelines::{GROUND_COLUMNS, MeshLayout, PART_UNIFORM_BYTES, Pipelines};
+use crate::render::pipelines::{
+    GROUND_COLUMNS, GROUND_SIDE, GROUND_TILE, MeshLayout, PART_UNIFORM_BYTES, Pipelines,
+};
 use crate::render::upload::UploadPermit;
 use crate::section::{HiddenLiquids, LayerRange};
 use crate::world::surface::Cells;
@@ -860,14 +862,9 @@ impl Scene {
     /// The blocks that a cut at layer `y` goes through. Each texel holds 16 of them along x, and
     /// bit 16 where their column is loaded.
     pub(super) fn ground(&self, y: i32) -> Vec<u8> {
-        let columns = GROUND_COLUMNS as usize;
-        let mut texels = vec![0; columns * columns * 16 * 4];
+        let mut texels = vec![0; (GROUND_SIDE * GROUND_SIDE * 4) as usize];
         for (&(cx, _, cz), cells) in &self.ground {
-            let [x, z] = [cx, cz].map(|at| at.rem_euclid(columns as i32) as usize);
-            for (row, bits) in cells.rows(y).into_iter().enumerate() {
-                let at = ((z * 16 + row) * columns + x) * 4;
-                texels[at..at + 4].copy_from_slice(&(u32::from(bits) | 1 << 16).to_le_bytes());
-            }
+            write_ground_tile(&mut texels, cx, cz, cells.rows(y));
         }
         texels
     }
@@ -1470,6 +1467,16 @@ impl Scene {
             pass.set_index_buffer(buffer.slice(bytes), part.index_format);
             pass.draw_indexed(indices, 0, instance..instance + 1);
         }
+    }
+}
+
+/// Matches `ground_row` in `model.wgsl`. Rows run left to right within each column's tile.
+fn write_ground_tile(texels: &mut [u8], cx: i32, cz: i32, rows: [u16; 16]) {
+    let tile = GROUND_TILE as usize;
+    let [x, z] = [cx, cz].map(|at| at.rem_euclid(GROUND_COLUMNS as i32) as usize * tile);
+    for (row, bits) in rows.into_iter().enumerate() {
+        let at = ((z + row / tile) * GROUND_SIDE as usize + x + row % tile) * 4;
+        texels[at..at + 4].copy_from_slice(&(u32::from(bits) | 1 << 16).to_le_bytes());
     }
 }
 

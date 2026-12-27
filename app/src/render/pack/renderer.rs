@@ -47,8 +47,8 @@ use crate::render::shader;
 const SETTLE_FRAMES: u32 = 60;
 /// Frames drawn before the one a capture keeps.
 const WARM_UP_FRAMES: u32 = 48;
-/// `frameTime` while there is no history. Exposure adapts to the first picture at once.
-const WARM_UP_SECONDS: f32 = 10.0;
+/// Large `frameTime` steps overshoot in packs that interpolate exposure linearly.
+const WARM_UP_SECONDS: f32 = 0.25;
 /// Shortest `frameTime` of an unchanged picture, so that exposure is done once it settles.
 const SETTLE_SECONDS: f32 = 0.05;
 /// Shortest and longest `frameTime`. Packs divide by it.
@@ -3065,6 +3065,37 @@ void main() {
     fn export(scene: &mut LiveScene, camera: &Camera) -> Vec<u8> {
         let job = scene.capture((SIDE, SIDE), camera).unwrap();
         job.finish().unwrap().into_rgba()
+    }
+
+    #[test]
+    fn a_capture_does_not_overshoot_linear_exposure() {
+        let Some(gpu) = rune::Gpu::test_headless() else {
+            return;
+        };
+        let pack = load(
+            &[
+                ("gbuffers_terrain", &copy("texture")),
+                (
+                    "final",
+                    "uniform float frameTime;\n\
+                    void main() {\n\
+                        float exposure = mix(0.0, 1.0, 2.0 * frameTime);\n\
+                        gl_FragColor = vec4(exposure, 0.0, 0.0, 1.0);\n\
+                    }\n",
+                ),
+            ],
+            &[],
+        );
+        let (mut scene, camera) = stage_block(&gpu, &block(0));
+        scene.set_shader_pack(Some(Arc::new(pack)), World::Overworld, 720.0);
+        let image = export(&mut scene, &camera);
+        assert!(
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[0] > 0 && pixel[0] < 255)
+        );
     }
 
     #[test]

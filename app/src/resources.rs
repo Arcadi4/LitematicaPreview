@@ -13,6 +13,8 @@ macro_rules! asset {
 /// read an adjacent pack path, so relocatable and self-updated installs work.
 pub const VANILLA_PACK: &[u8] = asset!("assets/pack.zip");
 
+pub(crate) const VANILLA_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vanilla.bin"));
+
 /// Mojang sun and full moon, cropped to their luminous discs from the Minecraft Wiki
 /// [sun](https://minecraft.wiki/w/File:EnvSprite_sun.png) and
 /// [moon](https://minecraft.wiki/w/File:EnvSprite_full-moon.png) sprites.

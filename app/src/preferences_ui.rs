@@ -590,23 +590,6 @@ fn world_streaming(s: &App, k: &Kit) -> El {
             s.save_preferences();
         },
     );
-    let distance = slider_setting(
-        k,
-        SliderSetting {
-            key: "world-render-distance",
-            label: "Render distance",
-            description: &format!(
-                "Horizontal radius around the camera: {} blocks at 16 blocks per chunk.",
-                world.render_distance * WorldSettings::COLUMN_BLOCKS
-            ),
-            readout: format!("{} chunks", world.render_distance),
-            value: world.render_distance as f32,
-            range: WorldSettings::MIN_DISTANCE as f32..=WorldSettings::MAX_DISTANCE as f32,
-            step: 1.0,
-            disabled: !world.enabled,
-            set: |s, distance| s.preferences.set_world_distance(distance as u32),
-        },
-    );
     let fog = toggle_setting(
         k,
         "world-fog",
@@ -652,9 +635,63 @@ fn world_streaming(s: &App, k: &Kit) -> El {
         k,
         "streaming",
         Some("World streaming"),
-        vec![streaming, distance, fog],
+        vec![streaming, render_distance_setting(k, world), fog],
         Some(footer),
     )
+}
+
+fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
+    const LABEL: &str = "Render distance";
+    const MIN: f32 = WorldSettings::MIN_DISTANCE as f32;
+    const MAX: f32 = WorldSettings::MAX_DISTANCE as f32;
+    const RATIO: f32 = MAX / MIN;
+    let distance = world.render_distance;
+    let position = (distance as f32 / MIN).ln() / RATIO.ln();
+    let readout = format!("{distance} chunks");
+    let description = format!(
+        "Up to {} blocks around the camera, depending on available memory. Arrow keys adjust by one chunk.",
+        distance * WorldSettings::COLUMN_BLOCKS
+    );
+    let mut track = Slider::new("slider-world-render-distance", position)
+        .label(LABEL)
+        .hide_label()
+        .value_text(readout.as_str())
+        .width(SLIDER_WIDTH)
+        .disabled(!world.enabled)
+        .on_change(|s: &mut App, position, done| {
+            let chunks = (MIN * RATIO.powf(position)).round() as u32;
+            s.preferences.set_world_distance(chunks);
+            if done {
+                s.save_preferences();
+            }
+        })
+        .build(k)
+        .description(description.as_str())
+        .range_value(f64::from(distance), f64::from(MIN), f64::from(MAX))
+        .range_step(1.0);
+    if world.enabled {
+        track = track
+            .on_step(|s: &mut App, steps, _| {
+                let distance = s.preferences.world.render_distance;
+                set_render_distance(s, distance.saturating_add_signed(steps));
+            })
+            .on_set_value(|s: &mut App, value, _| set_render_distance(s, value.round() as u32));
+    }
+    setting(
+        k,
+        "world-render-distance",
+        LABEL,
+        Some(&description),
+        with_readout_width(k, track, &readout, 88.0),
+    )
+}
+
+fn set_render_distance(s: &mut App, distance: u32) {
+    let previous = s.preferences.world.render_distance;
+    s.preferences.set_world_distance(distance);
+    if s.preferences.world.render_distance != previous {
+        s.save_preferences();
+    }
 }
 
 pub(crate) const TIME_LABEL: &str = "Time of day";
@@ -1503,11 +1540,15 @@ fn set_sensitivity(s: &mut App, value: f32) {
 }
 
 pub(crate) fn with_readout(kit: &Kit, slider: El, readout: &str) -> El {
+    with_readout_width(kit, slider, readout, 72.0)
+}
+
+fn with_readout_width(kit: &Kit, slider: El, readout: &str, min_width: f32) -> El {
     row().gap(12.0).center_y().child(slider).child(
         text(readout)
             .key("readout")
-            // Keep the track still as local values gain digits, up to “48 chunks”.
-            .min_w(72.0)
+            // Reserve the widest value so the track stays still while dragging.
+            .min_w(min_width)
             .max_w(120.0)
             .truncate()
             .align(Align::End)

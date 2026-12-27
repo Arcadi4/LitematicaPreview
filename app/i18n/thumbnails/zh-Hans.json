@@ -1,0 +1,11 @@
+{
+  "thumbnails.read": "无法读取 {{path}}：{{error}}",
+  "thumbnails.inspect": "无法检查 {{path}}：{{error}}",
+  "thumbnails.create": "无法创建 {{path}}：{{error}}",
+  "thumbnails.write": "无法写入 {{path}}：{{error}}",
+  "thumbnails.finish": "无法完成对 {{path}} 的写入：{{error}}",
+  "thumbnails.replace": "无法替换 {{path}}：{{error}}",
+  "thumbnails.invalid_key": "缩略图缓存键无效。",
+  "thumbnails.invalid_image": "缩略图不是有效的 {{side}} × {{side}} PNG 图像。",
+  "thumbnails.build_too_large": "建筑过大，无法生成缩略图。"
+}

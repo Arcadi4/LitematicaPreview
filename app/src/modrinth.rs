@@ -3,7 +3,7 @@
 //! Archives always come unmodified from the file host Modrinth names, on the user's request.
 //! Most licenses here forbid anyone else to distribute the pack, so never bundle or mirror one.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -24,7 +24,7 @@ pub(crate) struct Project {
     pub(crate) title: &'static str,
     pub(crate) author: &'static str,
     pub(crate) license: &'static str,
-    pub(crate) about: &'static str,
+    pub(crate) about: fn() -> &'static str,
 }
 
 /// Texture packs that change a few blocks and belong above a full pack.
@@ -34,28 +34,28 @@ pub(crate) static ADD_ONS: [Project; 4] = [
         title: "XK Redstone Display",
         author: "XeKr",
         license: "CC BY-NC-ND 4.0",
-        about: "Shows signal strength, note pitch and the way each machine block faces.",
+        about: || t!("packs.about.xk_redstone_display"),
     },
     Project {
         id: "RvfAlf4Z",
         title: "Redstone Tweaks",
         author: "RexxStone",
         license: "CC BY-NC-SA 4.0",
-        about: "Clearer redstone components, with the note on every note block.",
+        about: || t!("packs.about.redstone_tweaks"),
     },
     Project {
         id: "FsygnwFm",
         title: "Visible Ores",
         author: "wBart",
         license: "All rights reserved",
-        about: "Outlines ores in their own color.",
+        about: || t!("packs.about.visible_ores"),
     },
     Project {
         id: "dspVZXKP",
         title: "Fast Better Grass",
         author: "robotkoer",
         license: "MIT",
-        about: "Continues the top of grass blocks down their sides.",
+        about: || t!("packs.about.fast_better_grass"),
     },
 ];
 
@@ -66,21 +66,21 @@ pub(crate) static FULL_PACKS: [Project; 3] = [
         title: "Faithful 32x",
         author: "Faithful Resource Pack",
         license: "Faithful License",
-        about: "The original textures at twice the resolution.",
+        about: || t!("packs.about.faithful"),
     },
     Project {
         id: "rox3U8B6",
         title: "Bare Bones",
         author: "RobotPants",
         license: "All rights reserved",
-        about: "Flat, bright textures in the style of the Minecraft trailers.",
+        about: || t!("packs.about.bare_bones"),
     },
     Project {
         id: "E4PmmlqX",
         title: "JICKLUS",
         author: "jicklus",
         license: "All rights reserved",
-        about: "Rustic, muted textures close to the originals.",
+        about: || t!("packs.about.jicklus"),
     },
 ];
 
@@ -90,31 +90,33 @@ pub(crate) static SHADER_PACKS: [Project; 6] = [
         title: "Complementary Reimagined",
         author: "EminGT",
         license: "Complementary License",
-        about: "Keeps the look of Minecraft, with detailed light and blocky clouds.",
+        about: || t!("packs.about.complementary_reimagined"),
     },
     Project {
         id: "R6NEzAwj",
         title: "Complementary Unbound",
         author: "EminGT",
         license: "Complementary License",
-        about: "A more realistic take on Complementary, with soft clouds.",
+        about: || t!("packs.about.complementary_unbound"),
     },
     Project {
         id: "Q1vvjJYV",
         title: "BSL Shaders",
         author: "CaptTatsu",
         license: "All rights reserved",
-        about: "Bright and colorful, with soft shadows.",
+        about: || t!("packs.about.bsl"),
     },
     Project {
         id: "lLqFfGNs",
         title: "Photon",
         author: "sixthsurge",
         license: "Photon License",
-        about: if cfg!(target_os = "macos") {
-            "Semi-realistic light. Tested here on Apple GPUs, which its author does not support."
-        } else {
-            "Semi-realistic light and volumetric clouds."
+        about: || {
+            if cfg!(target_os = "macos") {
+                t!("packs.about.photon_macos")
+            } else {
+                t!("packs.about.photon")
+            }
         },
     },
     Project {
@@ -122,14 +124,14 @@ pub(crate) static SHADER_PACKS: [Project; 6] = [
         title: "MakeUp Ultra Fast",
         author: "KDXavier",
         license: "LGPL-3.0-or-later",
-        about: "Good quality for its speed, with many options.",
+        about: || t!("packs.about.makeup"),
     },
     Project {
         id: "UaS8ROxa",
         title: "Miniature Shader",
         author: "ukrech",
         license: "MIT",
-        about: "Very light, with simple shadows. Suits slow graphics cards.",
+        about: || t!("packs.about.miniature"),
     },
 ];
 
@@ -143,6 +145,28 @@ pub(crate) enum Loader {
 pub(crate) struct Archive {
     pub(crate) name: String,
     pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) enum DownloadError {
+    Unreachable(String),
+    InvalidVersions(serde_json::Error),
+    NoRelease,
+    HashMismatch,
+    Install(String),
+}
+
+impl fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable(error) => f.write_str(&t!("packs.error.modrinth", error = error)),
+            Self::InvalidVersions(error) => {
+                f.write_str(&t!("packs.error.invalid_versions", error = error))
+            }
+            Self::NoRelease => f.write_str(t!("packs.error.no_release")),
+            Self::HashMismatch => f.write_str(t!("packs.error.hash_mismatch")),
+            Self::Install(error) => f.write_str(error),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -181,7 +205,7 @@ impl Project {
         &self,
         loader: Loader,
         progress: impl Fn(u8) + Send + Sync + 'static,
-    ) -> Result<Archive, String> {
+    ) -> Result<Archive, DownloadError> {
         let loader = match loader {
             Loader::Minecraft => "minecraft",
             Loader::Iris => "iris",
@@ -190,18 +214,15 @@ impl Project {
             "{API}/project/{}/version?include_changelog=false&loaders=%5B%22{loader}%22%5D",
             self.id
         );
-        let unreachable = |error| format!("Could not download from Modrinth: {error}");
         let versions = fetch(
             &url,
             "application/json",
             METADATA_TIMEOUT,
             MAX_METADATA_BYTES,
         )
-        .map_err(unreachable)?;
-        let versions = serde_json::from_slice(&versions)
-            .map_err(|error| format!("Modrinth's list of versions is invalid: {error}"))?;
-        let (version, file) =
-            newest_release(versions).ok_or("Modrinth lists no release of this pack.")?;
+        .map_err(DownloadError::Unreachable)?;
+        let versions = serde_json::from_slice(&versions).map_err(DownloadError::InvalidVersions)?;
+        let (version, file) = newest_release(versions).ok_or(DownloadError::NoRelease)?;
         let bytes = fetch_with_progress(
             &file.url,
             "*/*",
@@ -209,9 +230,9 @@ impl Project {
             MAX_TEXTURE_PACK_BYTES,
             progress,
         )
-        .map_err(unreachable)?;
+        .map_err(DownloadError::Unreachable)?;
         if !matches_sha512(&bytes, &file.hashes.sha512) {
-            return Err("The downloaded file does not match the hash Modrinth lists.".into());
+            return Err(DownloadError::HashMismatch);
         }
         Ok(Archive {
             name: format!("{} {version}", self.title),

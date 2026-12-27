@@ -37,7 +37,12 @@ impl Source {
                 .into_owned(),
             Self::Demo(demo) => demo.info().name.into(),
             Self::Woodlands(dimension, (x, z)) => {
-                format!("{} · r.{x}.{z}", resources::dimension_name(*dimension))
+                t!(
+                    "library.source.region_title",
+                    dimension = resources::dimension_name(*dimension),
+                    x = x,
+                    z = z
+                )
             }
         }
     }
@@ -45,8 +50,8 @@ impl Source {
     pub(crate) fn location(&self) -> String {
         match self {
             Self::File(path) => path.display().to_string(),
-            Self::Demo(demo) => format!("Built-in schematic by {}", demo.info().author),
-            Self::Woodlands(..) => "Built-in world".into(),
+            Self::Demo(demo) => t!("library.source.demo", author = demo.info().author),
+            Self::Woodlands(..) => t!("library.source.world").into(),
         }
     }
 
@@ -77,7 +82,9 @@ impl Source {
         self.world()
             .as_ref()
             .and_then(World::dimension)
-            .map_or(ShaderWorld::Overworld, |dimension| dimension.shader_world)
+            .map_or(ShaderWorld::Overworld, |dimension| {
+                dimension.name.shader_world()
+            })
     }
 
     /// `None` when the file is gone. Built-in sources never change.
@@ -90,10 +97,11 @@ impl Source {
 
     pub(crate) fn open(&self) -> Result<Box<dyn Read>, String> {
         Ok(match self {
-            Self::File(path) => Box::new(
-                File::open(path)
-                    .map_err(|error| format!("Unable to read {}: {error}", path.display()))?,
-            ),
+            Self::File(path) => {
+                Box::new(File::open(path).map_err(|error| {
+                    t!("library.error.read", path = path.display(), error = error)
+                })?)
+            }
             Self::Demo(demo) => Box::new(demo.info().bytes),
             Self::Woodlands(dimension, region) => {
                 Box::new(Cursor::new(resources::woodlands(*dimension, *region)?))
@@ -138,15 +146,21 @@ impl World {
     pub(crate) fn title(&self) -> String {
         let Some(dimension) = self.dimension() else {
             return match self {
-                Self::Folder(_) => "Anvil regions".into(),
+                Self::Folder(_) => t!("library.source.regions").into(),
                 Self::Woodlands(dimension) => resources::dimension_name(*dimension).into(),
             };
         };
         let save = dimension.save.file_name().map(OsStr::to_string_lossy);
         match save {
-            Some(save) if dimension.name == OVERWORLD => save.into_owned(),
-            Some(save) => format!("{} ({save})", dimension.name),
-            None => dimension.name.into_owned(),
+            Some(save) if dimension.name == DimensionName::Vanilla(ShaderWorld::Overworld) => {
+                save.into_owned()
+            }
+            Some(save) => t!(
+                "library.source.save_title",
+                dimension = dimension.name.display(),
+                save = save
+            ),
+            None => dimension.name.display().into_owned(),
         }
     }
 
@@ -156,22 +170,21 @@ impl World {
             return None;
         };
         let folder = regions.parent()?;
-        let in_save = |save, name, shader_world| {
+        let in_save = |save, name| {
             Some(Dimension {
                 save,
                 name,
                 region: regions.strip_prefix(save).ok()?,
-                shader_world,
             })
         };
         let id = folder.file_name();
         let parent = folder.parent();
         match (parent, id.and_then(OsStr::to_str)) {
             (Some(save), Some("DIM-1")) => {
-                return in_save(save, "Nether".into(), ShaderWorld::Nether);
+                return in_save(save, DimensionName::Vanilla(ShaderWorld::Nether));
             }
             (Some(save), Some("DIM1")) => {
-                return in_save(save, "The End".into(), ShaderWorld::End);
+                return in_save(save, DimensionName::Vanilla(ShaderWorld::End));
             }
             _ => {}
         }
@@ -180,31 +193,23 @@ impl World {
             && dimensions.file_name() == Some(OsStr::new("dimensions"))
             && let Some(save) = dimensions.parent()
         {
-            let name = id?.to_string_lossy();
+            let id = id?;
             let vanilla = parent.and_then(Path::file_name) == Some(OsStr::new("minecraft"));
-            let shader_world = match &*name {
-                "the_nether" if vanilla => ShaderWorld::Nether,
-                "the_end" if vanilla => ShaderWorld::End,
-                _ => ShaderWorld::Overworld,
+            let name = match id.to_str() {
+                Some("overworld") if vanilla => DimensionName::Vanilla(ShaderWorld::Overworld),
+                Some("the_nether") if vanilla => DimensionName::Vanilla(ShaderWorld::Nether),
+                Some("the_end") if vanilla => DimensionName::Vanilla(ShaderWorld::End),
+                _ => DimensionName::Custom(id),
             };
-            return in_save(
-                save,
-                match &*name {
-                    "overworld" => OVERWORLD.into(),
-                    "the_nether" => "Nether".into(),
-                    "the_end" => "The End".into(),
-                    _ => name,
-                },
-                shader_world,
-            );
+            return in_save(save, name);
         }
-        in_save(folder, OVERWORLD.into(), ShaderWorld::Overworld)
+        in_save(folder, DimensionName::Vanilla(ShaderWorld::Overworld))
     }
 
     pub(crate) fn location(&self) -> String {
         match self {
             Self::Folder(directory) => directory.display().to_string(),
-            Self::Woodlands(_) => "Built-in world".into(),
+            Self::Woodlands(_) => t!("library.source.world").into(),
         }
     }
 
@@ -215,7 +220,13 @@ impl World {
         let Self::Folder(directory) = self else {
             return Ok(version);
         };
-        let inspect = |error| format!("Unable to inspect {}: {error}", directory.display());
+        let inspect = |error| {
+            t!(
+                "library.error.inspect",
+                path = directory.display(),
+                error = error
+            )
+        };
         for entry in fs::read_dir(directory).map_err(inspect)? {
             let path = entry.map_err(inspect)?.path();
             if region_coord(&path).is_some()
@@ -228,16 +239,34 @@ impl World {
     }
 }
 
-const OVERWORLD: &str = "Overworld";
+/// Only Minecraft's own dimensions have translated names and dedicated shader programs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DimensionName<'a> {
+    Vanilla(ShaderWorld),
+    Custom(&'a OsStr),
+}
+
+impl<'a> DimensionName<'a> {
+    pub(crate) fn display(self) -> Cow<'a, str> {
+        match self {
+            Self::Vanilla(world) => resources::dimension_name(world).into(),
+            Self::Custom(id) => id.to_string_lossy(),
+        }
+    }
+
+    fn shader_world(self) -> ShaderWorld {
+        match self {
+            Self::Vanilla(world) => world,
+            Self::Custom(_) => ShaderWorld::Overworld,
+        }
+    }
+}
 
 pub(crate) struct Dimension<'a> {
     pub(crate) save: &'a Path,
-    /// The name Minecraft shows, or the id of a dimension from a data pack.
-    pub(crate) name: Cow<'a, str>,
+    pub(crate) name: DimensionName<'a>,
     /// The region folder, relative to the save.
     pub(crate) region: &'a Path,
-    /// Dimensions from data packs use the Overworld's programs.
-    pub(crate) shader_world: ShaderWorld,
 }
 
 /// The `region` folder that `path` is a region of.

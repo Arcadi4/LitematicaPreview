@@ -1,0 +1,20 @@
+{
+  "imports.texture_create_folder": "无法创建材质包文件夹：{{error}}",
+  "imports.texture_save_pack": "无法保存材质包：{{error}}",
+  "imports.texture_not_found": "资源库中没有此材质包。",
+  "imports.texture_library_changed": "材质包资源库已更改，请重试。",
+  "imports.texture_order_mismatch": "当前排序与资源库中的材质包不再匹配。",
+  "imports.texture_invalid_order": "排序列表中有未知或重复的材质包。",
+  "imports.texture_missing_archive": "找不到材质包“{{name}}”的本地副本。请重新导入或禁用此材质包。",
+  "imports.texture_read_library": "无法读取材质包资源库：{{error}}",
+  "imports.texture_encode_library": "无法对材质包资源库数据进行编码：{{error}}",
+  "imports.texture_write_library": "无法写入材质包资源库：{{error}}",
+  "imports.texture_save_library": "无法保存材质包资源库：{{error}}",
+  "imports.shader_create_folder": "无法创建光影包文件夹：{{error}}",
+  "imports.shader_save_pack": "无法保存光影包：{{error}}",
+  "imports.shader_not_found": "资源库中没有此光影包。",
+  "imports.shader_read_library": "无法读取光影包资源库：{{error}}",
+  "imports.shader_encode_library": "无法对光影包资源库数据进行编码：{{error}}",
+  "imports.shader_write_library": "无法写入光影包资源库：{{error}}",
+  "imports.shader_save_library": "无法保存光影包资源库：{{error}}"
+}

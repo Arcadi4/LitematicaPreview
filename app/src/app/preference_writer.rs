@@ -90,7 +90,7 @@ impl Worker {
                     snapshot.save();
                 }
             })
-            .map_err(|error| format!("Could not start saving preferences: {error}"))?;
+            .map_err(|error| t!("settings.error.start_writer", error = error))?;
         Ok(Self { queue, thread })
     }
 }

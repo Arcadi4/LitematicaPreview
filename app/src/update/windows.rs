@@ -11,11 +11,11 @@ use windows_sys::Win32::Security::WinTrust::{
 
 pub(super) fn verify_publisher(installed: &Path, candidate: &Path) -> Result<(), String> {
     let installed = publisher(installed)
-        .map_err(|error| format!("Could not verify the installed executable: {error}"))?;
+        .map_err(|error| t!("platform.windows.verify_installed", error = error))?;
     let candidate = publisher(candidate)
-        .map_err(|error| format!("Could not verify the downloaded executable: {error}"))?;
+        .map_err(|error| t!("platform.windows.verify_downloaded", error = error))?;
     if installed != candidate {
-        return Err("The executable was signed by a different publisher.".to_owned());
+        return Err(t!("platform.windows.publisher_mismatch").to_owned());
     }
     Ok(())
 }
@@ -58,11 +58,11 @@ fn publisher(path: &Path) -> Result<Vec<u8>, String> {
                     std::slice::from_raw_parts(subject.pbData, subject.cbData as usize).to_vec()
                 })
             })()
-            .ok_or_else(|| "The verified signature has no publisher.".to_owned())
+            .ok_or_else(|| t!("platform.windows.publisher_missing").to_owned())
         } else {
-            Err(format!(
-                "Windows rejected the signature (0x{:08X}).",
-                status as u32
+            Err(t!(
+                "platform.windows.signature_rejected",
+                status = format_args!("0x{:08X}", status as u32)
             ))
         };
         trust.dwStateAction = WTD_STATEACTION_CLOSE;

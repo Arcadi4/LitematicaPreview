@@ -1,0 +1,20 @@
+{
+  "imports.texture_create_folder": "Unable to create the texture pack folder: {{error}}",
+  "imports.texture_save_pack": "Unable to save the texture pack: {{error}}",
+  "imports.texture_not_found": "The texture pack is not in the library.",
+  "imports.texture_library_changed": "The texture pack library changed. Try the change again.",
+  "imports.texture_order_mismatch": "The texture pack order no longer matches the library.",
+  "imports.texture_invalid_order": "The order contains an unknown or duplicate texture pack.",
+  "imports.texture_missing_archive": "The saved copy of “{{name}}” is missing. Import the texture pack again or disable it.",
+  "imports.texture_read_library": "Unable to read the texture pack library: {{error}}",
+  "imports.texture_encode_library": "Unable to encode the texture pack library: {{error}}",
+  "imports.texture_write_library": "Unable to write the texture pack library: {{error}}",
+  "imports.texture_save_library": "Unable to save the texture pack library: {{error}}",
+  "imports.shader_create_folder": "Unable to create the shader pack folder: {{error}}",
+  "imports.shader_save_pack": "Unable to save the shader pack: {{error}}",
+  "imports.shader_not_found": "The shader pack is not in the library.",
+  "imports.shader_read_library": "Unable to read the shader pack library: {{error}}",
+  "imports.shader_encode_library": "Unable to encode the shader pack library: {{error}}",
+  "imports.shader_write_library": "Unable to write the shader pack library: {{error}}",
+  "imports.shader_save_library": "Unable to save the shader pack library: {{error}}"
+}

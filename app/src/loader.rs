@@ -46,7 +46,7 @@ impl Loader {
         thread::Builder::new()
             .name("preview-loader".into())
             .spawn(move || run(worker, &packs))
-            .expect("Unable to start the preview loader");
+            .expect(t!("preview.worker.start_failed"));
         Self { inner }
     }
 

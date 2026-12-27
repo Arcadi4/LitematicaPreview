@@ -1,3 +1,6 @@
+#[macro_use]
+pub mod i18n;
+
 pub mod browse_thumbnail;
 pub mod formats;
 pub mod loader;
@@ -93,9 +96,10 @@ pub fn run() -> Result<(), String> {
     let mut argv = std::env::args_os().skip(1).peekable();
     if argv.peek().is_some_and(|arg| arg == "--licenses") {
         println!(
-            "Fluent UI System Icons\n\n{}\n\nglslang\n\n{}",
-            include_str!("../icons/LICENSE"),
-            include_str!("../../shaderpack/licenses/glslang.txt")
+            "Fluent UI System Icons\n\n{}\n\nglslang\n\n{}\n\nNoto Sans SC\n\n{}",
+            include_str!("../icons/LICENSE").trim_end(),
+            include_str!("../../shaderpack/licenses/glslang.txt").trim_end(),
+            include_str!("../fonts/OFL.txt").trim_end()
         );
         return Ok(());
     }
@@ -124,6 +128,7 @@ pub fn run() -> Result<(), String> {
     {
         return Ok(());
     }
+    rune::text::add_static_font(include_bytes!("../fonts/NotoSansSC.ttf"));
     let spec = rune::AppSpec {
         min_size: Some((680.0, 480.0)),
         setup: Some(App::setup),

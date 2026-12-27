@@ -1,0 +1,20 @@
+{
+  "app.source.inspect_failed": "Unable to inspect {{path}}: {{error}}",
+  "app.source.not_found": "{{path}} was not found.",
+  "app.task.stopped": "The background task stopped unexpectedly.",
+  "app.task.start_failed": "Could not start the background task: {{error}}",
+  "app.dialog.open_schematics": "Open Minecraft schematics",
+  "app.dialog.schematics": "Minecraft schematics",
+  "app.dialog.open_folder": "Open schematic folder",
+  "app.dialog.launch_folder": "Choose a folder to open at launch",
+  "app.dialog.invalid_folder": "This folder has a name that cannot be saved.",
+  "app.dialog.save_image": "Save preview image",
+  "app.dialog.image_formats": "PNG or JPEG",
+  "app.preview.closed": "The preview was closed.",
+  "app.preview.cache_too_small": "The preview does not fit the cache.",
+  "app.capture.default_name": "Schematic",
+  "app.capture.saved": "Preview image saved.",
+  "app.capture.copied": "Preview image copied.",
+  "app.capture.cannot_copy": "Cannot copy this preview. Save the image instead.",
+  "app.capture.copy_failed": "Could not copy the preview image: {{error}}"
+}

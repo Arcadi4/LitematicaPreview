@@ -23,9 +23,12 @@ fn block_names(pack: &Path) -> Vec<u8> {
 }
 
 fn main() {
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    rune_i18n::codegen::generate(Path::new("i18n"), Path::new(&out))
+        .expect("embed the interface translations");
+
     let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
     println!("cargo:rerun-if-changed={}", pack.display());
-    let out = std::env::var_os("OUT_DIR").unwrap();
     fs::write(Path::new(&out).join("block_names.bin"), block_names(&pack))
         .expect("write block names");
     let source = ResourcePackSource::from_file(pack).expect("load the vanilla pack");

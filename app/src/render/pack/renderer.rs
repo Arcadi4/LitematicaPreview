@@ -2177,7 +2177,7 @@ impl View {
             .map(|view| view.texture().size());
         let first = sizes.next();
         if sizes.any(|size| Some(size) != first) {
-            return Err(format!("{name}: draws to buffers of different sizes"));
+            return Err(t!("graphics.pack.buffer_sizes", name = name));
         }
 
         let colors: [Option<wgpu::RenderPassColorAttachment<'_>>; MAX_OUTPUTS] =

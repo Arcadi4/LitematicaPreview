@@ -239,7 +239,7 @@ impl Streamer {
         let join = thread::Builder::new()
             .name("region-stream".into())
             .spawn(move || worker(&state, &receiver, &flag))
-            .map_err(|error| format!("Could not start region streaming: {error}"))?;
+            .map_err(|error| t!("preview.world.start_failed", error = error))?;
         Ok(Self {
             load_id: start.load_id,
             commands,
@@ -389,8 +389,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         emit(
             state,
             Event::Warning {
-                message: "Entities stored in the dimension's entities directory are not previewed."
-                    .into(),
+                message: t!("preview.world.entities_not_shown").into(),
             },
         );
     }
@@ -410,9 +409,10 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     let regions = state.layout.regions.iter().cloned();
     let core =
         RegionSession::open_columns(regions, &pack, atlas, options, &check).map_err(|error| {
-            format!(
-                "Could not open the region files in {}: {error}",
-                state.layout.world.location()
+            t!(
+                "preview.world.open_failed",
+                location = state.layout.world.location(),
+                error = error
             )
         })?;
     check()?;
@@ -618,7 +618,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         }
         if complete && !seen_geometry {
             if searching {
-                return Err("The region files contain no visible chunks around the camera.".into());
+                return Err(t!("preview.world.no_visible_chunks").into());
             }
             // Terrain may lie just outside an empty view.
             searching = true;
@@ -743,7 +743,11 @@ impl Warnings {
         if let Some(message) = latest {
             shown.push(match self.chunks {
                 1 => message,
-                count => format!("{count} chunks could not be shown. Latest: {message}"),
+                count => t!(
+                    "preview.world.chunks_not_shown",
+                    count = count,
+                    message = message
+                ),
             });
         }
         shown

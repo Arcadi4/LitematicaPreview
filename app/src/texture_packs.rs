@@ -97,13 +97,13 @@ impl TexturePackLibrary {
         let archive = self.archive_path(&id);
         // Writing the archive can take seconds, so keep the index lock free.
         fs::create_dir_all(&self.directory)
-            .map_err(|error| format!("Unable to create the texture pack folder: {error}"))?;
+            .map_err(|error| t!("imports.texture_create_folder", error = error))?;
         let temporary = self.directory.join(format!("{id}.zip.tmp"));
         if let Err(error) =
             fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, &archive))
         {
             let _ = fs::remove_file(&temporary);
-            return Err(format!("Unable to save the texture pack: {error}"));
+            return Err(t!("imports.texture_save_pack", error = error));
         }
         let guard = self.lock.lock();
         let mut state = match self.load() {
@@ -149,7 +149,7 @@ impl TexturePackLibrary {
             .packs
             .iter()
             .position(|pack| pack.id == id)
-            .ok_or("The texture pack is not in the library.")?;
+            .ok_or_else(|| t!("imports.texture_not_found"))?;
         if snapshot.packs[position].enabled == enabled {
             return Ok(snapshot);
         }
@@ -160,7 +160,7 @@ impl TexturePackLibrary {
         }
         let _guard = self.lock.lock();
         if self.load()? != snapshot {
-            return Err("The texture pack library changed. Try the change again.".into());
+            return Err(t!("imports.texture_library_changed").into());
         }
         self.save(&next)?;
         Ok(next)
@@ -171,7 +171,7 @@ impl TexturePackLibrary {
         let _guard = self.lock.lock();
         let mut state = self.load()?;
         if ids.len() != state.packs.len() {
-            return Err("The texture pack order no longer matches the library.".into());
+            return Err(t!("imports.texture_order_mismatch").into());
         }
         let mut remaining: Vec<Option<TexturePack>> = state.packs.drain(..).map(Some).collect();
         let mut ordered = Vec::with_capacity(ids.len());
@@ -179,11 +179,11 @@ impl TexturePackLibrary {
             let position = remaining
                 .iter()
                 .position(|pack| pack.as_ref().is_some_and(|pack| &pack.id == id))
-                .ok_or("The order contains an unknown or duplicate texture pack.")?;
+                .ok_or_else(|| t!("imports.texture_invalid_order"))?;
             ordered.push(
                 remaining[position]
                     .take()
-                    .ok_or("The order contains an unknown or duplicate texture pack.")?,
+                    .ok_or_else(|| t!("imports.texture_invalid_order"))?,
             );
         }
         state.packs = ordered;
@@ -214,10 +214,7 @@ impl TexturePackLibrary {
             .map(|pack| {
                 let path = self.archive_path(&pack.id);
                 if !path.is_file() {
-                    return Err(format!(
-                        "The saved copy of “{}” is missing. Import the texture pack again or disable it.",
-                        pack.name
-                    ));
+                    return Err(t!("imports.texture_missing_archive", name = &pack.name));
                 }
                 Ok(PackLayer {
                     name: pack.name.clone(),
@@ -242,7 +239,7 @@ impl TexturePackLibrary {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(TexturePackState::default());
             }
-            Err(error) => return Err(format!("Unable to read the texture pack library: {error}")),
+            Err(error) => return Err(t!("imports.texture_read_library", error = error)),
         };
         let Ok(persisted) = serde_json::from_slice::<PersistedState>(&bytes) else {
             let _ = fs::rename(&index, self.directory.join("library.invalid.json"));
@@ -279,15 +276,15 @@ impl TexturePackLibrary {
 
     fn save(&self, state: &TexturePackState) -> Result<(), String> {
         fs::create_dir_all(&self.directory)
-            .map_err(|error| format!("Unable to create the texture pack folder: {error}"))?;
+            .map_err(|error| t!("imports.texture_create_folder", error = error))?;
         let data = serde_json::to_vec_pretty(state)
-            .map_err(|error| format!("Unable to encode the texture pack library: {error}"))?;
+            .map_err(|error| t!("imports.texture_encode_library", error = error))?;
         let temporary = self.directory.join("library.json.tmp");
         fs::write(&temporary, data)
-            .map_err(|error| format!("Unable to write the texture pack library: {error}"))?;
+            .map_err(|error| t!("imports.texture_write_library", error = error))?;
         fs::rename(&temporary, self.index_path()).map_err(|error| {
             let _ = fs::remove_file(&temporary);
-            format!("Unable to save the texture pack library: {error}")
+            t!("imports.texture_save_library", error = error)
         })
     }
 }

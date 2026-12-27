@@ -8,6 +8,8 @@
 //! without text (modifiers, navigation, function keys) records its physical chord. Text a host
 //! delivers with no key behind it still arrives as a logical [`KeyEvent`].
 
+use std::borrow::Cow;
+
 use rune::{
     Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
     PhysicalKeyCode, PointerEvent, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
@@ -20,6 +22,7 @@ use rune_kit::{
 };
 
 use crate::app::App;
+use crate::i18n::Language;
 use crate::icons::Icon;
 use crate::preferences::{
     Action, Conflict, KeyChord, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY,
@@ -61,6 +64,17 @@ impl PreferencesSection {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
+            Self::Appearance => t!("preferences.section.appearance"),
+            Self::Library => t!("preferences.section.library"),
+            Self::Controls => t!("preferences.section.controls"),
+            Self::WorldPreviews => t!("preferences.section.world_previews"),
+            Self::Updates => t!("preferences.section.updates"),
+        }
+    }
+
+    // The sky compositor also uses the sidebar's section key to locate its glow.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
             PreferencesSection::Appearance => "Appearance",
             PreferencesSection::Library => "Library",
             PreferencesSection::Controls => "Controls",
@@ -83,7 +97,7 @@ impl PreferencesSection {
 /// The section list for the window's sidebar, with the return action and reset at its foot.
 pub fn sidebar(s: &App, k: &Kit, footer: El) -> El {
     let mut sidebar = Sidebar::new()
-        .label("Preferences sections")
+        .label(t!("preferences.sections"))
         .inset(0.0)
         .header_gap(2.0)
         .row_gap(2.0);
@@ -103,10 +117,10 @@ pub fn sidebar(s: &App, k: &Kit, footer: El) -> El {
                     }
                 })
                 .build(k)
-                .key(format!("section-{}", section.title())),
+                .key(format!("section-{}", section.key())),
         );
     }
-    let reset = SidebarRow::new("Reset All Settings")
+    let reset = SidebarRow::new(t!("preferences.reset.all"))
         .icon(Icon::Refresh.glyph())
         .height(32.0)
         .on_select(|s: &mut App, _: &mut Tx| {
@@ -125,24 +139,22 @@ fn reset_dialog(k: &Kit, layers: &mut Vec<El>) {
     let actions = row()
         .gap(8.0)
         .child(
-            Button::new("Cancel")
+            Button::new(t!("preferences.reset.cancel"))
                 .on_press(cancel)
                 .build(k)
                 .key("cancel-reset-settings")
                 .autofocus(),
         )
         .child(
-            Button::new("Confirm")
+            Button::new(t!("preferences.reset.confirm"))
                 .variant(ButtonVariant::Danger)
                 .on_press(reset_all)
                 .build(k)
                 .key("confirm-reset-settings"),
         );
-    Dialog::alert("reset-all", "Reset All Settings?")
+    Dialog::alert("reset-all", t!("preferences.reset.title"))
         .open(true)
-        .description(
-            "This restores all preferences, including keyboard shortcuts, to their defaults.",
-        )
+        .description(t!("preferences.reset.description"))
         .fit()
         .close_button(false)
         .focus_return("reset-settings")
@@ -153,11 +165,12 @@ fn reset_dialog(k: &Kit, layers: &mut Vec<El>) {
 
 fn reset_all(s: &mut App) {
     s.preferences.reset();
+    s.apply_language();
     s.reset_confirming = false;
     s.preferences_section = PreferencesSection::default();
     s.recording = None;
     s.recording_modifier = None;
-    s.notice = Some("Settings reset to defaults.".to_owned());
+    s.notice = Some(t!("preferences.reset.done").to_owned());
     s.save_preferences();
 }
 
@@ -190,7 +203,7 @@ fn section(s: &App, k: &Kit) -> El {
             .items_center()
             .child(
                 col()
-                    .key(s.preferences_section.title())
+                    .key(s.preferences_section.key())
                     .transition(replace())
                     .w_full()
                     .max_w(CONTENT_WIDTH)
@@ -342,10 +355,16 @@ fn appearance(s: &App, k: &Kit) -> El {
         Theme::Light => 1,
         Theme::Dark => 2,
     };
-    let theme_description = "Choose between light/dark theme.";
-    let theme = SegmentedControl::new(&["System", "Light", "Dark"], Some(selected))
-        .label("Theme")
-        .width(Some(232.0))
+    let system = t!("preferences.appearance.system");
+    let theme_label = t!("preferences.appearance.theme");
+    let themes = [
+        system,
+        t!("preferences.appearance.light"),
+        t!("preferences.appearance.dark"),
+    ];
+    let theme = SegmentedControl::new(&themes, Some(selected))
+        .label(theme_label)
+        .width(Some(264.0))
         .on_pick(|s: &mut App, index, _| {
             s.preferences.set_theme(match index {
                 1 => Theme::Light,
@@ -355,12 +374,55 @@ fn appearance(s: &App, k: &Kit) -> El {
             s.save_preferences();
         })
         .build(k)
-        .description(theme_description);
+        .description(t!("preferences.appearance.theme_description"));
 
-    let footer = col()
-        .items_center()
-        .gap(9.0)
-        .child(col().key(THEME_DOCK).px(5.0).py(5.0).child(theme));
+    let languages = [
+        Language::System,
+        Language::English,
+        Language::SimplifiedChinese,
+    ];
+    let selected = languages
+        .iter()
+        .position(|&lang| lang == s.preferences.language);
+    let language_label = t!("preferences.appearance.language");
+    let names = [
+        system,
+        t!("preferences.appearance.english"),
+        t!("preferences.appearance.simplified_chinese"),
+    ];
+    let language = SegmentedControl::new(&names, selected)
+        .key("language")
+        .label(language_label)
+        .width(Some(264.0))
+        .on_pick(move |s: &mut App, index, _| {
+            s.preferences.language = languages[index];
+            s.apply_language();
+            s.save_preferences();
+        })
+        .build(k);
+
+    let choice = |label: &str, control: El| {
+        row()
+            .center_y()
+            .gap(12.0)
+            .child(
+                text(label)
+                    .w(76.0)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .a11y_hidden(),
+            )
+            .child(control)
+    };
+    let footer = col().key(THEME_DOCK).padding(5.0).child(
+        col()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(k.radius.md)
+            .fill(k.c.bg_base)
+            .child(choice(theme_label, theme))
+            .child(choice(language_label, language)),
+    );
     col()
         .w_full()
         .h_full()
@@ -387,25 +449,28 @@ fn appearance(s: &App, k: &Kit) -> El {
 
 fn library(s: &App, k: &Kit) -> El {
     let folder = s.preferences.library_folder.as_ref();
-    let place = folder.map_or_else(|| "None".to_owned(), |folder| folder.display().to_string());
+    let place = match folder {
+        Some(folder) => Cow::Owned(folder.display().to_string()),
+        None => Cow::Borrowed(t!("preferences.library.none")),
+    };
     let mut actions = row().gap(8.0).center_y();
     if folder.is_some() {
         actions = actions.child(
-            Button::new("Clear")
+            Button::new(t!("preferences.library.clear"))
                 .variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut App, _: &mut Tx| s.set_launch_folder(None))
                 .build(k)
                 .key("clear-launch-folder")
-                .description("Start without a folder"),
+                .description(t!("preferences.library.clear_description")),
         );
     }
     actions = actions.child(
-        Button::new("Choose…")
+        Button::new(t!("preferences.library.choose"))
             .disabled(s.choosing)
             .on_press(App::choose_launch_folder)
             .build(k)
             .key("choose-launch-folder")
-            .description(format!("Folder to open at launch: {place}")),
+            .description(t!("preferences.library.folder", place = place)),
     );
     group(
         k,
@@ -414,14 +479,11 @@ fn library(s: &App, k: &Kit) -> El {
         vec![setting(
             k,
             "launch-folder",
-            "Open at launch",
+            t!("preferences.library.launch"),
             Some(&place),
             actions,
         )],
-        Some(note(
-            k,
-            "This folder opens in the sidebar with everything below it each time the app starts.",
-        )),
+        Some(note(k, t!("preferences.library.description"))),
     )
 }
 
@@ -529,27 +591,25 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
     let saves = group(
         k,
         "minecraft-saves",
-        Some("Minecraft saves"),
+        Some(t!("preferences.world.saves")),
         vec![
             toggle_setting(
                 k,
                 "world-streaming",
-                "Enable save previews",
-                "Group region files into one continuous world per dimension.",
+                t!("preferences.world.enable"),
+                t!("preferences.world.enable_description"),
                 enabled,
                 |s: &mut App| s.set_save_previews(!s.preferences.world.enabled),
             ),
             preview_row(
                 s,
                 k,
-                "Save preview mode",
+                "save-preview-mode",
+                t!("preferences.world.mode"),
                 [PreviewChoice::Save(true), PreviewChoice::Save(false)],
             ),
         ],
-        Some(note(
-            k,
-            "With save previews off, the library lists each .mca region file separately, like a schematic.",
-        )),
+        Some(note(k, t!("preferences.world.saves_note"))),
     );
     if !enabled {
         return vec![saves];
@@ -558,52 +618,53 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
     let transitions = group(
         k,
         "transitions",
-        Some("Chunk transitions"),
+        Some(t!("preferences.world.transitions")),
         vec![preview_row(
             s,
             k,
-            "Chunk transitions",
+            "chunk-transitions",
+            t!("preferences.world.transitions"),
             ColumnTransition::ALL.map(PreviewChoice::Transition),
         )],
         Some(note(
             k,
             if s.reduced_motion.get() {
-                "Reduce Motion is on, so chunks appear without animation. Rise slides chunks up from below. Grow reveals blocks from neighbouring chunks."
+                t!("preferences.world.reduced_motion")
             } else {
-                "Choose how chunks appear and disappear."
+                t!("preferences.world.transitions_note")
             },
         )),
     );
     let sun = group(
         k,
         "sun",
-        Some("Sun"),
+        Some(t!("preferences.world.sun")),
         vec![row().w_full().h(400.0).child(sun_pane(s, k))],
-        Some(note(
-            k,
-            "Drag the sun to change the time of day and the shadows in streamed worlds. Drag anywhere else to look around, and double-click to return.",
-        )),
+        Some(note(k, t!("preferences.world.sun_note"))),
     );
     let background = group(
         k,
         "background",
-        Some("World background"),
+        Some(t!("preferences.world.background")),
         vec![preview_row(
             s,
             k,
-            "World background",
+            "world-background",
+            t!("preferences.world.background"),
             WorldBackground::ALL.map(PreviewChoice::Background),
         )],
-        Some(note(
-            k,
-            "Original keeps exported images transparent. Sky and Floating islands follow the time chosen above and appear in exports; Floating islands adds clouds below the world. Shader packs draw their own sky.",
-        )),
+        Some(note(k, t!("preferences.world.background_note"))),
     );
     vec![
         saves,
         sun,
         background,
-        projection(s, k, PreviewChoice::World, "World projection"),
+        projection(
+            s,
+            k,
+            PreviewChoice::World,
+            t!("preferences.world.projection"),
+        ),
         transitions,
         world_streaming(s, k),
     ]
@@ -614,8 +675,8 @@ fn world_streaming(s: &App, k: &Kit) -> El {
     let fog = toggle_setting(
         k,
         "world-fog",
-        "Distance fog",
-        "Soften distant terrain edges while keeping nearby cut faces clear.",
+        t!("preferences.world.fog"),
+        t!("preferences.world.fog_description"),
         world.fog,
         |s: &mut App| {
             s.preferences.world.fog = !s.preferences.world.fog;
@@ -629,12 +690,12 @@ fn world_streaming(s: &App, k: &Kit) -> El {
         .gap(16.0)
         .center_y()
         .child(
-            note(k, "Changes apply to all open worlds.")
+            note(k, t!("preferences.world.rendering_note"))
                 .grow(1.0)
                 .min_w(0.0),
         )
         .child(
-            Button::new("Reset distance and fog")
+            Button::new(t!("preferences.world.reset"))
                 .icon(Icon::Refresh.glyph())
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -643,7 +704,7 @@ fn world_streaming(s: &App, k: &Kit) -> El {
                     let world = &mut s.preferences.world;
                     world.render_distance = defaults.render_distance;
                     world.fog = defaults.fog;
-                    s.notice = Some("Render distance and fog reset.".to_owned());
+                    s.notice = Some(t!("preferences.world.reset_done").to_owned());
                     s.save_preferences();
                     s.request_frame();
                 })
@@ -653,26 +714,26 @@ fn world_streaming(s: &App, k: &Kit) -> El {
     group(
         k,
         "streaming",
-        Some("World rendering"),
+        Some(t!("preferences.world.rendering")),
         vec![render_distance_setting(k, world), fog],
         Some(footer),
     )
 }
 
 fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
-    const LABEL: &str = "Render distance";
     const MIN: f32 = WorldSettings::MIN_DISTANCE as f32;
     const MAX: f32 = WorldSettings::MAX_DISTANCE as f32;
     const RATIO: f32 = MAX / MIN;
+    let label = t!("preferences.world.distance");
     let distance = world.render_distance;
     let position = (distance as f32 / MIN).ln() / RATIO.ln();
-    let readout = format!("{distance} chunks");
-    let description = format!(
-        "Up to {} blocks around the camera, depending on available memory. Arrow keys adjust by one chunk.",
-        distance * WorldSettings::COLUMN_BLOCKS
+    let readout = t!("preferences.world.chunks", distance = distance);
+    let description = t!(
+        "preferences.world.distance_description",
+        blocks = distance * WorldSettings::COLUMN_BLOCKS
     );
     let track = Slider::new("slider-world-render-distance", position)
-        .label(LABEL)
+        .label(label)
         .hide_label()
         .value_text(readout.as_str())
         .width(SLIDER_WIDTH)
@@ -695,7 +756,7 @@ fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
     setting(
         k,
         "world-render-distance",
-        LABEL,
+        label,
         Some(&description),
         with_readout_width(k, track, &readout, 88.0),
     )
@@ -709,8 +770,14 @@ fn set_render_distance(s: &mut App, distance: u32) {
     }
 }
 
-pub(crate) const TIME_LABEL: &str = "Time of day";
-pub(crate) const WORLD_TIME_DESCRIPTION: &str = "Moves the sun and the shadows in streamed worlds.";
+pub(crate) fn time_label() -> &'static str {
+    t!("preferences.world.time")
+}
+
+pub(crate) fn world_time_description() -> &'static str {
+    t!("preferences.world.time_description")
+}
+
 pub(crate) const TIME_KEY_STEP: i32 = 15;
 pub(crate) const TIME_DRAG_STEP: u32 = 5;
 
@@ -735,8 +802,8 @@ fn sun_pane(s: &App, k: &Kit) -> El {
             Cursor::Grab
         })
         .role("slider")
-        .label(TIME_LABEL)
-        .description(WORLD_TIME_DESCRIPTION)
+        .label(time_label())
+        .description(world_time_description())
         .range_value(f64::from(minute), f64::from(first), f64::from(last))
         .range_step(f64::from(TIME_KEY_STEP))
         .a11y_value(time)
@@ -781,16 +848,25 @@ fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewChoice, title: &str) ->
         k,
         "projection",
         Some(title),
-        vec![preview_row(s, k, title, [pane(true), pane(false)])],
-        Some(note(
+        vec![preview_row(
+            s,
             k,
-            "Orthographic keeps distant blocks the same size. Spectator mode always uses perspective.",
-        )),
+            "projection-mode",
+            title,
+            [pane(true), pane(false)],
+        )],
+        Some(note(k, t!("preferences.projection.note"))),
     )
 }
 
-fn preview_row<const N: usize>(s: &App, k: &Kit, title: &str, panes: [PreviewChoice; N]) -> El {
-    RadioGroup::new(title)
+fn preview_row<const N: usize>(
+    s: &App,
+    k: &Kit,
+    key: &str,
+    title: &str,
+    panes: [PreviewChoice; N],
+) -> El {
+    RadioGroup::new(key)
         .label(title)
         .container(row().w_full().h(256.0).padding(12.0).gap(12.0))
         .items(panes.iter().map(|&pane| preview_choice(s, k, pane)))
@@ -873,22 +949,28 @@ fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) 
 fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> RadioItem {
     let chosen = choice.selected(s);
     let title = match choice {
-        PreviewChoice::Save(true) => "Whole saves",
-        PreviewChoice::Save(false) => "Region files",
-        PreviewChoice::World(true) | PreviewChoice::Schematic(true) => "Orthographic",
-        PreviewChoice::World(false) | PreviewChoice::Schematic(false) => "Perspective",
-        PreviewChoice::Background(WorldBackground::Original) => "Original",
-        PreviewChoice::Background(WorldBackground::Sky) => "Sky",
-        PreviewChoice::Background(WorldBackground::FloatingIslands) => "Floating islands",
-        PreviewChoice::Transition(ColumnTransition::Rise) => "Rise",
-        PreviewChoice::Transition(ColumnTransition::Grow) => "Grow",
+        PreviewChoice::Save(true) => t!("preferences.world.whole"),
+        PreviewChoice::Save(false) => t!("preferences.world.regions"),
+        PreviewChoice::World(true) | PreviewChoice::Schematic(true) => {
+            t!("preferences.projection.orthographic")
+        }
+        PreviewChoice::World(false) | PreviewChoice::Schematic(false) => {
+            t!("preferences.projection.perspective")
+        }
+        PreviewChoice::Background(WorldBackground::Original) => t!("preferences.world.original"),
+        PreviewChoice::Background(WorldBackground::Sky) => t!("preferences.world.sky"),
+        PreviewChoice::Background(WorldBackground::FloatingIslands) => {
+            t!("preferences.world.floating")
+        }
+        PreviewChoice::Transition(ColumnTransition::Rise) => t!("preferences.world.rise"),
+        PreviewChoice::Transition(ColumnTransition::Grow) => t!("preferences.world.grow"),
     };
     let label = match choice {
         PreviewChoice::Save(_) => title.to_owned(),
-        PreviewChoice::World(_) => format!("{title} view for streamed worlds"),
-        PreviewChoice::Schematic(_) => format!("{title} view for schematics"),
-        PreviewChoice::Background(_) => format!("{title} background for streamed worlds"),
-        PreviewChoice::Transition(_) => format!("Use the {title} transition"),
+        PreviewChoice::World(_) => t!("preferences.projection.world", title = title),
+        PreviewChoice::Schematic(_) => t!("preferences.projection.schematic", title = title),
+        PreviewChoice::Background(_) => t!("preferences.world.background_choice", title = title),
+        PreviewChoice::Transition(_) => t!("preferences.world.transition_choice", title = title),
     };
     // Three cards abreast are narrower than the longest title in a small window.
     let heading = row()
@@ -913,22 +995,25 @@ fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> RadioItem {
 }
 
 fn controls(s: &App, k: &Kit) -> Vec<El> {
-    const TAB_SHORTCUTS: &str = if cfg!(target_os = "macos") {
-        "Ctrl+Tab and Shift+Ctrl+Tab cycle through tabs. ⌘1–8 selects a tab, ⌘9 selects the last, \
-         and ⌘W closes the active tab."
+    let tab_shortcuts = if cfg!(target_os = "macos") {
+        t!("preferences.controls.tabs_macos")
     } else {
-        "Ctrl+Tab and Shift+Ctrl+Tab cycle through tabs. Ctrl+1–8 selects a tab, Ctrl+9 selects \
-         the last, and Ctrl+W closes the active tab."
+        t!("preferences.controls.tabs")
     };
     vec![
         camera(s, k),
-        projection(s, k, PreviewChoice::Schematic, "Schematic projection"),
-        bindings(s, k, Mode::Preview, Some(note(k, TAB_SHORTCUTS))),
+        projection(
+            s,
+            k,
+            PreviewChoice::Schematic,
+            t!("preferences.controls.projection"),
+        ),
+        bindings(s, k, Mode::Preview, Some(note(k, tab_shortcuts))),
         bindings(
             s,
             k,
             Mode::Spectator,
-            Some(note(k, "Use the mouse wheel to adjust flight speed.")),
+            Some(note(k, t!("preferences.controls.flight_speed"))),
         ),
     ]
 }
@@ -939,8 +1024,8 @@ fn camera(s: &App, k: &Kit) -> El {
     let invert_mouse = toggle_setting(
         k,
         "invert-mouse",
-        "Invert mouse input",
-        "Reverse the direction of mouse drag and spectator control.",
+        t!("preferences.controls.invert_mouse"),
+        t!("preferences.controls.invert_mouse_description"),
         s.preferences.invert_mouse,
         |s: &mut App| {
             let enabled = !s.preferences.invert_mouse;
@@ -951,8 +1036,8 @@ fn camera(s: &App, k: &Kit) -> El {
     let invert_scroll = toggle_setting(
         k,
         "invert-scroll",
-        "Invert mouse scroll",
-        "Reverse scrolling for zoom, layer selection, and flight speed.",
+        t!("preferences.controls.invert_scroll"),
+        t!("preferences.controls.invert_scroll_description"),
         s.preferences.invert_scroll,
         |s: &mut App| {
             let enabled = !s.preferences.invert_scroll;
@@ -963,7 +1048,7 @@ fn camera(s: &App, k: &Kit) -> El {
     group(
         k,
         "controls-camera",
-        Some("Camera feel"),
+        Some(t!("preferences.controls.camera")),
         vec![
             invert_mouse,
             invert_scroll,
@@ -972,8 +1057,8 @@ fn camera(s: &App, k: &Kit) -> El {
                 k,
                 SliderSetting {
                     key: "fov",
-                    label: "Field of view",
-                    description: "Vertical field of view in spectator mode.",
+                    label: t!("preferences.controls.fov"),
+                    description: t!("preferences.controls.fov_description"),
                     readout: format!("{fov:.0}°"),
                     value: fov,
                     range: MIN_FOV_DEGREES..=MAX_FOV_DEGREES,
@@ -988,7 +1073,7 @@ fn camera(s: &App, k: &Kit) -> El {
 }
 
 fn bindings(s: &App, k: &Kit, mode: Mode, note: Option<El>) -> El {
-    let title = format!("{} shortcuts", mode.title());
+    let title = t!("preferences.controls.shortcuts", mode = mode.title());
     let rows = Action::all(mode)
         .iter()
         .map(|action| binding_row(s, k, *action))
@@ -1005,9 +1090,9 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
         binding.keycaps()
     };
     let value = if recording {
-        "Press a key".to_owned()
+        t!("preferences.binding.press").to_owned()
     } else if keys.is_empty() {
-        "Not bound".to_owned()
+        t!("preferences.binding.unbound").to_owned()
     } else {
         keys.join(" / ")
     };
@@ -1018,9 +1103,9 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
         .label(action.title())
         .a11y_value(value)
         .description(if recording {
-            "Press a key or modifier. Escape cancels; Backspace clears."
+            t!("preferences.binding.recording_description")
         } else {
-            "Press to record a key for this action."
+            t!("preferences.binding.record_description")
         })
         .focusable(true)
         .h(28.0)
@@ -1042,17 +1127,12 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
         .on_press(move |s: &mut App, tx: &mut Tx| {
             s.recording_modifier = None;
             if s.recording == Some(action) {
-                s.recording = None;
-                s.notice = None;
-                tx.announce(
-                    format!("{} recording cancelled.", action.title()),
-                    LiveRegion::Polite,
-                );
+                cancel(s, action, tx);
             } else {
                 s.recording = Some(action);
-                s.notice = None;
+                s.dismiss_notice();
                 tx.announce(
-                    format!("Recording {}. Press a key or modifier.", action.title()),
+                    t!("preferences.binding.recording", action = action.title()),
                     LiveRegion::Polite,
                 );
             }
@@ -1067,13 +1147,13 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
         });
     let control = control.child(
         if recording {
-            text("Press a key…")
+            text(t!("preferences.binding.prompt"))
                 .key("record-prompt")
                 .font(k.ty.ui_compact)
                 .color(k.c.text_muted)
         } else {
             let value = if keys.is_empty() {
-                text("Not bound")
+                text(t!("preferences.binding.unbound"))
                     .font(k.ty.ui_compact)
                     .color(k.c.text_faint)
             } else {
@@ -1093,7 +1173,7 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
                         .justify_end()
                         .center_y()
                         .child(
-                            text("Edit")
+                            text(t!("preferences.binding.edit"))
                                 .key("edit-hint")
                                 .font(k.ty.ui_compact)
                                 .color(k.c.text_muted)
@@ -1185,8 +1265,9 @@ pub fn record_physical_input(s: &mut App, input: &PhysicalInput, tx: &mut Tx) ->
         if matches!(input, PhysicalInput::FocusLost) {
             s.recording = None;
             s.recording_modifier = None;
-            s.notice = Some("Key recording cancelled.".to_owned());
-            tx.announce("Key recording cancelled.", LiveRegion::Polite);
+            let message = t!("preferences.binding.interrupted");
+            s.notice = Some(message.to_owned());
+            tx.announce(message, LiveRegion::Polite);
         }
         return true;
     };
@@ -1252,10 +1333,10 @@ pub fn recording_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn assign(s: &mut App, action: Action, key: KeyChord, tx: &mut Tx) {
     match s.preferences.assign_binding(action, key) {
         Ok(()) => {
-            let message = format!(
-                "{} set to {}.",
-                action.title(),
-                s.preferences.binding(action).label()
+            let message = t!(
+                "preferences.binding.assigned",
+                action = action.title(),
+                keys = s.preferences.binding(action).label()
             );
             s.recording = None;
             s.notice = Some(message.clone());
@@ -1263,7 +1344,11 @@ fn assign(s: &mut App, action: Action, key: KeyChord, tx: &mut Tx) {
             tx.announce(message, LiveRegion::Polite);
         }
         Err(Conflict { used_by }) => {
-            let message = format!("{} is already used by {used_by}.", key.label());
+            let message = t!(
+                "preferences.binding.conflict",
+                keys = key.label(),
+                used_by = used_by
+            );
             s.notice = Some(message.clone());
             tx.announce(message, LiveRegion::Assertive);
         }
@@ -1272,9 +1357,9 @@ fn assign(s: &mut App, action: Action, key: KeyChord, tx: &mut Tx) {
 
 fn cancel(s: &mut App, action: Action, tx: &mut Tx) {
     s.recording = None;
-    s.notice = None;
+    s.dismiss_notice();
     tx.announce(
-        format!("{} recording cancelled.", action.title()),
+        t!("preferences.binding.cancelled", action = action.title()),
         LiveRegion::Polite,
     );
 }
@@ -1282,7 +1367,7 @@ fn cancel(s: &mut App, action: Action, tx: &mut Tx) {
 fn clear(s: &mut App, action: Action, tx: &mut Tx) {
     s.preferences.clear_binding(action);
     s.recording = None;
-    let message = format!("{} cleared.", action.title());
+    let message = t!("preferences.binding.cleared", action = action.title());
     s.notice = Some(message.clone());
     s.save_preferences();
     tx.announce(message, LiveRegion::Polite);
@@ -1295,8 +1380,8 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
             rows.push(toggle_setting(
                 k,
                 "auto-update",
-                "Check for updates automatically",
-                "When off, no update check runs at launch and the download source is hidden.",
+                t!("preferences.updates.automatic"),
+                t!("preferences.updates.automatic_description"),
                 s.preferences.auto_update,
                 |s: &mut App| {
                     let enabled = !s.preferences.auto_update;
@@ -1309,9 +1394,10 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
                     Source::Cloudflare => 1,
                     _ => 0,
                 };
-                let source_description = "Where update checks and downloads come from.";
+                let source_label = t!("preferences.updates.source");
+                let source_description = t!("preferences.updates.source_description");
                 let source = SegmentedControl::new(&["GitHub", "Cloudflare"], Some(selected))
-                    .label("Update source")
+                    .label(source_label)
                     .width(Some(232.0))
                     .on_pick(|s: &mut App, index, _| {
                         s.preferences.set_update_source(if index == 1 {
@@ -1327,7 +1413,7 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
                 rows.push(setting(
                     k,
                     "source",
-                    "Update source",
+                    source_label,
                     Some(source_description),
                     source,
                 ));
@@ -1336,7 +1422,7 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
                     UpdateState::Checking | UpdateState::Installing
                 );
                 let mut actions = row().flex_wrap().max_w_full().gap(8.0).center_y().child(
-                    Button::new("Check for updates")
+                    Button::new(t!("preferences.updates.check"))
                         .icon(Icon::Refresh.glyph())
                         .disabled(in_flight)
                         .on_press(App::check_update)
@@ -1345,7 +1431,7 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
                 );
                 if matches!(&s.update_state, UpdateState::Available(_)) {
                     actions = actions.child(
-                        Button::new("Install update")
+                        Button::new(t!("preferences.updates.install"))
                             .icon(Icon::ArrowDownload.glyph())
                             .variant(ButtonVariant::Contrast)
                             .on_press(|s: &mut App| s.install_update())
@@ -1359,11 +1445,9 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
         crate::update::Mode::AppImage => rows.push(version_row(
             s,
             k,
+            Some(t!("preferences.updates.appimage")),
             Some(
-                "This build is an AppImage. Updates are installed with AppImageUpdate; the download source is not configurable here.",
-            ),
-            Some(
-                Button::new("Check with AppImageUpdate")
+                Button::new(t!("preferences.updates.check_appimage"))
                     .icon(Icon::ArrowDownload.glyph())
                     .disabled(matches!(s.update_state, UpdateState::Checking))
                     .on_press(App::check_update)
@@ -1374,9 +1458,7 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
         _ => rows.push(version_row(
             s,
             k,
-            Some(
-                "Updates are managed by your package manager. Update actions and the download source are unavailable in this build.",
-            ),
+            Some(t!("preferences.updates.managed")),
             None,
         )),
     }
@@ -1401,32 +1483,35 @@ fn update_status(s: &App, k: &Kit) -> Option<El> {
     let (message, color, glyph) = match &s.update_state {
         UpdateState::Idle => return None,
         UpdateState::Checking => (
-            "Checking for updates…".to_owned(),
+            Cow::Borrowed(t!("preferences.updates.checking")),
             k.c.text_muted,
             Icon::Info.glyph(),
         ),
         UpdateState::Current => (
-            "Litematica Preview is up to date.".to_owned(),
+            Cow::Borrowed(t!("preferences.updates.current")),
             k.c.success.fg,
             Icon::Checkmark.glyph(),
         ),
         UpdateState::Available(release) => (
-            format!("Version {} is available.", release.version),
+            Cow::Owned(t!(
+                "preferences.updates.available",
+                version = release.version
+            )),
             k.c.text_base,
             Icon::ArrowDownload.glyph(),
         ),
         UpdateState::Installing => (
-            "Installing the update…".to_owned(),
+            Cow::Borrowed(t!("preferences.updates.installing")),
             k.c.text_muted,
             Icon::Info.glyph(),
         ),
         UpdateState::Installed => (
-            "Update installed. Restart Litematica Preview to finish.".to_owned(),
+            Cow::Borrowed(t!("preferences.updates.installed")),
             k.c.success.fg,
             Icon::Checkmark.glyph(),
         ),
         UpdateState::Failed(error) => (
-            format!("The update could not be completed: {error}"),
+            Cow::Owned(t!("preferences.updates.failed", error = error)),
             k.c.danger.fg,
             Icon::Dismiss.glyph(),
         ),
@@ -1505,14 +1590,14 @@ fn slider_setting(k: &Kit, slider: SliderSetting<'_>) -> El {
 /// Equal travel doubles the multiplier. Keyboard and accessibility actions still operate in
 /// multiplier units, not fractions of the logarithmic track.
 fn sensitivity_setting(k: &Kit, value: f32) -> El {
-    const LABEL: &str = "Mouse sensitivity";
-    const DESCRIPTION: &str = "How far the spectator camera turns for a given pointer movement.";
     const STEP: f32 = 0.05;
     const RATIO: f32 = MAX_SENSITIVITY / MIN_SENSITIVITY;
+    let label = t!("preferences.controls.sensitivity");
+    let description = t!("preferences.controls.sensitivity_description");
     let position = (value / MIN_SENSITIVITY).ln() / RATIO.ln();
     let readout = format!("{:.0}%", value * 100.0);
     let track = Slider::new("slider-sensitivity", position)
-        .label(LABEL)
+        .label(label)
         .hide_label()
         .value_text(readout.as_str())
         .width(SLIDER_WIDTH)
@@ -1525,7 +1610,7 @@ fn sensitivity_setting(k: &Kit, value: f32) -> El {
             }
         })
         .build(k)
-        .description(DESCRIPTION)
+        .description(description)
         .range_value(
             f64::from(value),
             f64::from(MIN_SENSITIVITY),
@@ -1539,8 +1624,8 @@ fn sensitivity_setting(k: &Kit, value: f32) -> El {
     setting(
         k,
         "sensitivity",
-        LABEL,
-        Some(DESCRIPTION),
+        label,
+        Some(description),
         with_readout(k, track, &readout),
     )
 }
@@ -1830,6 +1915,46 @@ mod tests {
     }
 
     #[test]
+    fn language_switches_in_place_and_saves_in_a_narrow_window() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Appearance;
+        app.sidebar.set_width(app.sidebar.max_width());
+        let mut runtime = Runtime::new(app, crate::view::view, (680.0, 480.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+
+        press(&mut runtime, "简体中文");
+        assert_eq!(
+            saved_preferences(&runtime.state).language,
+            Language::SimplifiedChinese
+        );
+        let elements = runtime.elements();
+        for label in ["语言", "跟随系统", "深色", "世界预览", "English"] {
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(label) && !e.text_cut),
+                "{label} is visible in full"
+            );
+        }
+        press(&mut runtime, "深色");
+        assert_eq!(saved_preferences(&runtime.state).theme, Theme::Dark);
+
+        press(&mut runtime, "English");
+        assert_eq!(
+            saved_preferences(&runtime.state).language,
+            Language::English
+        );
+        press(&mut runtime, "Light");
+        assert_eq!(saved_preferences(&runtime.state).theme, Theme::Light);
+        remove_preferences(&runtime.state);
+    }
+
+    #[test]
     fn projection_previews_save_independently_alongside_the_transition_choice() {
         use rune::{Env, Runtime};
 
@@ -1943,7 +2068,7 @@ mod tests {
             Env::new(true, 1.0),
         );
         runtime.frame(0.0);
-        reveal(&mut runtime, TIME_LABEL);
+        reveal(&mut runtime, time_label());
         let pane = runtime
             .elements()
             .into_iter()
@@ -2190,7 +2315,7 @@ mod tests {
         settle(&mut runtime);
         let elements = runtime.elements();
         for label in [
-            TIME_LABEL,
+            time_label(),
             "Sky background for streamed worlds",
             "Perspective view for streamed worlds",
             "Use the Grow transition",

@@ -22,8 +22,8 @@ use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind, PackUi};
 use crate::preferences::{MAX_SHADER_TIME, WorldSettings};
 use crate::preferences_ui::{
-    SLIDER_WIDTH, TIME_DRAG_STEP, TIME_KEY_STEP, TIME_LABEL, WORLD_TIME_DESCRIPTION, group, note,
-    setting, with_readout,
+    SLIDER_WIDTH, TIME_DRAG_STEP, TIME_KEY_STEP, group, note, setting, time_label, with_readout,
+    world_time_description,
 };
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
@@ -46,7 +46,14 @@ pub(crate) enum ShaderStatus {
     Ready {
         warnings: Vec<PackError>,
     },
-    Failed(String),
+    Failed(ShaderFailure),
+}
+
+/// Keep the diagnostic separate so the explanation follows language changes.
+#[derive(Debug)]
+pub(crate) enum ShaderFailure {
+    Load(String),
+    Draw(String),
 }
 
 impl ShaderStatus {
@@ -121,7 +128,7 @@ pub(crate) fn validate(name: &str, bytes: &[u8]) -> Result<(), String> {
                 .map_err(|error| describe(&error, &id))
         });
     let _ = std::fs::remove_file(&path);
-    result.map_err(|error| format!("The shader pack “{name}” could not be used: {error}"))
+    result.map_err(|error| t!("shaders.unusable", name = name, error = error))
 }
 
 /// Values that equal the default are stored as absent.
@@ -350,7 +357,7 @@ impl App {
                 self.shader_status = ShaderStatus::ready(&pack);
                 self.show_shader_pack(Some(Arc::new(pack)));
             }
-            Err(error) => self.shader_failed(format!("Could not load the pack: {error}")),
+            Err(error) => self.shader_failed(ShaderFailure::Load(error)),
         }
     }
 
@@ -363,18 +370,15 @@ impl App {
             // The old pack was still drawing. The replacement has not failed.
             self.show_shader_pack(None);
         } else {
-            self.shader_failed(format!("Could not draw the preview: {error}"));
+            self.shader_failed(ShaderFailure::Draw(error));
         }
     }
 
-    fn shader_failed(&mut self, error: String) {
+    fn shader_failed(&mut self, error: ShaderFailure) {
         if self.page != Page::ShaderPacks
             && let Some(pack) = self.active_shader_pack()
         {
-            self.notice = Some(format!(
-                "“{}” failed. Using built-in lighting. Retry in Shader Packs.",
-                pack.name
-            ));
+            self.notice = Some(t!("shaders.failure_notice", name = &pack.name));
         }
         self.shader_status = ShaderStatus::Failed(error);
         self.show_shader_pack(None);
@@ -504,14 +508,14 @@ impl App {
 
 pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
     menu = menu.item(
-        MenuItem::new("Built-in lighting")
+        MenuItem::new(t!("shaders.built_in"))
             .key("shader-picker-built-in")
             .radio(s.shader_packs.active.is_none())
             .on_select(|s: &mut App| s.choose_shader_pack(None)),
     );
     if s.shader_packs.packs.is_empty() {
         return menu.item(
-            MenuItem::new("No shader packs installed")
+            MenuItem::new(t!("shaders.none_installed"))
                 .key("shader-picker-empty")
                 .aria_disabled(true),
         );
@@ -524,9 +528,13 @@ pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
             .radio(active);
         if active {
             item = match s.shader_status {
-                ShaderStatus::Loading => item.badge("Loading…").aria_disabled(true),
-                ShaderStatus::Failed(_) => item.badge("Failed").help("Retry this shader pack"),
-                ShaderStatus::Ready { .. } if s.shader_ui.paused => item.badge("Paused"),
+                ShaderStatus::Loading => item.badge(t!("shaders.loading")).aria_disabled(true),
+                ShaderStatus::Failed(_) => item
+                    .badge(t!("shaders.failed"))
+                    .help(t!("shaders.retry_help")),
+                ShaderStatus::Ready { .. } if s.shader_ui.paused => {
+                    item.badge(t!("shaders.paused"))
+                }
                 _ => item,
             };
         }
@@ -541,10 +549,7 @@ pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .w_full()
         .max_w(640.0)
         .gap(12.0)
-        .child(packs_ui::intro(
-            kit,
-            "Select a shader pack to use it. Adding a pack keeps your current lighting and settings.",
-        ))
+        .child(packs_ui::intro(kit, t!("shaders.intro")))
         .child(packs_ui::toolbar(s, kit, PackKind::Shader, layers))
         .child(library(s, kit));
     if s.shader_packs.active.is_some() {
@@ -567,7 +572,7 @@ fn library(s: &App, kit: &Kit) -> El {
         .key("shader-pack-list")
         .role("radiogroup")
         .focus_group()
-        .label("Shader pack")
+        .label(t!("shaders.pack"))
         .w_full()
         .gap(8.0)
         .child(choice(s, kit, None))
@@ -581,7 +586,7 @@ fn library(s: &App, kit: &Kit) -> El {
         list = list.child(packs_ui::empty(
             kit,
             "no-shader-packs",
-            "No shader packs installed",
+            t!("shaders.none_installed"),
         ));
     }
     list
@@ -598,22 +603,22 @@ fn remove_key(id: &str) -> String {
 /// `None` is the built-in lighting.
 fn choice(s: &App, kit: &Kit, pack: Option<&ShaderPack>) -> El {
     let id = pack.map(|pack| pack.id.clone());
-    let name = pack.map_or("Built-in lighting", |pack| pack.name.as_str());
+    let name = pack.map_or_else(|| t!("shaders.built_in"), |pack| pack.name.as_str());
     let active = s.shader_packs.active == id;
     let status = if active {
         match &s.shader_status {
-            ShaderStatus::Loading => Some(packs_ui::busy(kit, "Loading…")),
+            ShaderStatus::Loading => Some(packs_ui::busy(kit, t!("shaders.loading"))),
             ShaderStatus::Ready { .. } if s.shader_ui.paused => Some(
-                text("Paused")
+                text(t!("shaders.paused"))
                     .font(kit.ty.small_medium)
                     .color(kit.c.text_muted),
             ),
-            ShaderStatus::Ready { .. } => Some(packs_ui::done(kit, "Ready")),
+            ShaderStatus::Ready { .. } => Some(packs_ui::done(kit, t!("shaders.ready"))),
             ShaderStatus::Failed(_) => Some(
-                text("Failed")
+                text(t!("shaders.failed"))
                     .font(kit.ty.small_medium)
                     .color(kit.c.danger.fg)
-                    .label(format!("{name} failed")),
+                    .label(t!("shaders.failed_label", name = name)),
             ),
             ShaderStatus::Off => None,
         }
@@ -658,54 +663,61 @@ fn removal_dialog(s: &App, kit: &Kit, pack: &ShaderPack, layers: &mut Vec<El>) {
         .w_full()
         .gap(8.0)
         .child(
-            Button::new("Copy Path")
+            Button::new(t!("shaders.copy_path"))
                 .variant(ButtonVariant::GhostMuted)
                 .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(&path))
                 .build(kit)
                 .key("copy-shader-path")
-                .label("Copy installed ZIP path"),
+                .label(t!("shaders.copy_path_label")),
         )
         .child(row().grow(1.0))
         .child(
-            Button::new("Cancel")
+            Button::new(t!("shaders.cancel"))
                 .on_press(cancel)
                 .build(kit)
                 .key("cancel-remove-shader")
                 .autofocus(),
         )
         .child(
-            Button::new("Remove")
+            Button::new(t!("shaders.remove"))
                 .variant(ButtonVariant::Danger)
                 .on_press(App::confirm_shader_removal)
                 .build(kit)
                 .key("confirm-remove-shader"),
         );
     let description = if pack.project.is_some() {
-        "This deletes the downloaded ZIP and its saved settings. Back up the ZIP first to keep a copy."
+        t!("shaders.remove_download")
     } else {
-        "This deletes the installed copy of the ZIP and its saved settings. Your original ZIP is unchanged."
+        t!("shaders.remove_copy")
     };
-    Dialog::alert("remove-shader", format!("Remove “{}”?", pack.name))
-        .open(true)
-        .description(description)
-        .fit()
-        .close_button(false)
-        .focus_return(remove_key(&pack.id))
-        .on_close(cancel)
-        .body_padded(true)
-        .body_scrollable(true)
-        .child(archive)
-        .footer(actions)
-        .build(kit, layers);
+    Dialog::alert(
+        "remove-shader",
+        t!("shaders.remove_title", name = &pack.name),
+    )
+    .open(true)
+    .description(description)
+    .fit()
+    .close_button(false)
+    .focus_return(remove_key(&pack.id))
+    .on_close(cancel)
+    .body_padded(true)
+    .body_scrollable(true)
+    .child(archive)
+    .footer(actions)
+    .build(kit, layers);
 }
 
 fn problems(s: &App, kit: &Kit) -> Option<El> {
     match &s.shader_status {
         ShaderStatus::Ready { warnings } if !warnings.is_empty() => {
             let count = warnings.len();
-            let noun = if count == 1 { "warning" } else { "warnings" };
+            let title = if count == 1 {
+                t!("shaders.warning", count = count)
+            } else {
+                t!("shaders.warnings", count = count)
+            };
             let open = s.shader_ui.warnings_open;
-            let mut list = Collapsible::new(format!("{count} {noun} from the shader pack"), open)
+            let mut list = Collapsible::new(title, open)
                 .key("shader-warnings")
                 .arrow_always()
                 .on_toggle(|s: &mut App| {
@@ -727,18 +739,22 @@ fn problems(s: &App, kit: &Kit) -> Option<El> {
         }
         ShaderStatus::Failed(error) => {
             let name = &s.active_shader_pack()?.name;
+            let description = match error {
+                ShaderFailure::Load(error) => t!("shaders.load_error", error = error),
+                ShaderFailure::Draw(error) => t!("shaders.draw_error", error = error),
+            };
             Some(
                 Callout::danger()
                     .role("alert")
-                    .title(format!("“{name}” failed. Using built-in lighting."))
-                    .description(error.as_str())
+                    .title(t!("shaders.failure_title", name = name))
+                    .description(description.as_str())
                     .wrap_anywhere()
                     .trailing(
-                        Button::new("Retry")
+                        Button::new(t!("shaders.retry"))
                             .on_press(App::resume_preview_shader)
                             .build(kit)
                             .key("retry-shader")
-                            .label(format!("Retry {name}")),
+                            .label(t!("shaders.retry_label", name = name)),
                     )
                     .build(kit)
                     .key("shader-problem"),
@@ -757,15 +773,15 @@ fn preview_lighting(s: &App, kit: &Kit) -> Option<El> {
         .is_some_and(|tab| tab.camera.is_orthographic());
     let (description, action, key) = if s.shader_ui.paused {
         let description = if orthographic {
-            "Shader packs are paused. Resuming switches this preview to perspective."
+            t!("shaders.paused_orthographic")
         } else {
-            "Shader packs are paused. Previews use built-in lighting."
+            t!("shaders.paused_lighting")
         };
-        (description, "Resume", "resume-shader")
+        (description, t!("shaders.resume"), "resume-shader")
     } else if orthographic {
         (
-            "Shader packs need the perspective view. This preview is orthographic.",
-            "Use Perspective",
+            t!("shaders.needs_perspective"),
+            t!("shaders.use_perspective"),
             "use-perspective",
         )
     } else {
@@ -784,8 +800,6 @@ fn preview_lighting(s: &App, kit: &Kit) -> Option<El> {
             .key("shader-projection"),
     )
 }
-
-const SHADER_TIME_DESCRIPTION: &str = "Moves the sun and the shadows in schematics.";
 
 #[derive(Clone, Copy)]
 enum Clock {
@@ -822,11 +836,11 @@ impl Clock {
 
     fn slider(self, s: &App, kit: &Kit, preview_width: Option<f32>) -> El {
         let (first, last, description) = match self {
-            Self::Shader => (0, MAX_SHADER_TIME, SHADER_TIME_DESCRIPTION),
+            Self::Shader => (0, MAX_SHADER_TIME, t!("shaders.time_description")),
             Self::World => (
                 WorldSettings::MIN_SUN_MINUTE,
                 WorldSettings::MAX_SUN_MINUTE,
-                WORLD_TIME_DESCRIPTION,
+                world_time_description(),
             ),
         };
         let minute = self.minute(s);
@@ -848,7 +862,7 @@ impl Clock {
             .range(first as f32..=last as f32)
             .step(TIME_DRAG_STEP as f32)
             .keyboard_step(TIME_KEY_STEP as f32)
-            .label(TIME_LABEL)
+            .label(time_label())
             .hide_label()
             .value_text(time.as_str())
             .width(width)
@@ -906,20 +920,22 @@ fn time_of_day(s: &App, kit: &Kit) -> El {
         vec![setting(
             kit,
             "shader-time",
-            TIME_LABEL,
-            Some(SHADER_TIME_DESCRIPTION),
+            time_label(),
+            Some(t!("shaders.time_description")),
             Clock::Shader.slider(s, kit, None),
         )],
-        Some(note(
-            kit,
-            "Streamed worlds use the time set in World Previews.",
-        )),
+        Some(note(kit, t!("shaders.world_time_note"))),
     )
 }
 
 /// A text of the pack's language file without Minecraft's formatting codes.
 fn translation(options: &Options, key: &str) -> Option<String> {
-    options.label(key).map(plain)
+    let text = if crate::i18n::is_chinese() {
+        options.label_in("zh_cn", key)
+    } else {
+        options.label(key)
+    };
+    text.map(plain)
 }
 
 fn plain(text: &str) -> String {
@@ -947,28 +963,21 @@ fn value_label(options: &Options, name: &str, value: &str) -> String {
     format!("{}{text}{}", part("prefix"), part("suffix"))
 }
 
-fn screen_title(options: &Options, name: &str) -> String {
-    if name.is_empty() {
-        "Options".to_owned()
-    } else {
-        label(options, "screen", name)
-    }
-}
-
 /// Where the open screen is, from the main one down. Every screen above it is a link.
 fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
     const INSET: f32 = 6.0;
     let mut trail = row()
         .key("shader-options-path")
         .role("navigation")
-        .label("Option screens")
+        .label(t!("shaders.option_screens"))
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
         .center_y();
     let names = std::iter::once("").chain(path.iter().map(String::as_str));
     for (depth, name) in names.enumerate() {
-        let title = screen_title(options, name);
+        let title = (!name.is_empty()).then(|| label(options, "screen", name));
+        let title = title.as_deref().unwrap_or_else(|| t!("shaders.options"));
         if depth == path.len() {
             let current = text(title)
                 .role("heading")
@@ -993,7 +1002,7 @@ fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
             .shrink()
             .radius(kit.radius.sm)
             .child(
-                text(title.as_str())
+                text(title)
                     .font(kit.ty.ui)
                     .color(kit.c.text_muted)
                     .truncate()
@@ -1064,7 +1073,7 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
         }
     }
     let body = if rows.is_empty() {
-        note(kit, "There are no options here.")
+        note(kit, t!("shaders.no_options"))
     } else {
         group(kit, &format!("shader-screen-{name}"), None, rows, None)
     };
@@ -1074,14 +1083,14 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
 /// Asks once more before it resets, as the preferences do.
 fn reset_all(s: &App, kit: &Kit) -> El {
     let button = if s.reset_confirming {
-        Button::new("Confirm")
+        Button::new(t!("shaders.confirm"))
             .variant(ButtonVariant::Danger)
             .on_press(|s: &mut App, tx: &mut Tx| {
                 s.reset_confirming = false;
                 s.set_shader_values(Values::new(), tx);
             })
     } else {
-        Button::new("Reset All")
+        Button::new(t!("shaders.reset_all"))
             .variant(ButtonVariant::GhostMuted)
             .disabled(s.shader_values().is_empty())
             .on_press(|s: &mut App| s.reset_confirming = true)
@@ -1129,8 +1138,8 @@ fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> O
     });
     let current = options.current_profile(s.shader_values());
     let control = Select::options("shader-profile", choices)
-        .label("Profile")
-        .current_label(current.is_none().then_some("Custom"))
+        .label(t!("shaders.profile"))
+        .current_label(current.is_none().then(|| t!("shaders.custom")))
         .current(current)
         .open_state(&s.shader_ui.profiles, |s: &mut App| {
             &mut s.shader_ui.profiles
@@ -1138,7 +1147,7 @@ fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> O
         .on_choose(|s: &mut App, name: &str, tx: &mut Tx| s.apply_shader_profile(name, tx))
         .build(kit, layers);
     let tooltip = translation(options, "profile.comment").unwrap_or_default();
-    Some(setting(kit, "shader-profile", "Profile", None, control).help(tooltip))
+    Some(setting(kit, "shader-profile", t!("shaders.profile"), None, control).help(tooltip))
 }
 
 fn option_row(
@@ -1181,8 +1190,8 @@ fn option_row(
         IconButton::new(Icon::Refresh.glyph())
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .label(format!("Reset {label}"))
-            .help("Reset to the pack's default")
+            .label(t!("shaders.reset_label", label = &label))
+            .help(t!("shaders.reset_help"))
             .on_press(move |s: &mut App, tx: &mut Tx| s.set_shader_option(&name, &default, tx))
             .build(kit)
             .key("reset")
@@ -1425,7 +1434,7 @@ mod tests {
             fixture.app.poll(0.0, &mut Tx::default());
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(fixture.app.notice.as_ref().unwrap().contains("“Notes”"));
+        assert!(fixture.app.notice_text().unwrap().contains("“Notes”"));
 
         let app = &mut fixture.app;
         let packs = app.shader_packs.packs.iter();
@@ -1685,7 +1694,7 @@ mod tests {
         app.active = Some(2);
         assert!(!visible(app));
         app.active = Some(0);
-        app.shader_status = ShaderStatus::Failed("draw failed".into());
+        app.shader_status = ShaderStatus::Failed(ShaderFailure::Draw("draw failed".into()));
         assert!(!visible(app));
     }
 
@@ -1751,7 +1760,7 @@ mod tests {
                 Clock::World => (1439, minute),
             };
             assert_eq!(saved(&rt.state), expected(first));
-            rt.focus_by_role("slider", TIME_LABEL);
+            rt.focus_by_role("slider", time_label());
             press(&mut rt, Key::Right);
             assert_eq!(saved(&rt.state), expected(first + 15));
             press(&mut rt, Key::End);

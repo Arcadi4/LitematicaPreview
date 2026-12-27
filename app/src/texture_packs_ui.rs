@@ -105,13 +105,13 @@ impl App {
 pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
     if s.packs.is_empty() {
         return menu.item(
-            MenuItem::new("No texture packs installed")
+            MenuItem::new(t!("packs.textures.empty"))
                 .key("texture-picker-empty")
                 .aria_disabled(true),
         );
     }
     if s.textures_bypassed {
-        menu = menu.group_label("Texture packs paused");
+        menu = menu.group_label(t!("packs.textures.paused"));
     }
     for pack in &s.packs {
         let id = pack.id.clone();
@@ -121,7 +121,7 @@ pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
             .checked(pack.enabled)
             .aria_disabled(s.pack_busy.is_some());
         if s.pack_busy.as_ref() == Some(&id) {
-            item = item.badge("Checking…");
+            item = item.badge(t!("packs.textures.checking"));
         }
         menu = menu.item(item.on_select(move |s: &mut App| s.toggle_pack(id.clone(), enable)));
     }
@@ -132,11 +132,11 @@ pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
 pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let sortable = s.packs.len() > 1 && s.pack_busy.is_none();
     let intro = if sortable {
-        "A pack covers the ones below it. Drag the handles to change the order."
+        t!("packs.textures.reorder_intro")
     } else if s.packs.len() < 2 {
-        "Texture packs replace the textures that come with the app."
+        t!("packs.textures.intro")
     } else {
-        "A pack covers the ones below it."
+        t!("packs.textures.priority_intro")
     };
     let content = col()
         .w_full()
@@ -145,11 +145,7 @@ pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .child(packs_ui::intro(kit, intro))
         .child(packs_ui::toolbar(s, kit, PackKind::Texture, layers));
     let content = if s.packs.is_empty() {
-        content.child(packs_ui::empty(
-            kit,
-            "no-packs",
-            "No texture packs installed",
-        ))
+        content.child(packs_ui::empty(kit, "no-packs", t!("packs.textures.empty")))
     } else {
         content.child(
             col()
@@ -176,8 +172,8 @@ fn stack(s: &App, kit: &Kit, sortable: bool) -> El {
                 .size(20.0, 28.0)
                 .center()
                 .radius(kit.radius.sm)
-                .label(format!("Reorder {}", row_pack.name))
-                .help("Press Space to pick up or drop a pack. Use the arrow keys to move it.")
+                .label(t!("packs.textures.reorder", name = row_pack.name))
+                .help(t!("packs.textures.reorder_help"))
                 .child(
                     icon(Icon::ReorderDots.glyph(), 16.0)
                         .color(kit.c.icon_muted)
@@ -187,7 +183,7 @@ fn stack(s: &App, kit: &Kit, sortable: bool) -> El {
         })
     });
     SortableList::new(STACK)
-        .label("Texture packs, highest priority first")
+        .label(t!("packs.textures.priority"))
         .gap(8.0)
         .scroll_viewport_key(PAGE)
         .clamp_drag_to_viewport(true)
@@ -216,14 +212,14 @@ fn pack_card(kit: &Kit, pack: &TexturePack, busy: Option<&str>, grip: Option<El>
                 .min_w(0.0),
         )
         .children((busy == Some(pack.id.as_str())).then(|| {
-            packs_ui::busy(kit, "Checking…")
+            packs_ui::busy(kit, t!("packs.textures.checking"))
                 .key("checking")
                 .role("status")
-                .label(format!("Checking {}", pack.name))
+                .label(t!("packs.textures.checking_name", name = pack.name))
         }))
         .child(
             Switch::new(pack.enabled)
-                .label(format!("Use {}", pack.name))
+                .label(t!("packs.textures.use", name = pack.name))
                 .hide_label()
                 .disabled(busy.is_some())
                 .on_toggle(move |s: &mut App| s.toggle_pack(id.clone(), enable))
@@ -249,13 +245,13 @@ fn bundled(kit: &Kit) -> El {
             ),
         )
         .child(
-            text("Minecraft textures")
+            text(t!("packs.textures.bundled"))
                 .font(kit.ty.ui)
                 .color(kit.c.text_base)
                 .grow(1.0),
         )
         .child(
-            text("Used where no pack above has a texture")
+            text(t!("packs.textures.bundled_help"))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
         )

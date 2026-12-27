@@ -26,18 +26,21 @@ const FILTER_SHORTCUT: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl+F"
 };
-const SHOW_IN_FILES: &str = if cfg!(target_os = "macos") {
-    "Show in Finder"
-} else if cfg!(windows) {
-    "Show in Explorer"
-} else {
-    "Show in Files"
-};
+
+fn show_in_files_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        t!("browser.show_in_finder")
+    } else if cfg!(windows) {
+        t!("browser.show_in_explorer")
+    } else {
+        t!("browser.show_in_files")
+    }
+}
 
 /// Open menus go to `layers`.
 pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let mut sidebar = Sidebar::new()
-        .label("Schematics")
+        .label(t!("browser.schematics"))
         .inset(0.0)
         .header_gap(2.0)
         .header_padding(0.0, 8.0)
@@ -46,7 +49,7 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         None => {
             sidebar = sidebar
                 .header(
-                    SidebarRow::new("Open Files…")
+                    SidebarRow::new(t!("browser.open_files"))
                         .icon(Icon::OpenFiles.glyph())
                         .detail(OPEN_SHORTCUT)
                         .height(32.0)
@@ -55,7 +58,7 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                         .key("sidebar-open-files"),
                 )
                 .header(
-                    SidebarRow::new("Open Folder…")
+                    SidebarRow::new(t!("browser.open_folder"))
                         .icon(Icon::OpenFolder.glyph())
                         .detail(OPEN_FOLDER_SHORTCUT)
                         .height(32.0)
@@ -90,7 +93,7 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     }
     sidebar
         .footer(
-            SidebarRow::new("Texture Packs")
+            SidebarRow::new(t!("browser.texture_packs"))
                 .icon(Icon::BoxMultiple.glyph())
                 .height(32.0)
                 .on_select(|s: &mut App, _| s.open_page(Page::TexturePacks))
@@ -98,7 +101,7 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .key("sidebar-texture-packs"),
         )
         .footer(
-            SidebarRow::new("Shader Packs")
+            SidebarRow::new(t!("browser.shader_packs"))
                 .icon(Icon::Color.glyph())
                 .height(32.0)
                 .on_select(|s: &mut App, _| s.open_page(Page::ShaderPacks))
@@ -106,7 +109,7 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .key("sidebar-shader-packs"),
         )
         .footer(
-            SidebarRow::new("Preferences")
+            SidebarRow::new(t!("browser.preferences"))
                 .icon(Icon::Settings.glyph())
                 .detail(SETTINGS_SHORTCUT)
                 .height(32.0)
@@ -180,7 +183,7 @@ fn heading(s: &App, kit: &Kit) -> El {
                 .level(2)
                 .label(title.clone())
                 .description(if filtering {
-                    format!("{shown} of {count}")
+                    t!("browser.filtered_count", shown = shown, count = count)
                 } else {
                     count.to_string()
                 })
@@ -204,8 +207,8 @@ fn filter_button(s: &App, kit: &Kit) -> El {
     IconButton::new(Icon::Search.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Filter")
-        .help("Filter by name or folder")
+        .label(t!("browser.filter"))
+        .help(t!("browser.filter_help"))
         .shortcut(FILTER_SHORTCUT)
         .expanded(open)
         .on_press(|s: &mut App, tx: &mut Tx| {
@@ -221,8 +224,9 @@ fn filter_button(s: &App, kit: &Kit) -> El {
 
 fn filter(edit: &rune::TextEdit, kit: &Kit) -> El {
     TextInput::new(edit)
-        .placeholder("Filter")
+        .placeholder(t!("browser.filter"))
         .clear_button()
+        .clear_button_label(t!("browser.clear_filter"))
         .on_edit_opt(|s: &mut App| s.library_filter.as_mut())
         .on_change(App::apply_filter)
         .on_submit(|s: &mut App, tx: &mut Tx| {
@@ -251,28 +255,29 @@ fn filter(edit: &rune::TextEdit, kit: &Kit) -> El {
 }
 
 fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let options = t!("browser.folder_options");
     let trigger = IconButton::new(Icon::More.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Folder options")
-        .help("Folder options")
+        .label(options)
+        .help(options)
         .expanded(s.library_menu.is_open())
         .build(kit);
     let mut menu = Menu::new("library-menu")
-        .label("Folder options")
+        .label(options)
         .trigger(trigger)
         .open_state(&s.library_menu, |s: &mut App| &mut s.library_menu);
     if let Some(root) = s.library.root() {
         let at_launch = s.preferences.library_folder.as_deref() == Some(root);
         menu = menu
-            .item(MenuItem::new("Refresh").on_select(App::rescan_library))
+            .item(MenuItem::new(t!("browser.refresh")).on_select(App::rescan_library))
             .item(
-                MenuItem::new("Collapse All")
+                MenuItem::new(t!("browser.collapse_all"))
                     .on_select(|s: &mut App| s.library.tree.collapse_all()),
             )
             .separator()
             .item(
-                MenuItem::new("Open at Launch")
+                MenuItem::new(t!("browser.open_at_launch"))
                     .checked(at_launch)
                     .on_select(|s: &mut App| {
                         let root = s.library.root().map(ToOwned::to_owned);
@@ -281,7 +286,7 @@ fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                     }),
             )
             .item(
-                MenuItem::new(SHOW_IN_FILES).on_select_tx(|s: &mut App, tx| {
+                MenuItem::new(show_in_files_label()).on_select_tx(|s: &mut App, tx| {
                     if let Some(root) = s.library.root().map(ToOwned::to_owned) {
                         show_in_files(s, &root, tx);
                     }
@@ -291,7 +296,7 @@ fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     } else if let Some(Place::Files(Some(_))) = s.library.place() {
         menu = menu
             .item(
-                MenuItem::new("Include Subfolders").on_select(|s: &mut App| {
+                MenuItem::new(t!("browser.include_subfolders")).on_select(|s: &mut App| {
                     if let Some(Place::Files(Some(folder))) = s.library.place() {
                         s.open_library(folder.clone(), false);
                     }
@@ -300,12 +305,13 @@ fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             .separator();
     }
     menu = menu.item(
-        MenuItem::new("Open Folder…")
+        MenuItem::new(t!("browser.open_folder"))
             .shortcut(OPEN_FOLDER_SHORTCUT)
             .on_select_tx(App::open_folder),
     );
     if s.library.root().is_some() {
-        menu = menu.item(MenuItem::new("Close Folder").on_select_tx(App::close_library));
+        menu =
+            menu.item(MenuItem::new(t!("browser.close_folder")).on_select_tx(App::close_library));
     }
     menu.build(kit, layers)
 }
@@ -324,7 +330,7 @@ fn row_menu(s: &App, tree: El, kit: &Kit, layers: &mut Vec<El>) -> El {
     if let Some((id, _)) = target {
         if s.library.item(id).is_some() {
             let id = id.clone();
-            menu = menu.item(MenuItem::new("Open").on_select_tx(
+            menu = menu.item(MenuItem::new(t!("browser.open")).on_select_tx(
                 move |s: &mut App, tx: &mut Tx| {
                     s.row_menu = None;
                     s.open_row(&id, tx);
@@ -334,18 +340,18 @@ fn row_menu(s: &App, tree: El, kit: &Kit, layers: &mut Vec<El>) -> El {
         if let Some(path) = s.library.path(id) {
             let copied = path.display().to_string();
             menu = menu
-                .item(
-                    MenuItem::new(SHOW_IN_FILES).on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                .item(MenuItem::new(show_in_files_label()).on_select_tx(
+                    move |s: &mut App, tx: &mut Tx| {
                         s.row_menu = None;
                         show_in_files(s, &path, tx);
-                    }),
-                )
-                .item(
-                    MenuItem::new("Copy Path").on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    },
+                ))
+                .item(MenuItem::new(t!("browser.copy_path")).on_select_tx(
+                    move |s: &mut App, tx: &mut Tx| {
                         s.row_menu = None;
                         tx.copy(&copied);
-                    }),
-                );
+                    },
+                ));
         }
     }
     menu.build(kit, layers)
@@ -372,7 +378,7 @@ fn tree(s: &App, kit: &Kit) -> El {
         |s: &mut App| &mut s.library.tree,
         library::label,
     )
-    .name("Schematics")
+    .name(t!("browser.schematics"))
     .style(style)
     .scroll_bar(true)
     .row(move |node, row| {
@@ -398,8 +404,12 @@ fn tree(s: &App, kit: &Kit) -> El {
             let help = match item {
                 Item::Schematic(source) => source.location(),
                 Item::World { world, regions, .. } => {
-                    let plural = if *regions == 1 { "" } else { "s" };
-                    format!("{} · {regions} region{plural}", world.location())
+                    let location = world.location();
+                    if *regions == 1 {
+                        t!("browser.one_region", location = location, count = regions)
+                    } else {
+                        t!("browser.regions", location = location, count = regions)
+                    }
                 }
             };
             let built = built.help(help);
@@ -444,11 +454,11 @@ fn tree(s: &App, kit: &Kit) -> El {
 /// Shown in place of a tree without rows.
 fn empty(s: &App, kit: &Kit) -> El {
     let message = if !s.library.query().is_empty() {
-        "Nothing matches the filter."
+        t!("browser.no_matches")
     } else if s.library.is_scanning() {
         ""
     } else {
-        "Nothing to preview here or in the folders below."
+        t!("browser.empty_folder")
     };
     col().key("library-empty").px(8.0).child(
         text(message)
@@ -463,7 +473,7 @@ fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
     let selected = s.active_tab().is_some_and(|tab| tab.source == *source);
     let opened = item.clone();
     let mut row = SidebarRow::new(demo.name)
-        .subtitle(format!("by {}", demo.author))
+        .subtitle(t!("browser.demo_author", author = demo.author))
         .height(DEMO_HEIGHT - 2.0)
         .selected(selected)
         .on_select(move |s: &mut App, tx: &mut Tx| s.open_item(&opened, tx))
@@ -471,7 +481,7 @@ fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
             IconButton::new(Icon::Open.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label(format!("Open credits for {}", demo.name))
+                .label(t!("browser.demo_credits", name = demo.name))
                 .help(demo.url)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     if let Err(error) = tx.open_url(demo.url) {

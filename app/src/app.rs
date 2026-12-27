@@ -44,7 +44,6 @@ pub(crate) const SECTION_ENTRY: &str = "section-entry";
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
 const NOTICE_SECONDS: f64 = 5.0;
-const IMAGE_COPIED: &str = "Preview image copied.";
 /// Minimum interval between camera updates sent to the region worker.
 const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
 const STREAM_VIEW_BLOCKS: f64 = 8.0;
@@ -127,8 +126,14 @@ impl CacheKey {
 pub(crate) fn source_version(source: &Source) -> Result<FileVersion, String> {
     source
         .version()
-        .map_err(|error| format!("Unable to inspect {}: {error}", source.location()))?
-        .ok_or_else(|| format!("{} was not found.", source.location()))
+        .map_err(|error| {
+            t!(
+                "app.source.inspect_failed",
+                path = source.location(),
+                error = error
+            )
+        })?
+        .ok_or_else(|| t!("app.source.not_found", path = source.location()))
 }
 
 fn texture_layers(library: Option<&TexturePackLibrary>) -> Result<Vec<preview::PackLayer>, String> {
@@ -402,6 +407,26 @@ pub(crate) enum Capture {
     Save(PathBuf),
 }
 
+enum Notice {
+    Message(String),
+    ImageCopied,
+    ImageSaved,
+    InvalidImage,
+    InvalidFolder,
+}
+
+impl Notice {
+    fn text(&self) -> &str {
+        match self {
+            Self::Message(message) => message,
+            Self::ImageCopied => t!("app.capture.copied"),
+            Self::ImageSaved => t!("app.capture.saved"),
+            Self::InvalidImage => t!("app.capture.cannot_copy"),
+            Self::InvalidFolder => t!("app.dialog.invalid_folder"),
+        }
+    }
+}
+
 /// A layer being typed into the rail's readout.
 pub(crate) struct SectionEntry {
     pub edge: Edge,
@@ -425,10 +450,12 @@ pub(crate) struct App {
     pub(crate) recording: Option<Action>,
     pub(crate) recording_modifier: Option<rune::PhysicalKeyCode>,
     pub(crate) reset_confirming: bool,
+    /// A new message takes precedence over the current toast until the next poll.
     pub(crate) notice: Option<String>,
     pub(crate) reduced_motion: Cell<bool>,
-    /// The notice on screen and the poll clock time it appeared, which starts its timeout.
-    notice_shown: Option<(String, f64)>,
+    notice_shown: Option<Notice>,
+    /// Poll clock time when the current toast first appeared.
+    notice_since: Option<f64>,
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
     pub(crate) library: Library,
@@ -541,11 +568,16 @@ impl App {
             .as_ref()
             .map(|paths| paths.cache_dir().join("dev.litematica.preview"))
             .unwrap_or_else(|| data_dir.join("cache"));
+        // Unit tests must neither read the user's language choice nor overwrite preferences.
+        #[cfg(test)]
+        let preferences_path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        #[cfg(not(test))]
         let preferences_path = data_dir.join("preferences.json");
         let (preferences, mut notice) = match Preferences::load(&preferences_path) {
             Ok(value) => (value, None),
             Err(error) => (Preferences::default(), Some(error)),
         };
+        preferences.language.apply();
         let pack_library = TexturePackLibrary::new(data_dir.join("Texture Packs"));
         let packs = pack_library
             .state()
@@ -582,6 +614,7 @@ impl App {
             notice,
             reduced_motion: Cell::new(false),
             notice_shown: None,
+            notice_since: None,
             page: Page::Viewer,
             navigation_epoch: 0,
             tabs: Vec::new(),
@@ -664,6 +697,18 @@ impl App {
             auto_check_pending,
             update_choice,
             update_epoch: 0,
+        }
+    }
+
+    pub(crate) fn apply_language(&mut self) {
+        let was_chinese = crate::i18n::is_chinese();
+        self.preferences.language.apply();
+        self.library.refresh_language();
+        // Only preformatted toasts cannot be redrawn in the new language.
+        if was_chinese != crate::i18n::is_chinese()
+            && (self.notice.is_some() || matches!(self.notice_shown, Some(Notice::Message(_))))
+        {
+            self.dismiss_notice();
         }
     }
 
@@ -815,25 +860,38 @@ impl App {
         changed
     }
 
+    pub(crate) fn notice_text(&self) -> Option<&str> {
+        self.notice
+            .as_deref()
+            .or_else(|| self.notice_shown.as_ref().map(Notice::text))
+    }
+
+    pub(crate) fn dismiss_notice(&mut self) {
+        self.notice = None;
+        self.notice_shown = None;
+        self.notice_since = None;
+    }
+
+    fn show_notice(&mut self, notice: Notice) {
+        self.notice = None;
+        self.notice_shown = Some(notice);
+        self.notice_since = None;
+    }
+
     fn expire_notice(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let Some(notice) = &self.notice else {
-            self.notice_shown = None;
+        if let Some(message) = self.notice.take() {
+            self.show_notice(Notice::Message(message));
+        }
+        if self.notice_shown.is_none() {
             return false;
-        };
-        let since = match &self.notice_shown {
-            Some((shown, since)) if shown == notice => *since,
-            _ => {
-                self.notice_shown = Some((notice.clone(), now));
-                now
-            }
-        };
+        }
+        let since = *self.notice_since.get_or_insert(now);
         let left = since + NOTICE_SECONDS - now;
         if left > 0.0 {
             tx.wake_after(std::time::Duration::from_secs_f64(left));
             return false;
         }
-        self.notice = None;
-        self.notice_shown = None;
+        self.dismiss_notice();
         tx.animated();
         true
     }
@@ -850,7 +908,7 @@ impl App {
             .name("preview-task".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .unwrap_or_else(|_| Err("The background task stopped unexpectedly.".into()));
+                    .unwrap_or_else(|_| Err(t!("app.task.stopped").into()));
                 dispatch.update(move |s, tx| {
                     // Rune lands commits no input caused at once; these answer the user's action.
                     tx.animated();
@@ -859,7 +917,7 @@ impl App {
                 });
             })
         {
-            self.notice = Some(format!("Could not start the background task: {error}"));
+            self.notice = Some(t!("app.task.start_failed", error = error));
         }
     }
 
@@ -1062,10 +1120,10 @@ impl App {
         self.choosing = true;
         tx.open_files(
             rune::FileDialogOptions {
-                title: "Open Minecraft schematics".into(),
+                title: t!("app.dialog.open_schematics").into(),
                 ..Default::default()
             }
-            .filter("Minecraft schematics", formats::EXTENSIONS),
+            .filter(t!("app.dialog.schematics"), formats::EXTENSIONS),
             |s: &mut App, result, _| {
                 s.choosing = false;
                 match result {
@@ -1078,11 +1136,11 @@ impl App {
     }
 
     pub(crate) fn open_folder(&mut self, tx: &mut Tx) {
-        self.choose_folder("Open schematic folder", tx, Self::show_folder);
+        self.choose_folder(t!("app.dialog.open_folder"), tx, Self::show_folder);
     }
 
     pub(crate) fn choose_launch_folder(&mut self, tx: &mut Tx) {
-        self.choose_folder("Choose a folder to open at launch", tx, |s, folder| {
+        self.choose_folder(t!("app.dialog.launch_folder"), tx, |s, folder| {
             s.set_launch_folder(Some(folder.clone()));
             if s.library.root().is_none() {
                 s.open_library(folder, false);
@@ -1118,7 +1176,7 @@ impl App {
             .as_ref()
             .is_some_and(|folder| folder.to_str().is_none())
         {
-            self.notice = Some("This folder has a name that cannot be saved.".into());
+            self.show_notice(Notice::InvalidFolder);
             return;
         }
         self.preferences.library_folder = folder;
@@ -1941,7 +1999,7 @@ impl App {
             let scene = || {
                 scene
                     .upgrade()
-                    .ok_or_else(|| String::from("The preview was closed."))
+                    .ok_or_else(|| String::from(t!("app.preview.closed")))
             };
             let sources = source_version(&source).and_then(|version| {
                 texture_layers(library.as_ref()).map(|layers| (version, layers))
@@ -1956,7 +2014,7 @@ impl App {
                 }
             };
             if rejected == Some(version) && gpu.lock().discard_loading(load_id) {
-                let error = Err("The preview does not fit the cache.".into());
+                let error = Err(t!("app.preview.cache_too_small").into());
                 dispatch.update(move |s, tx| s.finish_load(load_id, error, tx));
                 return;
             }
@@ -1976,7 +2034,7 @@ impl App {
                 check()?;
                 if !gpu.lock().admit_file(load_id, bytes) {
                     oversized.set(true);
-                    return Err("The preview does not fit the cache.".into());
+                    return Err(t!("app.preview.cache_too_small").into());
                 }
                 Ok(())
             };
@@ -2426,9 +2484,9 @@ impl App {
     fn reset_copy(&mut self) {
         self.copy_from_current_preview = false;
         self.copy_button.reset();
-        if self.notice.as_deref() == Some(IMAGE_COPIED) {
-            self.notice = None;
+        if matches!(self.notice_shown, Some(Notice::ImageCopied)) {
             self.notice_shown = None;
+            self.notice_since = None;
         }
     }
 
@@ -2459,7 +2517,7 @@ impl App {
                 }
                 match result {
                     Ok(Some(png)) => s.copy_png(png, tx),
-                    Ok(None) => s.notice = Some("Preview image saved.".into()),
+                    Ok(None) => s.show_notice(Notice::ImageSaved),
                     Err(error) => s.notice = Some(error),
                 }
             },
@@ -2468,7 +2526,7 @@ impl App {
 
     fn copy_png(&mut self, png: Vec<u8>, tx: &mut Tx) {
         let Some(image) = rune::ClipboardImage::from_png(png) else {
-            self.notice = Some("Cannot copy this preview. Save the image instead.".into());
+            self.show_notice(Notice::InvalidImage);
             return;
         };
         let epoch = self.copy_epoch;
@@ -2478,14 +2536,14 @@ impl App {
                 if s.copy_epoch != epoch {
                     return;
                 }
-                s.notice = Some(match result {
-                    Ok(()) if !s.copy_from_current_preview => return,
+                match result {
+                    Ok(()) if !s.copy_from_current_preview => (),
                     Ok(()) => {
                         s.copy_button.trigger_tx(2.0, tx);
-                        IMAGE_COPIED.into()
+                        s.show_notice(Notice::ImageCopied);
                     }
-                    Err(error) => format!("Could not copy the preview image: {error}"),
-                });
+                    Err(error) => s.notice = Some(t!("app.capture.copy_failed", error = error)),
+                }
             },
         );
     }
@@ -2497,14 +2555,14 @@ impl App {
         self.release_flight(tx);
         let name = self
             .active_tab()
-            .map_or_else(|| "Schematic".into(), |tab| tab.title());
+            .map_or_else(|| t!("app.capture.default_name").into(), |tab| tab.title());
         tx.save_file(
             rune::FileDialogOptions {
-                title: "Save preview image".into(),
+                title: t!("app.dialog.save_image").into(),
                 file_name: Some(format!("{name}.png")),
                 ..Default::default()
             }
-            .filter("PNG or JPEG", &["png", "jpg", "jpeg"]),
+            .filter(t!("app.dialog.image_formats"), &["png", "jpg", "jpeg"]),
             |s: &mut App, result, _| match result {
                 Ok(Some(path)) => s.capture = Some(Capture::Save(path)),
                 Ok(None) => (),
@@ -4048,7 +4106,7 @@ mod tests {
                 });
                 assert_eq!(rt.state.recording, Some(Action::Fit));
                 assert_eq!(rt.state.preferences.binding(Action::Fit), saved);
-                assert!(rt.state.notice.as_deref().unwrap().contains("tabs"));
+                assert!(rt.state.notice_text().unwrap().contains("tabs"));
             }
 
             rt.state.recording = None;
@@ -5397,7 +5455,7 @@ mod tests {
         assert_eq!(copy_label(&rt), "Image copied");
         rt.frame(0.2);
         assert_eq!(copy_label(&rt), "Copy image");
-        assert_eq!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+        assert_eq!(rt.state.notice_text(), Some("Preview image copied."));
     }
 
     #[test]
@@ -5409,11 +5467,11 @@ mod tests {
         draw(&mut rt);
         assert_eq!(copy_label(&rt), "Image copied");
         let retry = request_copy(&mut rt);
-        assert_ne!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+        assert_ne!(rt.state.notice_text(), Some("Preview image copied."));
         assert!(rt.complete_copy(retry, Err(rune::CopyError::Failed("denied".into()))));
         draw(&mut rt);
         assert_eq!(copy_label(&rt), "Copy image");
-        assert!(rt.state.notice.as_deref().unwrap().contains("denied"));
+        assert!(rt.state.notice_text().unwrap().contains("denied"));
     }
 
     #[test]
@@ -5430,7 +5488,7 @@ mod tests {
         assert!(rt.complete_copy(next, Ok(())));
         draw(&mut rt);
         assert_eq!(copy_label(&rt), "Copy image");
-        assert_ne!(rt.state.notice.as_deref(), Some(IMAGE_COPIED));
+        assert_ne!(rt.state.notice_text(), Some("Preview image copied."));
     }
 
     #[test]
@@ -5671,7 +5729,7 @@ mod tests {
         click(&mut rt, "toggle-textures");
         click(&mut rt, &option);
         settle(&mut rt);
-        assert!(rt.state.notice.as_ref().unwrap().contains("Sky"));
+        assert!(rt.state.notice_text().unwrap().contains("Sky"));
         assert!(!rt.state.pack_library.state().unwrap().packs[0].enabled);
         assert_eq!(rt.state.load_id, load);
         std::fs::remove_dir_all(root).unwrap();

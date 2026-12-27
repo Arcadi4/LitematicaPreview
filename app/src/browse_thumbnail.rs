@@ -61,7 +61,7 @@ fn hash_checked(
         current()?;
         let read = reader
             .read(&mut buffer)
-            .map_err(|error| format!("Unable to read {}: {error}", source.location()))?;
+            .map_err(|error| t!("thumbnails.read", path = source.location(), error = error))?;
         if read == 0 {
             break;
         }
@@ -136,7 +136,13 @@ impl ThumbnailSource {
         current: impl Fn() -> Result<(), String>,
     ) -> Result<Option<Self>, String> {
         let source = source.into();
-        let inspect = |error| format!("Unable to inspect {}: {error}", source.location());
+        let inspect = |error| {
+            t!(
+                "thumbnails.inspect",
+                path = source.location(),
+                error = error
+            )
+        };
         for _ in 0..2 {
             current()?;
             let Some(before) = source.version().map_err(inspect)? else {
@@ -176,7 +182,13 @@ impl ThumbnailSource {
         current: impl Fn() -> Result<(), String>,
     ) -> Result<bool, String> {
         current()?;
-        let inspect = |error| format!("Unable to inspect {}: {error}", self.source.location());
+        let inspect = |error| {
+            t!(
+                "thumbnails.inspect",
+                path = self.source.location(),
+                error = error
+            )
+        };
         let Some(before) = self.source.version().map_err(inspect)? else {
             return Ok(false);
         };
@@ -203,7 +215,7 @@ impl ThumbnailCache {
     pub fn at(root: impl Into<PathBuf>) -> Result<Self, String> {
         let root = root.into();
         fs::create_dir_all(&root)
-            .map_err(|error| format!("Unable to create {}: {error}", root.display()))?;
+            .map_err(|error| t!("thumbnails.create", path = root.display(), error = error))?;
         Ok(Self { root })
     }
 
@@ -245,11 +257,9 @@ impl ThumbnailCache {
     pub fn store(&self, key: &str, png: &[u8]) -> Result<(), String> {
         let path = self
             .file(key)
-            .ok_or_else(|| String::from("The thumbnail key is invalid."))?;
+            .ok_or_else(|| String::from(t!("thumbnails.invalid_key")))?;
         if !png_is_thumbnail(png) {
-            return Err(format!(
-                "The thumbnail image is not a valid {THUMBNAIL_SIDE} × {THUMBNAIL_SIDE} PNG."
-            ));
+            return Err(t!("thumbnails.invalid_image", side = THUMBNAIL_SIDE));
         }
         if fs::read(&path)
             .ok()
@@ -289,13 +299,14 @@ fn png_is_thumbnail(bytes: &[u8]) -> bool {
 
 fn write_atomic(temp: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = File::create(temp)
-        .map_err(|error| format!("Unable to create {}: {error}", temp.display()))?;
+        .map_err(|error| t!("thumbnails.create", path = temp.display(), error = error))?;
     file.write_all(bytes)
-        .map_err(|error| format!("Unable to write {}: {error}", temp.display()))?;
+        .map_err(|error| t!("thumbnails.write", path = temp.display(), error = error))?;
     file.sync_all()
-        .map_err(|error| format!("Unable to finish {}: {error}", temp.display()))?;
+        .map_err(|error| t!("thumbnails.finish", path = temp.display(), error = error))?;
     drop(file);
-    fs::rename(temp, path).map_err(|error| format!("Unable to replace {}: {error}", path.display()))
+    fs::rename(temp, path)
+        .map_err(|error| t!("thumbnails.replace", path = path.display(), error = error))
 }
 
 /// Persists a rendered thumbnail only while `source` still matches the key it

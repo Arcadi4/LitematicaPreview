@@ -200,6 +200,24 @@ mod tests {
     }
 
     #[test]
+    fn maximum_radius_clips_both_sides_of_distant_signed_coordinates() {
+        let mut view = spectator(0.0);
+        view.focus = [29_999_992.0, 64.0, -29_999_992.0];
+        view.eye = view.focus;
+        let (x, z) = (1_874_999, -1_875_000);
+        let wanted = plan(&view, view.focus, 2048.0, true, |_| false);
+        assert_eq!(wanted[0], (x, z));
+        for sign in [-1, 1] {
+            assert!(wanted.contains(&(x + sign * 128, z)));
+            assert!(wanted.contains(&(x, z + sign * 128)));
+            assert!(!wanted.contains(&(x + sign * 129, z)));
+            assert!(!wanted.contains(&(x, z + sign * 129)));
+            assert!(wanted.contains(&(x + sign * 128, z + 11)));
+            assert!(!wanted.contains(&(x + sign * 128, z + 12)));
+        }
+    }
+
+    #[test]
     fn render_circle_includes_partial_diagonal_columns_even_at_large_coordinates() {
         let mut view = spectator(0.0);
         view.focus = [29_999_999.99, 64.0, -30_000_000.01];

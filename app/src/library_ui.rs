@@ -763,6 +763,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_sibling_list_uses_the_current_world_preference() {
+        let files = Files::new(&[
+            "Survival/region/hut.schem",
+            "Survival/region/r.0.0.mca",
+            "Survival/region/r.1.0.mca",
+        ]);
+        let mut window = files.window();
+        window.open(&[&files.0.join("Survival")]);
+        window.click("region/hut.schem");
+
+        // Closing the folder starts listing the active file's siblings. Change modes
+        // before the next poll delivers them.
+        window.0.update(|s, tx| {
+            s.close_library(tx);
+            s.set_save_previews(false);
+        });
+        window.wait(|s| matches!(s.library.place(), Some(Place::Files(_))));
+        window.click("r.0.0.mca");
+        window.click("hut.schem");
+        assert_eq!(window.active().as_deref(), Some("hut"));
+        window.click("r.1.0.mca");
+        assert_eq!(window.tabs(), ["hut", "r.0.0", "r.1.0"]);
+        assert_eq!(window.highlighted(), Some("r.1.0.mca"));
+
+        window.0.update(|s, _| s.set_save_previews(true));
+        window.draw();
+        assert_eq!(window.tabs(), ["hut", "Survival"]);
+        assert_eq!(window.highlighted(), Some(":region"));
+        assert_eq!(window.count(HEADING).as_deref(), Some("2"));
+    }
+
+    #[test]
     fn turning_streaming_on_leaves_one_tab_for_each_world() {
         let files = Files::new(&[
             "library/S/region/r.0.0.mca",

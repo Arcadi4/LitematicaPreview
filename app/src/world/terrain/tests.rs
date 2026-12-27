@@ -717,7 +717,7 @@ pub(crate) fn animated_frame(
 }
 
 /// Submits `encoder` and reads back its 128 pixel wide target.
-fn read_frame(
+pub(in crate::world) fn read_frame(
     device: &rune::wgpu::Device,
     queue: &rune::wgpu::Queue,
     mut encoder: rune::wgpu::CommandEncoder,

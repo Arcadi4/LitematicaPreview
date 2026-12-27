@@ -26,9 +26,12 @@ pub const CAMERA_UNIFORM_BYTES: u64 = 96;
 pub const PART_UNIFORM_BYTES: u64 = 32;
 /// The shader `Environment` struct: fog and dimension, motion, sun projection and sun.
 const ENVIRONMENT_UNIFORM_BYTES: u64 = 112;
-/// Columns along each axis that [`Pipelines::write_ground`] covers before it wraps.
-pub(super) const GROUND_COLUMNS: u32 = 128;
-const _: () = assert!(GROUND_COLUMNS > 2 * (WorldSettings::MAX_DISTANCE + 2));
+/// Both ends of the streaming diameter, including the two-column margin on each side.
+pub(super) const GROUND_COLUMNS: u32 = 2 * (WorldSettings::MAX_DISTANCE + 2) + 1;
+/// One texel per block row, arranged as a square to fit downlevel texture limits.
+pub(super) const GROUND_TILE: u32 = 4;
+const _: () = assert!(GROUND_TILE * GROUND_TILE == WorldSettings::COLUMN_BLOCKS);
+pub(super) const GROUND_SIDE: u32 = GROUND_COLUMNS * GROUND_TILE;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
 /// UNORM8x4 color — the attribute offsets from core's `MeshPart` packing.
@@ -247,8 +250,8 @@ impl Views {
         let ground = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("cut ground"),
             size: wgpu::Extent3d {
-                width: GROUND_COLUMNS,
-                height: GROUND_COLUMNS * WorldSettings::COLUMN_BLOCKS,
+                width: GROUND_SIDE,
+                height: GROUND_SIDE,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -810,7 +813,7 @@ impl Pipelines {
             texels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(GROUND_COLUMNS * 4),
+                bytes_per_row: Some(GROUND_SIDE * 4),
                 rows_per_image: None,
             },
             self.views.ground.size(),

@@ -12,9 +12,11 @@
 
 ## Improvements
 
+- The app now chooses the chunk size, worker count and world memory budget automatically. Saved manual performance settings no longer apply.
+- Set the render distance for streamed worlds up to 128 chunks. Use the arrow keys to adjust it one chunk at a time.
 - Choose an angle or switch projection from the Camera menu. Changing the angle or fitting the view no longer switches off shader packs.
 - Choose texture packs and shaders without leaving the preview. Toggle them off to compare with the built-in look without losing your selections. Turning shaders back on restores perspective if needed.
-- See each world as one entry and one tab named after its save, instead of a list of region files.
+- Compare save and region previews at the top of Preferences → World Previews. By default, each dimension opens in one tab. Turn off **Enable Save Previews** in the preview’s View options menu to list and open individual `.mca` files like schematics.
 - Drag texture packs to change their order, and see the Minecraft textures they fall back to at the end of the list.
 - Import several texture or shader packs at once, or drop their ZIPs on the page. Downloading or importing a shader pack leaves the current lighting unchanged until you select it. Before removing a pack, you can copy its ZIP path to back it up.
 - Switch between numbered tabs with Ctrl+1 through Ctrl+8 (⌘ on macOS). Use Ctrl+9 for the last tab, or Ctrl+Tab and Ctrl+Shift+Tab to cycle.

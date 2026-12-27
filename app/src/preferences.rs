@@ -1,4 +1,4 @@
-//! Persisted user preferences: appearance, camera feel, preview worker preset, update
+//! Persisted user preferences: appearance, camera feel, world streaming, update
 //! behaviour, and the keys that drive the preview and spectator cameras.
 //!
 //! The file is JSON at a path the app chooses. A missing file means defaults; a file that
@@ -18,7 +18,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::render::scene::ColumnTransition;
-use litematica_preview_core::PreviewOptions;
 use rune::{
     Chord, ChordKey, ChordMod, Key, KeyEvent, KeyPlatform, Modifier, Mods, PhysicalKeyCode,
     Shortcut, Tx,
@@ -510,47 +509,6 @@ impl<'de> Deserialize<'de> for Binding {
     }
 }
 
-/// The preview worker preset, using the same field names and defaults as the old web
-/// settings (`chunkingEnabled`, `chunkSize`, `multithreadingEnabled`, `threadCount`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct PreviewSettings {
-    pub chunking_enabled: bool,
-    pub chunk_size: u32,
-    pub multithreading_enabled: bool,
-    pub thread_count: u8,
-}
-
-impl PreviewSettings {
-    pub const CHUNK_SIZES: [u32; 5] = [16, 32, 64, 128, 256];
-    pub const MIN_THREADS: u8 = 2;
-    pub const MAX_THREADS: u8 = 8;
-
-    fn sanitized(mut self) -> Self {
-        if !Self::CHUNK_SIZES.contains(&self.chunk_size) {
-            self.chunk_size = 32;
-        }
-        self.thread_count = self
-            .thread_count
-            .clamp(Self::MIN_THREADS, Self::MAX_THREADS);
-        if !self.chunking_enabled {
-            self.multithreading_enabled = false;
-        }
-        self
-    }
-}
-
-impl Default for PreviewSettings {
-    fn default() -> Self {
-        Self {
-            chunking_enabled: true,
-            chunk_size: 32,
-            multithreading_enabled: true,
-            thread_count: 4,
-        }
-    }
-}
-
 /// What streamed worlds are drawn against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -581,8 +539,6 @@ pub struct WorldSettings {
     pub sun_minute: u32,
     /// Whether ground that a cut goes through gets an even tone and an outline.
     pub highlight_cut: bool,
-    /// Resident geometry and decoded chunk budget in MiB.
-    pub memory_mb: u32,
     pub transition: ColumnTransition,
 }
 
@@ -595,7 +551,6 @@ impl Default for WorldSettings {
             background: WorldBackground::default(),
             sun_minute: 14 * 60 + 30,
             highlight_cut: true,
-            memory_mb: 256,
             transition: ColumnTransition::default(),
         }
     }
@@ -605,9 +560,7 @@ impl WorldSettings {
     /// Blocks covered by one render-distance column.
     pub const COLUMN_BLOCKS: u32 = 16;
     pub const MIN_DISTANCE: u32 = 2;
-    pub const MAX_DISTANCE: u32 = 48;
-    pub const MIN_MEMORY_MB: u32 = 64;
-    pub const MAX_MEMORY_MB: u32 = 2048;
+    pub const MAX_DISTANCE: u32 = 128;
     /// Closer to sunrise and sunset, shadows grow longer than the loaded terrain.
     pub const MIN_SUN_MINUTE: u32 = 7 * 60;
     pub const MAX_SUN_MINUTE: u32 = 17 * 60;
@@ -621,9 +574,6 @@ impl WorldSettings {
         self.render_distance = self
             .render_distance
             .clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
-        self.memory_mb = self
-            .memory_mb
-            .clamp(Self::MIN_MEMORY_MB, Self::MAX_MEMORY_MB);
         self.sun_minute = self
             .sun_minute
             .clamp(Self::MIN_SUN_MINUTE, Self::MAX_SUN_MINUTE);
@@ -693,7 +643,6 @@ pub struct Preferences {
     pub invert_scroll: bool,
     pub auto_update: bool,
     pub update_source: crate::update::Source,
-    pub preview: PreviewSettings,
     #[serde(default)]
     pub world: WorldSettings,
     /// Minute of the day that lights schematics under a shader pack. Worlds use
@@ -720,7 +669,6 @@ impl Default for Preferences {
             invert_scroll: false,
             auto_update: true,
             update_source: crate::update::Source::default(),
-            preview: PreviewSettings::default(),
             world: WorldSettings::default(),
             shader_time: DEFAULT_SHADER_TIME,
             library_folder: None,
@@ -965,31 +913,6 @@ impl Preferences {
         self.update_source = source;
     }
 
-    pub fn set_chunking(&mut self, enabled: bool) {
-        self.preview.chunking_enabled = enabled;
-        if !enabled {
-            self.preview.multithreading_enabled = false;
-        }
-    }
-
-    pub fn set_chunk_size(&mut self, size: u32) {
-        if PreviewSettings::CHUNK_SIZES.contains(&size) {
-            self.preview.chunk_size = size;
-        }
-    }
-
-    pub fn set_multithreading(&mut self, enabled: bool) {
-        if enabled {
-            self.preview.chunking_enabled = true;
-        }
-        self.preview.multithreading_enabled = enabled;
-    }
-
-    pub fn set_thread_count(&mut self, count: u8) {
-        self.preview.thread_count =
-            count.clamp(PreviewSettings::MIN_THREADS, PreviewSettings::MAX_THREADS);
-    }
-
     pub fn set_world_enabled(&mut self, enabled: bool) {
         self.world.enabled = enabled;
     }
@@ -999,32 +922,8 @@ impl Preferences {
             distance.clamp(WorldSettings::MIN_DISTANCE, WorldSettings::MAX_DISTANCE);
     }
 
-    pub fn set_world_memory(&mut self, memory_mb: u32) {
-        self.world.memory_mb =
-            memory_mb.clamp(WorldSettings::MIN_MEMORY_MB, WorldSettings::MAX_MEMORY_MB);
-    }
-
     pub fn set_shader_time(&mut self, minute: u32) {
         self.shader_time = minute.min(MAX_SHADER_TIME);
-    }
-
-    /// The worker preset for the preview pipeline, in the core crate's shape. The configured
-    /// count is capped at the machine's available worker count so a preset written on a larger
-    /// machine stays valid here.
-    pub fn preview_options(&self) -> PreviewOptions {
-        let available = litematica_preview_core::max_worker_threads();
-        let parallel =
-            self.preview.chunking_enabled && self.preview.multithreading_enabled && available >= 2;
-        let thread_count = parallel.then(|| self.preview.thread_count.clamp(2, available.max(2)));
-        PreviewOptions {
-            memory_limit_mb: None,
-            chunk_size: self
-                .preview
-                .chunking_enabled
-                .then_some(self.preview.chunk_size as u16),
-            thread_count,
-            speed_first: thread_count.is_some(),
-        }
     }
 
     /// Fills in shipped bindings that a file predates and resolves overlaps that a hand-edited
@@ -1032,7 +931,6 @@ impl Preferences {
     fn normalized(mut self) -> Self {
         self.set_sensitivity(self.sensitivity);
         self.set_fov(self.fov);
-        self.preview = self.preview.sanitized();
         self.world = self.world.sanitized();
         self.set_shader_time(self.shader_time);
         for action in ALL_ACTIONS {
@@ -1385,18 +1283,6 @@ mod tests {
     }
 
     #[test]
-    fn preview_options_use_the_web_defaults() {
-        let options = Preferences::default().preview_options();
-        assert_eq!(options.chunk_size, Some(32));
-        if litematica_preview_core::max_worker_threads() >= 2 {
-            assert!(options.thread_count.is_some_and(|count| count >= 2));
-            assert!(options.speed_first);
-        } else {
-            assert_eq!(options.thread_count, None);
-            assert!(!options.speed_first);
-        }
-    }
-    #[test]
     fn an_old_preferences_file_gets_the_shipped_mouse_directions() {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert!(!loaded.invert_mouse);
@@ -1414,37 +1300,64 @@ mod tests {
 
     #[test]
     fn world_from_disk_is_clamped_to_the_slider_ranges() {
-        let json = r#"{"world":{"enabled":false,"renderDistance":1,"memoryMb":9000}}"#;
+        let json = r#"{"world":{"renderDistance":1,"sunMinute":0}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();
         let loaded = loaded.normalized();
-        assert!(!loaded.world.enabled);
-        assert!(loaded.world.fog);
         assert_eq!(loaded.world.render_distance, WorldSettings::MIN_DISTANCE);
-        assert_eq!(loaded.world.memory_mb, WorldSettings::MAX_MEMORY_MB);
+        assert_eq!(loaded.world.sun_minute, WorldSettings::MIN_SUN_MINUTE);
 
-        let json = r#"{"world":{"renderDistance":99}}"#;
+        let json = r#"{"world":{"renderDistance":129,"sunMinute":1439}}"#;
         let loaded: Preferences = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            loaded.normalized().world.render_distance,
-            WorldSettings::MAX_DISTANCE
-        );
+        let loaded = loaded.normalized();
+        assert_eq!(loaded.world.render_distance, WorldSettings::MAX_DISTANCE);
+        assert_eq!(loaded.world.sun_minute, WorldSettings::MAX_SUN_MINUTE);
     }
 
     #[test]
-    fn world_from_disk_keeps_saved_radius_and_budget() {
-        let json = r#"{"world":{"enabled":true,"renderDistance":17,"memoryMb":512,"fog":false}}"#;
-        let loaded: Preferences = serde_json::from_str(json).unwrap();
-        let loaded = loaded.normalized();
-        assert_eq!(loaded.world.block_radius(), 272.0);
-        assert_eq!(loaded.world.memory_mb, 512);
-        assert!(!loaded.world.fog);
-        let saved = serde_json::to_string(&loaded).unwrap();
-        assert!(
-            !serde_json::from_str::<Preferences>(&saved)
+    fn long_world_distances_keep_their_exact_radius_after_reload() {
+        let mut preferences = Preferences::default();
+        for (chunks, blocks) in [(49, 784.0), (99, 1584.0), (127, 2032.0), (128, 2048.0)] {
+            preferences.set_world_distance(chunks);
+            let saved = serde_json::to_vec(&preferences).unwrap();
+            let loaded = serde_json::from_slice::<Preferences>(&saved)
                 .unwrap()
-                .world
-                .fog
-        );
+                .normalized();
+            assert_eq!(loaded.world.render_distance, chunks);
+            assert_eq!(loaded.world.block_radius(), blocks);
+        }
+    }
+
+    #[test]
+    fn saving_old_preferences_drops_manual_tuning_and_keeps_other_choices() {
+        let json = r#"{
+            "theme": "dark",
+            "invertScroll": true,
+            "preview": {
+                "chunkingEnabled": false,
+                "chunkSize": 128,
+                "multithreadingEnabled": false,
+                "threadCount": 6
+            },
+            "world": {
+                "enabled": false,
+                "renderDistance": 17,
+                "memoryMb": 512,
+                "fog": false,
+                "background": "sky"
+            }
+        }"#;
+        let loaded: Preferences = serde_json::from_str(json).unwrap();
+        let saved = serde_json::to_value(loaded.normalized()).unwrap();
+        assert!(saved.get("preview").is_none());
+        assert!(saved["world"].get("memoryMb").is_none());
+
+        let reloaded: Preferences = serde_json::from_value(saved).unwrap();
+        assert!(!reloaded.world.enabled);
+        assert_eq!(reloaded.world.block_radius(), 272.0);
+        assert!(!reloaded.world.fog);
+        assert_eq!(reloaded.world.background, WorldBackground::Sky);
+        assert_eq!(reloaded.theme, Theme::Dark);
+        assert!(reloaded.invert_scroll);
     }
 
     #[test]
@@ -1452,7 +1365,7 @@ mod tests {
         let loaded: Preferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         let defaults = Preferences::default();
         assert_eq!(loaded.world.render_distance, defaults.world.render_distance);
-        assert_eq!(loaded.world.memory_mb, defaults.world.memory_mb);
+        assert_eq!(loaded.world.fog, defaults.world.fog);
         assert_eq!(loaded.world.enabled, defaults.world.enabled);
     }
 

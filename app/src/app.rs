@@ -419,7 +419,6 @@ pub(crate) struct App {
     noticed: Option<Option<FileVersion>>,
     scene_visible: bool,
     cacheable: bool,
-    mesh_settings: (bool, u32),
     projections: [bool; 2],
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
@@ -526,10 +525,6 @@ impl App {
         let auto_check_pending = preferences.auto_update && !cfg!(debug_assertions);
         let update_choice = (preferences.auto_update, preferences.update_source);
         let world_enabled = preferences.world.enabled;
-        let mesh_settings = (
-            preferences.preview.chunking_enabled,
-            preferences.preview.chunk_size,
-        );
         Self {
             diorama: Diorama::new(preferences.world.sun_minute),
             projections: [
@@ -561,7 +556,6 @@ impl App {
             noticed: None,
             scene_visible: false,
             cacheable: true,
-            mesh_settings,
             world_enabled,
             stream_view: None,
             scene_size: None,
@@ -1411,7 +1405,6 @@ impl App {
             self.library.tree.clear_selection();
             return;
         }
-        let streaming = self.preferences.world.enabled;
         let path = match &source {
             Source::Demo(_) => {
                 self.list(Library::demos());
@@ -1419,7 +1412,7 @@ impl App {
                 return;
             }
             Source::Woodlands(..) => {
-                self.list(Library::woodlands(streaming));
+                self.list(Library::woodlands(self.preferences.world.enabled));
                 self.library.reveal(&source, tx);
                 return;
             }
@@ -1431,7 +1424,7 @@ impl App {
                 if s.active_tab().is_some_and(|tab| tab.source == source)
                     && let Ok(files) = files
                 {
-                    s.list(Library::files(files, streaming));
+                    s.list(Library::files(files, s.preferences.world.enabled));
                     s.library.reveal(&source, tx);
                 }
             },
@@ -1834,7 +1827,7 @@ impl App {
             return;
         };
         let scene = Arc::new(Mutex::new(forked));
-        let options = self.preferences.preview_options();
+        let options = crate::memory::preview_options();
         let (max_texture_side, upload) = {
             let scene = scene.lock();
             (
@@ -2190,7 +2183,6 @@ impl App {
         tab.world = Some(layout.world.clone());
         tab.set_world_layers(layout.layers);
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
-        let options = self.preferences.preview_options();
         let start = world::Start {
             load_id,
             layout,
@@ -2201,7 +2193,6 @@ impl App {
             dispatch,
             view,
             atlas_side,
-            thread_count: options.thread_count,
             packs: self.parsed_packs.clone(),
             rules: self.pack_rules(),
         };
@@ -2460,6 +2451,15 @@ impl App {
     pub(crate) fn toggle_highlight_cut(&mut self) {
         self.preferences.world.highlight_cut ^= true;
         self.save_preferences();
+    }
+
+    pub(crate) fn set_save_previews(&mut self, enabled: bool) {
+        if self.preferences.world.enabled == enabled {
+            return;
+        }
+        self.preferences.set_world_enabled(enabled);
+        self.save_preferences();
+        self.request_frame();
     }
 
     pub(crate) fn rail(&self) -> Option<Rail> {
@@ -2725,28 +2725,11 @@ impl App {
             streamer.set_settings(self.preferences.world.clone());
         }
         let enabled = self.preferences.world.enabled;
-        let mesh = (
-            self.preferences.preview.chunking_enabled,
-            self.preferences.preview.chunk_size,
-        );
-        let chunks_changed = std::mem::replace(&mut self.mesh_settings, mesh) != mesh;
-        if chunks_changed && self.streamer.is_none() {
-            self.cacheable = false;
-        }
-        let toggled = std::mem::replace(&mut self.world_enabled, enabled) != enabled;
-        if chunks_changed {
-            self.oversized.clear();
-        }
-        if toggled || chunks_changed {
-            self.gpu.lock().parked.retain(|entry| match &entry.key {
-                CacheKey::World(_) => !toggled,
-                CacheKey::File(source) => {
-                    !chunks_changed && !(toggled && source.region().is_some())
-                }
-            });
+        if std::mem::replace(&mut self.world_enabled, enabled) != enabled {
+            self.gpu.lock().parked.retain(
+                |entry| matches!(&entry.key, CacheKey::File(source) if source.region().is_none()),
+            );
             self.reap_loader();
-        }
-        if toggled {
             // A region opened alone sits at its own origin, so its framing never fits the world.
             let camera = self.new_camera(false);
             self.library.set_streaming(enabled);
@@ -3677,7 +3660,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_change_invalidates_only_file_cache_and_keeps_active_preview() {
+    fn changing_schematic_projection_keeps_active_and_parked_previews() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
@@ -3691,13 +3674,17 @@ mod tests {
             .lock()
             .set_scene(Some(Arc::new(Mutex::new(factory))));
         let id = app.load_id;
-        app.preferences.preview.chunk_size ^= 1;
+        app.preferences.schematic_orthographic ^= true;
         app.apply_preview_preferences();
+        assert_eq!(
+            app.tabs[0].camera.is_orthographic(),
+            app.preferences.schematic_orthographic
+        );
         assert_eq!(app.load_id, id);
         assert!(matches!(app.preview, Preview::Ready(_)));
         app.park_preview();
         let gpu = app.gpu.lock();
-        assert_eq!(gpu.parked.len(), 1);
+        assert_eq!(gpu.parked.len(), 3);
         assert!(matches!(gpu.parked[0].key, CacheKey::World(_)));
     }
 
@@ -5631,6 +5618,46 @@ mod tests {
         draw(&mut rt);
         assert!(rt.find("view-options-trigger").is_none());
         assert!(!rt.state.view_menu.is_open());
+    }
+
+    #[test]
+    fn the_view_menu_switches_between_a_save_and_its_region_in_the_same_tab() {
+        use rune::a11y::Toggled;
+
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        let mut app = ready_app(None);
+        app.preferences_path = path.clone();
+        app.preferences = Preferences::default();
+        app.world_enabled = app.preferences.world.enabled;
+        let mut rt = runtime(app);
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        assert!(rt.find("hide-water").is_some());
+        assert!(rt.find("save-previews").is_none());
+
+        rt.update(App::open_world_demo);
+        draw(&mut rt);
+        let id = rt.state.active;
+        let region = rt.state.active_tab().unwrap().source.clone();
+        for (checked, enabled) in [(Toggled::True, false), (Toggled::False, true)] {
+            click(&mut rt, "view-options-trigger");
+            let tree = rt.accessibility_tree();
+            let (_, option) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some("save-previews"))
+                .unwrap();
+            assert_eq!(option.toggled(), Some(checked));
+            click(&mut rt, "save-previews");
+            assert!(!rt.state.view_menu.is_open());
+            assert_eq!(rt.state.active, id);
+            let tab = rt.state.active_tab().unwrap();
+            assert_eq!(tab.source, region);
+            assert_eq!(tab.world.is_some(), enabled);
+            rt.state.preference_writer.flush();
+            assert_eq!(Preferences::load(&path).unwrap().world.enabled, enabled);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

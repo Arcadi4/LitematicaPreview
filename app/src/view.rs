@@ -34,6 +34,8 @@ const FRAME_INSET: f32 = 8.0;
 /// Leave room for the preview toolbar and the controls beside preference labels.
 const MIN_MAIN_WIDTH: f32 = 464.0;
 const RAIL_INSET: f32 = 12.0;
+const CAPTION_INSET: f32 = 8.0;
+const OVERLAY_PADDING: f32 = 4.0;
 const TOGGLE_GAP: f32 = 8.0;
 const PAGE_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0));
 const OVERLAY_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.14, 0.0), Spring::new(0.10, 0.0));
@@ -646,7 +648,13 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .child(
             row()
                 .key("preview-header")
-                .pin(Some(8.0), Some(8.0), Some(8.0), None)
+                .pin(
+                    Some(CAPTION_INSET),
+                    Some(CAPTION_INSET),
+                    Some(CAPTION_INSET),
+                    None,
+                )
+                .center_y()
                 .gap(4.0)
                 .child(
                     stage_caption(s, kit)
@@ -659,6 +667,15 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .child(export_controls(s, kit, layers)),
         )
         .child(view_controls(s, kit, layers));
+    if let Some(time) = shader_packs_ui::preview_time(s, kit, 144.0) {
+        let stats_height = kit.ty.small.line_height + 2.0 * OVERLAY_PADDING;
+        preview = preview.child(
+            viewport_overlay(kit)
+                .key("time-controls")
+                .absolute(CAPTION_INSET, CAPTION_INSET + stats_height + 6.0)
+                .child(time),
+        );
+    }
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
     }
@@ -1179,7 +1196,7 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
 fn viewport_overlay(kit: &Kit) -> El {
     row()
         .center_y()
-        .padding(4.0)
+        .padding(OVERLAY_PADDING)
         .radius(6.0)
         .fill(kit.alpha(kit.c.bg_base, 0.9))
 }

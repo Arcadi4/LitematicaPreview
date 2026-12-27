@@ -13,6 +13,8 @@
 //! only consumes it. Scene state lives in [`crate::render::scene::Scene`];
 //! camera math lives in [`crate::render::camera::Camera`].
 
+mod pages;
+
 use crate::preferences::WorldBackground;
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
@@ -99,6 +101,7 @@ pub struct LiveScene {
     format: wgpu::TextureFormat,
     samples: u32,
     scene: Option<Scene>,
+    pages: pages::FilePages,
     device_status: Arc<DeviceStatus>,
     /// Source or final model bounds; used to fit canonical thumbnails.
     model_bounds: Option<([f32; 3], [f32; 3])>,
@@ -139,6 +142,7 @@ struct EncodedFrame {
     grid_visible: bool,
     hidden_liquids: HiddenLiquids,
     revision: u64,
+    complete: bool,
     daylight: Option<DaylightFrame>,
 }
 
@@ -201,6 +205,7 @@ impl LiveScene {
             format: TARGET_FORMAT,
             samples,
             scene: None,
+            pages: pages::FilePages::default(),
             device_status: DeviceStatus::passive(device.clone()),
             model_bounds: None,
             has_visible_batch: false,
@@ -236,6 +241,7 @@ impl LiveScene {
             format: self.format,
             samples: self.samples,
             scene: None,
+            pages: pages::FilePages::default(),
             device_status: Arc::clone(&self.device_status),
             model_bounds: None,
             has_visible_batch: false,
@@ -292,6 +298,7 @@ impl LiveScene {
     /// these bounds (or from [`Self::model_bounds`]).
     pub fn prepare(&mut self, min: [f32; 3], max: [f32; 3]) {
         self.scene = Some(Scene::new(self.device.clone(), self.queue.clone()));
+        self.pages = pages::FilePages::default();
         self.model_bounds = Some((min, max));
         self.has_visible_batch = false;
         self.revision = self.revision.wrapping_add(1);
@@ -343,6 +350,7 @@ impl LiveScene {
             return;
         };
         scene.finish(metadata);
+        self.pages.finish();
         self.model_bounds = Some((metadata.min, metadata.max));
         self.revision = self.revision.wrapping_add(1);
     }
@@ -397,6 +405,7 @@ impl LiveScene {
     /// targets are kept for the next [`Self::encode`], which clears them.
     pub fn clear(&mut self) {
         self.scene = None;
+        self.pages = pages::FilePages::default();
         self.model_bounds = None;
         self.has_visible_batch = false;
         self.revision = self.revision.wrapping_add(1);
@@ -566,6 +575,24 @@ impl LiveScene {
         let size = backing_size(size, self.max_texture_side());
         let grid = camera.frame_camera(true);
         let scene_frame = self.scene_frame(camera, size.1);
+        if !self.request_pages(camera, scene_frame) {
+            let mut targets = self.targets.lock();
+            if targets
+                .content
+                .is_some_and(|(id, last)| id == self.id && last.complete)
+                && let Some(target) = &targets.presentation
+            {
+                return Ok((target.view.clone(), false));
+            }
+            // Never show a different tab or a partially loaded frame. A new
+            // WebGPU texture reads as transparent until the first draw.
+            if targets.content.is_some() {
+                targets.presentation = None;
+            }
+            targets.ensure_presentation(&self.device, self.format, size);
+            let target = targets.presentation.as_ref().expect("presentation ensured");
+            return Ok((target.view.clone(), true));
+        }
         let grid_visible = camera.grid_visible();
         let hidden_liquids = camera.hidden_liquids();
         let pack = self.pack.drawing(self.world, camera, self.scene.as_ref());
@@ -607,6 +634,7 @@ impl LiveScene {
             grid_visible,
             hidden_liquids,
             revision: self.revision,
+            complete: self.pages.complete(),
             daylight,
         };
         if !self.pack.is_set() {
@@ -693,6 +721,7 @@ impl LiveScene {
                 "There is no preview image to capture yet.",
             )));
         }
+        self.require_capture_pages(camera)?;
         let (width, height) = backing_size(size, self.max_texture_side());
         let extent = wgpu::Extent3d {
             width,

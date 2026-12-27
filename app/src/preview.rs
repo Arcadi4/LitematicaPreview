@@ -336,9 +336,56 @@ pub fn decode(
     current: impl Fn() -> Result<(), String>,
     prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
     pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
+    consume: impl FnMut(MeshBatch) -> Result<(), String>,
+    progress: impl FnMut(&'static str, u64, u64),
+) -> Result<Metadata, String> {
+    decode_stream::<false, _>(
+        request,
+        packs,
+        current,
+        prepared,
+        pack_textures,
+        consume,
+        progress,
+        |metadata, _| Ok(metadata),
+    )
+}
+
+/// Like [`decode`], but `finish` can remesh evicted pages while the source is still borrowed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_live(
+    request: PreviewRequest<'_>,
+    packs: &PackCache,
+    current: impl Fn() -> Result<(), String>,
+    prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
+    pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
+    consume: impl FnMut(MeshBatch) -> Result<(), String>,
+    progress: impl FnMut(&'static str, u64, u64),
+    finish: impl FnOnce(Metadata, &mut MeshStream<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    decode_stream::<true, _>(
+        request,
+        packs,
+        current,
+        prepared,
+        pack_textures,
+        consume,
+        progress,
+        finish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_stream<const LIVE: bool, T>(
+    request: PreviewRequest<'_>,
+    packs: &PackCache,
+    current: impl Fn() -> Result<(), String>,
+    prepared: impl FnOnce([f32; 3], [f32; 3]) -> Result<(), String>,
+    pack_textures: impl FnOnce(Arc<ResourcePackSource>, &MaterialMaps) -> Result<(), String>,
     mut consume: impl FnMut(MeshBatch) -> Result<(), String>,
     mut progress: impl FnMut(&'static str, u64, u64),
-) -> Result<Metadata, String> {
+    finish: impl FnOnce(Metadata, &mut MeshStream<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let PreviewRequest {
         source,
         layers,
@@ -448,7 +495,7 @@ pub fn decode(
             return Err("The schematic contains no visible geometry.".into());
         }
         progress("upload", completed, total);
-        Ok(metadata)
+        finish(metadata, &mut stream)
     }));
     result.unwrap_or_else(|panic| Err(panic_message(panic)))
 }

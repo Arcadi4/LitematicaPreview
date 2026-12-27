@@ -187,6 +187,14 @@ fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
     dot3(offset, offset)
 }
 
+/// Deferred file batches keep their draw slot, but no geometry buffers.
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    Append,
+    Defer,
+    Restore(usize),
+}
+
 /// One Core batch's retained GPU geometry.
 struct GeometryBatch {
     indexed: Option<IndexedBatch>,
@@ -466,14 +474,34 @@ impl Scene {
         batch: &MeshBatch,
         permit: UploadPermit,
     ) -> Result<(), RenderError> {
+        self.place_batch(pipelines, batch, permit, Placement::Append)
+    }
+
+    pub(super) fn place_batch(
+        &mut self,
+        pipelines: &Pipelines,
+        batch: &MeshBatch,
+        permit: UploadPermit,
+        placement: Placement,
+    ) -> Result<(), RenderError> {
         permit.check(&self.device).map_err(RenderError::Device)?;
         self.validate_batch(batch)?;
-        self.write_batch(pipelines, batch, Caps::default());
+        self.write_batch(pipelines, batch, Caps::default(), placement);
         permit.submit(&self.queue).map_err(RenderError::Device)
     }
 
+    pub(super) fn evict_page(&mut self, slot: usize) {
+        self.batches[slot].indexed = None;
+    }
+
     /// Uploads a validated batch's first-use textures and packed geometry.
-    fn write_batch(&mut self, pipelines: &Pipelines, batch: &MeshBatch, caps: Caps) {
+    fn write_batch(
+        &mut self,
+        pipelines: &Pipelines,
+        batch: &MeshBatch,
+        caps: Caps,
+        placement: Placement,
+    ) {
         for texture in &batch.textures {
             self.write_texture(pipelines, texture);
         }
@@ -486,7 +514,8 @@ impl Scene {
             instances: upload_instances(&self.device, &self.queue, &caps.instances),
             draws: caps.draws,
         });
-        let indexed = has_indexed.then(|| {
+        let upload = has_indexed && !matches!(placement, Placement::Defer);
+        let indexed = upload.then(|| {
             let geometry = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh batch geometry"),
                 size: batch.geometry.len() as u64,
@@ -546,6 +575,10 @@ impl Scene {
                 sorted_from: None,
             }
         });
+        if let Placement::Restore(slot) = placement {
+            self.batches[slot].indexed = indexed;
+            return;
+        }
         if let Some(coord) = batch.chunk_coord {
             self.batch_by_coord.insert(coord, self.batches.len());
         }
@@ -839,7 +872,12 @@ impl Scene {
                     .insert(coord, std::mem::take(&mut update.ground));
                 self.ground_revision += 1;
             }
-            self.write_batch(pipelines, batch, std::mem::take(&mut update.caps));
+            self.write_batch(
+                pipelines,
+                batch,
+                std::mem::take(&mut update.caps),
+                Placement::Append,
+            );
             self.apply_cut_updates(std::mem::take(&mut update.cuts));
         }
         for patch in &mut update.patches {
@@ -1533,7 +1571,7 @@ impl Draw<'_> {
 }
 
 /// Whether any of the box can belong to a layer of `section`.
-fn in_section(section: Option<LayerRange>, (min, max): ([f32; 3], [f32; 3])) -> bool {
+pub(super) fn in_section(section: Option<LayerRange>, (min, max): ([f32; 3], [f32; 3])) -> bool {
     section
         .is_none_or(|range| min[1] <= range.high as f32 + 0.5 && max[1] >= range.low as f32 - 0.5)
 }
@@ -1605,7 +1643,7 @@ mod tests {
         let mut scene = Scene::new(gpu.device.clone(), gpu.queue.clone());
         for batch in batches {
             scene.validate_batch(batch).expect("a well formed batch");
-            scene.write_batch(&pipelines, batch, Caps::default());
+            scene.write_batch(&pipelines, batch, Caps::default(), Placement::Append);
         }
         (scene, pipelines)
     }
@@ -1694,7 +1732,7 @@ mod tests {
         let (mut scene, pipelines) = scene(&gpu, &[pool(0), pool(1)]);
         assert!(scene.pack_ready());
         let default = column((2, 0), &[([0.0, 16.0], 0)]);
-        scene.write_batch(&pipelines, &default, Caps::default());
+        scene.write_batch(&pipelines, &default, Caps::default(), Placement::Append);
         assert!(!scene.pack_ready());
     }
 

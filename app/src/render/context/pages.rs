@@ -1,0 +1,345 @@
+//! Residency for live file loads only. The table follows Scene's draw slots;
+//! empty Core batches advance the replay index without taking a slot.
+
+use std::sync::mpsc::SyncSender;
+
+use super::{
+    Camera, FrameCamera, Frustum, LayerRange, LiveScene, MeshBatch, RenderError, ShadowView,
+    UploadPermit, World,
+};
+use crate::preview::cap_bytes;
+use crate::render::scene::{Placement, in_section};
+
+struct Page {
+    index: usize,
+    bounds: ([f32; 3], [f32; 3]),
+    casts: bool,
+    bytes: usize,
+    resident: bool,
+}
+
+impl Page {
+    fn new(index: usize, batch: &MeshBatch) -> Option<Self> {
+        if batch.parts.is_empty() && batch.shaded_caps.is_none() {
+            return None;
+        }
+        Some(Self {
+            index,
+            bounds: (batch.info.min, batch.info.max),
+            casts: batch.shaded_caps.is_some()
+                || batch.parts.iter().any(|part| part.alpha_mode != 2),
+            bytes: batch.geometry.len().saturating_add(cap_bytes(batch)),
+            resident: true,
+        })
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum View {
+    /// Nothing is being presented yet. First encode must request any skipped pages.
+    #[default]
+    Unseen,
+    /// Shader packs can use additional views not described by the built-in camera.
+    All,
+    Camera {
+        frame: FrameCamera,
+        layers: Option<LayerRange>,
+        shadow: Option<ShadowView>,
+    },
+}
+
+impl View {
+    /// Use the same source-space planes and layer edges as the two draw passes.
+    fn required(&self) -> impl Fn(&Page) -> bool {
+        let frustum = |frame: FrameCamera| {
+            Frustum::from_view_projection(&frame.view_projection, frame.offset)
+        };
+        let planes = match self {
+            Self::Camera {
+                frame,
+                layers,
+                shadow,
+            } => Some((
+                frustum(*frame),
+                *layers,
+                shadow.map(|sun| frustum(sun.frame(*frame))),
+            )),
+            _ => None,
+        };
+        move |page| {
+            let Some((camera, layers, sun)) = &planes else {
+                return matches!(self, Self::All);
+            };
+            let (min, max) = page.bounds;
+            in_section(*layers, page.bounds)
+                && (camera.intersects_aabb(min, max)
+                    || page.casts && sun.as_ref().is_some_and(|s| s.intersects_aabb(min, max)))
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FilePages {
+    entries: Vec<Page>,
+    emitted: usize,
+    /// Texture and material pixels are permanent. Only resident geometry and cuts can leave.
+    used: usize,
+    limit: usize,
+    paged: bool,
+    finished: bool,
+    shaded: bool,
+    view: View,
+    /// A slot can't become eligible again until the view changes. Each scan therefore
+    /// advances at most once through the table for an unchanged view.
+    eviction: usize,
+    missing: usize,
+    reserved: bool,
+    wake: Option<SyncSender<()>>,
+}
+
+impl FilePages {
+    pub(super) fn finish(&mut self) {
+        if self.paged {
+            self.finished = true;
+        } else {
+            // A fully resident file will never need to replay its stream.
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.emitted == 0 || self.finished
+    }
+
+    fn set_view(&mut self, view: View) {
+        if self.view != view {
+            self.view = view;
+            self.eviction = 0;
+            self.missing = 0;
+            self.reserved = false;
+        }
+    }
+
+    fn make_room(&mut self, bytes: usize, mut evict: impl FnMut(usize)) -> Result<(), String> {
+        if bytes <= self.limit - self.used {
+            return Ok(());
+        }
+        let required = self.view.required();
+        while self.eviction < self.entries.len() {
+            let slot = self.eviction;
+            self.eviction += 1;
+            let page = &mut self.entries[slot];
+            if page.resident && !required(page) {
+                evict(slot);
+                self.used -= page.bytes;
+                page.resident = false;
+                self.paged = true;
+                if bytes <= self.limit - self.used {
+                    return Ok(());
+                }
+            }
+        }
+        Err("The visible geometry and textures exceed the preview memory budget.".into())
+    }
+
+    fn admit(
+        &mut self,
+        page: Option<Page>,
+        textures: usize,
+        mut evict: impl FnMut(usize),
+    ) -> Result<Placement, String> {
+        // Even a deferred batch may be the only publisher of a later part's texture.
+        self.make_room(textures, &mut evict)?;
+        self.used += textures;
+        self.emitted += 1;
+        let Some(mut page) = page else {
+            return Ok(Placement::Append);
+        };
+        let placement = if page.bytes > self.limit - self.used && !self.view.required()(&page) {
+            page.resident = false;
+            self.paged = true;
+            Placement::Defer
+        } else {
+            self.make_room(page.bytes, evict)?;
+            self.used += page.bytes;
+            Placement::Append
+        };
+        self.entries.push(page);
+        Ok(placement)
+    }
+
+    fn missing_slot(&mut self) -> Option<usize> {
+        if !self.paged || self.missing == self.entries.len() {
+            return None;
+        }
+        let required = self.view.required();
+        while let Some(page) = self.entries.get(self.missing) {
+            if !page.resident && required(page) {
+                return Some(self.missing);
+            }
+            self.missing += 1;
+        }
+        None
+    }
+
+    fn next(&mut self, evict: impl FnMut(usize)) -> Result<Option<usize>, String> {
+        let Some(slot) = self.missing_slot() else {
+            return Ok(None);
+        };
+        if !self.reserved {
+            // Check the whole view before spending time remeshing a prefix of it.
+            let bytes = {
+                let required = self.view.required();
+                self.entries[slot..]
+                    .iter()
+                    .filter(|page| !page.resident && required(page))
+                    .fold(0usize, |sum, page| sum.saturating_add(page.bytes))
+            };
+            self.make_room(bytes, evict)?;
+            self.reserved = true;
+        }
+        Ok(Some(self.entries[slot].index))
+    }
+
+    fn restore(&mut self, index: usize) -> Option<usize> {
+        // The camera may have moved while Core was rebuilding this page. Only the
+        // single loader can consume the space reserved by `next`.
+        let slot = self.missing_slot()?;
+        let page = &mut self.entries[slot];
+        if page.index != index {
+            return None;
+        }
+        page.resident = true;
+        self.used += page.bytes;
+        self.missing += 1;
+        Some(slot)
+    }
+}
+
+impl LiveScene {
+    pub(crate) fn reserve_file_materials(
+        &mut self,
+        bytes: usize,
+        limit: usize,
+    ) -> Result<(), String> {
+        if bytes > limit {
+            return Err("The shader textures exceed the preview memory budget.".into());
+        }
+        self.pages.used = bytes;
+        self.pages.shaded = true;
+        self.pages.set_view(View::All);
+        Ok(())
+    }
+
+    pub(crate) fn attach_file(
+        &mut self,
+        batch: &MeshBatch,
+        permit: UploadPermit,
+        limit: usize,
+    ) -> Result<(), String> {
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or("The preview load has not started.")?;
+        let textures = batch.textures.iter().fold(0usize, |bytes, texture| {
+            bytes.saturating_add(texture.pixels.len())
+        });
+        self.pages.limit = limit;
+        let page = Page::new(self.pages.emitted, batch);
+        let placement = self
+            .pages
+            .admit(page, textures, |slot| scene.evict_page(slot))?;
+        if let Err(error) = scene.place_batch(&self.pipelines, batch, permit, placement) {
+            self.clear();
+            return Err(error.to_string());
+        }
+        // Discovery, not residency, triggers the first frame and its camera request.
+        self.has_visible_batch |= !batch.parts.is_empty();
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn is_paged(&self) -> bool {
+        self.pages.paged
+    }
+
+    pub(crate) fn watch_pages(&mut self, sender: SyncSender<()>) {
+        self.pages.wake = Some(sender);
+    }
+
+    pub(crate) fn missing_page(&mut self) -> Result<Option<usize>, String> {
+        let scene = self.scene.as_mut().ok_or("The preview was closed.")?;
+        self.pages.next(|slot| scene.evict_page(slot))
+    }
+
+    pub(crate) fn restore_page(
+        &mut self,
+        index: usize,
+        batch: &MeshBatch,
+        permit: UploadPermit,
+    ) -> Result<(), String> {
+        let Some(slot) = self.pages.restore(index) else {
+            return Ok(());
+        };
+        let scene = self.scene.as_mut().ok_or("The preview was closed.")?;
+        if let Err(error) =
+            scene.place_batch(&self.pipelines, batch, permit, Placement::Restore(slot))
+        {
+            self.clear();
+            return Err(error.to_string());
+        }
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    fn file_view(&self, camera: &Camera, frame: FrameCamera) -> View {
+        if self.pages.shaded || self.pack.is_set() {
+            return View::All;
+        }
+        let shadow = self
+            .sun
+            .filter(|_| self.world == World::Overworld)
+            .and_then(|minute| ShadowView::new(minute, camera));
+        View::Camera {
+            frame,
+            layers: camera.drawn_layers(),
+            shadow,
+        }
+    }
+
+    pub(super) fn request_pages(&mut self, camera: &Camera, frame: FrameCamera) -> bool {
+        if self.scene.is_none() || (self.pages.emitted == 0 && self.has_visible_batch) {
+            return true;
+        }
+        self.pages.set_view(self.file_view(camera, frame));
+        if self.pages.missing_slot().is_none() {
+            return true;
+        }
+        if let Some(sender) = &self.pages.wake {
+            let _ = sender.try_send(());
+        }
+        false
+    }
+
+    pub(super) fn require_capture_pages(&self, camera: &Camera) -> Result<(), RenderError> {
+        if self.pages.complete() {
+            if !self.is_paged() {
+                return Ok(());
+            }
+            // A capture can precede the first encode at this camera.
+            let view = self.file_view(camera, camera.frame_camera(false));
+            let required = view.required();
+            if self
+                .pages
+                .entries
+                .iter()
+                .all(|p| p.resident || !required(p))
+            {
+                return Ok(());
+            }
+        }
+        Err(RenderError::Capture(
+            "The preview is still loading this view. Try again when it is ready.".into(),
+        ))
+    }
+}

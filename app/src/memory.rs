@@ -60,6 +60,11 @@ pub(crate) fn total_bytes() -> Option<u64> {
     *TOTAL
 }
 
+/// Temporary mesh output awaiting upload, separate from resident scenes and GPU staging.
+pub(crate) fn mesh_work_budget() -> usize {
+    (resident_budget() / 16).clamp(64 * MIB, 256 * MIB)
+}
+
 #[cfg(target_os = "macos")]
 fn detect_total_bytes() -> Option<u64> {
     let mut total: u64 = 0;

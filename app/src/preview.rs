@@ -400,7 +400,7 @@ fn decode_stream<const LIVE: bool, T>(
         progress("decode", 0, 0);
         let data = source.read(&current)?;
         let pack = packs.resolve(layers, &current)?;
-        let source =
+        let mut source =
             litematica_preview_core::decode_with_options(&data, &limits, options, &current)
                 .map_err(|error| error.to_string())?;
         drop(data);
@@ -420,6 +420,9 @@ fn decode_stream<const LIVE: bool, T>(
             min[2] + dimensions.2 as f32,
         ];
         prepared(min, max)?;
+        if LIVE && options.chunk_size == Some(32) {
+            source.adapt_for_preview(&current)?;
+        }
         let atlas_side = max_texture_side.min(MAX_ATLAS_SIDE);
         let mut config = litematica_preview_core::mesh_config().with_atlas_max_size(atlas_side);
         if solid && rules.is_none() {
@@ -439,6 +442,9 @@ fn decode_stream<const LIVE: bool, T>(
                 error
             }
         })?;
+        if LIVE && matches!(options.chunk_size, Some(16 | 32)) {
+            stream.set_work_budget(crate::memory::mesh_work_budget());
+        }
         let total = stream.batch_count() as u64;
         progress("mesh", 0, total);
         let mut atlas = Some(stream.take_atlas());

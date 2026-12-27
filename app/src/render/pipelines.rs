@@ -15,6 +15,7 @@ use crate::render::daylight::Daylight;
 use crate::render::scene::ColumnTransition;
 use crate::render::sun::{SHADOW_SIDE, ShadowView};
 use litematica_preview_core::{SHADER_VERTEX_STRIDE, VERTEX_STRIDE};
+use litematica_shaderpack::source::World;
 use rune::wgpu;
 use std::sync::{Arc, OnceLock};
 
@@ -23,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 pub const CAMERA_UNIFORM_BYTES: u64 = 96;
 /// Batch origin and extent, each followed by one horizontal chunk coordinate.
 pub const PART_UNIFORM_BYTES: u64 = 32;
-/// The shader `Environment` struct: fog, motion, sun projection and sun.
+/// The shader `Environment` struct: fog and dimension, motion, sun projection and sun.
 const ENVIRONMENT_UNIFORM_BYTES: u64 = 112;
 /// Columns along each axis that [`Pipelines::write_ground`] covers before it wraps.
 pub(super) const GROUND_COLUMNS: u32 = 128;
@@ -841,10 +842,11 @@ impl Pipelines {
         &shadow.map
     }
 
-    /// Uploads the fog, column motion and sun used by the next scene pass.
+    /// Uploads the environment used by the next built-in scene pass.
     pub(super) fn write_environment(
         &self,
         queue: &wgpu::Queue,
+        world: World,
         fog: Option<&Camera>,
         transition: ColumnTransition,
         sun: Option<(&ShadowView, &FrameCamera)>,
@@ -861,6 +863,12 @@ impl Pipelines {
             bytes[4..8].copy_from_slice(&x.to_le_bytes());
             bytes[8..12].copy_from_slice(&z.to_le_bytes());
         }
+        let dimension: i32 = match world {
+            World::Overworld => 0,
+            World::Nether => -1,
+            World::End => 1,
+        };
+        bytes[12..16].copy_from_slice(&dimension.to_le_bytes());
         let [style, travel] = transition.uniform();
         bytes[16..20].copy_from_slice(&style.to_le_bytes());
         bytes[20..24].copy_from_slice(&travel.to_le_bytes());

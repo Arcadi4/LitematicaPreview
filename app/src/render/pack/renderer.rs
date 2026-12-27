@@ -2654,8 +2654,6 @@ impl Settling {
 pub(crate) struct ScenePack {
     pack: Option<Arc<Pack>>,
     pub(crate) paused: bool,
-    /// The dimension the scene shows.
-    world: Option<World>,
     minute: f32,
     /// Why the pack cannot draw. It is not tried again.
     error: Option<String>,
@@ -2666,20 +2664,18 @@ pub(crate) struct ScenePack {
 
 impl ScenePack {
     /// Returns whether the picture changes. Another pack gets a new chance after an error.
-    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, world: World, minute: f32) -> bool {
+    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, minute: f32) -> bool {
         let is_same = match (&self.pack, &pack) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
         };
-        let is_lit_alike = self.world == Some(world) && self.minute == minute;
-        if is_same && (is_lit_alike || pack.is_none()) {
+        if is_same && (pack.is_none() || self.minute == minute) {
             return false;
         }
         if !is_same {
             self.error = None;
         }
         self.pack = pack;
-        self.world = Some(world);
         self.minute = minute;
         true
     }
@@ -2694,13 +2690,19 @@ impl ScenePack {
 
     /// The pack that draws `scene`, unless the built-in lighting has to. While the pack loads for
     /// another dimension, the old one stays set but only draws its own.
-    pub(crate) fn drawing(&self, camera: &Camera, scene: Option<&Scene>) -> Option<Arc<Pack>> {
-        let is_ready = !self.paused
+    pub(crate) fn drawing(
+        &self,
+        world: World,
+        camera: &Camera,
+        scene: Option<&Scene>,
+    ) -> Option<Arc<Pack>> {
+        let pack = self.pack.as_ref()?;
+        let is_ready = pack.world == world
+            && !self.paused
             && self.error.is_none()
             && !camera.is_orthographic()
             && scene.is_some_and(|scene| scene.has_visible_batch() && scene.pack_ready());
-        let pack = self.pack.as_ref()?;
-        (is_ready && self.world == Some(pack.world)).then(|| Arc::clone(pack))
+        is_ready.then(|| Arc::clone(pack))
     }
 
     /// Whether to draw a frame, given whether [`Self::drawing`] found a pack and whether anything
@@ -3332,7 +3334,7 @@ void main() {
         draw_live(&gpu, &mut scene, &camera);
         assert!(!scene.pack_settling());
         let elsewhere = export(&mut scene, &camera);
-        assert_eq!(paused, elsewhere);
+        assert_ne!(paused, elsewhere);
         assert_eq!(Arc::strong_count(&pack), holders);
         scene.set_shader_pack(Some(Arc::clone(&pack)), World::Overworld, 720.0);
         assert_eq!(export(&mut scene, &camera), lit);

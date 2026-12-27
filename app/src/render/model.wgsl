@@ -26,7 +26,8 @@ override alpha_mode: u32;
 
 struct Environment {
     // Fog mode (off / perspective / parallel), render eye or ray XZ.
-    fog: vec4<f32>,
+    fog: vec3<f32>,
+    dimension: i32,
     // `ColumnTransition::uniform`: style, then blocks a moving column travels.
     motion: vec4<f32>,
     // Render-relative positions to shadow map clip space.
@@ -97,7 +98,6 @@ fn boundary_fog(index: u32, point: vec2<f32>, ray: vec2<f32>, normal: vec2<f32>)
     return smoothstep(0.0, 0.5, 1.0 - field) * facing * (1.0 - wall);
 }
 
-const FOG_COLOR = vec3<f32>(0.57, 0.72, 0.87);
 const STYLE_GROW: f32 = 1.0;
 // Share of a Grow block's threshold taken from coarse noise instead of the
 // neighbour front; the front alone sweeps across a column in straight lines.
@@ -385,6 +385,11 @@ fn sun_exposure(relative: vec3<f32>, normal: vec3<f32>) -> f32 {
     return lit / 9.0;
 }
 
+struct Lighting {
+    light: vec3<f32>,
+    fog: vec3<f32>,
+};
+
 fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     if environment.sun.w == 0.0 {
         return vec3<f32>(1.0);
@@ -398,6 +403,16 @@ fn sunlight(relative: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let lit = mix(vec3<f32>(1.0), LOW_SUN, low);
     let shade = SHADE * mix(vec3<f32>(1.0), LOW_SHADE, low);
     return mix(shade, lit, min(facing, sun_exposure(relative, lift)));
+}
+
+fn lighting(relative: vec3<f32>, normal: vec3<f32>) -> Lighting {
+    if environment.dimension == -1 {
+        return Lighting(vec3<f32>(1.15, 0.58, 0.36), vec3<f32>(0.48, 0.10, 0.05));
+    }
+    if environment.dimension == 1 {
+        return Lighting(vec3<f32>(0.82, 0.61, 1.18), vec3<f32>(0.26, 0.14, 0.43));
+    }
+    return Lighting(sunlight(relative, normal), vec3<f32>(0.57, 0.72, 0.87));
 }
 
 const CUT_SATURATION: f32 = 0.7;
@@ -534,7 +549,8 @@ fn fragment_scene(
             line = cut_line(block, within, across, down);
         }
     }
-    var color = albedo * face_light(normal) * sunlight(input.relative, normal);
+    let palette = lighting(input.relative, normal);
+    var color = albedo * face_light(normal) * palette.light;
     color = mix(color, CUT_LINE, line);
     if environment.fog.x > 0.0 && input.role != ROLE_SEAM {
         let point = clamp((input.local_xz + 0.5) / 16.0 - owner, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -544,9 +560,9 @@ fn fragment_scene(
             ray = from_eye / max(length(from_eye), 16.0);
         }
         let haze = boundary_fog(index, point, ray, normal.xz);
-        color = mix(color, FOG_COLOR, 0.36 * haze);
+        color = mix(color, palette.fog, 0.36 * haze);
     }
-    color = mix(color, FOG_COLOR, 0.85 * mist * mist);
+    color = mix(color, palette.fog, 0.85 * mist * mist);
     // Blended materials use straight alpha, solid and cutout passes use premultiplied alpha.
     if alpha_mode == 2u {
         return vec4<f32>(color, base.a * fade);

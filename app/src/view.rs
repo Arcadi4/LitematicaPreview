@@ -1612,6 +1612,14 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
         width = width.min(cx.window_width() - window_sidebar(s, cx).shown_width() - right - 8.0);
         region = region.pin(None, None, Some(right), Some(56.0));
     }
+    if s.page == Page::Viewer && s.optimizing_textures() {
+        region = region.toast(toast_entry(
+            Toast::new("optimizing-textures", packs_ui::OPTIMIZING_TEXTURES)
+                .width(width)
+                .wrap_title(true)
+                .build(kit),
+        ));
+    }
     if let Some(notice) = &s.notice {
         region = region.toast(toast_entry(
             Toast::new("notice", notice.as_str())

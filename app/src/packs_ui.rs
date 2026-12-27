@@ -14,10 +14,11 @@ use crate::modrinth::{self, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::view::{drop_overlay, replace};
-use crate::{preview, shader_packs_ui, texture_packs_ui};
+use crate::{shader_packs_ui, texture_packs_ui};
 
 const MENU_WIDTH: f32 = 500.0;
 const PACK_ICON: f32 = 40.0;
+pub(crate) const OPTIMIZING_TEXTURES: &str = "Optimizing textures…";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackKind {
@@ -102,20 +103,13 @@ impl Libraries {
         project: Option<&Project>,
     ) -> Result<(), String> {
         match kind {
-            PackKind::Texture => {
-                let validate = |bytes: &[u8]| preview::validate_texture_pack(name, bytes);
-                match project {
-                    None => self.textures.import(name, bytes, validate),
-                    Some(project) => self.textures.add(
-                        name,
-                        Some(project.id),
-                        bytes,
-                        |packs| place(packs, project),
-                        validate,
-                    ),
-                }
-                .map(drop)
+            PackKind::Texture => match project {
+                None => self.textures.import(name, bytes),
+                Some(project) => self
+                    .textures
+                    .add(name, Some(project.id), bytes, |packs| place(packs, project)),
             }
+            .map(drop),
             PackKind::Shader => {
                 let validate = |bytes: &[u8]| shader_packs_ui::validate(name, bytes);
                 self.shaders
@@ -127,6 +121,15 @@ impl Libraries {
 }
 
 impl App {
+    pub(crate) fn optimizing_textures(&self) -> bool {
+        self.texture_ui.importing > 0
+            || self
+                .texture_ui
+                .downloads
+                .iter()
+                .any(|d| d.percent == Some(100))
+    }
+
     fn pack_ui(&self, kind: PackKind) -> &PackUi {
         match kind {
             PackKind::Texture => &self.texture_ui,
@@ -212,9 +215,13 @@ impl App {
                 let mut errors = Vec::new();
                 for path in paths {
                     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    let added = std::fs::read(&path)
-                        .map_err(|error| format!("Could not read {}: {error}", path.display()))
-                        .and_then(|bytes| libraries.add(kind, &name, &bytes, None));
+                    let bytes = match kind {
+                        PackKind::Texture => crate::preview::read_resource_pack(&path, || Ok(()))
+                            .map_err(|error| format!("The texture pack “{name}”: {error}")),
+                        PackKind::Shader => std::fs::read(&path)
+                            .map_err(|error| format!("Could not read {}: {error}", path.display())),
+                    };
+                    let added = bytes.and_then(|bytes| libraries.add(kind, &name, &bytes, None));
                     match added {
                         Ok(()) => imported = true,
                         Err(error) => errors.push(error),
@@ -258,7 +265,14 @@ impl App {
         };
         self.background(
             move || {
-                let archive = project.download(kind.loader(), progress)?;
+                let report = progress.clone();
+                let archive = project.download(kind.loader(), move |percent| {
+                    if percent < 100 {
+                        report(percent);
+                    }
+                })?;
+                // A download without a Content-Length never reports a percentage.
+                progress(100);
                 libraries.add(kind, &archive.name, &archive.bytes, Some(project))
             },
             move |s, result, _| {
@@ -468,10 +482,10 @@ pub(crate) fn picker(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -
         menu = menu
             .separator()
             .item(
-                MenuItem::new(if importing {
-                    "Importing…"
-                } else {
-                    "Import ZIP…"
+                MenuItem::new(match (kind, importing) {
+                    (_, false) => "Import ZIP…",
+                    (PackKind::Texture, true) => OPTIMIZING_TEXTURES,
+                    (PackKind::Shader, true) => "Importing…",
                 })
                 .key(format!("{key}-import"))
                 .icon(Icon::OpenFiles.glyph())
@@ -491,6 +505,13 @@ pub(crate) fn picker(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -
 /// The menu goes to `layers`.
 pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
     let ui = s.pack_ui(kind);
+    let status = match kind {
+        PackKind::Texture if ui.importing > 0 || (!ui.menu_open && s.optimizing_textures()) => {
+            Some(OPTIMIZING_TEXTURES)
+        }
+        PackKind::Shader if ui.importing > 0 => Some("Importing…"),
+        _ => None,
+    };
     row()
         .w_full()
         .gap(8.0)
@@ -503,8 +524,8 @@ pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) 
                 .key("import-pack"),
         )
         .child(recommended(s, kit, kind, layers))
-        .children((ui.importing > 0).then(|| {
-            busy(kit, "Importing…")
+        .children(status.map(|copy| {
+            busy(kit, copy)
                 .key("importing")
                 .role("status")
                 .transition(replace())
@@ -627,9 +648,13 @@ fn pack_icon(s: &App, kit: &Kit, kind: PackKind, project: &Project) -> El {
     }
 }
 
-fn download_status(kit: &Kit, project: &Project, download: &Download) -> El {
+fn download_status(kit: &Kit, kind: PackKind, project: &Project, download: &Download) -> El {
     match download.percent {
         None => busy(kit, "Starting…").key("busy").role("status"),
+        Some(100) if kind == PackKind::Texture => busy(kit, "Optimizing…")
+            .key("optimizing")
+            .role("status")
+            .label(format!("Optimizing {}", project.title)),
         Some(100) => busy(kit, "Installing…").key("installing").role("status"),
         Some(percent) => row()
             .key("progress")
@@ -661,7 +686,7 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
         .iter()
         .find(|download| download.id == project.id);
     let status = if let Some(download) = download {
-        download_status(kit, project, download)
+        download_status(kit, kind, project, download)
     } else if s.has_project(kind, project.id) {
         done(kit, "Installed")
             .key("installed")

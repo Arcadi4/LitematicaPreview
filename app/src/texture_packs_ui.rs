@@ -8,7 +8,6 @@ use rune_kit::{
 use crate::app::App;
 use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind};
-use crate::preview;
 use crate::texture_packs::{TexturePack, TexturePackLibrary, TexturePackState};
 
 const PAGE: &str = "texture-packs";
@@ -75,20 +74,19 @@ impl App {
         self.update_packs(|library| library.set_order(&order));
     }
 
-    /// Enabling reads every enabled pack, which can take seconds.
+    /// Validate the stack off the UI thread and reuse it when the preview reloads.
     fn toggle_pack(&mut self, id: String, enabled: bool) {
         if self.pack_busy.is_some() {
             return;
         }
         self.pack_busy = Some(id.clone());
         let library = self.pack_library.clone();
+        let packs = self.parsed_packs.clone();
         self.background(
             move || {
                 library
                     .set_enabled(&id, enabled, |layers| {
-                        preview::validate_texture_library(layers, |layer| {
-                            std::fs::read(&layer.path).map_err(|error| error.to_string())
-                        })
+                        packs.resolve(layers, &|| Ok(())).map(drop)
                     })
                     .map(drop)
             },

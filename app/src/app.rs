@@ -465,7 +465,7 @@ pub(crate) struct App {
     rows_moved: bool,
     pub(crate) gpu: Arc<Mutex<GpuResources>>,
     /// Parsed texture packs shared by the loader, the thumbnails and every region stream.
-    parsed_packs: preview::PackCache,
+    pub(crate) parsed_packs: preview::PackCache,
     loader: Loader,
     loader_job: Option<u64>,
     /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
@@ -3158,6 +3158,7 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texture_packs::test_pack;
     use rune::{Env, Mods, Runtime};
 
     fn file(path: &str) -> Source {
@@ -3400,11 +3401,8 @@ mod tests {
         let mut app = ready_app(cut);
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         app.pack_library = TexturePackLibrary::new(root.clone());
-        let saved = ["High", "Low"].map(|name| {
-            app.pack_library
-                .import(name, name.as_bytes(), |_| Ok(()))
-                .unwrap()
-        });
+        let bytes = test_pack();
+        let saved = ["High", "Low"].map(|name| app.pack_library.import(name, &bytes).unwrap());
         app.packs = saved.to_vec();
         let layers = app.pack_library.layers().unwrap();
         let target = app.tabs[0].camera.look_target();
@@ -3446,7 +3444,7 @@ mod tests {
         let mut app = ready_app(None);
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         app.pack_library = TexturePackLibrary::new(root.clone());
-        let pack = app.pack_library.import("Sky", b"sky", |_| Ok(())).unwrap();
+        let pack = app.pack_library.import("Sky", &test_pack()).unwrap();
         let id = pack.id.clone();
         app.packs = vec![pack];
         let load = app.load_id;
@@ -5490,7 +5488,7 @@ mod tests {
         let mut app = ready_app(None);
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         app.pack_library = TexturePackLibrary::new(root.clone());
-        let pack = app.pack_library.import("Sky", b"sky", |_| Ok(())).unwrap();
+        let pack = app.pack_library.import("Sky", &test_pack()).unwrap();
         let option = format!("texture-picker-{}", pack.id);
         let archive = app.pack_library.layers().unwrap().remove(0).path;
         app.packs = vec![pack];

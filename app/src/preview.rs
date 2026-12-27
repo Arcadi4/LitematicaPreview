@@ -11,18 +11,17 @@ use litematica_preview_core::{
 };
 use litematica_shaderpack::ids::Layer;
 use litematica_shaderpack::pack::Pack;
-use lz4_flex::block::decompress_size_prepended;
 use nucleation::formats::limits::DecodeLimits;
 use nucleation::meshing::ResourcePackSource;
-use rayon::prelude::*;
-use schematic_mesher::resource_pack::{BlockstateDefinition, ResourcePack, TextureData};
 use serde::{Deserialize, Serialize};
 
+use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::resources;
 use crate::source::Source;
 
-mod vanilla;
-use vanilla::{Definition, Namespace};
+pub(crate) mod cache;
+#[path = "pack_archive.rs"]
+mod pack_archive;
 
 pub const MAX_ATLAS_SIDE: u32 = 8192;
 pub(crate) const MAX_TEXTURE_PACK_BYTES: u64 = 256 * 1024 * 1024;
@@ -97,6 +96,36 @@ pub struct PackLayer {
     pub path: PathBuf,
 }
 
+impl PackLayer {
+    fn read_error(&self, error: String) -> String {
+        format!(
+            "The texture pack “{}” could not be read: {error}",
+            self.name
+        )
+    }
+
+    fn version(&self) -> Option<FileVersion> {
+        file_version(&self.path).ok().flatten()
+    }
+
+    fn load(
+        &self,
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<ResourcePackSource, String> {
+        let bytes = read_resource_pack(&self.path, current);
+        current()?;
+        let bytes = bytes.map_err(|error| self.read_error(error))?;
+        if let Some(pack) = cache::load(&self.path, &bytes) {
+            return Ok(pack);
+        }
+        current()?;
+        let pack = parse_texture_pack(&self.name, &bytes)?;
+        current()?;
+        cache::store(&self.path, &bytes, &pack);
+        Ok(pack)
+    }
+}
+
 /// A preview request always uses the embedded vanilla pack. Only the ordered
 /// user texture-pack layers and the schematic are supplied per load.
 #[derive(Clone)]
@@ -140,75 +169,12 @@ pub fn vanilla_pack() -> Result<Arc<ResourcePackSource>, String> {
     // Unlike LazyLock, OnceLock lets another loader retry after a panic.
     static BASE: OnceLock<Result<Arc<ResourcePackSource>, String>> = OnceLock::new();
     BASE.get_or_init(|| {
-        load_vanilla()
+        pack_archive::decode(resources::VANILLA_ARCHIVE)
+            .map(ResourcePackSource::from_resource_pack)
             .map(Arc::new)
             .map_err(|error| format!("The bundled block resources are invalid: {error}"))
     })
     .clone()
-}
-
-type ArchiveError = Box<dyn std::error::Error + Send + Sync>;
-
-fn load_vanilla() -> Result<ResourcePackSource, ArchiveError> {
-    let archive: Vec<Namespace<&[u8]>> = bincode::deserialize(resources::VANILLA_ARCHIVE)?;
-    let mut pack = ResourcePack::new();
-    for namespace in archive {
-        let (definitions, textures) = rayon::join(
-            || {
-                namespace
-                    .definitions
-                    .into_par_iter()
-                    .map(|bytes| -> Result<Vec<(String, Definition)>, ArchiveError> {
-                        let json = decompress_size_prepended(bytes)?;
-                        Ok(serde_json::from_slice(&json)?)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            },
-            || {
-                namespace
-                    .textures
-                    .into_par_iter()
-                    .map(|texture| {
-                        let data = TextureData {
-                            width: texture.width,
-                            height: texture.height,
-                            is_animated: texture.is_animated,
-                            frame_count: texture.frame_count,
-                            animation: texture.animation.map(Into::into),
-                            pixels: decompress_size_prepended(texture.pixels)?,
-                        };
-                        Ok((texture.path, data))
-                    })
-                    .collect::<Result<_, ArchiveError>>()
-            },
-        );
-        let mut models = std::collections::HashMap::new();
-        let mut states = std::collections::HashMap::new();
-        for (path, definition) in definitions?.into_iter().flatten() {
-            match definition {
-                Definition::Model(model) => {
-                    models.insert(path, model);
-                }
-                Definition::Variants(variants) => {
-                    states.insert(path, BlockstateDefinition::Variants(variants));
-                }
-                Definition::Multipart(cases) => {
-                    states.insert(path, BlockstateDefinition::Multipart(cases));
-                }
-            }
-        }
-        if !models.is_empty() {
-            pack.models.insert(namespace.name.clone(), models);
-        }
-        if !states.is_empty() {
-            pack.blockstates.insert(namespace.name.clone(), states);
-        }
-        let textures: std::collections::HashMap<_, _> = textures?;
-        if !textures.is_empty() {
-            pack.textures.insert(namespace.name, textures);
-        }
-    }
-    Ok(ResourcePackSource::from_resource_pack(pack))
 }
 
 /// Overlays `layers` from lowest to highest on one clone of the parsed base.
@@ -218,29 +184,26 @@ pub fn compose_resource_packs(
     layers: &[PackLayer],
     mut read: impl FnMut(&PackLayer) -> Result<Vec<u8>, String>,
 ) -> Result<ResourcePackSource, String> {
-    let empty = ResourcePackSource::from_resource_pack(Default::default());
+    compose_layers(base, layers, |layer| {
+        let bytes = read(layer).map_err(|error| layer.read_error(error))?;
+        parse_texture_pack(&layer.name, &bytes)
+    })
+}
+
+fn compose_layers(
+    base: &ResourcePackSource,
+    layers: &[PackLayer],
+    mut load: impl FnMut(&PackLayer) -> Result<ResourcePackSource, String>,
+) -> Result<ResourcePackSource, String> {
     let mut merged = base.pack().clone();
     for layer in layers.iter().rev() {
-        let bytes = read(layer).map_err(|error| {
-            format!(
-                "The texture pack “{}” could not be read: {error}",
-                layer.name
-            )
-        })?;
-        let mut parsed =
-            litematica_preview_core::resource_pack_overlay(&empty, &bytes).map_err(|error| {
-                format!(
-                    "The texture pack “{}” could not be used: {error}",
-                    layer.name
-                )
-            })?;
+        let mut parsed = load(layer)?;
         merged.overlay(std::mem::take(parsed.pack_mut()));
     }
     Ok(ResourcePackSource::from_resource_pack(merged))
 }
 
 /// Composes the enabled texture-pack stack over the embedded vanilla pack.
-/// This is the validation path for a saved texture library.
 pub fn compose_texture_library(
     layers: &[PackLayer],
     read: impl FnMut(&PackLayer) -> Result<Vec<u8>, String>,
@@ -259,15 +222,17 @@ pub fn validate_texture_library(
 
 /// Validates one imported texture pack before it enters the library.
 pub fn validate_texture_pack(name: &str, bytes: &[u8]) -> Result<(), String> {
+    parse_texture_pack(name, bytes).map(drop)
+}
+
+pub(crate) fn parse_texture_pack(name: &str, bytes: &[u8]) -> Result<ResourcePackSource, String> {
     let empty = ResourcePackSource::from_resource_pack(Default::default());
     litematica_preview_core::resource_pack_overlay(&empty, bytes)
-        .map(|_| ())
         .map_err(|error| format!("The texture pack “{name}” could not be used: {error}"))
 }
 
 /// Parsed packs shared by every loader and region stream; clones share one cache.
-/// The embedded base parses once. The overlay rebuilds only when the ordered layer
-/// paths change, and a resolve in progress makes concurrent resolvers wait for its result.
+/// Concurrent resolvers reuse the merged overlay until a ZIP or its priority changes.
 #[derive(Clone, Default)]
 pub struct PackCache {
     inner: Arc<parking_lot::Mutex<PackCacheState>>,
@@ -276,7 +241,12 @@ pub struct PackCache {
 #[derive(Default)]
 struct PackCacheState {
     base: Option<Arc<ResourcePackSource>>,
-    overlay: Option<(Vec<PathBuf>, Arc<ResourcePackSource>)>,
+    overlay: Option<Overlay>,
+}
+
+struct Overlay {
+    layers: Vec<(PathBuf, FileVersion)>,
+    pack: Arc<ResourcePackSource>,
 }
 
 impl PackCache {
@@ -299,6 +269,7 @@ impl PackCache {
     ) -> Result<Arc<ResourcePackSource>, String> {
         current()?;
         let mut state = self.inner.lock();
+        current()?;
         let base = match &state.base {
             Some(base) => Arc::clone(base),
             None => Arc::clone(state.base.insert(vanilla_pack()?)),
@@ -306,18 +277,33 @@ impl PackCache {
         if layers.is_empty() {
             return Ok(base);
         }
-        let key: Vec<PathBuf> = layers.iter().map(|layer| layer.path.clone()).collect();
-        if let Some((cached, overlay)) = &state.overlay
-            && cached == &key
+        if let Some(overlay) = &state.overlay
+            && overlay.layers.len() == layers.len()
+            && overlay
+                .layers
+                .iter()
+                .zip(layers)
+                .all(|((path, version), layer)| {
+                    path == &layer.path && layer.version() == Some(*version)
+                })
         {
-            return Ok(Arc::clone(overlay));
+            return Ok(Arc::clone(&overlay.pack));
         }
         state.overlay = None;
-        let merged = Arc::new(compose_resource_packs(&base, layers, |layer| {
-            read_resource_pack(&layer.path, current)
-        })?);
-        state.overlay = Some((key, Arc::clone(&merged)));
-        Ok(merged)
+        // Snapshot before reading. If metadata is unavailable, let the bounded
+        // reader diagnose the problem and never reuse an unversioned overlay.
+        let versions: Option<Vec<_>> = layers
+            .iter()
+            .map(|layer| Some((layer.path.clone(), layer.version()?)))
+            .collect();
+        current()?;
+        let pack = Arc::new(compose_layers(&base, layers, |layer| layer.load(current))?);
+        current()?;
+        state.overlay = versions.map(|layers| Overlay {
+            layers,
+            pack: Arc::clone(&pack),
+        });
+        Ok(pack)
     }
 }
 
@@ -510,7 +496,7 @@ pub(crate) fn read_schematic(
     read_file(path, "schematic", u64::MAX, current)
 }
 
-fn read_resource_pack(
+pub(crate) fn read_resource_pack(
     path: &Path,
     current: impl Fn() -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
@@ -549,16 +535,16 @@ fn read_file(
         if count == 0 {
             break;
         }
-        bytes
-            .try_reserve(count)
-            .map_err(|_| "There is not enough memory to read this file.".to_string())?;
-        bytes.extend_from_slice(&chunk[..count]);
-        if bytes.len() as u64 > max_bytes {
+        if (bytes.len() + count) as u64 > max_bytes {
             return Err(format!(
                 "Choose a {kind} smaller than {} MB.",
                 max_bytes / (1024 * 1024)
             ));
         }
+        bytes
+            .try_reserve(count)
+            .map_err(|_| "There is not enough memory to read this file.".to_string())?;
+        bytes.extend_from_slice(&chunk[..count]);
     }
     if bytes.is_empty() {
         return Err(format!("Choose a nonempty {kind}."));
@@ -567,7 +553,7 @@ fn read_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -588,8 +574,11 @@ mod tests {
                 assert_eq!(loaded.is_animated, texture.is_animated);
                 assert_eq!(loaded.frame_count, texture.frame_count);
                 assert_eq!(
-                    loaded.animation.clone().map(vanilla::Animation::from),
-                    texture.animation.clone().map(vanilla::Animation::from),
+                    loaded.animation.as_ref().map(pack_archive::Animation::from),
+                    texture
+                        .animation
+                        .as_ref()
+                        .map(pack_archive::Animation::from),
                     "{namespace}:{path}"
                 );
             }
@@ -608,7 +597,7 @@ mod tests {
         for (namespace, states) in &expected.blockstates {
             for (path, state) in states {
                 let loaded = &actual.blockstates[namespace][path];
-                use BlockstateDefinition::{Multipart, Variants};
+                use schematic_mesher::resource_pack::BlockstateDefinition::{Multipart, Variants};
                 match (loaded, state) {
                     (Variants(a), Variants(b)) => {
                         assert_eq!(
@@ -667,6 +656,76 @@ mod tests {
         .expect("preview with the texture pack stack");
         assert!(batches > 0);
         assert!(metadata.part_count > 0);
+    }
+
+    #[test]
+    fn saved_layers_reorder_and_refresh_the_preview_when_a_zip_changes() {
+        use crate::texture_packs::TexturePackLibrary;
+
+        let root = std::env::temp_dir().join(format!("preview-stack-{}", uuid::Uuid::new_v4()));
+        let library = TexturePackLibrary::new(root.clone());
+        let red = [240, 1, 2, 255];
+        let blue = [3, 4, 245, 255];
+        let green = [5, 250, 6, 255];
+        let first = library
+            .import("Red", &resource_pack(&[("stone", red)]))
+            .unwrap();
+        let second = library
+            .import("Blue", &resource_pack(&[("stone", blue), ("dirt", green)]))
+            .unwrap();
+        let path = root.join("stone.snbt");
+        std::fs::write(
+            &path,
+            br#"{DataVersion:3953,size:[2,1,1],palette:["minecraft:stone","minecraft:dirt"],data:[{pos:[0,0,0],state:"minecraft:stone"},{pos:[1,0,0],state:"minecraft:dirt"}],entities:[]}"#,
+        )
+        .unwrap();
+        let source = Source::from(path);
+        let packs = PackCache::default();
+        let preview = |layers: &[PackLayer]| {
+            let mut colors = [false; 3];
+            decode(
+                PreviewRequest {
+                    source: &source,
+                    layers,
+                    options: PreviewOptions::default(),
+                    limits: decode_limits(),
+                    max_texture_side: MAX_ATLAS_SIDE,
+                    solid: false,
+                    rules: None,
+                },
+                &packs,
+                || Ok(()),
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+                |batch| {
+                    if let Some(atlas) = batch.textures.iter().find(|texture| texture.index == 0) {
+                        let (pixels, _) = atlas.pixels.as_chunks::<4>();
+                        colors = [red, blue, green].map(|color| pixels.contains(&color));
+                    }
+                    Ok(())
+                },
+                |_, _, _| {},
+            )?;
+            Ok::<_, String>(colors)
+        };
+
+        let layers = library.layers().unwrap();
+        assert_eq!(preview(&layers).unwrap(), [true, false, true]);
+        library.set_order(&[second.id, first.id]).unwrap();
+        let layers = library.layers().unwrap();
+        assert_eq!(preview(&layers).unwrap(), [false, true, true]);
+
+        let replacement = resource_pack(&[("stone", green)]);
+        std::fs::write(&layers[0].path, &replacement).unwrap();
+        assert_eq!(preview(&layers).unwrap(), [false, false, true]);
+        let refreshed = cache::load(&layers[0].path, &replacement).unwrap();
+        assert_eq!(
+            refreshed.get_texture_pixels("minecraft:block/stone"),
+            Some(green.as_slice())
+        );
+        std::fs::remove_file(&layers[0].path).unwrap();
+        assert!(preview(&layers).unwrap_err().contains("Blue"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -783,7 +842,7 @@ mod tests {
         assert!(error.contains("Broken"), "{error}");
     }
 
-    fn resource_pack(textures: &[(&str, [u8; 4])]) -> Vec<u8> {
+    pub(crate) fn resource_pack(textures: &[(&str, [u8; 4])]) -> Vec<u8> {
         let mut files = vec![(
             "pack.mcmeta".to_owned(),
             br#"{"pack":{"pack_format":15,"description":"test"}}"#.to_vec(),

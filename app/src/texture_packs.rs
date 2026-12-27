@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::preview::PackLayer;
+use crate::preview::{self, PackLayer, cache};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,19 +77,13 @@ impl TexturePackLibrary {
         self.layers_for(&state)
     }
 
-    /// [`Self::add`]s a pack from a file at the lowest priority, so it overrides
-    /// vanilla only.
-    pub fn import(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        validate: impl FnOnce(&[u8]) -> Result<(), String>,
-    ) -> Result<TexturePack, String> {
-        self.add(name, None, bytes, <[_]>::len, validate)
+    /// Imports a local pack at the lowest priority, so it overrides vanilla only.
+    pub fn import(&self, name: &str, bytes: &[u8]) -> Result<TexturePack, String> {
+        self.add(name, None, bytes, <[_]>::len)
     }
 
-    /// Stores an archive after `validate` accepts its bytes. The pack joins the
-    /// stack enabled, at the index `place` picks from the packs already there.
+    /// Parses and stores an archive. The pack joins the stack enabled, at
+    /// the index `place` picks from the packs already there.
     /// A rejected or unsaved archive leaves no entry behind.
     pub fn add(
         &self,
@@ -97,25 +91,25 @@ impl TexturePackLibrary {
         project: Option<&str>,
         bytes: &[u8],
         place: impl FnOnce(&[TexturePack]) -> usize,
-        validate: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<TexturePack, String> {
-        validate(bytes)?;
+        let resources = preview::parse_texture_pack(name, bytes)?;
         let id = Uuid::new_v4().to_string();
         let archive = self.archive_path(&id);
         // Writing the archive can take seconds, so keep the index lock free.
         fs::create_dir_all(&self.directory)
             .map_err(|error| format!("Unable to create the texture pack folder: {error}"))?;
         let temporary = self.directory.join(format!("{id}.zip.tmp"));
-        fs::write(&temporary, bytes)
-            .map_err(|error| format!("Unable to save the texture pack: {error}"))?;
-        if let Err(error) = fs::rename(&temporary, &archive) {
+        if let Err(error) =
+            fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, &archive))
+        {
             let _ = fs::remove_file(&temporary);
             return Err(format!("Unable to save the texture pack: {error}"));
         }
-        let _guard = self.lock.lock();
+        let guard = self.lock.lock();
         let mut state = match self.load() {
             Ok(state) => state,
             Err(error) => {
+                drop(guard);
                 let _ = fs::remove_file(&archive);
                 return Err(error);
             }
@@ -129,9 +123,13 @@ impl TexturePackLibrary {
         };
         state.packs.insert(place(&state.packs), pack.clone());
         if let Err(error) = self.save(&state) {
+            drop(guard);
             let _ = fs::remove_file(&archive);
             return Err(error);
         }
+        drop(guard);
+        // Cache only committed packs, without blocking other library changes.
+        cache::store(&archive, bytes, &resources);
         Ok(pack)
     }
 
@@ -194,14 +192,17 @@ impl TexturePackLibrary {
     }
 
     pub fn remove(&self, id: &str) -> Result<TexturePackState, String> {
-        let _guard = self.lock.lock();
+        let guard = self.lock.lock();
         let mut state = self.load()?;
         let Some(position) = state.packs.iter().position(|pack| pack.id == id) else {
             return Ok(state);
         };
         state.packs.remove(position);
         self.save(&state)?;
-        let _ = fs::remove_file(self.archive_path(id));
+        drop(guard);
+        let archive = self.archive_path(id);
+        let _ = fs::remove_file(&archive);
+        cache::remove(&archive);
         Ok(state)
     }
 
@@ -311,9 +312,13 @@ fn unique_name(packs: &[TexturePack], requested: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn test_pack() -> Vec<u8> {
+    crate::preview::tests::resource_pack(&[("stone", [10, 20, 30, 255])])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use nucleation::meshing::ResourcePackSource;
     use std::path::Path;
 
     struct Fixture {
@@ -349,8 +354,9 @@ mod tests {
     fn imports_join_the_stack_enabled_at_lowest_priority() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("Cottage", b"first", |_| Ok(())).unwrap();
-        let second = library.import("Cottage", b"second", |_| Ok(())).unwrap();
+        let bytes = test_pack();
+        let first = library.import("Cottage", &bytes).unwrap();
+        let second = library.import("Cottage", &bytes).unwrap();
         assert_eq!(first.name, "Cottage");
         assert_eq!(second.name, "Cottage (2)");
         assert!(first.enabled && second.enabled);
@@ -375,17 +381,12 @@ mod tests {
 
     #[test]
     fn accepts_and_reloads_a_real_resource_pack() {
-        use litematica_preview_core::resource_pack_overlay;
-
         let fixture = Fixture::new();
         let library = fixture.library();
         let bytes = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip"))
             .expect("bundled resource pack");
-        let empty = ResourcePackSource::from_resource_pack(Default::default());
         let pack = library
-            .import("Vanilla copy", &bytes, |bytes| {
-                resource_pack_overlay(&empty, bytes).map(|_| ())
-            })
+            .import("Vanilla copy", &bytes)
             .expect("import bundled resource pack");
 
         let state = library.state().unwrap();
@@ -404,14 +405,22 @@ mod tests {
     fn rejected_archives_leave_no_entry_or_file() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        assert_eq!(
-            library
-                .import("Broken", b"broken", |_| Err("Invalid pack".into()))
-                .unwrap_err(),
-            "Invalid pack"
-        );
+        let error = library.import("Broken", b"broken").unwrap_err();
+        assert!(error.contains("Broken"), "{error}");
         assert!(library.state().unwrap().packs.is_empty());
         assert!(library.layers().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_index_save_leaves_no_archive_or_cache() {
+        let fixture = Fixture::new();
+        let library = fixture.library();
+        let blocked = fixture.root.join("library.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(library.import("Cottage", &test_pack()).is_err());
+        fs::remove_dir(blocked).unwrap();
+        assert!(library.state().unwrap().packs.is_empty());
         assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
     }
 
@@ -419,7 +428,7 @@ mod tests {
     fn failed_enable_validation_keeps_the_previous_state() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let pack = library.import("Template", b"data", |_| Ok(())).unwrap();
+        let pack = library.import("Template", &test_pack()).unwrap();
         library.set_enabled(&pack.id, false, |_| Ok(())).unwrap();
 
         let mut seen = Vec::new();
@@ -448,13 +457,14 @@ mod tests {
     fn enabling_does_not_overwrite_changes_during_validation() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let original = library.import("Original", b"original", |_| Ok(())).unwrap();
+        let bytes = test_pack();
+        let original = library.import("Original", &bytes).unwrap();
         library
             .set_enabled(&original.id, false, |_| Ok(()))
             .unwrap();
 
         let result = library.set_enabled(&original.id, true, |_| {
-            library.import("Added", b"added", |_| Ok(()))?;
+            library.import("Added", &bytes)?;
             Ok(())
         });
 
@@ -471,8 +481,9 @@ mod tests {
     fn order_rejects_unknown_and_duplicate_ids_without_saving() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("First", b"one", |_| Ok(())).unwrap();
-        let second = library.import("Second", b"two", |_| Ok(())).unwrap();
+        let bytes = test_pack();
+        let first = library.import("First", &bytes).unwrap();
+        let second = library.import("Second", &bytes).unwrap();
         let original = library.state().unwrap();
 
         assert!(
@@ -502,16 +513,34 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_pack_deletes_its_archive_and_keeps_the_rest() {
+    fn removing_a_pack_deletes_only_its_archive_and_cache() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let first = library.import("First", b"one", |_| Ok(())).unwrap();
-        let second = library.import("Second", b"two", |_| Ok(())).unwrap();
+        let bytes = test_pack();
+        let first = library.import("First", &bytes).unwrap();
+        let second = library
+            .add("Second", Some("project"), &bytes, |_| 0)
+            .unwrap();
+        let archive = library.archive_path(&first.id);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        let cached_path = fixture
+            .root
+            .join("pack-cache")
+            .join(format!("{}.pack", first.id));
+        assert!(cached_path.is_file());
+        let cached = cache::load(&archive, &bytes).expect("preprocessed local pack");
+        assert_eq!(
+            cached.get_texture_pixels("minecraft:block/stone"),
+            Some([10_u8, 20, 30, 255].as_slice())
+        );
 
         let state = library.remove(&first.id).unwrap();
         assert_eq!(state.packs.as_slice(), std::slice::from_ref(&second));
-        assert!(!fixture.root.join(format!("{}.zip", first.id)).exists());
-        assert!(fixture.root.join(format!("{}.zip", second.id)).is_file());
+        assert!(!archive.exists());
+        assert!(!cached_path.exists());
+        let remaining = library.archive_path(&second.id);
+        assert_eq!(fs::read(&remaining).unwrap(), bytes);
+        assert!(cache::load(&remaining, &bytes).is_some());
     }
 
     #[test]
@@ -585,7 +614,7 @@ mod tests {
     fn missing_enabled_archive_names_the_pack() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let pack = library.import("Cottage", b"data", |_| Ok(())).unwrap();
+        let pack = library.import("Cottage", &test_pack()).unwrap();
         fs::remove_file(fixture.root.join(format!("{}.zip", pack.id))).unwrap();
 
         let error = library.layers().unwrap_err();
@@ -597,7 +626,7 @@ mod tests {
     fn recovers_from_an_unreadable_index_without_deleting_archives() {
         let fixture = Fixture::new();
         let library = fixture.library();
-        let pack = library.import("Pack", b"data", |_| Ok(())).unwrap();
+        let pack = library.import("Pack", &test_pack()).unwrap();
         fs::write(fixture.root.join("library.json"), b"not json").unwrap();
 
         assert!(library.state().unwrap().packs.is_empty());

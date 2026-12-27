@@ -1312,6 +1312,21 @@ mod tests {
     }
 
     #[test]
+    fn world_flight_can_look_straight_up_and_down_without_moving_the_eye() {
+        let mut camera = Camera::new();
+        camera.set_world([8.0, 64.0, 8.0], 384.0, true);
+        camera.enter_flight(70.0);
+        let eye = camera.eye64();
+        for (dy, vertical) in [(-2000.0, 1.0), (2000.0, -1.0), (-2000.0, 1.0)] {
+            camera.fly_look(0.0, dy);
+            assert_vec_near(camera.forward(), [0.0, vertical, 0.0]);
+            assert_eq!(camera.eye64(), eye);
+        }
+        camera.leave_flight(|_, _| None);
+        assert!(camera.forward()[1] < 0.0);
+    }
+
+    #[test]
     fn fly_look_clamps_pitch_without_moving_the_eye() {
         let mut camera = model_camera();
         camera.enter_flight(70.0);

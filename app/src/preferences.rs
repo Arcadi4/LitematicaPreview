@@ -7,8 +7,8 @@
 //!
 //! Bindings are stored as Rune [`Chord`] specs (`"f"`, `"shift+minus"`, `"space"`), so they
 //! follow keyboard layouts through [`Chord::matches_tx`]. A whole modifier held on its own
-//! (the default Control for descending in spectator mode) is stored as `"ctrl"` and matched
-//! against Rune's `Key::Modifier` events. A chord without Shift also matches its Shift-held
+//! (Control or Shift for descending in spectator mode) is matched against Rune's
+//! `Key::Modifier` events and modifier state. A chord without Shift also matches its Shift-held
 //! form, so `f` accepts both `f` and `F`, and `left` accepts Shift+Left, which the viewer
 //! reads as a pan.
 
@@ -301,7 +301,7 @@ impl HoldKey {
         }
     }
 
-    fn from_modifier(modifier: Modifier) -> Option<Self> {
+    pub(crate) fn from_modifier(modifier: Modifier) -> Option<Self> {
         match modifier {
             Modifier::ControlLeft | Modifier::ControlRight => Some(HoldKey::Control),
             Modifier::ShiftLeft | Modifier::ShiftRight => Some(HoldKey::Shift),
@@ -309,6 +309,16 @@ impl HoldKey {
             Modifier::SuperLeft | Modifier::SuperRight => Some(HoldKey::Super),
             Modifier::Fn => Some(HoldKey::Fn),
             _ => None,
+        }
+    }
+
+    pub(crate) fn held(self, mods: Mods) -> bool {
+        match self {
+            Self::Control => mods.ctrl,
+            Self::Shift => mods.shift,
+            Self::Alt => mods.alt,
+            Self::Super => mods.logo,
+            Self::Fn => false,
         }
     }
 
@@ -771,14 +781,50 @@ impl Preferences {
         result.map_err(|error| format!("Could not save preferences: {error}"))
     }
 
+    fn stored_keys(&self, action: Action) -> &[KeyChord] {
+        self.bindings
+            .get(action.key())
+            .map_or(&[], |binding| &binding.keys)
+    }
+
+    fn keys(&self, action: Action) -> &[KeyChord] {
+        const CTRL: KeyChord = KeyChord::Hold(HoldKey::Control);
+        const SHIFT: KeyChord = KeyChord::Hold(HoldKey::Shift);
+        let keys = self.stored_keys(action);
+        // Keep Shift assignable and give saved default controls the same alias as new ones.
+        if action == Action::FlyDown
+            && keys == [CTRL]
+            && !SPECTATOR_ACTIONS
+                .iter()
+                .any(|&other| self.stored_keys(other).contains(&SHIFT))
+        {
+            &[CTRL, SHIFT]
+        } else {
+            keys
+        }
+    }
+
     pub fn binding(&self, action: Action) -> Binding {
-        self.bindings.get(action.key()).cloned().unwrap_or_default()
+        Binding {
+            keys: self.keys(action).to_vec(),
+        }
     }
 
     pub(crate) fn matches_binding(&self, action: Action, event: &KeyEvent, tx: &Tx) -> bool {
-        self.bindings
-            .get(action.key())
-            .is_some_and(|binding| binding.matches(event, tx))
+        self.keys(action).iter().any(|key| key.matches(event, tx))
+    }
+
+    pub(crate) fn matches_release(&self, action: Action, event: &KeyEvent) -> bool {
+        self.keys(action)
+            .iter()
+            .any(|key| key.matches_release(event))
+    }
+
+    pub(crate) fn flight_modifier(&self, hold: HoldKey) -> Option<Action> {
+        SPECTATOR_ACTIONS
+            .iter()
+            .copied()
+            .find(|&action| self.keys(action).contains(&KeyChord::Hold(hold)))
     }
 
     pub(crate) fn tab_shortcut(&self, event: &KeyEvent, tx: &Tx) -> Option<TabShortcut> {
@@ -813,10 +859,7 @@ impl Preferences {
             if action == Action::FlyExit {
                 continue;
             }
-            let Some(binding) = self.bindings.get(action.key()) else {
-                continue;
-            };
-            for key in &binding.keys {
+            for key in self.keys(action) {
                 match key {
                     KeyChord::Hold(HoldKey::Control) if mods.ctrl => {
                         mods.ctrl = false;
@@ -845,12 +888,7 @@ impl Preferences {
     /// Re-recording a key the action already accepts is a no-op, so the shipped aliases (F and
     /// Home for Fit, for example) survive.
     pub fn assign_binding(&mut self, action: Action, key: KeyChord) -> Result<(), Conflict> {
-        if self
-            .binding(action)
-            .keys
-            .iter()
-            .any(|bound| bound.conflicts(key))
-        {
+        if self.keys(action).iter().any(|bound| bound.conflicts(key)) {
             return Ok(());
         }
         if action.mode() == Mode::Preview
@@ -871,8 +909,7 @@ impl Preferences {
                 continue;
             }
             if self
-                .binding(*other)
-                .keys
+                .stored_keys(*other)
                 .iter()
                 .any(|bound| bound.conflicts(key))
             {
@@ -1285,6 +1322,38 @@ mod tests {
         assert_eq!(
             loaded.binding(Action::ZoomOut),
             preferences.binding(Action::ZoomOut)
+        );
+    }
+
+    #[test]
+    fn shift_descends_with_saved_defaults_but_yields_to_a_spectator_rebinding() {
+        let mut preferences: Preferences =
+            serde_json::from_str(r#"{"bindings":{"flyDown":"ctrl"}}"#).unwrap();
+        preferences = preferences.normalized();
+        let shift = KeyEvent {
+            key: Key::Modifier {
+                modifier: Modifier::ShiftRight,
+                pressed: true,
+            },
+            mods: Mods::SHIFT,
+        };
+        let tx = Tx::default();
+        assert_eq!(
+            preferences.flight_action(&shift, &tx),
+            Some(Action::FlyDown)
+        );
+        preferences
+            .assign_binding(Action::FlyForward, key_chord(&shift).unwrap())
+            .unwrap();
+        let saved = serde_json::to_vec(&preferences).unwrap();
+        let loaded = serde_json::from_slice::<Preferences>(&saved)
+            .unwrap()
+            .normalized();
+        assert_eq!(loaded.flight_action(&shift, &tx), Some(Action::FlyForward));
+        assert!(!loaded.binding(Action::FlyDown).matches(&shift, &tx));
+        assert_eq!(
+            loaded.flight_modifier(HoldKey::Control),
+            Some(Action::FlyDown)
         );
     }
 

@@ -117,7 +117,8 @@ Both need a Vulkan driver.
 | Select a tab     | <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>8</kbd>, <kbd>Ctrl</kbd>+<kbd>9</kbd> for the last tab                                          |
 | Close a tab      | <kbd>Ctrl</kbd>+<kbd>W</kbd>                                                                                                              |
 | Reset the view   | <kbd>F</kbd>                                                                                                                              |
-| Fly              | <kbd>V</kbd>, then <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, <kbd>Space</kbd> up, <kbd>Ctrl</kbd> down, <kbd>Esc</kbd> to stop |
+| Fly              | <kbd>V</kbd>, then <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> to move, <kbd>Esc</kbd> to stop                                   |
+| Rise, descend    | <kbd>Space</kbd> to rise, <kbd>Ctrl</kbd> or <kbd>Shift</kbd> to descend                                                                  |
 
 On macOS, use <kbd>⌥</kbd> for <kbd>Alt</kbd> and <kbd>⌘</kbd> for <kbd>Ctrl</kbd> when selecting or closing a tab. Use <kbd>Ctrl</kbd>+<kbd>Tab</kbd> to cycle tabs on all platforms. You can change camera, browsing and flight keys in **Preferences → Controls**.
 

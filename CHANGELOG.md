@@ -29,6 +29,7 @@
 - Drag a schematic from the sidebar into a folder or another app to copy it there.
 - Previews use the faster graphics card on computers with two.
 - When one part of the window fails to draw, it shows an error with a Try Again button and the rest keeps working, where the app used to close.
+- Fly up with Space and down with Ctrl or Shift, even while moving forward or sideways.
 
 # v1.0.0-rc.4
 

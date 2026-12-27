@@ -375,8 +375,13 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     emit(state, Event::Source(state.layout.world.version()?));
     // The resolved pack must outlive the session that borrows it.
     let pack = state.packs.resolve(&state.layers, &check)?;
+    let atlas_side = state.atlas_side.min(preview::MAX_ATLAS_SIDE);
     // Atlas packing has no cancellation hook; it is the only phase that cannot stop early.
-    let atlas = PackAtlas::build(&pack, state.atlas_side.min(preview::MAX_ATLAS_SIDE))?;
+    let atlas = if state.rules.is_some() {
+        PackAtlas::build_for_shaders(&pack, atlas_side)?
+    } else {
+        PackAtlas::build(&pack, atlas_side)?
+    };
     let materials = state.rules.is_some().then(|| atlas.material_maps(&pack));
     if let World::Folder(directory) = &state.layout.world
         && directory

@@ -1,8 +1,37 @@
-//! Sizes caches against the machine's physical memory.
+//! Automatic preview worker counts and memory budgets.
 
 use std::sync::LazyLock;
 
+use litematica_preview_core::{PreviewOptions, max_worker_threads};
+
 const MIB: usize = 1 << 20;
+
+pub(crate) fn preview_options() -> PreviewOptions {
+    static AVAILABLE: LazyLock<u8> = LazyLock::new(max_worker_threads);
+    options_for_workers(*AVAILABLE)
+}
+
+fn options_for_workers(available: u8) -> PreviewOptions {
+    let thread_count = (available >= 2).then_some(available.min(4));
+    PreviewOptions {
+        memory_limit_mb: None,
+        chunk_size: Some(32),
+        thread_count,
+        speed_first: thread_count.is_some(),
+    }
+}
+
+/// Soft limit for streamed terrain, excluding the resident atlas.
+pub(crate) fn world_budget_bytes() -> usize {
+    world_budget_for(total_bytes())
+}
+
+fn world_budget_for(total: Option<u64>) -> usize {
+    let Some(bytes) = total else {
+        return 128 * MIB;
+    };
+    (bytes / 32).clamp(64 * MIB as u64, 512 * MIB as u64) as usize
+}
 
 /// Bytes the inactive preview cache may hold: an eighth of physical memory,
 /// clamped to 512 MiB–2 GiB, or 512 MiB when the total is unknown.
@@ -15,8 +44,13 @@ pub(crate) fn parked_budget() -> usize {
     *BUDGET
 }
 
+pub(crate) fn total_bytes() -> Option<u64> {
+    static TOTAL: LazyLock<Option<u64>> = LazyLock::new(detect_total_bytes);
+    *TOTAL
+}
+
 #[cfg(target_os = "macos")]
-fn total_bytes() -> Option<u64> {
+fn detect_total_bytes() -> Option<u64> {
     let mut total: u64 = 0;
     let mut size = size_of::<u64>();
     // SAFETY: `hw.memsize` is a u64, and `size` describes exactly that buffer.
@@ -33,7 +67,7 @@ fn total_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn total_bytes() -> Option<u64> {
+fn detect_total_bytes() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find(|line| line.starts_with("MemTotal:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -41,7 +75,7 @@ fn total_bytes() -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn total_bytes() -> Option<u64> {
+fn detect_total_bytes() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: the struct is plain data; `dwLength` is set before the call reads it.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -51,6 +85,6 @@ fn total_bytes() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn total_bytes() -> Option<u64> {
+fn detect_total_bytes() -> Option<u64> {
     None
 }

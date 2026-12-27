@@ -1,5 +1,5 @@
-//! The preferences page: appearance, camera feel, key bindings, preview workers, and update
-//! behaviour. Every change queues a save through `App::save_preferences`.
+//! The preferences page: appearance, library, world previews, controls, and updates.
+//! Every change queues a save through `App::save_preferences`.
 //!
 //! The window's sidebar lists the [`PreferencesSection`]s and the main pane shows the selected
 //! one. List sections use [`group`]s of [`setting`] rows.
@@ -23,8 +23,7 @@ use crate::app::App;
 use crate::icons::Icon;
 use crate::preferences::{
     Action, Conflict, KeyChord, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY,
-    Mode, PreviewSettings, Theme, WorldBackground, WorldSettings, key_chord,
-    key_chord_from_physical,
+    Mode, Theme, WorldBackground, WorldSettings, key_chord, key_chord_from_physical,
 };
 use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
@@ -48,17 +47,15 @@ pub(crate) enum PreferencesSection {
     Library,
     WorldPreviews,
     Controls,
-    Performance,
     Updates,
 }
 
 impl PreferencesSection {
-    const ALL: [PreferencesSection; 6] = [
+    const ALL: [PreferencesSection; 5] = [
         PreferencesSection::Appearance,
         PreferencesSection::Library,
         PreferencesSection::WorldPreviews,
         PreferencesSection::Controls,
-        PreferencesSection::Performance,
         PreferencesSection::Updates,
     ];
 
@@ -68,7 +65,6 @@ impl PreferencesSection {
             PreferencesSection::Library => "Library",
             PreferencesSection::Controls => "Controls",
             PreferencesSection::WorldPreviews => "World Previews",
-            PreferencesSection::Performance => "Performance",
             PreferencesSection::Updates => "Updates",
         }
     }
@@ -79,7 +75,6 @@ impl PreferencesSection {
             PreferencesSection::Library => Icon::OpenFolder.glyph(),
             PreferencesSection::Controls => Icon::Keyboard.glyph(),
             PreferencesSection::WorldPreviews => Icon::Globe.glyph(),
-            PreferencesSection::Performance => Icon::Gauge.glyph(),
             PreferencesSection::Updates => Icon::ArrowDownload.glyph(),
         }
     }
@@ -181,7 +176,6 @@ fn section(s: &App, k: &Kit) -> El {
         PreferencesSection::Library => vec![library(s, k)],
         PreferencesSection::WorldPreviews => world_previews(s, k),
         PreferencesSection::Controls => controls(s, k),
-        PreferencesSection::Performance => performance(s, k),
         PreferencesSection::Updates => updates(s, k),
     };
     k.scroll_bar(
@@ -573,11 +567,94 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         )),
     );
     vec![
+        world_streaming(s, k),
         sun,
         background,
         projection(s, k, PreviewChoice::World, "World projection"),
         transitions,
     ]
+}
+
+fn world_streaming(s: &App, k: &Kit) -> El {
+    let world = &s.preferences.world;
+    let streaming = toggle_setting(
+        k,
+        "world-streaming",
+        "Stream nearby regions",
+        "Load neighbouring region files as you move through the world.",
+        world.enabled,
+        false,
+        |s: &mut App| {
+            let enabled = !s.preferences.world.enabled;
+            s.preferences.set_world_enabled(enabled);
+            s.save_preferences();
+        },
+    );
+    let distance = slider_setting(
+        k,
+        SliderSetting {
+            key: "world-render-distance",
+            label: "Render distance",
+            description: &format!(
+                "Horizontal radius around the camera: {} blocks at 16 blocks per chunk.",
+                world.render_distance * WorldSettings::COLUMN_BLOCKS
+            ),
+            readout: format!("{} chunks", world.render_distance),
+            value: world.render_distance as f32,
+            range: WorldSettings::MIN_DISTANCE as f32..=WorldSettings::MAX_DISTANCE as f32,
+            step: 1.0,
+            disabled: !world.enabled,
+            set: |s, distance| s.preferences.set_world_distance(distance as u32),
+        },
+    );
+    let fog = toggle_setting(
+        k,
+        "world-fog",
+        "Distance fog",
+        "Soften distant terrain edges while keeping nearby cut faces clear.",
+        world.fog,
+        !world.enabled,
+        |s: &mut App| {
+            s.preferences.world.fog = !s.preferences.world.fog;
+            s.save_preferences();
+            s.request_frame();
+        },
+    );
+    let footer = row()
+        .key("world-footer")
+        .w_full()
+        .gap(16.0)
+        .center_y()
+        .child(
+            note(k, "Changes apply to the active world.")
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            Button::new("Reset streaming settings")
+                .icon(Icon::Refresh.glyph())
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut App| {
+                    let defaults = WorldSettings::default();
+                    let world = &mut s.preferences.world;
+                    world.enabled = defaults.enabled;
+                    world.render_distance = defaults.render_distance;
+                    world.fog = defaults.fog;
+                    s.notice = Some("Streaming settings reset.".to_owned());
+                    s.save_preferences();
+                    s.request_frame();
+                })
+                .build(k)
+                .key("reset-streaming-settings"),
+        );
+    group(
+        k,
+        "streaming",
+        Some("World streaming"),
+        vec![streaming, distance, fog],
+        Some(footer),
+    )
 }
 
 pub(crate) const TIME_LABEL: &str = "Time of day";
@@ -1156,222 +1233,6 @@ fn clear(s: &mut App, action: Action, tx: &mut Tx) {
     s.notice = Some(message.clone());
     s.save_preferences();
     tx.announce(message, LiveRegion::Polite);
-}
-
-fn performance(s: &App, k: &Kit) -> Vec<El> {
-    let preview = s.preferences.preview;
-    let chunking_description = if preview.multithreading_enabled {
-        "Smaller chunks reduce peak meshing memory and allow cancellation between chunks. Turn off multithreading to change this."
-    } else {
-        "Smaller chunks reduce peak meshing memory and allow cancellation between chunks."
-    };
-    let chunking = toggle_setting(
-        k,
-        "chunking",
-        "Separate geometry into chunks",
-        chunking_description,
-        preview.chunking_enabled,
-        preview.multithreading_enabled,
-        |s: &mut App| {
-            let enabled = !s.preferences.preview.chunking_enabled;
-            s.preferences.set_chunking(enabled);
-            s.save_preferences();
-        },
-    );
-    let chunk_size = slider_setting(
-        k,
-        SliderSetting {
-            key: "chunk-size",
-            label: "Chunk size",
-            description: "The edge length, in blocks, of each geometry chunk.",
-            readout: preview.chunk_size.to_string(),
-            value: chunk_size_index(preview.chunk_size),
-            range: 0.0..=(PreviewSettings::CHUNK_SIZES.len() - 1) as f32,
-            step: 1.0,
-            disabled: !preview.chunking_enabled,
-            set: |s, index| {
-                s.preferences
-                    .set_chunk_size(PreviewSettings::CHUNK_SIZES[index as usize]);
-            },
-        },
-    );
-    let multithreading_description = if preview.chunking_enabled {
-        "Uses more CPU cores while preparing and meshing a schematic."
-    } else {
-        "Uses more CPU cores while preparing and meshing a schematic. Turn on chunking to use multithreading."
-    };
-    let multithreading = toggle_setting(
-        k,
-        "multithreading",
-        "Enable multithreading",
-        multithreading_description,
-        preview.multithreading_enabled,
-        !preview.chunking_enabled,
-        |s: &mut App| {
-            let enabled = !s.preferences.preview.multithreading_enabled;
-            s.preferences.set_multithreading(enabled);
-            s.save_preferences();
-        },
-    );
-    let threaded = preview.chunking_enabled && preview.multithreading_enabled;
-    let thread_count = slider_setting(
-        k,
-        SliderSetting {
-            key: "threads",
-            label: "Worker threads",
-            description: if threaded {
-                "The number of worker threads used while meshing."
-            } else {
-                "The number of worker threads used while meshing. Unavailable while chunking or multithreading is off."
-            },
-            readout: preview.thread_count.to_string(),
-            value: f32::from(preview.thread_count),
-            range: f32::from(PreviewSettings::MIN_THREADS)
-                ..=f32::from(PreviewSettings::MAX_THREADS),
-            step: 1.0,
-            disabled: !threaded,
-            set: |s, count| s.preferences.set_thread_count(count as u8),
-        },
-    );
-    let footer = row()
-        .key("preview-footer")
-        .w_full()
-        .gap(16.0)
-        .center_y()
-        .child(
-            note(k, "Changes apply the next time you open a schematic.")
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            Button::new("Reset preview settings")
-                .icon(Icon::Refresh.glyph())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut App| {
-                    s.preferences.preview = PreviewSettings::default();
-                    s.notice = Some("Preview settings reset.".to_owned());
-                    s.save_preferences();
-                })
-                .build(k)
-                .key("reset-preview-settings"),
-        );
-    let world_enabled = s.preferences.world.enabled;
-    let world_distance = s.preferences.world.render_distance;
-    let world_memory = s.preferences.world.memory_mb;
-    let world_streaming = toggle_setting(
-        k,
-        "world-streaming",
-        "Stream nearby regions",
-        "Load full-height columns as you move horizontally. Applies to neighbouring Anvil files in a region/ folder.",
-        world_enabled,
-        false,
-        |s: &mut App| {
-            let enabled = !s.preferences.world.enabled;
-            s.preferences.set_world_enabled(enabled);
-            s.save_preferences();
-        },
-    );
-    let world_distance_slider = slider_setting(
-        k,
-        SliderSetting {
-            key: "world-render-distance",
-            label: "Render distance",
-            description: &format!(
-                "Horizontal radius around the camera: {} blocks at 16 blocks per chunk.",
-                world_distance * WorldSettings::COLUMN_BLOCKS
-            ),
-            readout: format!("{world_distance} chunks"),
-            value: world_distance as f32,
-            range: WorldSettings::MIN_DISTANCE as f32..=WorldSettings::MAX_DISTANCE as f32,
-            step: 1.0,
-            disabled: !world_enabled,
-            set: |s, distance| s.preferences.set_world_distance(distance as u32),
-        },
-    );
-    let world_fog = toggle_setting(
-        k,
-        "world-fog",
-        "Distance fog",
-        "Soften distant terrain edges while keeping nearby cut faces clear.",
-        s.preferences.world.fog,
-        !world_enabled,
-        |s: &mut App| {
-            s.preferences.world.fog = !s.preferences.world.fog;
-            s.save_preferences();
-            s.request_frame();
-        },
-    );
-    let world_memory_slider = slider_setting(
-        k,
-        SliderSetting {
-            key: "world-memory-budget",
-            label: "Memory budget",
-            description: "Reduce the loaded radius when terrain exceeds this budget.",
-            readout: format!("{world_memory} MiB"),
-            value: world_memory as f32,
-            range: WorldSettings::MIN_MEMORY_MB as f32..=WorldSettings::MAX_MEMORY_MB as f32,
-            step: 64.0,
-            disabled: !world_enabled,
-            set: |s, memory| s.preferences.set_world_memory(memory as u32),
-        },
-    );
-    let world_footer = row()
-        .key("world-footer")
-        .w_full()
-        .gap(16.0)
-        .center_y()
-        .child(
-            note(k, "Changes apply to the active world.")
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            Button::new("Reset world settings")
-                .icon(Icon::Refresh.glyph())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut App| {
-                    let defaults = WorldSettings::default();
-                    let world = &mut s.preferences.world;
-                    world.enabled = defaults.enabled;
-                    world.render_distance = defaults.render_distance;
-                    world.fog = defaults.fog;
-                    world.memory_mb = defaults.memory_mb;
-                    s.notice = Some("World settings reset.".to_owned());
-                    s.save_preferences();
-                })
-                .build(k)
-                .key("reset-world-settings"),
-        );
-    vec![
-        group(
-            k,
-            "preview",
-            Some("Preview preparation"),
-            vec![chunking, chunk_size, multithreading, thread_count],
-            Some(footer),
-        ),
-        group(
-            k,
-            "world",
-            Some("Minecraft worlds"),
-            vec![
-                world_streaming,
-                world_distance_slider,
-                world_fog,
-                world_memory_slider,
-            ],
-            Some(world_footer),
-        ),
-    ]
-}
-
-fn chunk_size_index(size: u32) -> f32 {
-    PreviewSettings::CHUNK_SIZES
-        .iter()
-        .position(|chunk| *chunk == size)
-        .unwrap_or_default() as f32
 }
 
 fn updates(s: &App, k: &Kit) -> Vec<El> {
@@ -2183,39 +2044,51 @@ mod tests {
     }
 
     #[test]
-    fn resetting_world_performance_keeps_the_world_preview_and_cut_choices() {
+    fn world_streaming_saves_changes_disables_dependents_and_resets_only_its_settings() {
         use rune::{Env, Runtime};
 
         use crate::app::Page;
 
         let mut app = test_app();
         app.page = Page::Preferences;
-        app.preferences_section = PreferencesSection::Performance;
+        app.preferences_section = PreferencesSection::WorldPreviews;
+        app.preferences.world_orthographic = false;
         app.preferences.world = WorldSettings {
-            enabled: false,
-            render_distance: WorldSettings::MAX_DISTANCE,
-            fog: false,
-            memory_mb: WorldSettings::MAX_MEMORY_MB,
             background: WorldBackground::Sky,
             sun_minute: WorldSettings::MIN_SUN_MINUTE,
             highlight_cut: false,
             transition: ColumnTransition::Grow,
+            ..WorldSettings::default()
         };
         let mut runtime =
-            Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
+            Runtime::new(app, crate::view::view, (1120.0, 520.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        reveal(&mut runtime, "Reset world settings");
-        press(&mut runtime, "Reset world settings");
+        runtime.focus_by_role("slider", "Render distance");
+        runtime.key(key_event(Key::Left));
+        runtime.frame(0.0);
+        assert_eq!(saved_preferences(&runtime.state).world.render_distance, 23);
+        press(&mut runtime, "Distance fog");
+        press(&mut runtime, "Stream nearby regions");
         let saved = saved_preferences(&runtime.state).world;
+        assert!(!saved.enabled);
+        assert_eq!(saved.render_distance, 23);
+        assert!(!saved.fog);
+
+        press(&mut runtime, "Render distance");
+        press(&mut runtime, "Distance fog");
+        assert_eq!(runtime.state.preferences.world.render_distance, 23);
+        assert!(!runtime.state.preferences.world.fog);
+
+        press(&mut runtime, "Reset streaming settings");
+        let saved = saved_preferences(&runtime.state);
         remove_preferences(&runtime.state);
-        let defaults = WorldSettings::default();
-        assert_eq!(saved.enabled, defaults.enabled);
-        assert_eq!(saved.render_distance, defaults.render_distance);
-        assert_eq!(saved.fog, defaults.fog);
-        assert_eq!(saved.memory_mb, defaults.memory_mb);
-        assert_eq!(saved.background, WorldBackground::Sky);
-        assert_eq!(saved.sun_minute, WorldSettings::MIN_SUN_MINUTE);
-        assert!(!saved.highlight_cut);
-        assert_eq!(saved.transition, ColumnTransition::Grow);
+        assert!(saved.world.enabled);
+        assert_eq!(saved.world.render_distance, 24);
+        assert!(saved.world.fog);
+        assert_eq!(saved.world.background, WorldBackground::Sky);
+        assert_eq!(saved.world.sun_minute, WorldSettings::MIN_SUN_MINUTE);
+        assert!(!saved.world.highlight_cut);
+        assert_eq!(saved.world.transition, ColumnTransition::Grow);
+        assert!(!saved.world_orthographic);
     }
 }

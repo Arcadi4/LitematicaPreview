@@ -47,7 +47,6 @@ fluent_icons! {
     Delete => "delete",
     Cube => "cube",
     Keyboard => "keyboard",
-    Gauge => "gauge",
     Color => "color",
     ReorderDots => "re_order_dots_vertical",
 }

@@ -211,7 +211,6 @@ pub(crate) struct Start<'a> {
     pub dispatch: crate::app::Dispatch,
     pub view: View,
     pub atlas_side: u32,
-    pub thread_count: Option<u8>,
     pub packs: preview::PackCache,
     /// Mesh for a shader pack, in the layout its programs read.
     pub rules: Option<Arc<PackRules>>,
@@ -231,7 +230,6 @@ impl Streamer {
             view: start.view,
             heights: Arc::clone(&heights),
             atlas_side: start.atlas_side,
-            thread_count: start.thread_count,
             packs: start.packs,
             rules: start.rules,
         };
@@ -337,7 +335,6 @@ struct State {
     view: View,
     heights: Arc<RwLock<Heightfield>>,
     atlas_side: u32,
-    thread_count: Option<u8>,
     packs: preview::PackCache,
     rules: Option<Arc<PackRules>>,
 }
@@ -398,13 +395,10 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         );
     }
     let mut settings = state.settings.clone();
-    let mut budget = budget_bytes(&settings);
     let options = RegionSessionOptions {
         preview: PreviewOptions {
-            memory_limit_mb: None,
             chunk_size: Some(WIDTH as u16),
-            thread_count: state.thread_count,
-            speed_first: state.thread_count.is_some(),
+            ..crate::memory::preview_options()
         },
         limits: preview::stream_decode_limits(),
         caps: true,
@@ -458,7 +452,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
     } else {
         0
     };
-    budget = budget.saturating_add(atlas_bytes);
+    let budget = crate::memory::world_budget_bytes().saturating_add(atlas_bytes);
 
     let mut last_info = Instant::now()
         .checked_sub(INFO_INTERVAL)
@@ -533,9 +527,6 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
             continue;
         }
         info_dirty |= was_paused;
-        if settings_dirty {
-            budget = budget_bytes(&settings).saturating_add(atlas_bytes);
-        }
         if settings_dirty || view_dirty {
             let radius = settings.block_radius();
             let resident = |(x, z)| session.core.is_resident((x, 0, z));
@@ -655,9 +646,7 @@ fn apply_command(
         }
         Command::Settings(next) => {
             let next = next.sanitized();
-            if next.render_distance != settings.render_distance
-                || next.memory_mb != settings.memory_mb
-            {
+            if next.render_distance != settings.render_distance {
                 *settings = next;
                 *settings_dirty = true;
             }
@@ -936,11 +925,6 @@ pub(crate) fn focus_column([x, _, z]: [impl Into<f64>; 3]) -> Column {
         (x.into() / size).floor() as i32,
         (z.into() / size).floor() as i32,
     )
-}
-
-fn budget_bytes(settings: &WorldSettings) -> usize {
-    let megabytes = settings.memory_mb.max(WorldSettings::MIN_MEMORY_MB);
-    (megabytes as usize).saturating_mul(1024 * 1024)
 }
 
 #[cfg(test)]

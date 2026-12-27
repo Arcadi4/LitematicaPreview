@@ -419,7 +419,6 @@ pub(crate) struct App {
     noticed: Option<Option<FileVersion>>,
     scene_visible: bool,
     cacheable: bool,
-    mesh_settings: (bool, u32),
     projections: [bool; 2],
     /// Streaming switch at the last load, so toggling it reloads the tab.
     world_enabled: bool,
@@ -526,10 +525,6 @@ impl App {
         let auto_check_pending = preferences.auto_update && !cfg!(debug_assertions);
         let update_choice = (preferences.auto_update, preferences.update_source);
         let world_enabled = preferences.world.enabled;
-        let mesh_settings = (
-            preferences.preview.chunking_enabled,
-            preferences.preview.chunk_size,
-        );
         Self {
             diorama: Diorama::new(preferences.world.sun_minute),
             projections: [
@@ -561,7 +556,6 @@ impl App {
             noticed: None,
             scene_visible: false,
             cacheable: true,
-            mesh_settings,
             world_enabled,
             stream_view: None,
             scene_size: None,
@@ -1834,7 +1828,7 @@ impl App {
             return;
         };
         let scene = Arc::new(Mutex::new(forked));
-        let options = self.preferences.preview_options();
+        let options = crate::memory::preview_options();
         let (max_texture_side, upload) = {
             let scene = scene.lock();
             (
@@ -2190,7 +2184,6 @@ impl App {
         tab.world = Some(layout.world.clone());
         tab.set_world_layers(layout.layers);
         let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
-        let options = self.preferences.preview_options();
         let start = world::Start {
             load_id,
             layout,
@@ -2201,7 +2194,6 @@ impl App {
             dispatch,
             view,
             atlas_side,
-            thread_count: options.thread_count,
             packs: self.parsed_packs.clone(),
             rules: self.pack_rules(),
         };
@@ -2725,28 +2717,11 @@ impl App {
             streamer.set_settings(self.preferences.world.clone());
         }
         let enabled = self.preferences.world.enabled;
-        let mesh = (
-            self.preferences.preview.chunking_enabled,
-            self.preferences.preview.chunk_size,
-        );
-        let chunks_changed = std::mem::replace(&mut self.mesh_settings, mesh) != mesh;
-        if chunks_changed && self.streamer.is_none() {
-            self.cacheable = false;
-        }
-        let toggled = std::mem::replace(&mut self.world_enabled, enabled) != enabled;
-        if chunks_changed {
-            self.oversized.clear();
-        }
-        if toggled || chunks_changed {
-            self.gpu.lock().parked.retain(|entry| match &entry.key {
-                CacheKey::World(_) => !toggled,
-                CacheKey::File(source) => {
-                    !chunks_changed && !(toggled && source.region().is_some())
-                }
-            });
+        if std::mem::replace(&mut self.world_enabled, enabled) != enabled {
+            self.gpu.lock().parked.retain(
+                |entry| matches!(&entry.key, CacheKey::File(source) if source.region().is_none()),
+            );
             self.reap_loader();
-        }
-        if toggled {
             // A region opened alone sits at its own origin, so its framing never fits the world.
             let camera = self.new_camera(false);
             self.library.set_streaming(enabled);
@@ -3677,7 +3652,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_change_invalidates_only_file_cache_and_keeps_active_preview() {
+    fn changing_schematic_projection_keeps_active_and_parked_previews() {
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
         };
@@ -3691,13 +3666,17 @@ mod tests {
             .lock()
             .set_scene(Some(Arc::new(Mutex::new(factory))));
         let id = app.load_id;
-        app.preferences.preview.chunk_size ^= 1;
+        app.preferences.schematic_orthographic ^= true;
         app.apply_preview_preferences();
+        assert_eq!(
+            app.tabs[0].camera.is_orthographic(),
+            app.preferences.schematic_orthographic
+        );
         assert_eq!(app.load_id, id);
         assert!(matches!(app.preview, Preview::Ready(_)));
         app.park_preview();
         let gpu = app.gpu.lock();
-        assert_eq!(gpu.parked.len(), 1);
+        assert_eq!(gpu.parked.len(), 3);
         assert!(matches!(gpu.parked[0].key, CacheKey::World(_)));
     }
 

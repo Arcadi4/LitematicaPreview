@@ -1405,7 +1405,6 @@ impl App {
             self.library.tree.clear_selection();
             return;
         }
-        let streaming = self.preferences.world.enabled;
         let path = match &source {
             Source::Demo(_) => {
                 self.list(Library::demos());
@@ -1413,7 +1412,7 @@ impl App {
                 return;
             }
             Source::Woodlands(..) => {
-                self.list(Library::woodlands(streaming));
+                self.list(Library::woodlands(self.preferences.world.enabled));
                 self.library.reveal(&source, tx);
                 return;
             }
@@ -1425,7 +1424,7 @@ impl App {
                 if s.active_tab().is_some_and(|tab| tab.source == source)
                     && let Ok(files) = files
                 {
-                    s.list(Library::files(files, streaming));
+                    s.list(Library::files(files, s.preferences.world.enabled));
                     s.library.reveal(&source, tx);
                 }
             },

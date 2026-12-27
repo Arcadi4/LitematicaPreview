@@ -1,6 +1,6 @@
 use super::{
-    Camera, DEFAULT_PITCH, DEFAULT_YAW, FLY_LOOK_SPEED, FLY_SPEED, PITCH_LIMIT, Point, Vec3, dot3,
-    mul3, normalize3, offset, relative, sub3,
+    Camera, Command, DEFAULT_PITCH, DEFAULT_YAW, FLY_LOOK_SPEED, FLY_SPEED, PITCH_LIMIT, Point,
+    Vec3, dot3, mul3, normalize3, offset, relative, sub3,
 };
 
 #[derive(Clone, Copy)]
@@ -89,13 +89,7 @@ impl Camera {
 
     /// Span at the pivot is identical under either lens.
     pub(crate) fn set_orthographic(&mut self, enabled: bool) {
-        if self.orthographic != enabled {
-            self.motion = None;
-            self.orthographic = enabled;
-            if self.has_model {
-                self.fitted_distance = self.fitting_distance();
-            }
-        }
+        self.orthographic = enabled;
     }
 
     pub(crate) fn preset(&mut self, preset: Preset) {
@@ -105,7 +99,12 @@ impl Camera {
             Preset::Front => (0.0, 0.0),
         };
         self.set_orientation(yaw, pitch);
-        self.set_orthographic(true);
+    }
+
+    pub(crate) fn animate_preset(&mut self, preset: Preset, now: f64) {
+        let from = self.pose();
+        self.preset(preset);
+        self.animate_from(from, now, Command::Preset);
     }
 
     pub(super) fn minimum_pitch(&self) -> f32 {
@@ -270,7 +269,8 @@ impl Camera {
             let span_limit = 2.0 * world.radius * perspective / self.aspect.hypot(sin.recip());
             (0.5, span_limit / (2.0 * self.half_fov_tan()))
         } else {
-            (self.fitted_distance * 0.05, self.fitted_distance * 8.0)
+            let fit = self.fitting_distance();
+            (fit * 0.05, fit * 8.0)
         };
         // Preserve an out-of-range view when final geometry or render distance shrinks.
         let distance =

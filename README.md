@@ -32,7 +32,7 @@ A free desktop app that works offline, with Minecraft's textures included. It op
 
 See your build in the light of an Iris or OptiFine shader pack, at any time of day. The picture above uses Photon.
 
-Download Photon, Complementary, BSL and other recommended packs from Modrinth inside the app, or import a ZIP. Packs work in the perspective view.
+Download Photon, Complementary, BSL and other recommended packs from Modrinth inside the app, or import a ZIP. Select a pack to use it in perspective view.
 
 ### Cut builds and worlds open
 
@@ -63,7 +63,8 @@ Open a folder to see every schematic and world below it, with thumbnails for sch
 - Turn the camera while a large build still loads, piece by piece.
 - Download recommended texture packs or import your own, and drag them into order.
 - Copy the view as a picture, or save it as PNG or JPEG.
-- Switch between perspective and orthographic, or jump to the isometric or top view.
+- Choose a camera angle without changing projection. Use **Camera** to switch between perspective and orthographic.
+- Choose packs from the menus beside **Textures** and **Shaders**. Click either label to compare with the built-in textures or lighting without losing your selection.
 
 ## Install
 
@@ -106,10 +107,15 @@ Both need a Vulkan driver.
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | Open             | Drop files or a folder on the window                                                                                                      |
 | Turn, move, zoom | Left drag, right drag, scroll                                                                                                             |
+| Orbit, pan       | Arrow keys, <kbd>Shift</kbd> + arrow keys                                                                                                |
+| Browse files     | <kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>Alt</kbd>+<kbd>→</kbd> in the preview                                                                |
+| Cycle tabs       | <kbd>Ctrl</kbd>+<kbd>Tab</kbd>, with <kbd>Shift</kbd> to go back                                                                          |
+| Select a tab     | <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>8</kbd>, <kbd>Ctrl</kbd>+<kbd>9</kbd> for the last tab                                          |
+| Close a tab      | <kbd>Ctrl</kbd>+<kbd>W</kbd>                                                                                                              |
 | Reset the view   | <kbd>F</kbd>                                                                                                                              |
 | Fly              | <kbd>V</kbd>, then <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, <kbd>Space</kbd> up, <kbd>Ctrl</kbd> down, <kbd>Esc</kbd> to stop |
 
-You can change the keys in the preferences.
+On macOS, use <kbd>⌥</kbd> for <kbd>Alt</kbd> and <kbd>⌘</kbd> for <kbd>Ctrl</kbd> when selecting or closing a tab. Use <kbd>Ctrl</kbd>+<kbd>Tab</kbd> to cycle tabs on all platforms. You can change camera, browsing and flight keys in **Preferences → Controls**.
 
 ## Limits
 

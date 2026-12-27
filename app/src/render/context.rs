@@ -477,6 +477,14 @@ impl LiveScene {
         }
     }
 
+    /// Bypasses the pack for both live frames and captures without dropping its GPU resources.
+    pub(crate) fn set_shader_paused(&mut self, paused: bool) {
+        if self.pack.paused != paused {
+            self.pack.paused = paused;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Whether the shader pack wants more frames of an unchanged scene, for effects that build up
     /// over time.
     pub(crate) fn pack_settling(&self) -> bool {

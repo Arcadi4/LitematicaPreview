@@ -2,33 +2,36 @@ use std::hash::Hash;
 
 use litematica_preview_core::Liquid;
 use rune::{
-    Cursor, Cx, Edge, Effect, El, Key, Phase, PointerButton, Spring, SpringPair, Stagger,
-    TextStyle, Transition, Tx, col, el, icon, row, text,
+    Cursor, Cx, Effect, El, Key, Phase, PointerButton, Spring, SpringPair, Stagger, TextStyle,
+    Transition, Tx, WheelEvent, col, el, icon, row, text,
 };
 use rune_kit::shell::{
-    Page as ShellPage, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation, TabOverflow,
-    TabStrip, Toolbar,
+    Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation,
+    TabOverflow, TabStrip, Toolbar, toolbar_height,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    Placement, Spinner, TextInput, Toast, ToastRegion,
+    Button, ButtonVariant, ControlSize, CopyButton, Divider, IconButton, IconButtonMetrics,
+    IconButtonVariant, Kit, Menu, MenuItem, Placement, Spinner, TextInput, Toast, ToastRegion,
 };
 
-use crate::app::{App, Capture, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
+use crate::app::{App, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
 use crate::formats;
 use crate::icons::Icon;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
 use crate::section::{self, Bounds, LayerRange, Overlay, Rail};
-use crate::{library_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
+use crate::shader_packs_ui::ShaderStatus;
+use crate::source::Source;
+use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
 const TAB_RADIUS: f32 = 6.0;
-/// Rune Kit's title bar height, Large toggle size, and the gap to a control beside it.
-const TITLEBAR_HEIGHT: f32 = 48.0;
-const TOGGLE_SIZE: f32 = 28.0;
+const FRAME_INSET: f32 = 8.0;
+/// Leave room for the preview toolbar and the controls beside preference labels.
+const MIN_MAIN_WIDTH: f32 = 464.0;
+const RAIL_INSET: f32 = 12.0;
 const TOGGLE_GAP: f32 = 8.0;
 const PAGE_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0));
 const OVERLAY_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.14, 0.0), Spring::new(0.10, 0.0));
@@ -75,7 +78,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         Page::TexturePacks => "page-texture-packs",
         Page::ShaderPacks => "page-shader-packs",
     };
-    let mut layers = vec![toasts(s, &kit)];
+    let mut layers = vec![toasts(s, cx, &kit)];
     let base = match s.page {
         Page::Viewer => split(s, cx, &kit, &mut layers),
         Page::Preferences => preferences(s, cx, &kit),
@@ -185,6 +188,73 @@ pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: &str) -> El {
         .child(text(detail).font(kit.ty.small).color(kit.c.text_muted))
 }
 
+/// `range` remembers the requested width across narrower layouts. Keep the original
+/// upper bound per window so the live pane can use the same range as the grip.
+fn window_sidebar(s: &App, cx: &Cx<App>) -> PaneState {
+    struct SidebarMax(f32);
+    let mut pane = s.sidebar;
+    let configured = rune::runtime_slot(|| SidebarMax(pane.max_width()), None);
+    let max = configured.borrow().0;
+    if pane.max_width() == max {
+        pane = pane.with_width(pane.width());
+    }
+    let limit = (cx.window_width() - FRAME_INSET - MIN_MAIN_WIDTH).floor();
+    pane.range(pane.min_width(), max.min(limit))
+}
+
+fn window_split(s: &App, cx: &Cx<App>, kit: &Kit, main: El, sidebar: El, toolbar: Toolbar) -> El {
+    let preferences = s.page == Page::Preferences;
+    let viewer_open = s.sidebar.is_open();
+    let pane = window_sidebar(s, cx).auto_collapse(!preferences);
+    let mut shown = pane;
+    if preferences {
+        shown.set_open(true);
+    }
+    let split = SplitView::new(main)
+        .sidebar(
+            &shown,
+            move |s: &mut App| {
+                // Rune opens a pane as it resizes. Preferences must not open the viewer's.
+                if preferences && s.sidebar.is_resizing() {
+                    s.sidebar.set_open(viewer_open);
+                }
+                &mut s.sidebar
+            },
+            sidebar,
+        )
+        .on_sidebar_width_change(|s: &mut App, width| {
+            s.sidebar = s.sidebar.with_width(width);
+        })
+        .toolbar(toolbar)
+        .titlebar_inset(cx.titlebar_inset())
+        .frame_inset(FRAME_INSET)
+        .sidebar_padding(16.0, 12.0)
+        .reduced_motion(cx.is_reduced_motion());
+    // Keep the draggable title bar and the collapsed sidebar's actions inside the welcome card.
+    let split = if !preferences && s.tabs.is_empty() {
+        split.toolbar_in_panel()
+    } else {
+        split
+    };
+    let split = if preferences {
+        split.hide_sidebar_toggle()
+    } else {
+        split.sidebar_toggle(
+            SidebarToggle::new()
+                .size(ControlSize::Large)
+                .edge(16.0)
+                .gap(4.0)
+                .in_header()
+                .shortcut(""),
+        )
+    };
+    split.build(kit).on_layout_tx(move |s: &mut App, _, tx| {
+        // Seed Rune's next grip press from the width already used for this layout.
+        s.sidebar = pane;
+        tx.live_only();
+    })
+}
+
 fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let main = contained(kit, "viewer-body", s.active, layers, |layers| {
         viewer(s, kit, layers)
@@ -243,41 +313,24 @@ fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     if !s.tabs.is_empty() {
         sidebar = sidebar.child(home_button(kit));
     }
-    let mut split = SplitView::new(main)
-        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar)
-        .toolbar(toolbar)
-        .titlebar_inset(cx.titlebar_inset())
-        .frame_inset(8.0)
-        .sidebar_padding(16.0, 12.0)
-        .sidebar_toggle(
-            SidebarToggle::new()
-                .size(ControlSize::Large)
-                .edge(16.0)
-                .gap(4.0)
-                .in_header()
-                .shortcut(""),
-        )
-        .reduced_motion(cx.is_reduced_motion());
-    if s.tabs.is_empty() {
-        split = split.toolbar_in_panel();
-    }
-    split.build(kit)
+    window_split(s, cx, kit, main, sidebar, toolbar)
 }
 
 /// Sits in the title bar, beside the sidebar toggle.
 fn home_button(kit: &Kit) -> El {
+    let size = IconButtonMetrics::kit(kit).large.size;
     IconButton::new(Icon::Home.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
-        .label("Home")
-        .help("Close all tabs and return to home")
+        .label("Close all tabs")
+        .help("Close all tabs and return home")
         .on_press(|s: &mut App| s.home())
         .build(kit)
         .key("sidebar-home")
         .pin(
             None,
-            Some(-(TITLEBAR_HEIGHT + TOGGLE_SIZE) / 2.0),
-            Some(TOGGLE_SIZE + TOGGLE_GAP),
+            Some(-(toolbar_height(kit) + size) / 2.0),
+            Some(size + TOGGLE_GAP),
             None,
         )
 }
@@ -297,7 +350,8 @@ fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     if s.active.is_some() {
         viewer = viewer.child(
             stage_caption(s, kit)
-                .unwrap_or_else(|| preview_metadata(s, kit))
+                .transition(instant_exit(Transition::opacity().springs(OVERLAY_SPRINGS)))
+                .instant_changes()
                 .absolute(8.0, 8.0),
         );
     }
@@ -311,14 +365,48 @@ fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     viewer
 }
 
+fn tab_number(kit: &Kit, digits: String, active: bool) -> El {
+    let surface = if active {
+        rune_kit::over(kit.c.pressed, kit.c.bg_base)
+    } else {
+        kit.c.bg_base
+    };
+    // Rune lets long titles use the close button's space until hover or keyboard focus.
+    row()
+        .key("tab-number")
+        .pin(None, Some(3.0), Some(6.0), Some(3.0))
+        .pl(20.0)
+        .pr(5.0)
+        .center_y()
+        .linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, surface.alpha(0.0)), (0.4, surface), (1.0, surface)],
+        )
+        .group_opacity(1.0, 0.0)
+        .inert()
+        .a11y_hidden()
+        .child(
+            text(digits)
+                .font(kit.ty.caption().features("'tnum' 1"))
+                .color(kit.alpha(kit.c.text_muted, 0.7)),
+        )
+}
+
 fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
     let active = s.active_tab().map(|tab| tab.tab_token.as_str());
     let (surface, edge) = (kit.c.bg_base, kit.c.border_muted);
-    let items = s.tabs.iter().map(|tab| {
-        let label = tab.title();
-        let help = tab.location();
-        let key = format!("tab-{}", tab.id);
-        let mut item = TabItem::new(tab.tab_token.as_str(), label).closable(true);
+    let primary = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
+    let items = s.tabs.iter().enumerate().map(|(index, tab)| {
+        let number = index + 1;
+        let title = tab.title();
+        let close_label = format!("Close tab {number}: {title}");
+        let mut item = TabItem::new(tab.tab_token.as_str(), title)
+            .help_detail(tab.location())
+            .close_label(close_label);
         item = if tab.world.is_some() {
             item.icon(Icon::Globe.glyph())
         } else if let Some(image) = s.thumbnails.get(&tab.source) {
@@ -326,13 +414,23 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
         } else {
             item.icon(Icon::Cube.glyph())
         };
-        item.decorate(move |slot, _| {
-            slot.key(key)
-                .help(help)
-                .radius(TAB_RADIUS)
+        item.decorate(move |mut slot, _| {
+            let digits = number.to_string();
+            let selected = s.active == Some(tab.id);
+            if number <= 8 {
+                slot = slot.help_row("Select tab").help_keys([primary, &digits]);
+            }
+            if number == s.tabs.len() {
+                slot = slot.help_row("Select last tab").help_keys([primary, "9"]);
+            }
+            if selected {
+                slot = slot.help_row("Close tab").help_keys([primary, "W"]);
+            }
+            slot.radius(TAB_RADIUS)
                 .fill(surface)
                 .border(1.0, edge)
                 .clip_rounded(TAB_RADIUS)
+                .child(tab_number(kit, digits, selected))
         })
     });
     TabStrip::new("tab-strip", TabOrientation::Horizontal)
@@ -340,8 +438,8 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
         .active(active)
         .viewport_width(cx.layout_size("tab-strip").map(|size| size[0]))
         .overflow(TabOverflow::ShrinkThenScroll {
-            min_width: 104.0,
-            max_width: 164.0,
+            min_width: 120.0,
+            max_width: 180.0,
             pinned_width: 36.0,
             fade_width: 16.0,
         })
@@ -350,18 +448,33 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
         .close_tab_stop(true)
         .fill(surface)
         .close_icon(Icon::Dismiss.glyph())
-        .label("Open schematics")
+        .label("Open previews")
         .on_select(|s: &mut App, id: &str, tx: &mut Tx| {
             if let Ok(id) = id.parse::<u64>() {
                 s.activate(id, tx);
+                focus_selected_tab(s, tx);
             }
         })
         .on_close(|s: &mut App, id: &str, tx: &mut Tx| {
             if let Ok(id) = id.parse::<u64>() {
                 s.close_tab(id, tx);
+                focus_selected_tab(s, tx);
             }
         })
         .build(kit)
+        .help("Next tab")
+        .help_keys(["Ctrl", "Tab"])
+        .help_row("Previous tab")
+        .help_keys(["Ctrl", "Shift", "Tab"])
+}
+
+/// Override the viewport focus requested by activation only for keyboard use of the strip.
+fn focus_selected_tab(s: &App, tx: &mut Tx) {
+    if tx.by_keys()
+        && let Some(id) = s.active
+    {
+        tx.focus(format!("t-{id}"), true);
+    }
 }
 
 fn welcome(s: &App, kit: &Kit) -> El {
@@ -514,10 +627,6 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 s.look_camera(now[0] - last[0], now[1] - last[1]);
             }
         })
-        .on_wheel(|s: &mut App, wheel, _| {
-            s.wheel_camera(&wheel);
-            true
-        })
         .on_magnify(|s: &mut App, event, _| {
             if s.spectator {
                 return false;
@@ -530,18 +639,18 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        // The viewport and this parent share an origin. Rail controls get first refusal.
+        .on_wheel(|s: &mut App, wheel, _| {
+            s.wheel_camera(&wheel);
+            true
+        })
         .child(model);
     if let Some(image) = s.placeholder() {
         preview = preview.child(load_placeholder(image));
     }
-    let mut preview = preview.child(export_controls(s, kit)).child(
-        row()
-            .key("preview-footer")
-            .pin(Some(8.0), None, Some(12.0), Some(8.0))
-            .gap(12.0)
-            .center_y()
-            .child(viewport_overlay(kit).child(view_controls(s, kit, layers))),
-    );
+    let mut preview = preview
+        .child(export_controls(s, kit))
+        .child(view_controls(s, kit, layers));
     if let Some(rail) = section_rail(s, kit) {
         preview = preview.child(rail);
     }
@@ -552,7 +661,7 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
 fn load_placeholder(image: &rune::Image) -> El {
     col()
         .key("load-placeholder")
-        .transition(Transition::opacity())
+        .transition(Transition::opacity().springs(OVERLAY_SPRINGS))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -723,6 +832,10 @@ fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
     row().grow(1.0).min_w(0.0).h_full().center_y().child(input)
 }
 
+fn wheel_layers(s: &mut App, wheel: WheelEvent, _: &mut Tx) -> bool {
+    !s.spectator && s.section_wheel(&wheel)
+}
+
 fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) -> El {
     let entry = s.section_entry.as_ref();
     let cell = |edge: section::Edge, label: String| match entry {
@@ -742,6 +855,7 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) 
         .center_y()
         .radius(6.0)
         .fill(kit.c.bg_base)
+        .on_wheel(wheel_layers)
         .border(1.0, border);
     readout = if rail.is_ceiling() {
         readout.child(cell(section::Edge::High, format!("Y {}", range.high)))
@@ -797,13 +911,11 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .drawn_rect_into(&s.section_rail)
         .hover_group()
         .role("group")
-        .label(if ceiling { "Layer cut" } else { "Layer section" })
-        .help(if ceiling {
-            "Drag or click to hide everything above a layer. Drags stick to the line, which marks the highest loaded layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. Double-click to show every layer."
+        .label(if ceiling {
+            "Layer cut"
         } else {
-            "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
+            "Layer section"
         })
-        .on_wheel(|s: &mut App, wheel, _| s.section_wheel(&wheel))
         .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
 
     let full = section.is_none();
@@ -893,11 +1005,17 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, 0.0)
         .size(section::CAP_WIDTH, section::RAIL_HEIGHT)
         .hover_passes_below()
+        .help(if ceiling {
+            "Drag or click to hide everything above a layer. Drags stick to the line, which marks the highest loaded layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. Double-click to show every layer."
+        } else {
+            "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
+        })
         .cursor(if ceiling {
             Cursor::ResizeRow
         } else {
             Cursor::Grab
         })
+        .on_wheel(wheel_layers)
         .on_drag(|s: &mut App, drag, tx| s.section_drag(drag, tx));
     if !ceiling {
         for (key, top) in [
@@ -954,28 +1072,31 @@ fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         None => {}
     }
 
+    if s.spectator {
+        rail = rail.inert();
+    }
     Some(
         row()
             .key("section-rail-layer")
             .pin(None, Some(0.0), Some(0.0), Some(0.0))
-            .w(section::RAIL_WIDTH + 12.0)
-            .pr(12.0)
+            .w(section::RAIL_WIDTH + RAIL_INSET)
+            .pr(RAIL_INSET)
             .items_center()
             .justify_end()
             .child(rail),
     )
 }
 
-fn stage_caption(s: &App, kit: &Kit) -> Option<El> {
-    let mut caption = row()
-        .key("stage-caption")
-        .transition(Transition::offset(0.0, -8.0).combined(Transition::opacity()))
-        .padding(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .fill(kit.c.bg_base)
-        .border(1.0, kit.c.border_base);
+fn stage_caption(s: &App, kit: &Kit) -> El {
+    let caption = || {
+        row()
+            .padding(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(kit.c.bg_base)
+            .border(1.0, kit.c.border_base)
+    };
     match &s.preview {
         Preview::Loading(phase, done, total) => {
             let status = match *phase {
@@ -989,7 +1110,8 @@ fn stage_caption(s: &App, kit: &Kit) -> Option<El> {
             } else {
                 format!("{status} {done}/{total}")
             };
-            caption = caption
+            caption()
+                .key("stage-caption")
                 .child(Spinner::new().size(12.0).color(kit.c.icon_muted).build(kit))
                 .child(
                     text(label)
@@ -1007,20 +1129,39 @@ fn stage_caption(s: &App, kit: &Kit) -> Option<El> {
                             }
                         })
                         .build(kit),
-                );
+                )
         }
-        Preview::Failed(error) => {
-            caption = caption.max_w(360.0).child(
+        Preview::Failed(error) => caption()
+            .key("failed-caption")
+            .max_w(360.0)
+            .child(
                 text(error)
                     .key("preview-error")
+                    .min_w(0.0)
                     .font(kit.ty.small)
                     .color(kit.c.text_base)
-                    .wrap(),
-            );
-        }
-        _ => return None,
+                    .wrap_anywhere(),
+            )
+            .children(
+                s.active_tab()
+                    .is_some_and(|tab| matches!(tab.source, Source::File(_)))
+                    .then(|| {
+                        Button::new("Retry")
+                            .control_size(ControlSize::Small)
+                            .on_press(App::reload_source)
+                            .build(kit)
+                            .key("retry-preview")
+                    }),
+            ),
+        Preview::Ready(data) => preview_metadata(
+            kit,
+            format!(
+                "{} blocks  ·  {} triangles",
+                data.block_count, data.triangle_count
+            ),
+        ),
+        Preview::None => preview_metadata(kit, "Preparing preview…".into()),
     }
-    Some(caption)
 }
 
 fn viewport_overlay(kit: &Kit) -> El {
@@ -1029,6 +1170,74 @@ fn viewport_overlay(kit: &Kit) -> El {
         .padding(4.0)
         .radius(6.0)
         .fill(kit.alpha(kit.c.bg_base, 0.9))
+}
+
+fn camera_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, world: bool) -> El {
+    let ortho = s
+        .active_tab()
+        .is_some_and(|tab| tab.camera.is_orthographic());
+    let trigger = Button::new("Camera")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(Icon::Cube.glyph())
+        .trailing(icon(kit.glyph.chevron_up, 12.0).color(kit.c.icon_muted))
+        .help("Choose a camera angle or projection")
+        .expanded(s.camera_menu.is_open())
+        .disabled(!matches!(s.preview, Preview::Ready(_)))
+        .build(kit);
+    let mut menu = Menu::new("camera-menu")
+        .label("Camera")
+        .placement(Placement::TopStart)
+        .trigger(trigger)
+        .open_state(&s.camera_menu, |s: &mut App| &mut s.camera_menu);
+    if s.camera_menu.is_open() {
+        menu = menu.group_label("Angle");
+        for (name, preset) in [
+            ("Isometric", Preset::Isometric),
+            ("Top", Preset::Top),
+            ("Front", Preset::Front),
+        ] {
+            if world && matches!(preset, Preset::Front) {
+                continue;
+            }
+            menu = menu.item(
+                MenuItem::new(name)
+                    .key(format!("view-{name}"))
+                    .on_select_tx(move |s: &mut App, tx| {
+                        let reduced = s.reduced_motion.get();
+                        let Some(camera) = s.camera_mut() else {
+                            return;
+                        };
+                        if reduced {
+                            camera.preset(preset);
+                        } else {
+                            camera.animate_preset(preset, tx.clock());
+                            tx.wake_after(std::time::Duration::from_millis(16));
+                        }
+                    }),
+            );
+        }
+        let projection = |name, key, enabled| {
+            MenuItem::new(name)
+                .key(key)
+                .radio(ortho == enabled)
+                .on_select(move |s: &mut App| {
+                    if let Some(tab) = s.active_tab_mut() {
+                        tab.camera.set_orthographic(enabled);
+                    }
+                })
+        };
+        let mut orthographic = projection("Orthographic", "view-orthographic", true);
+        if s.shader_packs.active.is_some() {
+            orthographic = orthographic.description("Uses built-in lighting");
+        }
+        menu = menu
+            .separator()
+            .group_label("Projection")
+            .item(projection("Perspective", "view-perspective", false))
+            .item(orthographic);
+    }
+    menu.build(kit, layers)
 }
 
 /// The menu stays open while options are picked, so several can change at once.
@@ -1041,25 +1250,21 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .control_size(ControlSize::Small)
         .label("View options")
         .help("Choose what the preview shows")
-        .state(if s.view_menu || hidden.any() {
-            rune_kit::State::Pressed
-        } else {
-            rune_kit::State::Rest
-        })
-        .on_press(|s: &mut App| s.view_menu = !s.view_menu)
+        .expanded(s.view_menu.is_open())
+        .pressed(hidden.any())
         .build(kit);
     let item = |key: &str, label: &str, liquid| {
         MenuItem::new(label)
             .key(key)
             .checked(hidden.hides(liquid))
+            .close_on_select(false)
             .on_select(move |s: &mut App| s.toggle_liquid(liquid))
     };
     let mut menu = Menu::new("view-options")
         .label("View options")
-        .placement(Placement::TopStart)
+        .placement(Placement::TopEnd)
         .trigger(trigger)
-        .open(s.view_menu)
-        .on_close(|s: &mut App| s.view_menu = false)
+        .open_state(&s.view_menu, |s: &mut App| &mut s.view_menu)
         .item(item("hide-water", "Hide Water", Liquid::Water))
         .item(item("hide-lava", "Hide Lava", Liquid::Lava));
     if highlights {
@@ -1067,72 +1272,106 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             MenuItem::new("Highlight Cut")
                 .key("highlight-cut")
                 .checked(s.preferences.world.highlight_cut)
+                .close_on_select(false)
                 .on_select(App::toggle_highlight_cut),
         );
     }
     menu.build(kit, layers)
 }
 
+fn control_divider(kit: &Kit) -> El {
+    Divider::vertical().build(kit).h(14.0).ml(4.0).mr(4.0)
+}
+
+fn texture_toggle(s: &App, kit: &Kit) -> El {
+    let button = Button::new("Textures")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .disabled(s.pack_busy.is_some())
+        .on_press(App::toggle_preview_textures);
+    let button = if s.texture_packs_on() {
+        button.pressed(true).help("Preview with Minecraft textures")
+    } else if s.packs.iter().any(|p| p.enabled) {
+        button.pressed(false).help("Resume enabled texture packs")
+    } else {
+        button
+            .expanded(s.texture_ui.picker.is_open())
+            .press_on_return(true)
+            .help("Choose texture packs")
+    };
+    button.build(kit).px(6.0).key("toggle-textures")
+}
+
+fn shader_toggle(s: &App, kit: &Kit) -> El {
+    let button = Button::new("Shaders")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(App::toggle_preview_shader);
+    let button = match &s.shader_status {
+        ShaderStatus::Off => button
+            .expanded(s.shader_ui.packs.picker.is_open())
+            .press_on_return(true)
+            .help("Choose a shader pack"),
+        ShaderStatus::Failed(_) => button.help("Retry the selected shader pack"),
+        ShaderStatus::Loading => button.aria_disabled(true).help("Loading shader pack…"),
+        ShaderStatus::Ready { .. } => {
+            let on = s.pack_lights_view();
+            button.pressed(on).help(if on {
+                "Preview with built-in lighting"
+            } else if s
+                .active_tab()
+                .is_some_and(|tab| tab.camera.is_orthographic())
+            {
+                "Switch to perspective and resume the shader pack"
+            } else {
+                "Resume the selected shader pack"
+            })
+        }
+    };
+    button.build(kit).px(6.0).key("toggle-shaders")
+}
+
 fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
-    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
+    let footer = row()
+        .key("preview-footer")
+        .pin(Some(8.0), None, Some(8.0), Some(8.0))
+        .center_y();
     if s.spectator
         && let Some(tab) = s.active_tab()
     {
-        return row()
-            .key("flight-controls")
-            .gap(8.0)
-            .center_y()
-            .child(
-                IconButton::new(Icon::Person.glyph())
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label("Leave spectator")
-                    .shortcut(shortcut(Action::FlyExit))
-                    .on_press(App::toggle_flying)
-                    .build(kit)
-                    .key("spectator"),
-            )
-            .child(
-                text(format!(
-                    "{:.1} blocks/s · Scroll to change speed · {} to exit",
-                    tab.camera.flight_speed(),
-                    shortcut(Action::FlyExit)
-                ))
-                .font(kit.ty.small)
-                .color(kit.c.text_base),
-            );
+        return footer.child(
+            viewport_overlay(kit)
+                .key("flight-controls")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    IconButton::new(Icon::Person.glyph())
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label("Leave spectator")
+                        .shortcut(shortcut(Action::FlyExit))
+                        .on_press(App::toggle_flying)
+                        .build(kit)
+                        .key("spectator"),
+                )
+                .child(
+                    text(format!(
+                        "{:.1} blocks/s · Scroll for speed · Escape to exit",
+                        tab.camera.flight_speed()
+                    ))
+                    .font(kit.ty.small)
+                    .color(kit.c.text_base),
+                ),
+        );
     }
-    let mut presets = row().gap(2.0);
-    if loaded {
-        for (name, preset) in [
-            ("Isometric", Preset::Isometric),
-            ("Top", Preset::Top),
-            ("Front", Preset::Front),
-        ] {
-            if world && matches!(preset, Preset::Front) {
-                continue;
-            }
-            presets = presets.child(
-                Button::new(name)
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut App| {
-                        if let Some(camera) = s.camera_mut() {
-                            camera.preset(preset);
-                        }
-                    })
-                    .build(kit)
-                    .key(format!("view-{name}"))
-                    .help("Use an orthographic view until Fit or Home"),
-            );
-        }
-    }
-    row()
+    let world = s.active_tab().is_some_and(|tab| tab.camera.is_world());
+    let camera = viewport_overlay(kit)
         .key("view-controls")
+        .role("group")
+        .label("Camera controls")
         .gap(2.0)
-        .center_y()
         .child(
             IconButton::new(Icon::FullScreen.glyph())
                 .variant(IconButtonVariant::GhostMuted)
@@ -1170,26 +1409,8 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("zoom-in"),
         )
-        .children((!s.streaming()).then(|| {
-            IconButton::new(Icon::Grid.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label(if s.grid { "Hide grid" } else { "Show grid" })
-                .help(if s.grid {
-                    "Hide the block grid"
-                } else {
-                    "Show the block grid"
-                })
-                .state(if s.grid {
-                    rune_kit::State::Pressed
-                } else {
-                    rune_kit::State::Rest
-                })
-                .on_press(|s: &mut App| s.toggle_grid())
-                .build(kit)
-                .key("toggle-grid")
-        }))
-        .child(view_options(s, kit, layers))
+        .child(control_divider(kit))
+        .child(camera_menu(s, kit, layers, world))
         .child(
             IconButton::new(Icon::Person.glyph())
                 .variant(IconButtonVariant::GhostMuted)
@@ -1201,8 +1422,45 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .on_press(App::toggle_flying)
                 .build(kit)
                 .key("spectator"),
-        )
-        .child(presets)
+        );
+    let appearance = viewport_overlay(kit)
+        .key("appearance-controls")
+        .role("group")
+        .label("Preview appearance")
+        .gap(2.0)
+        .children((!s.streaming()).then(|| {
+            IconButton::new(Icon::Grid.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Block grid")
+                .help(if s.grid {
+                    "Hide the block grid"
+                } else {
+                    "Show the block grid"
+                })
+                .pressed(s.grid)
+                .on_press(|s: &mut App| s.toggle_grid())
+                .build(kit)
+                .key("toggle-grid")
+        }))
+        .child(view_options(s, kit, layers))
+        .child(control_divider(kit))
+        .child(row().child(texture_toggle(s, kit)).child(packs_ui::picker(
+            s,
+            kit,
+            PackKind::Texture,
+            layers,
+        )))
+        .child(row().child(shader_toggle(s, kit)).child(packs_ui::picker(
+            s,
+            kit,
+            PackKind::Shader,
+            layers,
+        )));
+    footer
+        .child(camera)
+        .child(el().grow(1.0).inert())
+        .child(appearance)
 }
 
 fn export_controls(s: &App, kit: &Kit) -> El {
@@ -1212,13 +1470,17 @@ fn export_controls(s: &App, kit: &Kit) -> El {
         .pin(None, Some(8.0), Some(8.0), None)
         .gap(2.0)
         .child(
-            IconButton::new(Icon::Copy.glyph())
-                .variant(IconButtonVariant::GhostMuted)
+            CopyButton::on_press_tx(|s: &mut App, _| s.copy_image())
+                .icon(Icon::Copy.glyph())
+                .copied_icon(Icon::Checkmark.glyph())
+                .icon_variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label("Copy image")
                 .help("Copy the preview as an image")
+                .copied_label("Image copied")
+                .copied_help("Image copied")
+                .copied(s.image_copied())
                 .disabled(!loaded)
-                .on_press(|s: &mut App| s.capture = Some(Capture::Copy))
                 .build(kit)
                 .key("copy-image"),
         )
@@ -1235,35 +1497,42 @@ fn export_controls(s: &App, kit: &Kit) -> El {
         )
 }
 
-fn preview_metadata(s: &App, kit: &Kit) -> El {
-    let counts = match &s.preview {
-        Preview::Ready(data) => format!(
-            "{} blocks  ·  {} triangles",
-            data.block_count, data.triangle_count
-        ),
-        Preview::Loading(..) => "Loading…".into(),
-        Preview::Failed(_) => "Preview unavailable".into(),
-        Preview::None => "Preparing preview…".into(),
-    };
-    viewport_overlay(kit).inert().child(
-        text(counts)
-            .key("preview-metadata")
-            .font(kit.ty.small)
-            .color(kit.c.text_muted),
-    )
+fn preview_metadata(kit: &Kit, counts: String) -> El {
+    viewport_overlay(kit)
+        .key("preview-metadata")
+        .inert()
+        .child(text(counts).font(kit.ty.small).color(kit.c.text_muted))
 }
 
 fn toast_entry(toast: El) -> El {
     toast
-        .transition(Transition::move_edge(Edge::Trailing))
+        .transition(Transition::opacity().springs(OVERLAY_SPRINGS))
         .animated_changes()
 }
 
-fn toasts(s: &App, kit: &Kit) -> El {
+fn dismiss_update(s: &mut App) {
+    if let update::State::Available(release) = &s.update_state {
+        s.dismissed_update = Some(release.version.clone());
+    }
+}
+
+fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     let mut region = ToastRegion::new();
+    let mut width: f32 = 320.0;
+    if s.page == Page::Viewer && s.active.is_some() {
+        let right = if matches!(s.preview, Preview::Ready(_)) && s.rail().is_some() {
+            FRAME_INSET + RAIL_INSET + section::RAIL_WIDTH + 8.0
+        } else {
+            32.0
+        };
+        width = width.min(cx.window_width() - window_sidebar(s, cx).shown_width() - right - 8.0);
+        region = region.pin(None, None, Some(right), Some(56.0));
+    }
     if let Some(notice) = &s.notice {
         region = region.toast(toast_entry(
             Toast::new("notice", notice.as_str())
+                .width(width)
+                .wrap_title(true)
                 .on_close(|s: &mut App| s.notice = None)
                 .build(kit),
         ));
@@ -1271,6 +1540,7 @@ fn toasts(s: &App, kit: &Kit) -> El {
     if s.page == Page::Viewer && s.source_changed {
         region = region.toast(toast_entry(
             Toast::new("source-changed", "This file changed on disk.")
+                .width(width)
                 .action(kit, "Reload", true, |s: &mut App, _: &mut Tx| {
                     s.reload_source();
                 })
@@ -1279,68 +1549,59 @@ fn toasts(s: &App, kit: &Kit) -> El {
         ));
     }
     if s.page == Page::Viewer
-        && matches!(s.update_state, update::State::Available(_))
+        && let update::State::Available(release) = &s.update_state
+        && s.dismissed_update.as_ref() != Some(&release.version)
         && s.preferences.auto_update
     {
         region = region.toast(toast_entry(
             Toast::new("update-available", "An update is available.")
+                .width(width)
+                .on_close(dismiss_update)
                 .action(kit, "View update", true, |s: &mut App, _: &mut Tx| {
+                    dismiss_update(s);
                     s.preferences_section = preferences_ui::PreferencesSection::Updates;
                     s.open_page(Page::Preferences);
                 })
                 .build(kit),
         ));
     }
-    // The region's height lands at once, so the toast's own entrance stays horizontal.
     region.build(kit).instant_changes()
 }
 
 /// The preferences page keeps the viewer's frame: its sections take the window's sidebar, at
 /// the sidebar's width, shown even where the viewer hides it.
 fn preferences(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
-    let mut pane = s.sidebar;
-    pane.set_open(true);
     let section = s.preferences_section.title();
     let body = contained(kit, "preferences-body", section, &mut Vec::new(), |_| {
         preferences_ui::view(s, kit)
     });
-    SplitView::new(body)
-        .sidebar(
-            &pane,
-            |s: &mut App| &mut s.sidebar,
-            preferences_ui::sidebar(s, kit, back_row(kit)),
-        )
-        .toolbar(Toolbar::new().title(s.preferences_section.title()))
-        .titlebar_inset(cx.titlebar_inset())
-        .frame_inset(8.0)
-        .sidebar_padding(16.0, 12.0)
-        .hide_sidebar_toggle()
-        .reduced_motion(cx.is_reduced_motion())
-        .build(kit)
-        .children(
-            (s.preferences_section == preferences_ui::PreferencesSection::Appearance).then(|| {
-                rune::effect(preferences_ui::SKY_LIGHT_EFFECT)
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .inert()
-                    .a11y_hidden()
-            }),
-        )
+    window_split(
+        s,
+        cx,
+        kit,
+        body,
+        preferences_ui::sidebar(s, kit, back_row(kit)),
+        Toolbar::new().title(s.preferences_section.title()),
+    )
+    .children(
+        (s.preferences_section == preferences_ui::PreferencesSection::Appearance).then(|| {
+            rune::effect(preferences_ui::SKY_LIGHT_EFFECT)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .inert()
+                .a11y_hidden()
+        }),
+    )
 }
 
 fn page_shell(cx: &mut Cx<App>, kit: &Kit, title: &str, body: El) -> El {
-    let content = col()
-        .key("page")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(col().w_full().grow(1.0).min_h(0.0).child(body));
-    ShellPage::new(content)
+    cx.focus_into_popovers();
+    ShellPage::new(body)
         .title(title)
         .leading(back(kit))
         .titlebar_inset(cx.titlebar_inset())
-        .frame_inset(8.0)
+        .frame_inset(FRAME_INSET)
         .build(kit)
 }
 
@@ -1372,12 +1633,99 @@ pub(crate) fn thumbnail(image: &rune::Image) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, KeyEvent, Mods, Runtime};
     use std::path::PathBuf;
     use std::sync::Arc;
 
     #[test]
-    fn drop_hover_anywhere_shows_the_overlay_only_in_the_main_panel() {
+    fn keyboard_selection_and_close_keep_focus_in_the_tab_strip() {
+        let mut app = App::new();
+        app.open_demos(&mut Tx::default());
+        let mut rt = Runtime::new(app, view, (1120.0, 740.0), Env::new(true, 1.0));
+        rt.on_key = Some(App::key);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("t-0", true));
+        rt.frame(0.0);
+        let press = |rt: &mut Runtime<App>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        press(&mut rt, Key::Right);
+        assert_eq!(rt.state.active, Some(1));
+        press(&mut rt, Key::Left);
+        assert_eq!(rt.state.active, Some(0));
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!rt.state.tabs.iter().any(|tab| tab.id == 0));
+        assert_eq!(rt.state.active, Some(1));
+        assert!(rt.elements().iter().any(|e| e.focused && e.role == "tab"));
+    }
+
+    #[test]
+    fn narrow_preferences_keep_navigation_and_restore_the_wide_sidebar() {
+        let mut app = App::new();
+        app.page = Page::Preferences;
+        app.preferences_section = preferences_ui::PreferencesSection::Controls;
+        let wide = app.sidebar.max_width();
+        app.sidebar.set_width(wide);
+        app.sidebar.set_open(false);
+        let mut rt = Runtime::new(app, view, (680.0, 480.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (back, _) = rt.presented("back").expect("preferences navigation");
+        let (main, _) = rt.presented("main-pane").expect("preferences pane");
+        assert!(back[0] >= 0.0 && back[0] + back[2] <= main[0]);
+        assert!(main[2] > main[0], "settings need more room than navigation");
+
+        rt.set_viewport((1120.0, 740.0), 1.0);
+        rt.frame(1.0);
+        let (main, _) = rt.presented("main-pane").expect("preferences pane");
+        assert_eq!(main[0], wide);
+        assert!(!rt.state.sidebar.is_open(), "viewer stays collapsed");
+    }
+
+    #[test]
+    fn sidebar_drag_starts_at_the_visible_edge_after_narrowing() {
+        for page in [Page::Viewer, Page::Preferences] {
+            let mut app = App::new();
+            if page == Page::Viewer {
+                app.open_demos(&mut Tx::default());
+            }
+            app.page = page;
+            app.preferences_section = preferences_ui::PreferencesSection::Controls;
+            let wide = app.sidebar.max_width();
+            let min = app.sidebar.min_width();
+            app.sidebar.set_width(wide);
+            app.sidebar.set_open(page == Page::Viewer);
+            let mut rt = Runtime::new(app, view, (1120.0, 740.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.set_viewport((680.0, 480.0), 1.0);
+            rt.frame(1.0);
+            let (main, _) = rt.presented("main-pane").expect("narrow main pane");
+            assert!(main[0] > min && main[0] < min + 24.0);
+            let (grip, _) = rt.presented("sidebar-grip").expect("visible sidebar grip");
+            let x = grip[0] + grip[2] * 0.5;
+            let y = grip[1] + grip[3] * 0.5;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            rt.pointer_move(x - 24.0, y);
+            rt.frame(0.0);
+            rt.pointer_up(x - 24.0, y);
+            rt.frame(0.0);
+            let (main, _) = rt.presented("main-pane").expect("main pane");
+            assert_eq!(main[0], min);
+            rt.set_viewport((1120.0, 740.0), 1.0);
+            rt.frame(1.0);
+            let (main, _) = rt.presented("main-pane").expect("main pane");
+            assert_eq!(main[0], min, "an explicit drag replaces the saved width");
+            assert_eq!(rt.state.sidebar.is_open(), page == Page::Viewer);
+        }
+    }
+
+    fn welcome_app() -> App {
         let mut app = App::new();
         app.setup(Arc::new(|| {}));
         app.logo
@@ -1385,7 +1733,46 @@ mod tests {
             .expect("logo loads")
             .wait()
             .expect("logo decodes");
-        let mut rt = Runtime::new(app, view, (1120.0, 740.0), Env::new(true, 1.0));
+        app
+    }
+
+    #[test]
+    fn welcome_keeps_the_toolbar_inside_the_card_with_or_without_the_sidebar() {
+        let mut rt = Runtime::new(welcome_app(), view, (680.0, 480.0), Env::new(true, 1.0));
+        let lights = rune::Chrome::DEFAULT.titlebar_inset();
+        rt.set_titlebar_inset(lights);
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let (main, _) = rt.presented("main-pane").unwrap();
+        let (toggle, _) = rt.presented("sidebar-toggle").unwrap();
+        assert_eq!(main[1], FRAME_INSET);
+        assert!(toggle[0] >= lights && toggle[0] + toggle[2] <= main[0]);
+
+        let click = |rt: &mut Runtime<App>, key| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0);
+        };
+        click(&mut rt, "sidebar-toggle");
+        assert!(!rt.state.sidebar.is_open());
+        let (main, _) = rt.presented("main-pane").unwrap();
+        let (toggle, _) = rt.presented("sidebar-toggle").unwrap();
+        let (packs, _) = rt.presented("texture-packs").unwrap();
+        assert_eq!(main[1], main[0], "same inset at the top and left");
+        assert!(toggle[0] >= lights && toggle[0] + toggle[2] <= packs[0]);
+
+        click(&mut rt, "preferences");
+        assert!(rt.state.page == Page::Preferences);
+        let (main, _) = rt.presented("main-pane").unwrap();
+        let (toolbar, _) = rt.presented("toolbar").unwrap();
+        assert!(main[1] >= toolbar[1] + toolbar[3]);
+    }
+
+    #[test]
+    fn drop_hover_anywhere_shows_the_overlay_only_in_the_main_panel() {
+        let mut rt = Runtime::new(welcome_app(), view, (1120.0, 740.0), Env::new(true, 1.0));
         rt.frame(0.0);
 
         let files = vec![PathBuf::from("/tmp/example.schem")];

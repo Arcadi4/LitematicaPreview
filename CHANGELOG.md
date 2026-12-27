@@ -10,11 +10,17 @@
 
 ## Improvements
 
+- Choose an angle or switch projection from the Camera menu. Changing the angle or fitting the view no longer switches off shader packs.
+- Choose texture packs and shaders without leaving the preview. Toggle them off to compare with the built-in look without losing your selections. Turning shaders back on restores perspective if needed.
 - See each world as one entry and one tab named after its save, instead of a list of region files.
 - Drag texture packs to change their order, and see the Minecraft textures they fall back to at the end of the list.
-- Import several texture or shader packs at once, or drop their ZIPs on the page. A new shader pack is used right away.
+- Import several texture or shader packs at once, or drop their ZIPs on the page. Downloading or importing a shader pack leaves the current lighting unchanged until you select it. Before removing a pack, you can copy its ZIP path to back it up.
+- Switch between numbered tabs with Ctrl+1 through Ctrl+8 (⌘ on macOS). Use Ctrl+9 for the last tab, or Ctrl+Tab and Ctrl+Shift+Tab to cycle.
+- A checkmark on the Copy button confirms that the preview image reached the clipboard.
+- Use the arrow keys to orbit the preview even when a folder is open. Use Alt+Left and Alt+Right (⌥ on macOS) to browse files.
 - See how many items a closed folder holds in a pill beside its name. The pill next to the sidebar title counts everything listed, or the matches while you filter.
 - See a thumbnail beside every schematic on screen as you scroll, filter or open folders. Very large builds and world files keep an icon, so they never hold up the rest.
+- Keep the preview corners rounded even when sky or terrain fills the entire view.
 - See schematics appear, change and disappear in the sidebar while other apps work in the opened folder, and get the offer to reload an open schematic as soon as it is saved.
 - Hold Shift while dragging the layer rail to move it slowly, or click a number beside it to type a layer.
 - Drag a schematic from the sidebar into a folder or another app to copy it there.

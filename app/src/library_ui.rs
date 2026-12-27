@@ -4,8 +4,8 @@
 use rune::{Color, DragItem, El, Key, Transition, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{
-    ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Spinner, State, TextInput,
-    Tree, TreeItem, TreeStyle, context_menu,
+    ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Spinner, TextInput, Tree,
+    TreeItem, TreeStyle, context_menu,
 };
 
 use crate::app::{App, Page};
@@ -207,7 +207,7 @@ fn filter_button(s: &App, kit: &Kit) -> El {
         .label("Filter")
         .help("Filter by name or folder")
         .shortcut(FILTER_SHORTCUT)
-        .state(if open { State::Pressed } else { State::Rest })
+        .expanded(open)
         .on_press(|s: &mut App, tx: &mut Tx| {
             if s.library_filter.is_some() {
                 s.close_filter(tx);
@@ -224,7 +224,7 @@ fn filter(edit: &rune::TextEdit, kit: &Kit) -> El {
         .placeholder("Filter")
         .clear_button()
         .on_edit_opt(|s: &mut App| s.library_filter.as_mut())
-        .on_change(|s: &mut App, _| s.apply_filter())
+        .on_change(App::apply_filter)
         .on_submit(|s: &mut App, tx: &mut Tx| {
             let first = s.library.matches().next().cloned();
             if let Some(item) = first {
@@ -237,7 +237,9 @@ fn filter(edit: &rune::TextEdit, kit: &Kit) -> El {
                 true
             }
             Key::Down => {
-                tx.focus(TREE, true);
+                if s.library.reveal_first(tx) {
+                    tx.focus(TREE, true);
+                }
                 true
             }
             _ => false,
@@ -254,56 +256,56 @@ fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .control_size(ControlSize::Small)
         .label("Folder options")
         .help("Folder options")
-        .state(if s.library_menu {
-            State::Pressed
-        } else {
-            State::Rest
-        })
-        .on_press(|s: &mut App| s.library_menu = !s.library_menu)
+        .expanded(s.library_menu.is_open())
         .build(kit);
-    let item = |label: &str, act: fn(&mut App, &mut Tx)| {
-        MenuItem::new(label).on_select_tx(move |s: &mut App, tx: &mut Tx| {
-            s.library_menu = false;
-            act(s, tx);
-        })
-    };
     let mut menu = Menu::new("library-menu")
         .label("Folder options")
         .trigger(trigger)
-        .open(s.library_menu)
-        .on_close(|s: &mut App| s.library_menu = false);
+        .open_state(&s.library_menu, |s: &mut App| &mut s.library_menu);
     if let Some(root) = s.library.root() {
         let at_launch = s.preferences.library_folder.as_deref() == Some(root);
         menu = menu
-            .item(item("Refresh", |s, _| s.rescan_library()))
-            .item(item("Collapse All", |s, _| s.library.tree.collapse_all()))
+            .item(MenuItem::new("Refresh").on_select(App::rescan_library))
+            .item(
+                MenuItem::new("Collapse All")
+                    .on_select(|s: &mut App| s.library.tree.collapse_all()),
+            )
             .separator()
             .item(
-                item("Open at Launch", |s, _| {
-                    let root = s.library.root().map(ToOwned::to_owned);
-                    let set = s.preferences.library_folder != root;
-                    s.set_launch_folder(root.filter(|_| set));
-                })
-                .checked(at_launch),
+                MenuItem::new("Open at Launch")
+                    .checked(at_launch)
+                    .on_select(|s: &mut App| {
+                        let root = s.library.root().map(ToOwned::to_owned);
+                        let set = s.preferences.library_folder != root;
+                        s.set_launch_folder(root.filter(|_| set));
+                    }),
             )
-            .item(item(SHOW_IN_FILES, |s, tx| {
-                if let Some(root) = s.library.root().map(ToOwned::to_owned) {
-                    show_in_files(s, &root, tx);
-                }
-            }))
+            .item(
+                MenuItem::new(SHOW_IN_FILES).on_select_tx(|s: &mut App, tx| {
+                    if let Some(root) = s.library.root().map(ToOwned::to_owned) {
+                        show_in_files(s, &root, tx);
+                    }
+                }),
+            )
             .separator();
     } else if let Some(Place::Files(Some(_))) = s.library.place() {
         menu = menu
-            .item(item("Include Subfolders", |s, _| {
-                if let Some(Place::Files(Some(folder))) = s.library.place() {
-                    s.open_library(folder.clone(), false);
-                }
-            }))
+            .item(
+                MenuItem::new("Include Subfolders").on_select(|s: &mut App| {
+                    if let Some(Place::Files(Some(folder))) = s.library.place() {
+                        s.open_library(folder.clone(), false);
+                    }
+                }),
+            )
             .separator();
     }
-    menu = menu.item(item("Open Folder…", App::open_folder).shortcut(OPEN_FOLDER_SHORTCUT));
+    menu = menu.item(
+        MenuItem::new("Open Folder…")
+            .shortcut(OPEN_FOLDER_SHORTCUT)
+            .on_select_tx(App::open_folder),
+    );
     if s.library.root().is_some() {
-        menu = menu.item(item("Close Folder", App::close_library));
+        menu = menu.item(MenuItem::new("Close Folder").on_select_tx(App::close_library));
     }
     menu.build(kit, layers)
 }
@@ -432,7 +434,10 @@ fn tree(s: &App, kit: &Kit) -> El {
     })
     .open_on_click(true)
     .on_open(App::open_row)
-    .on_menu(|s: &mut App, id, point, _| s.row_menu = Some((id.to_owned(), point)))
+    .on_menu(|s: &mut App, id, point, _| {
+        s.row_menu = (s.library.item(id).is_some() || s.library.path(id).is_some())
+            .then(|| (id.to_owned(), point));
+    })
     .build(s, kit)
 }
 
@@ -501,7 +506,7 @@ mod tests {
     use rune::{Env, KeyEvent, Mods, Runtime};
 
     use super::*;
-    use crate::preferences::Preferences;
+    use crate::preferences::{Action, Preferences, key_chord};
 
     struct Files(PathBuf);
 
@@ -611,10 +616,11 @@ mod tests {
         }
 
         fn press(&mut self, key: Key) {
-            self.0.key(KeyEvent {
-                key,
-                mods: Mods::default(),
-            });
+            self.press_with(key, Mods::NONE);
+        }
+
+        fn press_with(&mut self, key: Key, mods: Mods) {
+            self.0.key(KeyEvent { key, mods });
             self.draw();
         }
 
@@ -650,10 +656,53 @@ mod tests {
         window.press(Key::Enter);
         assert_eq!(window.active().as_deref(), Some("tower"));
 
-        // The viewport has the focus now, where the arrows step between items.
+        // Enter moved focus into the viewport. Arrows orbit there, even with siblings.
+        let camera = &mut window.0.state.active_tab_mut().unwrap().camera;
+        camera.set_model_bounds([-0.5; 3], [15.5; 3]);
+        let (eye, target) = (camera.eye64(), camera.focus());
         window.press(Key::Right);
+        assert_eq!(window.active().as_deref(), Some("tower"));
+        let camera = &window.0.state.active_tab().unwrap().camera;
+        assert_ne!(camera.eye64(), eye);
+        assert_eq!(camera.focus(), target);
+        window.press_with(Key::Left, Mods::SHIFT);
+        assert_ne!(window.0.state.active_tab().unwrap().camera.focus(), target);
+
+        window.press_with(Key::Right, Mods::ALT);
         assert_eq!(window.active().as_deref(), Some("hut"));
         assert_eq!(window.highlighted(), Some("hut.nbt"));
+        window.press_with(Key::Left, Mods::ALT);
+        assert_eq!(window.active().as_deref(), Some("tower"));
+        assert_eq!(window.highlighted(), Some("castles/tower.nbt"));
+    }
+
+    #[test]
+    fn a_reassigned_browse_key_stays_out_of_the_filter_and_tree() {
+        let files = Files::new(&["barn.nbt", "mill.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        window.click("barn.nbt");
+        window.0.state.preferences.clear_binding(Action::NextFile);
+        window.press_with(Key::Right, Mods::ALT);
+        assert_eq!(window.tabs(), ["barn"]);
+
+        let key = KeyEvent::from(Key::Text("m".into()));
+        window
+            .0
+            .state
+            .preferences
+            .assign_binding(Action::NextFile, key_chord(&key).unwrap())
+            .unwrap();
+        window.click("library-filter-toggle");
+        window.press(key.key.clone());
+        assert_eq!(window.0.state.library.query(), "m");
+        assert_eq!(window.tabs(), ["barn"]);
+        window.press(Key::Escape);
+        window.press(key.key.clone());
+        assert_eq!(window.tabs(), ["barn"]);
+        window.click("barn.nbt");
+        window.press(key.key.clone());
+        assert_eq!(window.active().as_deref(), Some("mill"));
     }
 
     #[test]
@@ -745,7 +794,7 @@ mod tests {
         assert_eq!(window.0.state.library.title(), "a");
         window.open(&[&at("b/three.nbt")]);
         assert_eq!(window.0.state.library.title(), "b");
-        window.click("tab-0");
+        window.click("t-0");
         window.wait(|s| s.library.title() == "a");
         assert_eq!(window.highlighted(), Some("one.nbt"));
         window.click("sidebar-home");
@@ -799,6 +848,7 @@ mod tests {
         window.0.pointer_up(x, y);
         window.draw();
 
+        window.0.state.preference_writer.flush();
         let path = files.0.join("preferences.json");
         let mut app = App::new();
         app.preferences = Preferences::load(&path).unwrap();
@@ -814,20 +864,55 @@ mod tests {
         let files = Files::new(&["castles/keep.nbt", "farms/iron.nbt", "farms/wheat.nbt"]);
         let mut window = files.window();
         window.open(&[&files.0]);
+        window.click("farms/wheat.nbt");
         window.click("library-filter-toggle");
-        for letter in ["w", "h", "e"] {
+        for letter in ["f", "a", "r"] {
             window.press(Key::Text(letter.into()));
         }
-        assert_eq!(window.count(HEADING).as_deref(), Some("1"));
-        assert!(window.0.find("farms/iron.nbt").is_none());
+        assert_eq!(window.count(HEADING).as_deref(), Some("2"));
+        assert!(window.0.find("castles/keep.nbt").is_none());
+        assert_eq!(window.highlighted(), Some("farms/iron.nbt"));
         window.press(Key::Enter);
-        assert_eq!(window.tabs(), ["wheat"]);
+        assert_eq!(window.active().as_deref(), Some("iron"));
 
         window.click(FILTER);
         window.press(Key::Escape);
         assert!(window.0.state.library_filter.is_none());
         assert_eq!(window.count(HEADING).as_deref(), Some("3"));
-        assert_eq!(window.highlighted(), Some("farms/wheat.nbt"));
+        assert_eq!(window.highlighted(), Some("farms/iron.nbt"));
+    }
+
+    #[test]
+    fn down_from_the_filter_reveals_the_first_item_and_moves_the_keyboard_cursor() {
+        let files = Files::new(&["castles/keep.nbt", "castles/tower.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        window.click("castles");
+        window.click("library-filter-toggle");
+        window.press(Key::Down);
+        assert_eq!(window.highlighted(), Some("castles/keep.nbt"));
+        window.press(Key::Down);
+        window.press(Key::Enter);
+        assert_eq!(window.tabs(), ["tower"]);
+    }
+
+    #[test]
+    fn no_matches_clears_selection_and_leaves_the_filter_editable() {
+        let files = Files::new(&["barn.nbt", "mill.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        window.click("library-filter-toggle");
+        window.press(Key::Text("mill".into()));
+        window.press(Key::Text("x".into()));
+        assert!(window.0.state.library.tree.selected().next().is_none());
+        window.press(Key::Down);
+        window.press(Key::Enter);
+        assert!(window.tabs().is_empty());
+        window.press(Key::Backspace);
+        assert_eq!(window.highlighted(), Some("mill.nbt"));
+        window.press(Key::Down);
+        window.press(Key::Enter);
+        assert_eq!(window.tabs(), ["mill"]);
     }
 
     #[test]
@@ -839,7 +924,7 @@ mod tests {
         window.click("keeps/tower.nbt");
         window.click("library-filter-toggle");
         window.press(Key::Text("tower".into()));
-        window.click("tab-0");
+        window.click("t-0");
         assert_eq!(window.active().as_deref(), Some("barn"));
         assert_eq!(window.count(HEADING).as_deref(), Some("1"));
         assert!(window.0.find("farms/barn.nbt").is_none());
@@ -848,10 +933,10 @@ mod tests {
         window.press(Key::Enter);
         assert_eq!(window.active().as_deref(), Some("tower"));
 
-        window.click("tab-0");
-        window.0.update(|s, _| {
+        window.click("t-0");
+        window.0.update(|s, tx| {
             s.library_filter = Some(rune::TextEdit::new("barn"));
-            s.apply_filter();
+            s.apply_filter(tx);
         });
         assert_eq!(window.highlighted(), Some("farms/barn.nbt"));
     }
@@ -873,6 +958,26 @@ mod tests {
         }
         window.press(Key::Escape);
         assert!(window.tabs().is_empty(), "then it cancels the load");
+    }
+
+    #[test]
+    fn only_rows_with_actions_open_a_context_menu() {
+        let files = Files::new(&[]);
+        let mut window = files.window();
+        window.0.update(|s, _| {
+            let paths = ["a/keep.nbt", "b/tower.nbt"].map(PathBuf::from);
+            s.library = library::Library::files(paths.into(), false);
+            s.sidebar.set_open(true);
+        });
+        window.draw();
+        for (key, opens) in [("a", false), ("a/keep.nbt", true)] {
+            let (x, y) = window.0.find(key).unwrap();
+            window.0.pointer_move(x, y);
+            window.0.secondary_down(x, y);
+            window.0.secondary_up(x, y);
+            window.draw();
+            assert_eq!(window.0.state.row_menu.is_some(), opens);
+        }
     }
 
     #[test]

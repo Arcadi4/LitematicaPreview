@@ -1,21 +1,20 @@
-//! What the Texture Packs and Shader Packs pages share: importing, the Recommended menu and
-//! the page around the packs.
+//! Shared pack controls for the preview and the pack pages.
 
 use std::path::PathBuf;
 
 use rune::{El, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
-    ProgressCircle, Spinner,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    MenuState, Placement, Popover, ProgressCircle, Spinner,
 };
 
-use crate::app::App;
+use crate::app::{App, Page, VIEWPORT};
 use crate::icons::Icon;
 use crate::modrinth::{self, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::view::{drop_overlay, replace};
-use crate::{preview, shader_packs_ui};
+use crate::{preview, shader_packs_ui, texture_packs_ui};
 
 const MENU_WIDTH: f32 = 500.0;
 const PACK_ICON: f32 = 40.0;
@@ -53,14 +52,14 @@ impl PackKind {
     }
 }
 
-/// What a page keeps between frames for the controls above its packs.
 #[derive(Default)]
 pub(crate) struct PackUi {
+    pub(crate) picker: MenuState,
     pub(crate) menu_open: bool,
     /// Imports under way, each of one or more files.
     importing: usize,
     downloads: Vec<Download>,
-    /// Why projects could not be downloaded, by ID. Only for the open menu.
+    /// Download errors by project ID, kept until the next attempt.
     failed: Vec<(&'static str, String)>,
     /// The icons of recommended projects, by ID.
     icons: Vec<(&'static str, rune::Image)>,
@@ -95,14 +94,13 @@ struct Libraries {
 }
 
 impl Libraries {
-    /// Returns the ID of the new pack.
     fn add(
         &self,
         kind: PackKind,
         name: &str,
         bytes: &[u8],
         project: Option<&Project>,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         match kind {
             PackKind::Texture => {
                 let validate = |bytes: &[u8]| preview::validate_texture_pack(name, bytes);
@@ -116,13 +114,13 @@ impl Libraries {
                         validate,
                     ),
                 }
-                .map(|pack| pack.id)
+                .map(drop)
             }
             PackKind::Shader => {
                 let validate = |bytes: &[u8]| shader_packs_ui::validate(name, bytes);
                 self.shaders
                     .add(name, project.map(|project| project.id), bytes, validate)
-                    .map(|pack| pack.id)
+                    .map(drop)
             }
         }
     }
@@ -197,13 +195,20 @@ impl App {
         }
     }
 
+    fn refresh_packs(&mut self, kind: PackKind) {
+        match kind {
+            PackKind::Texture => self.update_packs(TexturePackLibrary::state),
+            PackKind::Shader => self.refresh_shader_packs(),
+        }
+    }
+
     /// A file that cannot be imported does not keep the others out.
     fn import_packs(&mut self, kind: PackKind, paths: Vec<PathBuf>) {
         self.pack_ui_mut(kind).importing += 1;
         let libraries = self.libraries();
         self.background(
             move || {
-                let mut newest = None;
+                let mut imported = false;
                 let mut errors = Vec::new();
                 for path in paths {
                     let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -211,17 +216,17 @@ impl App {
                         .map_err(|error| format!("Could not read {}: {error}", path.display()))
                         .and_then(|bytes| libraries.add(kind, &name, &bytes, None));
                     match added {
-                        Ok(id) => newest = Some(id),
+                        Ok(()) => imported = true,
                         Err(error) => errors.push(error),
                     }
                 }
-                Ok((newest, errors))
+                Ok((imported, errors))
             },
             move |s, result, _| {
                 s.pack_ui_mut(kind).importing -= 1;
-                let (newest, errors) = result.unwrap_or_else(|error| (None, vec![error]));
-                if let Some(id) = newest {
-                    s.use_new_pack(kind, &id);
+                let (imported, errors) = result.unwrap_or_else(|error| (false, vec![error]));
+                if imported {
+                    s.refresh_packs(kind);
                 }
                 if !errors.is_empty() {
                     s.notice = Some(errors.join("\n"));
@@ -261,14 +266,17 @@ impl App {
                     .downloads
                     .retain(|download| download.id != project.id);
                 match result {
-                    Ok(id) => s.use_new_pack(kind, &id),
+                    Ok(()) => s.refresh_packs(kind),
                     Err(error) => {
-                        let ui = s.pack_ui_mut(kind);
-                        if ui.menu_open {
-                            ui.failed.push((project.id, error));
-                        } else {
-                            s.notice = Some(format!("{} was not added. {error}", project.title));
+                        let message = format!("{} was not added. {error}", project.title);
+                        let page = match kind {
+                            PackKind::Texture => Page::TexturePacks,
+                            PackKind::Shader => Page::ShaderPacks,
+                        };
+                        if s.page != page || !s.pack_ui(kind).menu_open {
+                            s.notice = Some(message.clone());
                         }
+                        s.pack_ui_mut(kind).failed.push((project.id, message));
                     }
                 }
             },
@@ -330,27 +338,14 @@ impl App {
         );
     }
 
-    /// False when no Recommended menu was open.
+    /// Escape dismisses the removal dialog or a Recommended menu before leaving the page.
     pub(crate) fn close_pack_menus(&mut self) -> bool {
-        let mut closed = false;
+        let mut closed = self.shader_ui.pending_removal.take().is_some();
         for kind in [PackKind::Texture, PackKind::Shader] {
             let ui = self.pack_ui_mut(kind);
             closed |= std::mem::take(&mut ui.menu_open);
-            ui.failed.clear();
         }
         closed
-    }
-
-    /// Texture packs join the stack enabled. Only one shader pack draws, so the new one does.
-    fn use_new_pack(&mut self, kind: PackKind, id: &str) {
-        match kind {
-            PackKind::Texture => self.update_packs(TexturePackLibrary::state),
-            PackKind::Shader => {
-                if self.update_shader_library(ShaderPackLibrary::state) {
-                    self.choose_shader_pack(Some(id));
-                }
-            }
-        }
     }
 }
 
@@ -371,7 +366,7 @@ pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(wrap(scroll))
+        .child(kit.scroll_bar(wrap(scroll)))
         .children(s.dropping.then(|| {
             drop_overlay(
                 kit,
@@ -428,9 +423,74 @@ pub(crate) fn remove_button(name: &str) -> IconButton {
         .label(format!("Remove {name}"))
 }
 
+pub(crate) fn picker(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
+    let (key, label, manage, page) = match kind {
+        PackKind::Texture => (
+            "texture-picker",
+            "Choose texture packs",
+            "Manage Texture Packs…",
+            Page::TexturePacks,
+        ),
+        PackKind::Shader => (
+            "shader-picker",
+            "Choose a shader pack",
+            "Manage Shader Packs…",
+            Page::ShaderPacks,
+        ),
+    };
+    let ui = s.pack_ui(kind);
+    let trigger = IconButton::new(kit.glyph.chevron_up)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(label)
+        .help(label)
+        .expanded(ui.picker.is_open())
+        .build(kit)
+        .key(match kind {
+            PackKind::Texture => "choose-textures",
+            PackKind::Shader => "choose-shaders",
+        });
+    let mut menu = Menu::new(key)
+        .label(label)
+        .placement(Placement::TopEnd)
+        .boundary(VIEWPORT)
+        .max_width(288.0)
+        .trigger(trigger)
+        .open_state(&ui.picker, move |s: &mut App| {
+            &mut s.pack_ui_mut(kind).picker
+        });
+    if ui.picker.is_open() {
+        menu = match kind {
+            PackKind::Texture => texture_packs_ui::picker_items(s, menu),
+            PackKind::Shader => shader_packs_ui::picker_items(s, menu),
+        };
+        let importing = ui.importing > 0;
+        menu = menu
+            .separator()
+            .item(
+                MenuItem::new(if importing {
+                    "Importing…"
+                } else {
+                    "Import ZIP…"
+                })
+                .key(format!("{key}-import"))
+                .icon(Icon::OpenFiles.glyph())
+                .aria_disabled(importing || (kind == PackKind::Texture && s.pack_busy.is_some()))
+                .on_select_tx(move |s: &mut App, tx| s.show_pack_picker(kind, tx)),
+            )
+            .item(
+                MenuItem::new(manage)
+                    .key(format!("{key}-manage"))
+                    .icon(Icon::Settings.glyph())
+                    .on_select(move |s: &mut App| s.open_page(page)),
+            );
+    }
+    menu.build(kit, layers)
+}
+
 /// The menu goes to `layers`.
 pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
-    let importing = s.pack_ui(kind).importing > 0;
+    let ui = s.pack_ui(kind);
     row()
         .w_full()
         .gap(8.0)
@@ -443,11 +503,21 @@ pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) 
                 .key("import-pack"),
         )
         .child(recommended(s, kit, kind, layers))
-        .children(importing.then(|| {
+        .children((ui.importing > 0).then(|| {
             busy(kit, "Importing…")
                 .key("importing")
                 .role("status")
                 .transition(replace())
+        }))
+        .children((!ui.menu_open && !ui.failed.is_empty()).then(|| {
+            let count = ui.failed.len();
+            let noun = if count == 1 { "download" } else { "downloads" };
+            text(format!("{count} failed {noun}"))
+                .key("failed-downloads")
+                .role("status")
+                .font(kit.ty.small)
+                .color(kit.c.danger.fg)
+                .wrap()
         }))
 }
 
@@ -486,13 +556,17 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
         })
         .build(kit)
         .key("recommended");
+    let menu = Popover::new("recommended-packs").trigger(trigger);
+    if !s.pack_ui(kind).menu_open {
+        return menu.build_trigger(kit);
+    }
     let mut list = col()
         .key("recommended-list")
         .w_full()
         .shrink()
         .min_h(0.0)
-        // Leaves room for the buttons' borders and focus rings, which scrolling clips.
-        .pr(4.0)
+        // Keep the scroll bar clear of the buttons and their focus rings.
+        .pr(12.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -514,12 +588,11 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
                 .map(|project| recommendation(s, kit, kind, project)),
         );
     }
-    Popover::new("recommended-packs")
+    menu.open(true)
         .label("Recommended packs")
-        .trigger(trigger)
         .placement(Placement::BottomStart)
         .width(MENU_WIDTH)
-        .child(list)
+        .child(kit.scroll_bar(list))
         .child(
             text(
                 "Packs download from Modrinth. Neither Modrinth nor the authors endorse this app.",
@@ -529,7 +602,6 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
             .color(kit.c.text_muted)
             .wrap(),
         )
-        .open(s.pack_ui(kind).menu_open)
         .on_close(|s: &mut App| {
             s.close_pack_menus();
         })
@@ -591,15 +663,19 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
     let status = if let Some(download) = download {
         download_status(kit, project, download)
     } else if s.has_project(kind, project.id) {
-        done(kit, "Installed").key("installed").role("status")
+        done(kit, "Installed")
+            .key("installed")
+            .role("status")
+            .label(format!("{} installed", project.title))
     } else {
-        Button::new("Download")
+        let action = if error.is_some() { "Retry" } else { "Download" };
+        Button::new(action)
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut App| s.download_pack(kind, project))
             .build(kit)
             .key(format!("download-{}", project.id))
-            .label(format!("Download {}", project.title))
+            .label(format!("{action} {}", project.title))
     };
     row()
         .key(format!("recommended-{}", project.id))

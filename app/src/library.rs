@@ -484,6 +484,17 @@ impl Library {
         self.tree.reveal(&id, tx)
     }
 
+    /// Reveals the first matching item even when its folder is closed.
+    pub(crate) fn reveal_first(&mut self, tx: &mut Tx) -> bool {
+        if self.matched != 0
+            && let Some(id) = self.order.iter().find(|id| self.tree.is_match(id))
+        {
+            return self.tree.reveal(id, tx);
+        }
+        self.tree.clear_selection();
+        false
+    }
+
     /// Selects the row of `source`, unless the filter hides it.
     pub(crate) fn select(&mut self, source: &Source) {
         if let Some(id) = self.find(source).map(str::to_owned)
@@ -557,10 +568,9 @@ impl Library {
             let Some(Entry::Item { label, .. }) = &node.data else {
                 return false;
             };
-            let (path, label) = (node.path.to_lowercase(), label.to_lowercase());
-            let keep = words
-                .iter()
-                .all(|word| path.contains(word) || label.contains(word));
+            let in_path = word_matcher(&node.path);
+            let in_label = word_matcher(label);
+            let keep = words.iter().all(|word| in_path(word) || in_label(word));
             matched.set(matched.get() + usize::from(keep));
             keep
         });
@@ -577,6 +587,18 @@ impl Library {
             .iter()
             .filter(|id| self.tree.is_match(id))
             .filter_map(|id| self.item(id))
+    }
+}
+
+/// Matches nonempty, lowercase words without allocating for ASCII names.
+fn word_matcher(name: &str) -> impl Fn(&str) -> bool + '_ {
+    let lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    move |word| match &lower {
+        Some(lower) => lower.contains(word),
+        None => name
+            .as_bytes()
+            .windows(word.len())
+            .any(|part| part.eq_ignore_ascii_case(word.as_bytes())),
     }
 }
 
@@ -898,10 +920,10 @@ pub(crate) fn resolve(paths: Vec<PathBuf>) -> Result<Request, String> {
     match (open.as_slice(), folder) {
         ([], Some(folder)) => Ok(Request::Folder(folder)),
         ([], None) => Err("Choose a supported schematic file.".into()),
-        ([path], _) => {
-            let list = siblings(path)?;
-            Ok(Request::Files { open, list })
-        }
+        ([path], _) => Ok(Request::Files {
+            list: siblings(path),
+            open,
+        }),
         _ => Ok(Request::Files {
             list: open.clone(),
             open,
@@ -916,14 +938,15 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// The supported files directly beside `path`, which keeps its spelling.
-pub(crate) fn siblings(path: &Path) -> Result<Vec<PathBuf>, String> {
+/// Keeps `path` in its original spelling, alone if its folder cannot be listed.
+pub(crate) fn siblings(path: &Path) -> Vec<PathBuf> {
     let folder = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let entries = std::fs::read_dir(folder)
-        .map_err(|error| format!("Unable to read {}: {error}", folder.display()))?;
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return vec![path.to_owned()];
+    };
     let name = path.file_name();
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -933,7 +956,7 @@ pub(crate) fn siblings(path: &Path) -> Result<Vec<PathBuf>, String> {
         .collect();
     files.push(path.to_owned());
     files.sort();
-    Ok(files)
+    files
 }
 
 /// Windows ignores case in names; other platforms keep names that differ in case apart.
@@ -1226,6 +1249,16 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_matches_mixed_case_paths_and_unicode_names() {
+        let paths = ["Towers/Étage.nbt", "Towers/Steps.nbt", "hut.nbt"].map(PathBuf::from);
+        let mut library = Library::files(paths.into(), false);
+        library.filter("tower step");
+        assert_eq!(shown(&library), ["Towers", "  Steps"]);
+        library.filter("TOWER éta");
+        assert_eq!(shown(&library), ["Towers", "  Étage"]);
+    }
+
+    #[test]
     fn schematics_on_screen_come_before_the_ones_just_beyond() {
         let folder = TempFolder::new(&["a.nbt", "b.nbt", "c.nbt", "d.nbt", "e.nbt", "f.nbt"]);
         let mut library = folder.library();
@@ -1273,6 +1306,13 @@ mod tests {
         );
         assert_eq!(resolve(vec![at("sub")]), Ok(Request::Folder(at("sub"))));
         assert!(resolve(vec![at("notes.txt"), at("missing.nbt")]).is_err());
+    }
+
+    #[test]
+    fn a_file_stays_listed_when_its_folder_is_gone() {
+        let folder = TempFolder::new(&[]);
+        let path = folder.0.join("gone/keep.nbt");
+        assert_eq!(siblings(&path), [path]);
     }
 
     #[cfg(unix)]

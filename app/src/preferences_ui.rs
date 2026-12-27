@@ -1,5 +1,5 @@
 //! The preferences page: appearance, camera feel, key bindings, preview workers, and update
-//! behaviour. Every change saves immediately through `App::save_preferences`.
+//! behaviour. Every change queues a save through `App::save_preferences`.
 //!
 //! The window's sidebar lists the [`PreferencesSection`]s and the main pane shows the selected
 //! one. List sections use [`group`]s of [`setting`] rows.
@@ -10,11 +10,14 @@
 
 use rune::{
     Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
-    PhysicalKeyCode, PointerEvent, Shadow, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
+    PhysicalKeyCode, PointerEvent, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
     canvas_with, col, el, icon, row, text,
 };
+use rune_kit::headless::{RadioGroup, RadioItem};
 use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, SegmentedControl, Switch};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, SegmentedControl, Slider, Switch,
+};
 
 use crate::app::App;
 use crate::icons::Icon;
@@ -25,7 +28,7 @@ use crate::preferences::{
 };
 use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
-use crate::view::instant_exit;
+use crate::view::replace;
 
 /// The widest a section's column grows, its side padding included.
 const CONTENT_WIDTH: f32 = 680.0;
@@ -35,8 +38,7 @@ const ROW_INSET: f32 = 14.0;
 /// A single-line row's height; rows with an explanation grow past it.
 const ROW_HEIGHT: f32 = 44.0;
 /// A slider's track length, knob included.
-const SLIDER_WIDTH: f32 = 168.0;
-const SLIDER_KNOB: f32 = 16.0;
+pub(crate) const SLIDER_WIDTH: f32 = 168.0;
 
 /// A focused area of the preferences page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +102,8 @@ pub fn sidebar(s: &App, k: &Kit, footer: El) -> El {
                     if s.preferences_section != section {
                         s.preferences_section = section;
                         s.reset_confirming = false;
+                        s.recording = None;
+                        s.recording_modifier = None;
                         tx.scroll_to_instant("preferences-scroll", 0.0, 0.0);
                     }
                 })
@@ -107,51 +111,49 @@ pub fn sidebar(s: &App, k: &Kit, footer: El) -> El {
                 .key(format!("section-{}", section.title())),
         );
     }
-    let (key, reset) = if s.reset_confirming {
-        let confirm = row()
-            .label("Confirm")
-            .w_full()
-            .h(32.0)
-            .pl(8.0)
-            .pr(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(k.radius.md)
-            .motion(k.motion.control)
-            .hover_group()
-            .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .child(
-                icon(Icon::Refresh.glyph(), 16.0)
-                    .color(k.c.danger.fg)
-                    .a11y_hidden(),
-            )
-            .child(
-                text("Confirm")
-                    .key("confirm-label")
-                    .font(k.ty.ui)
-                    .color(k.c.danger.fg)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .a11y_hidden(),
-            );
-        (
-            "confirm-reset-settings",
-            k.interactive(confirm)
-                .on_press(|s: &mut App| reset_all(s))
-                .role("button"),
+    let reset = SidebarRow::new("Reset All Settings")
+        .icon(Icon::Refresh.glyph())
+        .height(32.0)
+        .on_select(|s: &mut App, _: &mut Tx| {
+            s.recording = None;
+            s.recording_modifier = None;
+            s.reset_confirming = true;
+        })
+        .build(k)
+        .role("button")
+        .key("reset-settings");
+    sidebar.footer(reset).footer(footer).build(k)
+}
+
+fn reset_dialog(k: &Kit, layers: &mut Vec<El>) {
+    let cancel = |s: &mut App| s.reset_confirming = false;
+    let actions = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .on_press(cancel)
+                .build(k)
+                .key("cancel-reset-settings")
+                .autofocus(),
         )
-    } else {
-        (
-            "reset-settings",
-            SidebarRow::new("Reset All Settings")
-                .icon(Icon::Refresh.glyph())
-                .height(32.0)
-                .on_select(|s: &mut App, _: &mut Tx| s.reset_confirming = true)
-                .build(k),
+        .child(
+            Button::new("Confirm")
+                .variant(ButtonVariant::Danger)
+                .on_press(reset_all)
+                .build(k)
+                .key("confirm-reset-settings"),
+        );
+    Dialog::alert("reset-all", "Reset All Settings?")
+        .open(true)
+        .description(
+            "This restores all preferences, including keyboard shortcuts, to their defaults.",
         )
-    };
-    sidebar.footer(reset.key(key)).footer(footer).build(k)
+        .fit()
+        .close_button(false)
+        .focus_return("reset-settings")
+        .on_close(cancel)
+        .footer(actions)
+        .build(k, layers);
 }
 
 fn reset_all(s: &mut App) {
@@ -159,12 +161,21 @@ fn reset_all(s: &mut App) {
     s.reset_confirming = false;
     s.preferences_section = PreferencesSection::default();
     s.recording = None;
+    s.recording_modifier = None;
     s.notice = Some("Settings reset to defaults.".to_owned());
     s.save_preferences();
 }
 
 /// The shell supplies the sidebar and the title.
 pub fn view(s: &App, k: &Kit) -> El {
+    let mut layers = Vec::new();
+    if s.reset_confirming {
+        reset_dialog(k, &mut layers);
+    }
+    rune_kit::root(section(s, k), layers).key("preferences-body")
+}
+
+fn section(s: &App, k: &Kit) -> El {
     let groups = match s.preferences_section {
         PreferencesSection::Appearance => return appearance(s, k),
         PreferencesSection::Library => vec![library(s, k)],
@@ -186,9 +197,7 @@ pub fn view(s: &App, k: &Kit) -> El {
             .child(
                 col()
                     .key(s.preferences_section.title())
-                    .transition(instant_exit(
-                        Transition::offset(0.0, 10.0).combined(Transition::opacity()),
-                    ))
+                    .transition(replace())
                     .w_full()
                     .max_w(CONTENT_WIDTH)
                     .gap(24.0)
@@ -278,9 +287,10 @@ fn setting_row(key: &str, copy: El, control: Option<El>) -> El {
         .min_h(ROW_HEIGHT)
         .px(ROW_INSET)
         .py(8.0)
-        .gap(24.0)
+        .flex_wrap()
+        .gaps(8.0, 24.0)
         .center_y()
-        .child(copy.grow(1.0).min_w(0.0))
+        .child(copy.grow(1.0).flex_basis(184.0).min_w(0.0))
         .children(control)
 }
 
@@ -309,12 +319,22 @@ fn toggle_setting(
     disabled: bool,
     toggle: impl Fn(&mut App) + 'static,
 ) -> El {
+    // Rune's compact switch uses layer_04 for the off track. In the neutral light
+    // theme it is white, just like the knob and the settings surface.
+    let mut switch_kit;
+    let track = if !checked && !k.dark {
+        switch_kit = k.clone();
+        switch_kit.c.layer_04 = k.c.icon_muted;
+        &switch_kit
+    } else {
+        k
+    };
     let control = Switch::new(checked)
         .label(label)
         .hide_label()
         .disabled(disabled)
         .on_toggle(toggle)
-        .build(k)
+        .build(track)
         .description(description);
     setting(k, key, label, Some(description), control)
 }
@@ -515,9 +535,17 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         vec![preview_row(
             s,
             k,
+            "Chunk transitions",
             ColumnTransition::ALL.map(PreviewChoice::Transition),
         )],
-        Some(note(k, "Choose how chunks appear and disappear.")),
+        Some(note(
+            k,
+            if s.reduced_motion.get() {
+                "Reduce Motion is on, so chunks appear without animation. Rise slides chunks up from below. Grow reveals blocks from neighbouring chunks."
+            } else {
+                "Choose how chunks appear and disappear."
+            },
+        )),
     );
     let sun = group(
         k,
@@ -536,6 +564,7 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
         vec![preview_row(
             s,
             k,
+            "World background",
             WorldBackground::ALL.map(PreviewChoice::Background),
         )],
         Some(note(
@@ -552,9 +581,12 @@ fn world_previews(s: &App, k: &Kit) -> Vec<El> {
 }
 
 fn set_sun(s: &mut App, minute: u32) {
-    s.preferences.world.sun_minute =
-        minute.clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
-    s.request_frame();
+    let minute = minute.clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
+    if minute != s.preferences.world.sun_minute {
+        s.preferences.world.sun_minute = minute;
+        s.save_preferences();
+        s.request_frame();
+    }
 }
 
 /// The [`crate::diorama::Diorama`], with the whole pane as its slider.
@@ -580,11 +612,9 @@ fn sun_pane(s: &App, k: &Kit) -> El {
         .on_step(|s: &mut App, steps, _| {
             let minute = s.preferences.world.sun_minute;
             set_sun(s, minute.saturating_add_signed(steps * STEP));
-            s.save_preferences();
         })
         .on_step_limit(move |s: &mut App, end, _| {
             set_sun(s, if end { last } else { first });
-            s.save_preferences();
         })
         .on_pointer_move_local(|s: &mut App, at: PointerEvent, _| {
             s.diorama.hover([at.x, at.y]);
@@ -598,7 +628,12 @@ fn sun_pane(s: &App, k: &Kit) -> El {
         })
         .on_drag(|s: &mut App, drag: &mut Drag, tx: &mut Tx| {
             if let Some(minute) = s.diorama.drag(drag, s.preferences.world.sun_minute) {
-                set_sun(s, (minute / 5.0).round() as u32 * 5);
+                s.preferences.world.sun_minute = if drag.cancelled() {
+                    minute as u32
+                } else {
+                    ((minute / 5.0).round() as u32 * 5)
+                        .clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE)
+                };
             }
             if drag.phase == Phase::Up && s.preferences.world.sun_minute as f32 != drag.data {
                 s.save_preferences();
@@ -613,7 +648,7 @@ fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewChoice, title: &str) ->
         k,
         "projection",
         Some(title),
-        vec![preview_row(s, k, [pane(true), pane(false)])],
+        vec![preview_row(s, k, title, [pane(true), pane(false)])],
         Some(note(
             k,
             "Orthographic keeps distant blocks the same size. Spectator mode always uses perspective.",
@@ -621,13 +656,13 @@ fn projection(s: &App, k: &Kit, pane: fn(bool) -> PreviewChoice, title: &str) ->
     )
 }
 
-fn preview_row(s: &App, k: &Kit, panes: impl IntoIterator<Item = PreviewChoice>) -> El {
-    row()
-        .w_full()
-        .h(256.0)
-        .padding(12.0)
-        .gap(12.0)
-        .children(panes.into_iter().map(|pane| preview_choice(s, k, pane)))
+fn preview_row<const N: usize>(s: &App, k: &Kit, title: &str, panes: [PreviewChoice; N]) -> El {
+    RadioGroup::new(title)
+        .label(title)
+        .container(row().w_full().h(256.0).padding(12.0).gap(12.0))
+        .items(panes.iter().map(|&pane| preview_choice(s, k, pane)))
+        .on_select(move |s: &mut App, index, _| panes[index].choose(s))
+        .build()
 }
 
 fn pane_title(k: &Kit, title: &str) -> El {
@@ -702,7 +737,7 @@ fn preview_pane(s: &App, k: &Kit, pane: PreviewPane, chosen: bool, heading: El) 
         )
 }
 
-fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> El {
+fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> RadioItem {
     let chosen = choice.selected(s);
     let title = match choice {
         PreviewChoice::World(true) | PreviewChoice::Schematic(true) => "Orthographic",
@@ -733,21 +768,26 @@ fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> El {
     } else {
         heading
     };
-    preview_pane(s, k, PreviewPane::Choice(choice), chosen, heading)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .focusable(true)
-        .focus_ring(2.0, 2.0, k.c.border_focus)
-        .a11y_selected(chosen)
-        .label(label)
-        .on_press(move |s: &mut App| choice.choose(s))
+    let pane = PreviewPane::Choice(choice);
+    RadioItem::new(pane.key(), label).checked(chosen).visual(
+        preview_pane(s, k, pane, chosen, heading)
+            .cursor(Cursor::Pointer)
+            .focus_ring(2.0, 2.0, k.c.border_focus),
+    )
 }
 
 fn controls(s: &App, k: &Kit) -> Vec<El> {
+    const TAB_SHORTCUTS: &str = if cfg!(target_os = "macos") {
+        "Ctrl+Tab and Shift+Ctrl+Tab cycle through tabs. ⌘1–8 selects a tab, ⌘9 selects the last, \
+         and ⌘W closes the active tab."
+    } else {
+        "Ctrl+Tab and Shift+Ctrl+Tab cycle through tabs. Ctrl+1–8 selects a tab, Ctrl+9 selects \
+         the last, and Ctrl+W closes the active tab."
+    };
     vec![
         camera(s, k),
         projection(s, k, PreviewChoice::Schematic, "Schematic projection"),
-        bindings(s, k, Mode::Preview, None),
+        bindings(s, k, Mode::Preview, Some(note(k, TAB_SHORTCUTS))),
         bindings(
             s,
             k,
@@ -793,43 +833,18 @@ fn camera(s: &App, k: &Kit) -> El {
         vec![
             invert_mouse,
             invert_scroll,
+            sensitivity_setting(k, sensitivity),
             slider_setting(
                 k,
-                Slider {
-                    key: "sensitivity",
-                    label: "Mouse sensitivity",
-                    description: "How far the spectator camera turns for a given pointer movement.",
-                    readout: format!("{:.0}%", sensitivity * 100.0),
-                    value: sensitivity,
-                    range: SliderRange {
-                        min: MIN_SENSITIVITY,
-                        max: MAX_SENSITIVITY,
-                        step: 0.05,
-                        grain: 0.01,
-                        log: true,
-                    },
-                    disabled: false,
-                    get: |s| s.preferences.sensitivity,
-                    set: |s, value| s.preferences.set_sensitivity(value),
-                },
-            ),
-            slider_setting(
-                k,
-                Slider {
+                SliderSetting {
                     key: "fov",
                     label: "Field of view",
                     description: "Vertical field of view in spectator mode.",
                     readout: format!("{fov:.0}°"),
                     value: fov,
-                    range: SliderRange {
-                        min: MIN_FOV_DEGREES,
-                        max: MAX_FOV_DEGREES,
-                        step: 1.0,
-                        grain: 1.0,
-                        log: false,
-                    },
+                    range: MIN_FOV_DEGREES..=MAX_FOV_DEGREES,
+                    step: 1.0,
                     disabled: false,
-                    get: |s| s.preferences.fov,
                     set: |s, value| s.preferences.set_fov(value),
                 },
             ),
@@ -839,7 +854,7 @@ fn camera(s: &App, k: &Kit) -> El {
 }
 
 fn bindings(s: &App, k: &Kit, mode: Mode, note: Option<El>) -> El {
-    let title = format!("{} camera", mode.title());
+    let title = format!("{} shortcuts", mode.title());
     let rows = Action::all(mode)
         .iter()
         .map(|action| binding_row(s, k, *action))
@@ -891,6 +906,7 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
         )
         .focus_ring(2.0, 2.0, k.c.border_focus)
         .on_press(move |s: &mut App, tx: &mut Tx| {
+            s.recording_modifier = None;
             if s.recording == Some(action) {
                 s.recording = None;
                 s.notice = None;
@@ -1034,14 +1050,18 @@ pub fn record_physical_input(s: &mut App, input: &PhysicalInput, tx: &mut Tx) ->
     else {
         if matches!(input, PhysicalInput::FocusLost) {
             s.recording = None;
+            s.recording_modifier = None;
             s.notice = Some("Key recording cancelled.".to_owned());
             tx.announce("Key recording cancelled.", LiveRegion::Polite);
         }
         return true;
     };
-    if !*pressed || *repeat {
+    if *repeat || (!*pressed && s.recording_modifier != Some(*key)) {
         return true;
     }
+    // A second key consumes the pending modifier even if the chord conflicts. Its release
+    // must not then replace the binding with the modifier alone.
+    let pending_modifier = s.recording_modifier.take();
     if *key == PhysicalKeyCode::Escape && *mods == Mods::default() {
         cancel(s, action, tx);
         return true;
@@ -1064,8 +1084,14 @@ pub fn record_physical_input(s: &mut App, input: &PhysicalInput, tx: &mut Tx) ->
         }
         return true;
     }
-    if let Some(key) = key_chord_from_physical(*key, *mods) {
-        assign(s, action, key, tx);
+    if let Some(chord) = key_chord_from_physical(*key, *mods) {
+        if *pressed && action.mode() == Mode::Preview && matches!(chord, KeyChord::Hold(_)) {
+            if pending_modifier.is_none() {
+                s.recording_modifier = Some(*key);
+            }
+        } else {
+            assign(s, action, chord, tx);
+        }
     }
     true
 }
@@ -1083,6 +1109,7 @@ pub fn recording_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&event.key, Key::Text(_))
         && let Some(key) = key_chord(event)
     {
+        s.recording_modifier = None;
         assign(s, action, key, tx);
     }
     true
@@ -1101,8 +1128,8 @@ fn assign(s: &mut App, action: Action, key: KeyChord, tx: &mut Tx) {
             s.save_preferences();
             tx.announce(message, LiveRegion::Polite);
         }
-        Err(Conflict { action: used }) => {
-            let message = format!("{} is already used by {}.", key.label(), used.title());
+        Err(Conflict { used_by }) => {
+            let message = format!("{} is already used by {used_by}.", key.label());
             s.notice = Some(message.clone());
             tx.announce(message, LiveRegion::Assertive);
         }
@@ -1149,25 +1176,18 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
     );
     let chunk_size = slider_setting(
         k,
-        Slider {
+        SliderSetting {
             key: "chunk-size",
             label: "Chunk size",
             description: "The edge length, in blocks, of each geometry chunk.",
             readout: preview.chunk_size.to_string(),
             value: chunk_size_index(preview.chunk_size),
-            range: SliderRange {
-                min: 0.0,
-                max: (PreviewSettings::CHUNK_SIZES.len() - 1) as f32,
-                step: 1.0,
-                grain: 1.0,
-                log: false,
-            },
+            range: 0.0..=(PreviewSettings::CHUNK_SIZES.len() - 1) as f32,
+            step: 1.0,
             disabled: !preview.chunking_enabled,
-            get: |s| chunk_size_index(s.preferences.preview.chunk_size),
             set: |s, index| {
-                if let Some(size) = PreviewSettings::CHUNK_SIZES.get(index as usize) {
-                    s.preferences.set_chunk_size(*size);
-                }
+                s.preferences
+                    .set_chunk_size(PreviewSettings::CHUNK_SIZES[index as usize]);
             },
         },
     );
@@ -1192,7 +1212,7 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
     let threaded = preview.chunking_enabled && preview.multithreading_enabled;
     let thread_count = slider_setting(
         k,
-        Slider {
+        SliderSetting {
             key: "threads",
             label: "Worker threads",
             description: if threaded {
@@ -1202,15 +1222,10 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
             },
             readout: preview.thread_count.to_string(),
             value: f32::from(preview.thread_count),
-            range: SliderRange {
-                min: f32::from(PreviewSettings::MIN_THREADS),
-                max: f32::from(PreviewSettings::MAX_THREADS),
-                step: 1.0,
-                grain: 1.0,
-                log: false,
-            },
+            range: f32::from(PreviewSettings::MIN_THREADS)
+                ..=f32::from(PreviewSettings::MAX_THREADS),
+            step: 1.0,
             disabled: !threaded,
-            get: |s| f32::from(s.preferences.preview.thread_count),
             set: |s, count| s.preferences.set_thread_count(count as u8),
         },
     );
@@ -1255,24 +1270,18 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
     );
     let world_distance_slider = slider_setting(
         k,
-        Slider {
+        SliderSetting {
             key: "world-render-distance",
             label: "Render distance",
-            description: "Horizontal radius around the camera, measured in 16-block chunks.",
-            readout: format!(
-                "{world_distance} chunks ({} blocks)",
+            description: &format!(
+                "Horizontal radius around the camera: {} blocks at 16 blocks per chunk.",
                 world_distance * WorldSettings::COLUMN_BLOCKS
             ),
+            readout: format!("{world_distance} chunks"),
             value: world_distance as f32,
-            range: SliderRange {
-                min: WorldSettings::MIN_DISTANCE as f32,
-                max: WorldSettings::MAX_DISTANCE as f32,
-                step: 1.0,
-                grain: 1.0,
-                log: false,
-            },
+            range: WorldSettings::MIN_DISTANCE as f32..=WorldSettings::MAX_DISTANCE as f32,
+            step: 1.0,
             disabled: !world_enabled,
-            get: |s| s.preferences.world.render_distance as f32,
             set: |s, distance| s.preferences.set_world_distance(distance as u32),
         },
     );
@@ -1291,21 +1300,15 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
     );
     let world_memory_slider = slider_setting(
         k,
-        Slider {
+        SliderSetting {
             key: "world-memory-budget",
             label: "Memory budget",
             description: "Reduce the loaded radius when terrain exceeds this budget.",
             readout: format!("{world_memory} MiB"),
             value: world_memory as f32,
-            range: SliderRange {
-                min: WorldSettings::MIN_MEMORY_MB as f32,
-                max: WorldSettings::MAX_MEMORY_MB as f32,
-                step: 64.0,
-                grain: 64.0,
-                log: false,
-            },
+            range: WorldSettings::MIN_MEMORY_MB as f32..=WorldSettings::MAX_MEMORY_MB as f32,
+            step: 64.0,
             disabled: !world_enabled,
-            get: |s| s.preferences.world.memory_mb as f32,
             set: |s, memory| s.preferences.set_world_memory(memory as u32),
         },
     );
@@ -1325,7 +1328,12 @@ fn performance(s: &App, k: &Kit) -> Vec<El> {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut App| {
-                    s.preferences.world = WorldSettings::default();
+                    let defaults = WorldSettings::default();
+                    let world = &mut s.preferences.world;
+                    world.enabled = defaults.enabled;
+                    world.render_distance = defaults.render_distance;
+                    world.fog = defaults.fog;
+                    world.memory_mb = defaults.memory_mb;
                     s.notice = Some("World settings reset.".to_owned());
                     s.save_preferences();
                 })
@@ -1361,8 +1369,6 @@ fn chunk_size_index(size: u32) -> f32 {
         .position(|chunk| *chunk == size)
         .unwrap_or_default() as f32
 }
-
-const APPIMAGE_UPDATE_URL: &str = "https://github.com/AppImageCommunity/AppImageUpdate/issues";
 
 fn updates(s: &App, k: &Kit) -> Vec<El> {
     let mut rows = Vec::new();
@@ -1412,11 +1418,11 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
                     &s.update_state,
                     UpdateState::Checking | UpdateState::Installing
                 );
-                let mut actions = row().gap(8.0).center_y().child(
+                let mut actions = row().flex_wrap().max_w_full().gap(8.0).center_y().child(
                     Button::new("Check for updates")
                         .icon(Icon::Refresh.glyph())
                         .disabled(in_flight)
-                        .on_press(|s: &mut App| s.check_update())
+                        .on_press(App::check_update)
                         .build(k)
                         .key("check-updates"),
                 );
@@ -1442,9 +1448,8 @@ fn updates(s: &App, k: &Kit) -> Vec<El> {
             Some(
                 Button::new("Check with AppImageUpdate")
                     .icon(Icon::ArrowDownload.glyph())
-                    .on_press(|_: &mut App, tx: &mut Tx| {
-                        let _ = tx.open_url(APPIMAGE_UPDATE_URL);
-                    })
+                    .disabled(matches!(s.update_state, UpdateState::Checking))
+                    .on_press(App::check_update)
                     .build(k)
                     .key("check-appimage-update"),
             ),
@@ -1528,181 +1533,123 @@ fn update_status(s: &App, k: &Kit) -> Option<El> {
     )
 }
 
-/// How a slider's value spans its track.
-#[derive(Clone, Copy)]
-struct SliderRange {
-    min: f32,
-    max: f32,
-    /// What one arrow key moves the value by.
-    step: f32,
-    /// What every set value rounds to.
-    grain: f32,
-    /// Spaces the track geometrically, so every doubling takes the same travel.
-    log: bool,
-}
-
-impl SliderRange {
-    fn position(self, value: f32) -> f32 {
-        let position = if self.log {
-            (value / self.min).ln() / (self.max / self.min).ln()
-        } else {
-            (value - self.min) / (self.max - self.min)
-        };
-        position.clamp(0.0, 1.0)
-    }
-
-    fn value(self, position: f32) -> f32 {
-        let position = position.clamp(0.0, 1.0);
-        self.snap(if self.log {
-            self.min * (self.max / self.min).powf(position)
-        } else {
-            self.min + position * (self.max - self.min)
-        })
-    }
-
-    fn snap(self, value: f32) -> f32 {
-        ((value / self.grain).round() * self.grain).clamp(self.min, self.max)
-    }
-}
-
-/// A slider row: what it shows, and how it reads and writes the preference behind it.
-struct Slider<'a> {
+/// A slider row with a linear scale. The same increment applies to drags and arrow keys.
+struct SliderSetting<'a> {
     key: &'a str,
     label: &'a str,
     description: &'a str,
     readout: String,
     value: f32,
-    range: SliderRange,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
     disabled: bool,
-    get: fn(&App) -> f32,
     set: fn(&mut App, f32),
 }
 
-/// A knob on a track with the value read out beside it. A press on the track jumps the knob
-/// there; a drag that starts on the knob keeps the knob where it was grabbed. Arrow keys step,
-/// Home and End go to the ends. The value saves after each step and at the end of a drag.
-fn slider_setting(k: &Kit, slider: Slider) -> El {
-    let Slider {
+fn slider_setting(k: &Kit, slider: SliderSetting<'_>) -> El {
+    let SliderSetting {
         key,
         label,
         description,
         readout,
         value,
         range,
+        step,
         disabled,
-        get,
         set,
     } = slider;
-    let height = 20.0;
-    let rail = 4.0;
-    let travel = SLIDER_WIDTH - SLIDER_KNOB;
-    let knob_at = move |value: f32| SLIDER_KNOB / 2.0 + range.position(value) * travel;
-    let on_knob = move |x: f32, value: f32| (x - knob_at(value)).abs() <= SLIDER_KNOB / 2.0 + 2.0;
-    let value_at = move |x: f32| range.value((x - SLIDER_KNOB / 2.0) / travel);
-    let position = range.position(value);
-    let knob = el()
-        .key("knob")
-        .size(SLIDER_KNOB, SLIDER_KNOB)
-        .absolute(position * travel, (height - SLIDER_KNOB) / 2.0)
-        .radius(SLIDER_KNOB / 2.0)
-        .fill(k.c.knob)
-        .box_shadow(Shadow {
-            spread: 0.5,
-            color: k.c.border_strong,
-            ..Default::default()
-        })
-        .motion(k.motion.control)
-        .a11y_hidden();
-    let mut track = el()
-        .key(format!("slider-{key}"))
-        .role("slider")
+    let track = Slider::new(format!("slider-{key}"), value)
+        .range(range)
+        .step(step)
+        .keyboard_step(step)
         .label(label)
-        .description(description)
-        .range_value(f64::from(value), f64::from(range.min), f64::from(range.max))
-        .range_step(f64::from(range.step))
-        .a11y_value(readout.clone())
+        .hide_label()
+        .value_text(readout.as_str())
+        .width(SLIDER_WIDTH)
         .disabled(disabled)
-        .size(SLIDER_WIDTH, height)
-        .radius(height / 2.0)
-        .child(
-            el().key("rail")
-                .size(SLIDER_WIDTH, rail)
-                .absolute(0.0, (height - rail) / 2.0)
-                .radius(rail / 2.0)
-                .fill(k.c.layer_03)
-                .a11y_hidden(),
-        )
-        .child(
-            el().key("fill")
-                .size(SLIDER_KNOB / 2.0 + position * travel, rail)
-                .absolute(0.0, (height - rail) / 2.0)
-                .radius(rail / 2.0)
-                .fill(k.c.bg_accent)
-                .motion(k.motion.control)
-                .a11y_hidden(),
-        )
-        .child(k.elevate(knob, &k.elevation.knob));
-    track = if disabled {
-        track.layer_opacity(0.5)
-    } else {
-        track
-            .focus_ring(2.0, 2.0, k.c.border_focus)
-            .on_step(move |s: &mut App, steps, _| {
-                set(s, range.snap(get(s) + steps as f32 * range.step));
+        // Kit reports the release position or, on cancellation, the pre-drag value.
+        .on_change(move |s: &mut App, value, done| {
+            set(s, value);
+            if done {
                 s.save_preferences();
-            })
-            .on_step_limit(move |s: &mut App, end, _| {
-                set(s, if end { range.max } else { range.min });
+            }
+        })
+        .build(k)
+        .description(description);
+    setting(
+        k,
+        key,
+        label,
+        Some(description),
+        with_readout(k, track, &readout),
+    )
+}
+
+/// Equal travel doubles the multiplier. Keyboard and accessibility actions still operate in
+/// multiplier units, not fractions of the logarithmic track.
+fn sensitivity_setting(k: &Kit, value: f32) -> El {
+    const LABEL: &str = "Mouse sensitivity";
+    const DESCRIPTION: &str = "How far the spectator camera turns for a given pointer movement.";
+    const STEP: f32 = 0.05;
+    const RATIO: f32 = MAX_SENSITIVITY / MIN_SENSITIVITY;
+    let position = (value / MIN_SENSITIVITY).ln() / RATIO.ln();
+    let readout = format!("{:.0}%", value * 100.0);
+    let track = Slider::new("slider-sensitivity", position)
+        .label(LABEL)
+        .hide_label()
+        .value_text(readout.as_str())
+        .width(SLIDER_WIDTH)
+        .on_change(|s: &mut App, position, done| {
+            let multiplier = MIN_SENSITIVITY * RATIO.powf(position);
+            s.preferences
+                .set_sensitivity((multiplier * 100.0).round() / 100.0);
+            if done {
                 s.save_preferences();
-            })
-            .on_drag(
-                move |s: &mut App, d: &mut Drag, tx: &mut Tx| match d.phase {
-                    Phase::Down => {
-                        d.data = get(s);
-                        if !on_knob(d.x, d.data) {
-                            set(s, value_at(d.x));
-                        }
-                    }
-                    Phase::Move => {
-                        let grab = if on_knob(d.start_x, d.data) {
-                            d.start_x - knob_at(d.data)
-                        } else {
-                            0.0
-                        };
-                        set(s, value_at(d.x - grab));
-                        tx.instant();
-                    }
-                    Phase::Up => {
-                        if d.cancelled() {
-                            set(s, d.data);
-                        }
-                        s.save_preferences();
-                    }
-                },
-            )
-    };
-    let control = row()
-        .key(format!("slider-row-{key}"))
-        .gap(12.0)
-        .center_y()
-        .child(track)
-        .child(
-            text(readout)
-                .key("readout")
-                .min_w(44.0)
-                .align(Align::End)
-                .font(TextStyle {
-                    features: "'tnum' 1",
-                    ..k.ty.ui
-                })
-                .color(if disabled {
-                    k.c.text_faint
-                } else {
-                    k.c.text_muted
-                })
-                .a11y_hidden(),
-        );
-    setting(k, key, label, Some(description), control)
+            }
+        })
+        .build(k)
+        .description(DESCRIPTION)
+        .range_value(
+            f64::from(value),
+            f64::from(MIN_SENSITIVITY),
+            f64::from(MAX_SENSITIVITY),
+        )
+        .range_step(f64::from(STEP))
+        .on_step(|s: &mut App, steps, _| {
+            set_sensitivity(s, s.preferences.sensitivity + steps as f32 * STEP);
+        })
+        .on_set_value(|s: &mut App, value, _| set_sensitivity(s, value as f32));
+    setting(
+        k,
+        "sensitivity",
+        LABEL,
+        Some(DESCRIPTION),
+        with_readout(k, track, &readout),
+    )
+}
+
+fn set_sensitivity(s: &mut App, value: f32) {
+    let previous = s.preferences.sensitivity;
+    s.preferences
+        .set_sensitivity((value * 100.0).round() / 100.0);
+    if s.preferences.sensitivity != previous {
+        s.save_preferences();
+    }
+}
+
+pub(crate) fn with_readout(kit: &Kit, slider: El, readout: &str) -> El {
+    row().gap(12.0).center_y().child(slider).child(
+        text(readout)
+            .key("readout")
+            // Keep the track still as local values gain digits, up to “48 chunks”.
+            .min_w(72.0)
+            .max_w(120.0)
+            .truncate()
+            .align(Align::End)
+            .font(kit.ty.ui.features("'tnum' 1"))
+            .color(kit.c.text_muted)
+            .a11y_hidden(),
+    )
 }
 
 #[cfg(test)]
@@ -1713,11 +1660,18 @@ mod tests {
     fn test_app() -> App {
         let mut app = App::new();
         app.preferences = Preferences::default();
-        app.preferences_path = std::env::temp_dir().join(format!(
-            "litematica-preview-recording-{}.json",
-            std::process::id()
-        ));
+        app.preferences_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         app
+    }
+
+    fn saved_preferences(app: &App) -> Preferences {
+        app.preference_writer.flush();
+        Preferences::load(&app.preferences_path).unwrap()
+    }
+
+    fn remove_preferences(app: &App) {
+        app.preference_writer.flush();
+        std::fs::remove_file(&app.preferences_path).unwrap();
     }
 
     fn key_event(key: Key) -> KeyEvent {
@@ -1747,6 +1701,7 @@ mod tests {
         let binding = app.preferences.binding(Action::FlyForward);
         assert!(binding.matches(&key_event(Key::Text(",".into())), &tx));
         assert!(!binding.matches(&key_event(Key::Text("w".into())), &tx));
+        remove_preferences(&app);
     }
 
     #[test]
@@ -1769,6 +1724,7 @@ mod tests {
                 .binding(Action::Fit)
                 .matches(&key_event(Key::Function(5)), &tx)
         );
+        remove_preferences(&app);
     }
 
     #[test]
@@ -1784,6 +1740,7 @@ mod tests {
                 .binding(Action::FlyForward)
                 .matches(&composed, &tx)
         );
+        remove_preferences(&app);
     }
 
     #[test]
@@ -1822,6 +1779,58 @@ mod tests {
             app.preferences.binding(Action::FlyForward).label(),
             KeyChord::Hold(HoldKey::Shift).label()
         );
+        remove_preferences(&app);
+    }
+
+    #[test]
+    fn a_preview_modifier_records_alone_on_release_but_not_after_a_chord_or_conflict() {
+        let mut app = test_app();
+        let mut tx = Tx::default();
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        let input = |key, pressed| PhysicalInput::Key {
+            key,
+            mods: if pressed { alt } else { Mods::default() },
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        };
+        let down = input(PhysicalKeyCode::AltLeft, true);
+        let up = input(PhysicalKeyCode::AltLeft, false);
+        let left = input(PhysicalKeyCode::ArrowLeft, true);
+
+        app.preferences.clear_binding(Action::PreviousFile);
+        app.recording = Some(Action::PreviousFile);
+        assert!(record_physical_input(&mut app, &down, &mut tx));
+        assert!(record_physical_input(&mut app, &left, &mut tx));
+        assert_eq!(app.recording, None);
+        let chord = KeyEvent {
+            key: Key::Left,
+            mods: alt,
+        };
+        assert!(
+            app.preferences
+                .binding(Action::PreviousFile)
+                .matches(&chord, &tx)
+        );
+
+        app.recording = Some(Action::Fit);
+        for event in [&down, &left, &up] {
+            assert!(record_physical_input(&mut app, event, &mut tx));
+        }
+        assert_eq!(app.recording, Some(Action::Fit));
+        assert!(record_physical_input(&mut app, &down, &mut tx));
+        assert_eq!(app.recording, Some(Action::Fit));
+        assert!(record_physical_input(&mut app, &up, &mut tx));
+        assert_eq!(app.recording, None);
+        assert_eq!(
+            saved_preferences(&app).binding(Action::Fit).label(),
+            KeyChord::Hold(HoldKey::Alt).label()
+        );
+        remove_preferences(&app);
     }
 
     #[test]
@@ -1833,10 +1842,10 @@ mod tests {
         let mut app = test_app();
         app.page = Page::Preferences;
         app.preferences_section = PreferencesSection::Controls;
-        app.recording = Some(Action::FlyForward);
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
+        reveal(&mut runtime, Action::FlyForward.title());
         let (x, y) = runtime
             .find("record-flyForward")
             .expect("recorder is in view");
@@ -1844,6 +1853,7 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
+        assert_eq!(runtime.state.recording, Some(Action::FlyForward));
 
         runtime.physical_input(PhysicalInput::Key {
             key: PhysicalKeyCode::KeyW,
@@ -1864,6 +1874,7 @@ mod tests {
                 .binding(Action::FlyForward)
                 .matches(&colemak_w, &Tx::default())
         );
+        remove_preferences(&runtime.state);
     }
 
     fn press(runtime: &mut rune::Runtime<App>, label: &str) {
@@ -1903,16 +1914,12 @@ mod tests {
         app.page = Page::Preferences;
         app.preferences_section = PreferencesSection::Controls;
         app.preferences.world.transition = ColumnTransition::Rise;
-        app.preferences_path = std::env::temp_dir().join(format!(
-            "litematica-preview-projection-{}.json",
-            std::process::id()
-        ));
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 520.0), Env::new(true, 1.0));
         runtime.frame(0.0);
 
         press(&mut runtime, "Orthographic view for schematics");
-        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
+        let saved = saved_preferences(&runtime.state);
         assert!(saved.schematic_orthographic);
         assert!(saved.world_orthographic);
 
@@ -1922,9 +1929,11 @@ mod tests {
         press(&mut runtime, "Perspective view for streamed worlds");
         press(&mut runtime, "Perspective view for streamed worlds");
         reveal(&mut runtime, "Use the Grow transition");
-        press(&mut runtime, "Use the Grow transition");
-        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
-        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        runtime.focus_by_role("radio", "Use the Rise transition");
+        runtime.key(key_event(Key::Right));
+        runtime.frame(0.0);
+        let saved = saved_preferences(&runtime.state);
+        remove_preferences(&runtime.state);
         assert!(saved.schematic_orthographic);
         assert!(!saved.world_orthographic);
         assert_eq!(saved.world.transition, ColumnTransition::Grow);
@@ -1943,22 +1952,14 @@ mod tests {
         let mut app = test_app();
         app.page = Page::Preferences;
         app.preferences_section = PreferencesSection::WorldPreviews;
-        app.preferences_path = std::env::temp_dir().join(format!(
-            "litematica-preview-background-{}.json",
-            std::process::id()
-        ));
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let saved = |runtime: &Runtime<App>| {
-            Preferences::load(&runtime.state.preferences_path)
-                .unwrap()
-                .world
-                .background
-        };
+        let saved = |runtime: &Runtime<App>| saved_preferences(&runtime.state).world.background;
 
         reveal(&mut runtime, ISLANDS);
         press(&mut runtime, ORIGINAL);
+        runtime.state.preference_writer.flush();
         assert!(
             !runtime.state.preferences_path.exists(),
             "the shipped background is already chosen"
@@ -1977,8 +1978,7 @@ mod tests {
             (SKY, WorldBackground::Sky),
             (ISLANDS, WorldBackground::FloatingIslands),
         ] {
-            runtime.focus_by_role("button", label);
-            // Space presses a focused button; Return is for the window's default button.
+            runtime.focus_by_role("radio", label);
             runtime.key(key_event(Key::Text(" ".into())));
             runtime.frame(0.0);
             assert_eq!(runtime.state.preferences.world.background, background);
@@ -1994,7 +1994,7 @@ mod tests {
             }
         }
         let reset = saved(&runtime);
-        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        remove_preferences(&runtime.state);
         assert_eq!(
             runtime.state.preferences.world.background,
             WorldBackground::Original
@@ -2011,10 +2011,6 @@ mod tests {
         let mut app = test_app();
         app.page = Page::Preferences;
         app.preferences_section = PreferencesSection::WorldPreviews;
-        app.preferences_path = std::env::temp_dir().join(format!(
-            "litematica-preview-sun-{}.json",
-            std::process::id()
-        ));
         let mut runtime = Runtime::new(
             app,
             crate::view::view,
@@ -2046,6 +2042,7 @@ mod tests {
         drag(&mut runtime, [w * 0.5, h * 0.9], [80.0, 0.0]);
         assert_eq!(minute(&runtime), start, "looking around keeps the time");
         assert_ne!(runtime.state.diorama.sun(), sun);
+        runtime.state.preference_writer.flush();
         assert!(!runtime.state.preferences_path.exists());
 
         let from = runtime.state.diorama.sun();
@@ -2054,8 +2051,8 @@ mod tests {
         assert!(minute(&runtime).abs_diff(start) <= 5);
         drag(&mut runtime, from, [2000.0, 400.0]);
         assert_ne!(minute(&runtime), start);
-        let saved = Preferences::load(&runtime.state.preferences_path).unwrap();
-        std::fs::remove_file(&runtime.state.preferences_path).unwrap();
+        let saved = saved_preferences(&runtime.state);
+        remove_preferences(&runtime.state);
         assert_eq!(saved.world.sun_minute, minute(&runtime));
 
         // Grab the sun while it still glides to the chosen time.
@@ -2075,6 +2072,7 @@ mod tests {
         });
         runtime.frame(0.0);
         assert_eq!(minute(&runtime), 1020, "a cancelled drag keeps the time");
+        runtime.state.preference_writer.flush();
         assert!(!runtime.state.preferences_path.exists());
     }
 
@@ -2087,10 +2085,6 @@ mod tests {
         let mut app = test_app();
         app.page = Page::Preferences;
         app.preferences_section = PreferencesSection::Controls;
-        app.preferences_path = std::env::temp_dir().join(format!(
-            "litematica-preview-mouse-input-{}.json",
-            std::process::id()
-        ));
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
@@ -2102,6 +2096,7 @@ mod tests {
         press(&mut runtime, "Invert mouse scroll");
         assert!(runtime.state.preferences.invert_mouse);
         assert!(runtime.state.preferences.invert_scroll);
+        remove_preferences(&runtime.state);
     }
 
     #[test]
@@ -2113,53 +2108,110 @@ mod tests {
         let mut app = test_app();
         app.page = Page::Preferences;
         app.preferences.set_fov(40.0);
+        let mut runtime = Runtime::new(app, crate::view::view, (680.0, 520.0), Env::new(true, 1.0));
+        let key = |runtime: &mut Runtime<App>, key| {
+            runtime.key(key_event(key));
+            runtime.frame(0.0);
+        };
+        let space = || Key::Text(" ".into());
+        runtime.focus_by_role("button", "Reset All Settings");
+        key(&mut runtime, space());
+        assert!(runtime.state.reset_confirming);
+        assert_eq!(runtime.state.preferences.fov, 40.0);
+
+        // A second activation must cancel, not confirm. Both dismissals return focus.
+        key(&mut runtime, space());
+        assert!(!runtime.state.reset_confirming);
+        key(&mut runtime, space());
+        assert!(runtime.state.reset_confirming);
+        key(&mut runtime, Key::Escape);
+        assert!(!runtime.state.reset_confirming);
+        assert_eq!(runtime.state.preferences.fov, 40.0);
+
+        key(&mut runtime, space());
+        key(&mut runtime, Key::Tab);
+        key(&mut runtime, space());
+        remove_preferences(&runtime.state);
+        assert!(!runtime.state.reset_confirming);
+        assert_eq!(runtime.state.preferences.fov, Preferences::default().fov);
+    }
+
+    #[test]
+    fn sliders_preview_live_commit_the_release_and_restore_a_cancelled_drag() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Controls;
+        let mut runtime = Runtime::new(app, crate::view::view, (680.0, 740.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("slider-fov").unwrap();
+        let initial = runtime.state.preferences.fov;
+        runtime.pointer_down(x - 40.0, y);
+        runtime.frame(0.0);
+        assert!(runtime.state.preferences.fov < initial);
+        runtime.state.preference_writer.flush();
+        assert!(!runtime.state.preferences_path.exists());
+        // There need not be a move event at the release point.
+        runtime.pointer_up(x + SLIDER_WIDTH / 2.0, y);
+        runtime.frame(0.0);
+        let saved = saved_preferences(&runtime.state);
+        assert_eq!(saved.fov, MAX_FOV_DEGREES);
+
+        runtime.focus_by_role("slider", "Mouse sensitivity");
+        runtime.key(key_event(Key::Right));
+        runtime.frame(0.0);
+        let stepped = runtime.state.preferences.sensitivity;
+        assert_eq!(stepped, saved.sensitivity + 0.05);
+        let (x, y) = runtime.find("slider-sensitivity").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.frame(0.0);
+        let midpoint = (MIN_SENSITIVITY * MAX_SENSITIVITY).sqrt();
+        assert!((runtime.state.preferences.sensitivity - midpoint).abs() < 0.01);
+        runtime.key(key_event(Key::Escape));
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.preferences.sensitivity, stepped);
+        let saved = saved_preferences(&runtime.state);
+        remove_preferences(&runtime.state);
+        assert_eq!(saved.sensitivity, stepped);
+    }
+
+    #[test]
+    fn resetting_world_performance_keeps_the_world_preview_and_cut_choices() {
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::Performance;
+        app.preferences.world = WorldSettings {
+            enabled: false,
+            render_distance: WorldSettings::MAX_DISTANCE,
+            fog: false,
+            memory_mb: WorldSettings::MAX_MEMORY_MB,
+            background: WorldBackground::Sky,
+            sun_minute: WorldSettings::MIN_SUN_MINUTE,
+            highlight_cut: false,
+            transition: ColumnTransition::Grow,
+        };
         let mut runtime =
             Runtime::new(app, crate::view::view, (1120.0, 740.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let idle = runtime
-            .elements()
-            .into_iter()
-            .find(|e| {
-                e.key.as_deref() == Some("label") && e.text.as_deref() == Some("Reset All Settings")
-            })
-            .expect("reset label is drawn");
-        let idle_x = idle.rect[0];
-        let idle_color = idle.text_color;
-
-        let press_reset = |runtime: &mut Runtime<App>| {
-            let key = if runtime.state.reset_confirming {
-                "confirm-reset-settings"
-            } else {
-                "reset-settings"
-            };
-            let (x, y) = runtime.find(key).expect("reset action is in view");
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(0.0);
-            for _ in 0..30 {
-                runtime.frame(1.0 / 60.0);
-            }
-        };
-
-        press_reset(&mut runtime);
-        assert!(runtime.state.reset_confirming);
-        assert_eq!(runtime.state.preferences.fov, 40.0);
-        let confirm = runtime
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("confirm-reset-settings"))
-            .expect("confirm action is in view");
-        assert_eq!(confirm.label.as_deref(), Some("Confirm"));
-        let label = runtime
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("confirm-label"))
-            .expect("confirm label is drawn");
-        assert!((label.rect[0] - idle_x).abs() < 1.0);
-        assert_ne!(label.text_color, idle_color);
-
-        press_reset(&mut runtime);
-        assert!(!runtime.state.reset_confirming);
-        assert_eq!(runtime.state.preferences.fov, Preferences::default().fov);
+        reveal(&mut runtime, "Reset world settings");
+        press(&mut runtime, "Reset world settings");
+        let saved = saved_preferences(&runtime.state).world;
+        remove_preferences(&runtime.state);
+        let defaults = WorldSettings::default();
+        assert_eq!(saved.enabled, defaults.enabled);
+        assert_eq!(saved.render_distance, defaults.render_distance);
+        assert_eq!(saved.fog, defaults.fog);
+        assert_eq!(saved.memory_mb, defaults.memory_mb);
+        assert_eq!(saved.background, WorldBackground::Sky);
+        assert_eq!(saved.sun_minute, WorldSettings::MIN_SUN_MINUTE);
+        assert!(!saved.highlight_cut);
+        assert_eq!(saved.transition, ColumnTransition::Grow);
     }
 }

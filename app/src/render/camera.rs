@@ -44,18 +44,24 @@ const FLY_LOOK_SPEED: f32 = 0.0026;
 /// Narrowest and widest accepted spectator sensitivity multiplier.
 const MIN_SENSITIVITY: f32 = 0.05;
 const MAX_SENSITIVITY: f32 = 10.0;
-/// Duration of the animated Fit command in seconds.
+/// Duration of Fit and preset rotations in seconds.
 const FIT_DURATION: f64 = 0.3;
 /// Duration of an animated zoom button or key in seconds.
 const ZOOM_DURATION: f64 = 0.18;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Pose {
     yaw: f32,
     pitch: f32,
     target: Point,
     distance: f32,
-    fitted_distance: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Command {
+    Fit,
+    Zoom,
+    Preset,
 }
 
 #[derive(Clone, Copy)]
@@ -63,7 +69,14 @@ struct Motion {
     from: Pose,
     to: Pose,
     start: f64,
-    duration: f64,
+    command: Command,
+    progress: f32,
+}
+
+impl Motion {
+    fn distance(&self) -> f32 {
+        self.from.distance * (self.to.distance / self.from.distance).powf(self.progress)
+    }
 }
 
 /// Per-frame camera uniforms. `offset` centres the model; the grid uses zero.
@@ -165,7 +178,6 @@ pub struct Camera {
     yaw: f32,
     pitch: f32,
     distance: f32,
-    fitted_distance: f32,
     target: Point,
     world: Option<World>,
     flight: Option<Flight>,
@@ -195,7 +207,6 @@ impl Camera {
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
             distance: 10.0,
-            fitted_distance: 10.0,
             target: [0.0; 3],
             world: None,
             flight: None,
@@ -214,6 +225,11 @@ impl Camera {
             motion: None,
             has_model: false,
         }
+    }
+
+    /// Initial model bounds or a streamed world's home are enough to navigate.
+    pub(crate) fn has_bounds(&self) -> bool {
+        self.has_model
     }
 
     /// Adopt the default orientation and fit the camera to the model bounds.
@@ -239,7 +255,6 @@ impl Camera {
         self.centre = centre;
         self.minimum = sub3(min, centre);
         self.maximum = sub3(max, centre);
-        self.fitted_distance = self.fitting_distance();
         self.has_model = true;
     }
 
@@ -248,23 +263,38 @@ impl Camera {
             return;
         }
         let initial = self.viewport_height == 1.0;
-        let aspect = width / height;
+        let old_aspect = self.aspect;
+        self.aspect = width / height;
         self.viewport_height = height;
-        if aspect != self.aspect {
-            self.aspect = aspect;
-            if self.flight.is_some() {
-                return;
+        if self.aspect == old_aspect || self.flight.is_some() || !self.has_model {
+            return;
+        }
+
+        if let Some(mut motion) = self.motion {
+            // Resize the endpoints independently and sample the same instant of the glide.
+            if !self.is_world() {
+                motion.from.distance = self.resized_distance(motion.from, old_aspect);
+                motion.to.distance = self.resized_distance(motion.to, old_aspect);
+            } else if motion.command == Command::Fit {
+                motion.to.distance = self.fitting_distance();
             }
-            if self.is_world() {
-                if initial {
-                    self.fit();
-                }
-            } else if self.has_model {
-                self.motion = None;
-                let ratio = self.distance / self.fitted_distance;
-                self.fitted_distance = self.fitting_distance();
-                self.distance = self.fitted_distance * ratio;
-            }
+            self.distance = motion.distance();
+            self.motion = Some(motion);
+        } else if !self.is_world() {
+            self.distance = self.resized_distance(self.pose(), old_aspect);
+        } else if initial {
+            self.fit();
+        }
+    }
+
+    fn resized_distance(&self, pose: Pose, old_aspect: f32) -> f32 {
+        // Orbiting changes the projected bounds without changing the zoom.
+        let old = self.fit_at(pose.yaw, pose.pitch, old_aspect);
+        let new = self.fit_at(pose.yaw, pose.pitch, self.aspect);
+        if old == new {
+            pose.distance
+        } else {
+            new * (pose.distance / old)
         }
     }
 
@@ -333,56 +363,54 @@ impl Camera {
         self.target = self
             .world
             .map_or_else(|| self.centre.map(f64::from), |w| w.home);
-        let fit = self.fitting_distance();
-        self.fitted_distance = fit;
-        self.distance = fit;
+        self.distance = self.fitting_distance();
     }
 
     /// Glide to the fitted view over [`FIT_DURATION`] seconds.
     pub fn animate_fit(&mut self, now: f64) {
-        let mut to = self.clone();
-        to.fit();
-        self.animate_to(to.pose(), now, FIT_DURATION);
+        let from = self.pose();
+        self.fit();
+        self.animate_from(from, now, Command::Fit);
     }
 
     /// Glide by a multiplicative zoom over [`ZOOM_DURATION`] seconds.
     pub fn animate_zoom(&mut self, factor: f32, now: f64) {
-        let mut to = self.clone();
+        let from = self.pose();
         if let Some(motion) = self.motion
-            && motion.duration == ZOOM_DURATION
+            && matches!(motion.command, Command::Zoom | Command::Preset)
         {
-            to.apply_pose(motion.to);
+            self.apply_pose(motion.to);
         }
-        to.zoom(factor);
-        self.animate_to(to.pose(), now, ZOOM_DURATION);
+        self.zoom(factor);
+        self.animate_from(from, now, Command::Zoom);
     }
 
     /// Advance a running command. Returns true on the frame it lands as well.
     pub fn advance(&mut self, now: f64) -> bool {
-        let Some(motion) = self.motion else {
+        let Some(motion) = &mut self.motion else {
             return false;
         };
-        let elapsed = if motion.duration > 0.0 {
-            ((now - motion.start) / motion.duration).clamp(0.0, 1.0)
-        } else {
-            1.0
+        let duration = match motion.command {
+            Command::Fit | Command::Preset => FIT_DURATION,
+            Command::Zoom => ZOOM_DURATION,
         };
+        let elapsed = ((now - motion.start) / duration).clamp(0.0, 1.0);
         if elapsed >= 1.0 {
-            self.motion = None;
-            self.apply_pose(motion.to);
+            self.settle_motion();
             return true;
         }
         let t = (1.0 - (1.0 - elapsed).powi(3)) as f32;
-        self.apply_pose(Pose {
+        motion.progress = t;
+        let pose = Pose {
             yaw: lerp_angle(motion.from.yaw, motion.to.yaw, t),
             pitch: lerp(motion.from.pitch, motion.to.pitch, t),
             target: std::array::from_fn(|axis| {
                 let start = motion.from.target[axis];
                 start + (motion.to.target[axis] - start) * f64::from(t)
             }),
-            distance: motion.from.distance * (motion.to.distance / motion.from.distance).powf(t),
-            fitted_distance: lerp(motion.from.fitted_distance, motion.to.fitted_distance, t),
-        });
+            distance: motion.distance(),
+        };
+        self.apply_pose(pose);
         true
     }
 
@@ -403,7 +431,6 @@ impl Camera {
             pitch: self.pitch,
             target: self.target,
             distance: self.distance,
-            fitted_distance: self.fitted_distance,
         }
     }
 
@@ -412,25 +439,21 @@ impl Camera {
         self.pitch = pose.pitch;
         self.target = pose.target;
         self.distance = pose.distance;
-        self.fitted_distance = pose.fitted_distance;
     }
 
-    fn animate_to(&mut self, to: Pose, now: f64, duration: f64) {
-        let from = self.pose();
-        if from.yaw == to.yaw
-            && from.pitch == to.pitch
-            && from.target == to.target
-            && from.distance == to.distance
-            && from.fitted_distance == to.fitted_distance
-        {
+    fn animate_from(&mut self, from: Pose, now: f64, command: Command) {
+        let to = self.pose();
+        if from == to {
             self.motion = None;
             return;
         }
+        self.apply_pose(from);
         self.motion = Some(Motion {
             from,
             to,
             start: now,
-            duration,
+            command,
+            progress: 0.0,
         });
     }
 
@@ -444,15 +467,12 @@ impl Camera {
             return;
         }
         self.motion = None;
-        let ratio = if self.fitted_distance > 0.0 {
-            self.distance / self.fitted_distance
-        } else {
-            1.0
-        };
-        self.fov_degrees = degrees;
         if self.has_model && self.flight.is_none() && !self.is_world() {
-            self.fitted_distance = self.fitting_distance();
-            self.distance = self.fitted_distance * ratio;
+            let ratio = self.distance / self.fitting_distance();
+            self.fov_degrees = degrees;
+            self.distance = self.fitting_distance() * ratio;
+        } else {
+            self.fov_degrees = degrees;
         }
     }
 
@@ -581,8 +601,7 @@ impl Camera {
 
     /// The orbit direction from target to eye.
     fn basis(&self) -> Vec3 {
-        let cp = self.pitch.cos().max(0.0);
-        [cp * self.yaw.sin(), self.pitch.sin(), cp * self.yaw.cos()]
+        orbit_basis(self.yaw, self.pitch)
     }
 
     fn origin(&self) -> Vec3 {
@@ -601,8 +620,7 @@ impl Camera {
 
     /// The camera's right and up basis vectors.
     fn plane(&self) -> (Vec3, Vec3) {
-        let right = [self.yaw.cos(), 0.0, -self.yaw.sin()];
-        (right, cross3(right, self.forward()))
+        view_plane(self.yaw, self.forward())
     }
 
     /// Right and up vectors across half the perspective view at distance 1.
@@ -626,13 +644,17 @@ impl Camera {
 
     /// Distance that fits the bounds with `FIT_PADDING`.
     fn fitting_distance(&self) -> f32 {
+        self.fit_at(self.yaw, self.pitch, self.aspect)
+    }
+
+    fn fit_at(&self, yaw: f32, pitch: f32, aspect: f32) -> f32 {
         if let Some(world) = self.world {
-            return world.home_span(self.aspect) / (2.0 * self.half_fov_tan());
+            return world.home_span(aspect) / (2.0 * self.half_fov_tan());
         }
-        let (right, up) = self.plane();
-        let forward = self.forward();
+        let forward = mul3(orbit_basis(yaw, pitch), -1.0);
+        let (right, up) = view_plane(yaw, forward);
         let vertical = self.half_fov_tan() / FIT_PADDING;
-        let horizontal = vertical * self.aspect;
+        let horizontal = vertical * aspect;
         let mut fit = FIT_FLOOR;
         for corner in 0..8 {
             let x = if corner & 1 == 0 {
@@ -663,6 +685,16 @@ impl Camera {
         }
         fit
     }
+}
+
+fn orbit_basis(yaw: f32, pitch: f32) -> Vec3 {
+    let cp = pitch.cos().max(0.0);
+    [cp * yaw.sin(), pitch.sin(), cp * yaw.cos()]
+}
+
+fn view_plane(yaw: f32, forward: Vec3) -> (Vec3, Vec3) {
+    let right = [yaw.cos(), 0.0, -yaw.sin()];
+    (right, cross3(right, forward))
 }
 
 fn lerp(from: f32, to: f32, t: f32) -> f32 {
@@ -842,12 +874,13 @@ mod tests {
     #[test]
     fn zoom_clamps_to_fitted_ratio() {
         let mut camera = model_camera();
+        let fit = camera.fitting_distance();
         camera.zoom(1e6);
-        assert!((camera.distance - camera.fitted_distance * 8.0).abs() < 1e-4);
+        assert!((camera.distance - fit * 8.0).abs() < 1e-4);
         camera.zoom(1e-9);
-        assert!((camera.distance - camera.fitted_distance * 0.05).abs() < 1e-4);
+        assert!((camera.distance - fit * 0.05).abs() < 1e-4);
         camera.zoom(f32::NAN);
-        assert!((camera.distance - camera.fitted_distance * 0.05).abs() < 1e-4);
+        assert!((camera.distance - fit * 0.05).abs() < 1e-4);
     }
 
     #[test]
@@ -972,10 +1005,28 @@ mod tests {
     fn resize_recomputes_fit_and_keeps_the_ratio() {
         let mut camera = model_camera();
         camera.zoom(2.0);
-        let ratio = camera.distance / camera.fitted_distance;
+        let ratio = camera.distance / camera.fitting_distance();
         camera.resize(1600.0, 1200.0);
         assert!((camera.aspect - 1600.0 / 1200.0).abs() < 1e-6);
-        assert!((camera.distance / camera.fitted_distance - ratio).abs() < 1e-5);
+        assert!((camera.distance / camera.fitting_distance() - ratio).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_tiny_resize_uses_the_current_orthographic_extent_of_a_tall_model() {
+        let mut camera = Camera::new();
+        camera.resize(800.0, 600.0);
+        camera.set_model_bounds([0.0; 3], [12.0, 320.0, 2.0]);
+        camera.set_orthographic(true);
+        camera.zoom(0.5);
+        camera.preset(Preset::Top);
+        let width = camera.span() * camera.aspect();
+        camera.resize(799.0, 600.0);
+        assert!((camera.span() * camera.aspect() / width - 1.0).abs() < 1e-5);
+
+        camera.orbit(0.0, -150.0);
+        let height = camera.span();
+        camera.resize(800.0, 600.0);
+        assert_eq!(camera.span(), height);
     }
 
     #[test]
@@ -1281,7 +1332,6 @@ mod tests {
         assert_eq!(left.pitch, right.pitch);
         assert_eq!(left.target, right.target);
         assert_eq!(left.distance, right.distance);
-        assert_eq!(left.fitted_distance, right.fitted_distance);
     }
 
     #[test]
@@ -1304,6 +1354,126 @@ mod tests {
         assert!(!camera.is_animating());
         assert_pose_eq(camera.pose(), fitted.pose());
         assert!(!camera.advance(FIT_DURATION + 1.0));
+    }
+
+    #[test]
+    fn presets_take_the_short_arc_and_land_at_the_instant_view() {
+        for preset in [Preset::Top, Preset::Front, Preset::Isometric] {
+            let mut camera = model_camera();
+            camera.resize(800.0, 600.0);
+            camera.set_orientation(std::f32::consts::TAU - 0.3, 0.4);
+            camera.zoom(0.6);
+            camera.pan(20.0, 10.0);
+            let start = camera.pose();
+            let mut instant = camera.clone();
+            instant.preset(preset);
+
+            camera.animate_preset(preset, 0.0);
+            assert!(!camera.is_orthographic());
+            assert_pose_eq(camera.pose(), start);
+            assert!(camera.advance(FIT_DURATION * 0.25));
+            assert!(camera.yaw > start.yaw && camera.yaw < start.yaw + 1.1);
+            assert_eq!(camera.distance, start.distance);
+            assert_eq!(camera.target, start.target);
+            assert!(camera.advance(FIT_DURATION));
+            assert_eq!(camera.frame_camera(false), instant.frame_camera(false));
+        }
+    }
+
+    #[test]
+    fn switching_projection_during_a_turn_still_reaches_the_chosen_angle() {
+        let mut camera = model_camera();
+        camera.set_orthographic(true);
+        camera.animate_preset(Preset::Front, 0.0);
+        assert!(camera.is_orthographic());
+        camera.advance(FIT_DURATION * 0.5);
+        camera.set_orthographic(false);
+        camera.advance(FIT_DURATION);
+        assert_vec_near(camera.forward(), [0.0, 0.0, -1.0]);
+        assert!(!camera.is_orthographic());
+    }
+
+    #[test]
+    fn zoom_during_a_preset_keeps_the_destination_until_dragged() {
+        let mut camera = model_camera();
+        let mut expected = camera.clone();
+        expected.preset(Preset::Top);
+        expected.zoom(0.88);
+        let midway = FIT_DURATION * 0.5;
+        camera.animate_preset(Preset::Top, 0.0);
+        camera.advance(midway);
+        let shown = camera.pose();
+        camera.animate_zoom(0.88, midway);
+        assert_pose_eq(camera.pose(), shown);
+
+        let mut dragged = camera.clone();
+        dragged.advance(midway + ZOOM_DURATION * 0.5);
+        dragged.orbit(20.0, -10.0);
+        let released = dragged.pose();
+        assert!(!dragged.advance(1.0));
+        assert_pose_eq(dragged.pose(), released);
+
+        camera.advance(1.0);
+        assert_pose_eq(camera.pose(), expected.pose());
+    }
+
+    #[test]
+    fn a_new_preset_and_then_a_drag_interrupt_the_presented_rotation() {
+        let mut camera = model_camera();
+        camera.animate_preset(Preset::Top, 0.0);
+        camera.advance(0.1);
+        let mid = camera.pose();
+        camera.animate_preset(Preset::Front, 0.1);
+        assert_pose_eq(camera.pose(), mid);
+        camera.advance(0.15);
+        assert!(camera.pitch < mid.pitch);
+        camera.orbit(20.0, 0.0);
+        let dragged = camera.pose();
+        assert!(!camera.advance(1.0));
+        assert_pose_eq(camera.pose(), dragged);
+    }
+
+    #[test]
+    fn repeated_resizes_retarget_commands_without_restarting_them() {
+        for command in [Command::Fit, Command::Zoom, Command::Preset] {
+            let mut camera = Camera::new();
+            camera.resize(900.0, 600.0);
+            camera.set_model_bounds([0.0; 3], [64.0, 100.0, 8.0]);
+            camera.preset(if command == Command::Preset {
+                Preset::Front
+            } else {
+                Preset::Top
+            });
+            camera.zoom(0.7);
+            camera.pan(30.0, -12.0);
+            let mut instant = camera.clone();
+            let duration = match command {
+                Command::Fit => {
+                    instant.fit();
+                    camera.animate_fit(0.0);
+                    FIT_DURATION
+                }
+                Command::Zoom => {
+                    instant.zoom(0.8);
+                    camera.animate_zoom(0.8, 0.0);
+                    ZOOM_DURATION
+                }
+                Command::Preset => {
+                    instant.preset(Preset::Top);
+                    camera.animate_preset(Preset::Top, 0.0);
+                    FIT_DURATION
+                }
+            };
+            for (now, width) in [(0.04, 750.0), (0.08, 600.0), (0.12, 420.0)] {
+                assert!(camera.advance(now));
+                camera.resize(width, 600.0);
+                instant.resize(width, 600.0);
+                assert!(camera.is_animating());
+            }
+            assert!(camera.advance(duration));
+            assert!(!camera.is_animating());
+            assert_pose_eq(camera.pose(), instant.pose());
+        }
     }
 
     #[test]

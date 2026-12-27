@@ -9,25 +9,25 @@ use litematica_shaderpack::pack::{self, Pack, Request};
 use litematica_shaderpack::source::World;
 use litematica_shaderpack::translate::Backend;
 use litematica_shaderpack::types::PackError;
-use rune::{Align, El, Tx, col, icon, row, text};
+use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit,
-    RadioItem, RadioSurface, Select, SelectOption, SelectState, Slider, Switch,
+    Button, ButtonVariant, Callout, Collapsible, ControlSize, Dialog, IconButton,
+    IconButtonVariant, Kit, Menu, MenuItem, RadioItem, RadioSurface, Select, SelectOption,
+    SelectState, Slider, Switch,
 };
 use uuid::Uuid;
 
-use crate::app::App;
+use crate::app::{App, Page};
 use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind, PackUi};
 use crate::preferences::MAX_SHADER_TIME;
-use crate::preferences_ui::{group, note, setting};
+use crate::preferences_ui::{SLIDER_WIDTH, group, note, setting, with_readout};
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
 use crate::view::replace;
 
 /// Seconds without another option change before the pack loads again.
 const OPTION_DELAY: f64 = 0.4;
-const SLIDER_WIDTH: f32 = 168.0;
 const PAGE: &str = "shader-packs";
 const OPTIONS_HEADER: &str = "shader-options-header";
 
@@ -64,6 +64,10 @@ struct Loaded {
 #[derive(Default)]
 pub(crate) struct ShaderUi {
     pub(crate) packs: PackUi,
+    /// Session-wide comparison with built-in lighting, independent of pack loads.
+    pub(crate) paused: bool,
+    /// ID of the installed ZIP awaiting confirmation.
+    pub(crate) pending_removal: Option<String>,
     /// Sub-screens opened from the main one, innermost last.
     path: Vec<String>,
     warnings_open: bool,
@@ -135,7 +139,7 @@ impl App {
     }
 
     /// False when the library could not be changed, which the user is told.
-    pub(crate) fn update_shader_library(
+    fn update_shader_library(
         &mut self,
         update: impl FnOnce(&ShaderPackLibrary) -> Result<ShaderPackState, String>,
     ) -> bool {
@@ -151,26 +155,68 @@ impl App {
         }
     }
 
+    /// Imports and downloads only refresh the list. Lighting changes by explicit choice.
+    pub(crate) fn refresh_shader_packs(&mut self) {
+        self.update_shader_library(ShaderPackLibrary::state);
+    }
+
     /// `None` returns to the built-in lighting.
-    pub(crate) fn choose_shader_pack(&mut self, id: Option<&str>) {
+    fn choose_shader_pack(&mut self, id: Option<&str>) {
         if self.shader_packs.active.as_deref() != id
             && self.update_shader_library(|library| library.set_active(id))
         {
             self.switch_shader_pack();
         }
+        if id.is_some() && self.shader_packs.active.as_deref() == id {
+            self.resume_preview_shader();
+        }
     }
 
-    fn remove_shader_pack(&mut self, id: &str) {
-        let active = self.shader_packs.active.as_deref() == Some(id);
-        if self.update_shader_library(|library| library.remove(id)) && active {
-            self.switch_shader_pack();
+    fn confirm_shader_removal(&mut self, tx: &mut Tx) {
+        let Some(id) = self.shader_ui.pending_removal.take() else {
+            return;
+        };
+        let active = self.shader_packs.active.as_ref() == Some(&id);
+        if self.update_shader_library(|library| library.remove(&id)) {
+            if active {
+                self.switch_shader_pack();
+            }
+            // The dialog's usual focus target was removed with the pack.
+            tx.focus(
+                choice_key(self.shader_packs.active.as_deref()),
+                tx.by_keys(),
+            );
+        }
+    }
+
+    pub(crate) fn toggle_preview_shader(&mut self) {
+        if self.shader_packs.active.is_none() {
+            self.shader_ui.packs.picker.toggle();
+        } else if self.pack_lights_view() {
+            self.shader_ui.paused = true;
+        } else {
+            self.resume_preview_shader();
+        }
+    }
+
+    fn resume_preview_shader(&mut self) {
+        self.shader_ui.paused = false;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.camera.set_orthographic(false);
+        }
+        if matches!(self.shader_status, ShaderStatus::Failed(_)) {
+            self.apply_shader_pack();
         }
     }
 
     /// Whether a shader pack draws the active tab, which then shows nothing that only the
     /// built-in lighting draws.
     pub(crate) fn pack_lights_view(&self) -> bool {
-        self.shader_pack.is_some()
+        !self.shader_ui.paused
+            && self
+                .shader_pack
+                .as_ref()
+                .is_some_and(|pack| self.shader_ui.world == Some(pack.world))
             && !matches!(self.shader_status, ShaderStatus::Failed(_))
             && self
                 .active_tab()
@@ -210,6 +256,7 @@ impl App {
     }
 
     fn switch_shader_pack(&mut self) {
+        self.shader_ui.paused = false;
         self.shader_options = None;
         self.shader_ui.path.clear();
         self.shader_ui.warnings_open = false;
@@ -293,19 +340,34 @@ impl App {
                 self.shader_status = ShaderStatus::ready(&pack);
                 self.show_shader_pack(Some(Arc::new(pack)));
             }
-            Err(error) => {
-                self.shader_status = ShaderStatus::Failed(error);
-                self.show_shader_pack(None);
-            }
+            Err(error) => self.shader_failed(format!("Could not load the pack: {error}")),
         }
     }
 
     /// Turns off a pack that compiled but could not draw. It stays selected.
     pub(crate) fn fail_shader_pack(&mut self, error: String) {
-        if self.shader_pack.is_some() {
-            self.shader_status = ShaderStatus::Failed(error);
-            self.show_shader_pack(None);
+        if self.shader_pack.is_none() {
+            return;
         }
+        if matches!(self.shader_status, ShaderStatus::Loading) {
+            // The old pack was still drawing. The replacement has not failed.
+            self.show_shader_pack(None);
+        } else {
+            self.shader_failed(format!("Could not draw the preview: {error}"));
+        }
+    }
+
+    fn shader_failed(&mut self, error: String) {
+        if self.page != Page::ShaderPacks
+            && let Some(pack) = self.active_shader_pack()
+        {
+            self.notice = Some(format!(
+                "“{}” failed. Using built-in lighting. Retry in Shader Packs.",
+                pack.name
+            ));
+        }
+        self.shader_status = ShaderStatus::Failed(error);
+        self.show_shader_pack(None);
     }
 
     /// Geometry carries the pack's IDs, so it is rebuilt unless the same pack still assigns
@@ -428,16 +490,42 @@ impl App {
             self.shader_options_changed(tx);
         }
     }
-
-    /// Lasts until Fit or Home, like the view presets.
-    fn use_perspective(&mut self) {
-        if let Some(camera) = self.camera_mut() {
-            camera.set_orthographic(false);
-        }
-    }
 }
 
-/// The profile menu goes to `layers`.
+pub(crate) fn picker_items(s: &App, mut menu: Menu) -> Menu {
+    menu = menu.item(
+        MenuItem::new("Built-in lighting")
+            .key("shader-picker-built-in")
+            .radio(s.shader_packs.active.is_none())
+            .on_select(|s: &mut App| s.choose_shader_pack(None)),
+    );
+    if s.shader_packs.packs.is_empty() {
+        return menu.item(
+            MenuItem::new("No shader packs installed")
+                .key("shader-picker-empty")
+                .aria_disabled(true),
+        );
+    }
+    for pack in &s.shader_packs.packs {
+        let id = pack.id.clone();
+        let active = s.shader_packs.active.as_ref() == Some(&id);
+        let mut item = MenuItem::new(&pack.name)
+            .key(format!("shader-picker-{id}"))
+            .radio(active);
+        if active {
+            item = match s.shader_status {
+                ShaderStatus::Loading => item.badge("Loading…").aria_disabled(true),
+                ShaderStatus::Failed(_) => item.badge("Failed").help("Retry this shader pack"),
+                ShaderStatus::Ready { .. } if s.shader_ui.paused => item.badge("Paused"),
+                _ => item,
+            };
+        }
+        menu = menu.item(item.on_select(move |s: &mut App| s.choose_shader_pack(Some(&id))));
+    }
+    menu
+}
+
+/// The profile menu and removal dialog go to `layers`.
 pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let mut content = col()
         .w_full()
@@ -445,16 +533,21 @@ pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .gap(12.0)
         .child(packs_ui::intro(
             kit,
-            "The selected pack lights the preview. Its options are saved for each pack.",
+            "Select a shader pack to use it. Adding a pack keeps your current lighting and settings.",
         ))
         .child(packs_ui::toolbar(s, kit, PackKind::Shader, layers))
         .child(library(s, kit));
     if s.shader_packs.active.is_some() {
         content = content
             .children(problems(s, kit))
-            .children(projection(s, kit))
+            .children(preview_lighting(s, kit))
             .child(time_of_day(s, kit))
             .children(options(s, kit, layers));
+    }
+    if let Some(id) = &s.shader_ui.pending_removal
+        && let Some(pack) = s.shader_packs.packs.iter().find(|pack| &pack.id == id)
+    {
+        removal_dialog(s, kit, pack, layers);
     }
     packs_ui::page(s, kit, PAGE, content, |scroll| scroll)
 }
@@ -463,6 +556,7 @@ fn library(s: &App, kit: &Kit) -> El {
     let mut list = col()
         .key("shader-pack-list")
         .role("radiogroup")
+        .focus_group()
         .label("Shader pack")
         .w_full()
         .gap(8.0)
@@ -483,29 +577,54 @@ fn library(s: &App, kit: &Kit) -> El {
     list
 }
 
+fn choice_key(id: Option<&str>) -> String {
+    format!("select-shader-{}", id.unwrap_or("built-in"))
+}
+
+fn remove_key(id: &str) -> String {
+    format!("remove-shader-{id}")
+}
+
 /// `None` is the built-in lighting.
 fn choice(s: &App, kit: &Kit, pack: Option<&ShaderPack>) -> El {
     let id = pack.map(|pack| pack.id.clone());
     let name = pack.map_or("Built-in lighting", |pack| pack.name.as_str());
     let active = s.shader_packs.active == id;
-    let status = match &s.shader_status {
-        ShaderStatus::Loading => Some(packs_ui::busy(kit, "Loading…")),
-        ShaderStatus::Ready { .. } => Some(packs_ui::done(kit, "Ready")),
-        ShaderStatus::Off | ShaderStatus::Failed(_) => None,
+    let status = if active {
+        match &s.shader_status {
+            ShaderStatus::Loading => Some(packs_ui::busy(kit, "Loading…")),
+            ShaderStatus::Ready { .. } if s.shader_ui.paused => Some(
+                text("Paused")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_muted),
+            ),
+            ShaderStatus::Ready { .. } => Some(packs_ui::done(kit, "Ready")),
+            ShaderStatus::Failed(_) => Some(
+                text("Failed")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.danger.fg)
+                    .label(format!("{name} failed")),
+            ),
+            ShaderStatus::Off => None,
+        }
+        .map(|status| status.key("shader-status").role("status"))
+    } else {
+        None
     };
-    let status = status
-        .filter(|_| active)
-        .map(|status| status.key("shader-status").role("status"));
     let remove = id.clone().map(|id| {
+        let key = remove_key(&id);
         packs_ui::remove_button(name)
-            .on_press(move |s: &mut App| s.remove_shader_pack(&id))
+            .on_press(move |s: &mut App| s.shader_ui.pending_removal = Some(id.clone()))
             .build(kit)
+            .key(key)
+            .focus_group_item(false)
     });
     packs_ui::card(kit)
         .key(id.as_deref().unwrap_or("built-in-lighting"))
         .transition(replace())
         .child(
             RadioItem::new(name, active)
+                .key(choice_key(id.as_deref()))
                 .surface(RadioSurface::Layer1)
                 .on_select(move |s: &mut App| s.choose_shader_pack(id.as_deref()))
                 .build(kit)
@@ -514,6 +633,60 @@ fn choice(s: &App, kit: &Kit, pack: Option<&ShaderPack>) -> El {
         )
         .children(status)
         .children(remove)
+}
+
+fn removal_dialog(s: &App, kit: &Kit, pack: &ShaderPack, layers: &mut Vec<El>) {
+    let cancel = |s: &mut App| s.shader_ui.pending_removal = None;
+    let path = s.shader_library.path(&pack.id).display().to_string();
+    let archive = text(path.as_str())
+        .key("shader-zip-path")
+        .w_full()
+        .font(kit.ty.small)
+        .color(kit.c.text_base)
+        .wrap_anywhere();
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(
+            Button::new("Copy Path")
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(move |_: &mut App, tx: &mut Tx| tx.copy(&path))
+                .build(kit)
+                .key("copy-shader-path")
+                .label("Copy installed ZIP path"),
+        )
+        .child(row().grow(1.0))
+        .child(
+            Button::new("Cancel")
+                .on_press(cancel)
+                .build(kit)
+                .key("cancel-remove-shader")
+                .autofocus(),
+        )
+        .child(
+            Button::new("Remove")
+                .variant(ButtonVariant::Danger)
+                .on_press(App::confirm_shader_removal)
+                .build(kit)
+                .key("confirm-remove-shader"),
+        );
+    let description = if pack.project.is_some() {
+        "This deletes the downloaded ZIP and its saved settings. Back up the ZIP first to keep a copy."
+    } else {
+        "This deletes the installed copy of the ZIP and its saved settings. Your original ZIP is unchanged."
+    };
+    Dialog::alert("remove-shader", format!("Remove “{}”?", pack.name))
+        .open(true)
+        .description(description)
+        .fit()
+        .close_button(false)
+        .focus_return(remove_key(&pack.id))
+        .on_close(cancel)
+        .body_padded(true)
+        .body_scrollable(true)
+        .child(archive)
+        .footer(actions)
+        .build(kit, layers);
 }
 
 fn problems(s: &App, kit: &Kit) -> Option<El> {
@@ -542,37 +715,64 @@ fn problems(s: &App, kit: &Kit) -> Option<El> {
             }
             Some(list.build(kit))
         }
-        ShaderStatus::Failed(error) => Some(
-            Callout::danger()
-                .role("alert")
-                .title("The shader pack could not be loaded.")
-                .description(error.as_str())
-                .wrap_anywhere()
-                .child(
-                    text("Using built-in lighting.")
-                        .font(kit.ty.ui)
-                        .color(kit.c.text_base),
-                )
-                .build(kit)
-                .key("shader-problem"),
-        ),
+        ShaderStatus::Failed(error) => {
+            let name = &s.active_shader_pack()?.name;
+            Some(
+                Callout::danger()
+                    .role("alert")
+                    .title(format!("“{name}” failed. Using built-in lighting."))
+                    .description(error.as_str())
+                    .wrap_anywhere()
+                    .trailing(
+                        Button::new("Retry")
+                            .on_press(App::resume_preview_shader)
+                            .build(kit)
+                            .key("retry-shader")
+                            .label(format!("Retry {name}")),
+                    )
+                    .build(kit)
+                    .key("shader-problem"),
+            )
+        }
         ShaderStatus::Off | ShaderStatus::Loading | ShaderStatus::Ready { .. } => None,
     }
 }
 
-fn projection(s: &App, kit: &Kit) -> Option<El> {
-    s.active_tab()?.camera.is_orthographic().then(|| {
+fn preview_lighting(s: &App, kit: &Kit) -> Option<El> {
+    if matches!(s.shader_status, ShaderStatus::Failed(_)) {
+        return None;
+    }
+    let orthographic = s
+        .active_tab()
+        .is_some_and(|tab| tab.camera.is_orthographic());
+    let (description, action, key) = if s.shader_ui.paused {
+        let description = if orthographic {
+            "Shader packs are paused. Resuming switches this preview to perspective."
+        } else {
+            "Shader packs are paused. Previews use built-in lighting."
+        };
+        (description, "Resume", "resume-shader")
+    } else if orthographic {
+        (
+            "Shader packs need the perspective view. This preview is orthographic.",
+            "Use Perspective",
+            "use-perspective",
+        )
+    } else {
+        return None;
+    };
+    Some(
         Callout::info()
-            .description("Shader packs need the perspective view. This preview is orthographic.")
+            .description(description)
             .trailing(
-                Button::new("Use Perspective")
-                    .on_press(App::use_perspective)
+                Button::new(action)
+                    .on_press(App::resume_preview_shader)
                     .build(kit)
-                    .key("use-perspective"),
+                    .key(key),
             )
             .build(kit)
-            .key("shader-projection")
-    })
+            .key("shader-projection"),
+    )
 }
 
 fn time_of_day(s: &App, kit: &Kit) -> El {
@@ -611,20 +811,6 @@ fn time_of_day(s: &App, kit: &Kit) -> El {
             kit,
             "Streamed worlds use the time set in World Previews.",
         )),
-    )
-}
-
-fn with_readout(kit: &Kit, slider: El, readout: &str) -> El {
-    row().gap(12.0).center_y().child(slider).child(
-        text(readout)
-            .key("readout")
-            .min_w(44.0)
-            .max_w(120.0)
-            .truncate()
-            .align(Align::End)
-            .font(kit.ty.ui.features("'tnum' 1"))
-            .color(kit.c.text_muted)
-            .a11y_hidden(),
     )
 }
 
@@ -717,8 +903,11 @@ fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
                     .focusable(true)
                     .focus_ring(2.0, 0.0, kit.c.border_focus)
                     .label(title)
-                    .on_press(move |s: &mut App| {
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        let key = format!("setting-screen-{}", s.shader_ui.path[depth]);
                         s.shader_ui.path.truncate(depth);
+                        tx.scroll_into_view_in(PAGE, &key);
+                        tx.focus(key, tx.by_keys());
                         s.reset_confirming = false;
                     }),
             )
@@ -811,6 +1000,7 @@ fn screen_row(kit: &Kit, options: &Options, name: &str) -> El {
     kit.interactive(link)
         .role("button")
         .focusable(true)
+        .press_on_return()
         .focus_ring(2.0, -2.0, kit.c.border_focus)
         .label(label)
         .description(tooltip.clone())
@@ -819,6 +1009,8 @@ fn screen_row(kit: &Kit, options: &Options, name: &str) -> El {
             s.shader_ui.path.push(target.clone());
             s.reset_confirming = false;
             tx.scroll_into_view_in(PAGE, OPTIONS_HEADER);
+            let parent = s.shader_ui.path.len() - 1;
+            tx.focus(format!("shader-options-up-{parent}"), tx.by_keys());
         })
 }
 
@@ -832,10 +1024,11 @@ fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> O
             label(options, "profile", &profile.name),
         )
     });
+    let current = options.current_profile(s.shader_values());
     let control = Select::options("shader-profile", choices)
         .label("Profile")
-        .placeholder("Custom")
-        .current(options.current_profile(s.shader_values()))
+        .current_label(current.is_none().then_some("Custom"))
+        .current(current)
         .open_state(&s.shader_ui.profiles, |s: &mut App| {
             &mut s.shader_ui.profiles
         })
@@ -993,9 +1186,17 @@ mod tests {
         }\n";
     const PROPERTIES: &str = "profile.LOW = !GLOW STEPS=2\nprofile.HIGH = GLOW STEPS=8\n";
 
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct Fixture {
         app: App,
-        root: PathBuf,
+        dir: TestDir,
         clock: f64,
     }
 
@@ -1011,7 +1212,7 @@ mod tests {
             app.setup(Arc::new(|| ()));
             Self {
                 app,
-                root,
+                dir: TestDir(root),
                 clock: 0.0,
             }
         }
@@ -1038,7 +1239,7 @@ mod tests {
                 .shader_library
                 .add(name, None, &bytes, |bytes| validate(name, bytes))
                 .unwrap();
-            assert!(self.app.update_shader_library(ShaderPackLibrary::state));
+            self.app.refresh_shader_packs();
             pack.id
         }
 
@@ -1062,12 +1263,6 @@ mod tests {
             let status = &fixture.app.shader_status;
             assert!(matches!(status, ShaderStatus::Ready { .. }), "{status:?}");
             (fixture, id)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
@@ -1109,32 +1304,37 @@ mod tests {
     }
 
     #[test]
-    fn dropped_packs_import_past_a_broken_one_and_the_last_one_draws() {
+    fn a_drop_adds_valid_packs_around_a_broken_one_but_waits_for_a_choice() {
         let mut fixture = Fixture::new();
-        std::fs::create_dir_all(&fixture.root).unwrap();
-        let paths = ["Dawn.zip", "Dusk.ZIP", "Notes.zip"].map(|name| fixture.root.join(name));
-        for path in &paths[..2] {
+        let root = &fixture.dir.0;
+        std::fs::create_dir_all(root).unwrap();
+        let paths = ["Dawn.zip", "Notes.zip", "Dusk.ZIP"].map(|name| root.join(name));
+        for path in [&paths[0], &paths[2]] {
             std::fs::write(path, Fixture::archive(FRAGMENT)).unwrap();
         }
-        std::fs::write(&paths[2], b"not a pack").unwrap();
+        std::fs::write(&paths[1], b"not a pack").unwrap();
 
-        fixture.app.drop_on_packs(PackKind::Shader, paths.to_vec());
+        fixture.app.drop_on_packs(PackKind::Shader, paths.into());
         let start = Instant::now();
         while fixture.app.shader_packs.packs.is_empty() {
             assert!(start.elapsed() < Duration::from_secs(60), "timed out");
             fixture.app.poll(0.0, &mut Tx::default());
             std::thread::sleep(Duration::from_millis(2));
         }
-        // It times out on the clock that `settle` moves.
-        let notice = fixture.app.notice.take().unwrap();
-        assert!(notice.contains("“Notes”"));
-        fixture.settle();
+        assert!(fixture.app.notice.as_ref().unwrap().contains("“Notes”"));
 
-        let app = &fixture.app;
+        let app = &mut fixture.app;
         let packs = app.shader_packs.packs.iter();
         let names: Vec<_> = packs.map(|pack| pack.name.as_str()).collect();
         assert_eq!(names, ["Dawn", "Dusk"]);
-        assert_eq!(app.shader_pack.as_ref().unwrap().name, "Dusk");
+        assert!(app.shader_library.state().unwrap().active.is_none());
+        assert!(matches!(app.shader_status, ShaderStatus::Off));
+        assert!(app.shader_pack.is_none());
+
+        let id = app.shader_packs.packs[0].id.clone();
+        app.choose_shader_pack(Some(&id));
+        fixture.settle();
+        assert_eq!(fixture.app.shader_pack.as_ref().unwrap().name, "Dawn");
     }
 
     /// A loaded pack and tabs 0 to 3: a schematic, an Overworld and two Nethers.
@@ -1175,6 +1375,42 @@ mod tests {
                 .entry("STEPS")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn installing_a_recommendation_keeps_the_current_shader_running() {
+        let (mut fixture, id) = Fixture::ready();
+        let app = &mut fixture.app;
+        let shown = app.shader_pack.clone().unwrap();
+        let project = &crate::modrinth::SHADER_PACKS[0];
+        let pack = app
+            .shader_library
+            .add(
+                project.title,
+                Some(project.id),
+                &Fixture::archive(FRAGMENT),
+                |bytes| validate(project.title, bytes),
+            )
+            .unwrap();
+        app.refresh_shader_packs();
+
+        assert!(app.shader_packs.packs.contains(&pack));
+        assert_eq!(app.shader_packs.active, Some(id));
+        assert_eq!(app.shader_library.state().unwrap(), app.shader_packs);
+        assert!(matches!(app.shader_status, ShaderStatus::Ready { .. }));
+        assert!(Arc::ptr_eq(&shown, app.shader_pack.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn a_draw_error_does_not_blame_the_pack_still_loading() {
+        let (mut fixture, _) = Fixture::ready();
+        let dawn = fixture.import("Dawn", FRAGMENT);
+        fixture.app.choose_shader_pack(Some(&dawn));
+        fixture.app.fail_shader_pack("draw failed".into());
+        assert!(matches!(fixture.app.shader_status, ShaderStatus::Loading));
+        assert!(fixture.app.shader_pack.is_none());
+        fixture.settle();
+        assert_eq!(fixture.app.shader_pack.as_ref().unwrap().name, "Dawn");
     }
 
     #[test]
@@ -1246,14 +1482,63 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_active_pack_turns_shaders_off() {
-        let (mut fixture, id) = Fixture::ready();
-        let app = &mut fixture.app;
-        app.remove_shader_pack(&id);
-        assert!(matches!(app.shader_status, ShaderStatus::Off));
-        assert!(app.shader_pack.is_none());
-        assert!(app.shader_options.is_none());
-        assert!(app.shader_packs.packs.is_empty());
+    fn removal_requires_confirmation_and_only_stops_the_selected_shader() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let (mut fixture, dusk) = Fixture::ready();
+        let dawn = fixture.import("Dawn", FRAGMENT);
+        fixture
+            .app
+            .set_shader_option("STEPS", "8", &mut Tx::default());
+        fixture.settle();
+        let mut app = fixture.app;
+        app.open_page(Page::ShaderPacks);
+        let shown = app.shader_pack.clone().unwrap();
+        let library = app.shader_library.clone();
+        let mut rt = Runtime::new(app, crate::view::view, (680.0, 520.0), Env::new(true, 1.0));
+        rt.on_key = Some(App::key);
+        rt.frame(0.0);
+        let press = |rt: &mut Runtime<App>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        let space = || Key::Text(" ".into());
+        rt.focus_by_role("button", "Remove Dawn");
+        press(&mut rt, space());
+        press(&mut rt, Key::Tab);
+        press(&mut rt, space());
+        assert!(!library.path(&dawn).exists());
+        assert!(Arc::ptr_eq(&shown, rt.state.shader_pack.as_ref().unwrap()));
+        assert!(matches!(rt.state.shader_status, ShaderStatus::Ready { .. }));
+
+        let saved = library.state().unwrap();
+        assert_eq!(saved.active.as_ref(), Some(&dusk));
+        assert_eq!(saved.options[&dusk]["STEPS"], "8");
+        rt.focus_by_role("button", "Remove Dusk");
+        // Cancel starts focused. Both Cancel and Escape must return to this pack's button.
+        for cancel in [space(), Key::Escape] {
+            press(&mut rt, space());
+            assert_eq!(rt.state.shader_ui.pending_removal.as_ref(), Some(&dusk));
+            assert_eq!(library.state().unwrap(), saved);
+            assert!(library.path(&dusk).is_file());
+            press(&mut rt, cancel);
+            assert!(rt.state.shader_ui.pending_removal.is_none());
+            assert!(rt.state.page == Page::ShaderPacks);
+            assert_eq!(library.state().unwrap(), saved);
+            assert!(library.path(&dusk).is_file());
+        }
+
+        press(&mut rt, space());
+        press(&mut rt, Key::Tab);
+        press(&mut rt, space());
+        assert!(!library.path(&dusk).exists());
+        assert_eq!(library.state().unwrap(), ShaderPackState::default());
+        assert!(matches!(rt.state.shader_status, ShaderStatus::Off));
+        assert!(rt.state.shader_pack.is_none());
+        assert!(rt.state.shader_options.is_none());
     }
 
     #[test]
@@ -1275,17 +1560,115 @@ mod tests {
     }
 
     #[test]
-    fn use_perspective_lasts_until_the_view_is_fitted() {
-        let mut fixture = Fixture::new();
+    fn comparing_lighting_keeps_the_pack_and_only_changes_the_active_lens() {
+        let mut fixture = dimensions();
         let app = &mut fixture.app;
-        app.preferences.schematic_orthographic = true;
+        app.active = Some(0);
+        app.preview = preview();
+        let pack = app.shader_pack.clone().unwrap();
+        let saved = app.shader_library.state().unwrap();
+        assert!(app.pack_lights_view());
+        app.toggle_preview_shader();
+        assert!(!app.pack_lights_view());
+        assert_eq!(app.shader_library.state().unwrap(), saved);
+
+        app.active = Some(1);
+        assert!(!app.pack_lights_view());
+        app.tabs[0].camera.set_orthographic(true);
+        let camera = &mut app.tabs[1].camera;
+        camera.set_model_bounds([-0.5; 3], [0.5; 3]);
+        camera.orbit(31.0, -17.0);
+        camera.set_orthographic(true);
+        let eye = camera.eye_position();
+        app.toggle_preview_shader();
+        assert!(app.pack_lights_view());
+        assert!(app.tabs[0].camera.is_orthographic());
+        assert_eq!(app.tabs[1].camera.eye_position(), eye);
+        assert!(Arc::ptr_eq(&pack, app.shader_pack.as_ref().unwrap()));
+        assert!(matches!(app.preview, Preview::Ready(_)));
+    }
+
+    #[test]
+    fn choosing_a_shader_before_schematic_bounds_keeps_the_pack_in_perspective() {
+        let mut fixture = dimensions();
+        let id = fixture.app.shader_packs.active.clone().unwrap();
+        let app = &mut fixture.app;
+        app.active = Some(0);
+        app.preview = Preview::Loading("Opening schematic", 0, 0);
+        app.tabs[0].loaded = false;
+        app.tabs[0].camera.set_orthographic(true);
+        assert!(!app.pack_lights_view());
+        app.choose_shader_pack(Some(&id));
+        app.tabs[0].camera.set_model_bounds([500.0; 3], [600.0; 3]);
+        assert!(app.pack_lights_view());
+        assert_eq!(app.tabs[0].camera.focus(), [550.0; 3]);
+    }
+
+    #[test]
+    fn the_shader_picker_resumes_a_paused_pack_and_saves_built_in_lighting() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+
+        let (fixture, id) = Fixture::ready();
+        let mut app = fixture.app;
         app.tabs.push(tab(0, "/tmp/shader-test.schematic"));
         app.active = Some(0);
+        app.preview = preview();
+        let shown = app.shader_pack.clone().unwrap();
+        let mut rt = Runtime::new(app, crate::view::view, (680.0, 480.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.on_key = Some(App::key);
+        rt.frame(0.0);
+        let press = |rt: &mut Runtime<App>, key: &str, action| {
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            rt.key(KeyEvent::from(action));
+            rt.frame(0.0);
+        };
+        press(&mut rt, "toggle-shaders", Key::Text(" ".into()));
+        assert!(!rt.state.pack_lights_view());
+        press(&mut rt, "choose-shaders", Key::Enter);
+        press(&mut rt, &format!("shader-picker-{id}"), Key::Enter);
+        assert!(rt.state.pack_lights_view());
+        assert!(Arc::ptr_eq(&shown, rt.state.shader_pack.as_ref().unwrap()));
+        assert_eq!(rt.state.shader_library.state().unwrap().active, Some(id));
+        assert!(rt.find("shader-picker-menu").is_none());
+
+        press(&mut rt, "choose-shaders", Key::Enter);
+        press(&mut rt, "shader-picker-built-in", Key::Enter);
+        assert!(rt.state.page == Page::Viewer);
+        assert!(rt.state.shader_pack.is_none());
+        assert!(rt.state.shader_library.state().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn the_preview_retries_a_failed_shader() {
+        let (mut fixture, _) = Fixture::ready();
+        fixture.app.fail_shader_pack("draw failed".into());
+        fixture.app.toggle_preview_shader();
+        fixture.settle();
+        assert!(matches!(
+            fixture.app.shader_status,
+            ShaderStatus::Ready { .. }
+        ));
+        assert!(fixture.app.page == Page::Viewer);
+    }
+
+    #[test]
+    fn fitting_a_preview_keeps_the_shader_in_perspective() {
+        let (mut fixture, _) = Fixture::ready();
+        let app = &mut fixture.app;
+        app.preferences.schematic_orthographic = true;
+        app.reduced_motion.set(true);
+        app.tabs.push(tab(0, "/tmp/shader-test.schematic"));
+        app.active = Some(0);
+        app.tabs[0].camera.set_model_bounds([-0.5; 3], [0.5; 3]);
         app.tabs[0].camera.set_orthographic(true);
-        app.use_perspective();
-        assert!(!app.tabs[0].camera.is_orthographic());
+        assert!(!app.pack_lights_view());
+        app.toggle_preview_shader();
+        assert!(app.pack_lights_view());
         app.fit_camera(&mut Tx::default());
-        assert!(app.tabs[0].camera.is_orthographic());
+        assert!(app.pack_lights_view());
+        assert!(app.preferences.schematic_orthographic);
     }
 
     #[test]
@@ -1304,6 +1687,7 @@ mod tests {
 
         app.activate(2, tx);
         assert!(matches!(app.shader_status, ShaderStatus::Loading));
+        assert!(!app.pack_lights_view());
         assert!(Arc::ptr_eq(&overworld, app.shader_pack.as_ref().unwrap()));
         let loads = newest(app);
         app.activate(3, tx);

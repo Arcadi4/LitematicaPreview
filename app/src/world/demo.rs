@@ -439,3 +439,55 @@ impl<'a> Preview<'a> {
         Ok(view)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::context::request_headless_device;
+    use crate::world::terrain::tests::read_frame;
+
+    #[test]
+    fn the_region_card_shows_the_same_terrain_without_the_surrounding_world() {
+        let Ok((device, queue, _)) = request_headless_device() else {
+            eprintln!("No headless adapter for the save preview test");
+            return;
+        };
+        let factory = LiveScene::new(&device, &queue);
+        let sample = Sample::mesh_world().unwrap();
+        let render = |enabled| {
+            let pane = PreviewPane::Choice(PreviewChoice::Save(enabled));
+            let mut preview = Preview::new(factory.sibling(), &sample, pane).unwrap();
+            preview.advance(0.0, 0.0, true).unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let orientation = [std::f32::consts::FRAC_PI_4, 0.72];
+            let view = preview
+                .encode(&mut encoder, true, (128, 128), orientation)
+                .unwrap();
+            read_frame(&device, &queue, encoder, view.texture())
+        };
+        let world = render(true);
+        let region = render(false);
+        let width = |pixels: &[u8]| {
+            let rows = pixels.as_chunks::<{ 128 * 4 }>().0;
+            (0..128)
+                .filter(|&x| rows.iter().any(|row| row[x * 4 + 3] > 127))
+                .count()
+        };
+        let full = width(world.rgba());
+        let cut = width(region.rgba());
+        assert!(
+            full > 80 && cut > full / 2 && cut < full * 3 / 4,
+            "{full} vs {cut}"
+        );
+        // A smaller picture made by zooming out would move the trees and ground too.
+        let shared = world
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(region.rgba().as_chunks::<4>().0)
+            .filter(|(a, b)| a[3] == 255 && a == b)
+            .count();
+        assert!(shared > 128, "only {shared} matching terrain pixels");
+    }
+}

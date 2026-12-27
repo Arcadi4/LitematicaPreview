@@ -5621,6 +5621,46 @@ mod tests {
     }
 
     #[test]
+    fn the_view_menu_switches_between_a_save_and_its_region_in_the_same_tab() {
+        use rune::a11y::Toggled;
+
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        let mut app = ready_app(None);
+        app.preferences_path = path.clone();
+        app.preferences = Preferences::default();
+        app.world_enabled = app.preferences.world.enabled;
+        let mut rt = runtime(app);
+        draw(&mut rt);
+        click(&mut rt, "view-options-trigger");
+        assert!(rt.find("hide-water").is_some());
+        assert!(rt.find("save-previews").is_none());
+
+        rt.update(App::open_world_demo);
+        draw(&mut rt);
+        let id = rt.state.active;
+        let region = rt.state.active_tab().unwrap().source.clone();
+        for (checked, enabled) in [(Toggled::True, false), (Toggled::False, true)] {
+            click(&mut rt, "view-options-trigger");
+            let tree = rt.accessibility_tree();
+            let (_, option) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some("save-previews"))
+                .unwrap();
+            assert_eq!(option.toggled(), Some(checked));
+            click(&mut rt, "save-previews");
+            assert!(!rt.state.view_menu.is_open());
+            assert_eq!(rt.state.active, id);
+            let tab = rt.state.active_tab().unwrap();
+            assert_eq!(tab.source, region);
+            assert_eq!(tab.world.is_some(), enabled);
+            rt.state.preference_writer.flush();
+            assert_eq!(Preferences::load(&path).unwrap().world.enabled, enabled);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_view_menu_turns_the_cut_highlight_off_for_good_in_worlds_only() {
         let mut rt = runtime(ready_app(None));
         draw(&mut rt);

@@ -2085,6 +2085,54 @@ mod tests {
     }
 
     #[test]
+    fn render_distance_drags_logarithmically_and_steps_in_whole_chunks() {
+        use rune::a11y::{Action, ActionData};
+        use rune::{Env, Runtime};
+
+        use crate::app::Page;
+
+        const SLIDER: &str = "slider-world-render-distance";
+        let mut app = test_app();
+        app.page = Page::Preferences;
+        app.preferences_section = PreferencesSection::WorldPreviews;
+        let mut runtime =
+            Runtime::new(app, crate::view::view, (1120.0, 520.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        reveal(&mut runtime, "Render distance");
+        let (x, y) = runtime.find(SLIDER).unwrap();
+        runtime.pointer_down(x, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.preferences.world.render_distance, 16);
+        runtime.pointer_move(x - SLIDER_WIDTH / 2.0, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.preferences.world.render_distance, 2);
+        runtime.state.preference_writer.flush();
+        assert!(!runtime.state.preferences_path.exists());
+
+        runtime.pointer_up(x + SLIDER_WIDTH / 2.0, y);
+        runtime.frame(0.0);
+        let saved =
+            |runtime: &Runtime<App>| saved_preferences(&runtime.state).world.render_distance;
+        assert_eq!(saved(&runtime), 128);
+        assert_eq!(runtime.find(SLIDER).unwrap().0, x);
+        runtime.focus_by_role("slider", "Render distance");
+        for (key, chunks) in [(Key::Left, 127), (Key::Right, 128)] {
+            runtime.key(key_event(key));
+            runtime.frame(0.0);
+            assert_eq!(saved(&runtime), chunks);
+        }
+
+        assert!(runtime.accessibility_action(
+            SLIDER,
+            Action::SetValue,
+            Some(ActionData::NumericValue(35.75)),
+        ));
+        runtime.frame(0.0);
+        assert_eq!(saved(&runtime), 36);
+        remove_preferences(&runtime.state);
+    }
+
+    #[test]
     fn world_streaming_saves_changes_disables_dependents_and_resets_only_its_settings() {
         use rune::{Env, Runtime};
 
@@ -2118,6 +2166,11 @@ mod tests {
 
         press(&mut runtime, "Render distance");
         press(&mut runtime, "Distance fog");
+        assert!(!runtime.accessibility_action(
+            "slider-world-render-distance",
+            rune::a11y::Action::Increment,
+            None,
+        ));
         assert_eq!(runtime.state.preferences.world.render_distance, 23);
         assert!(!runtime.state.preferences.world.fog);
 

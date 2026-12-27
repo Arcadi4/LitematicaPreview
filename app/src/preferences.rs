@@ -1314,6 +1314,20 @@ mod tests {
     }
 
     #[test]
+    fn long_world_distances_keep_their_exact_radius_after_reload() {
+        let mut preferences = Preferences::default();
+        for (chunks, blocks) in [(49, 784.0), (99, 1584.0), (127, 2032.0), (128, 2048.0)] {
+            preferences.set_world_distance(chunks);
+            let saved = serde_json::to_vec(&preferences).unwrap();
+            let loaded = serde_json::from_slice::<Preferences>(&saved)
+                .unwrap()
+                .normalized();
+            assert_eq!(loaded.world.render_distance, chunks);
+            assert_eq!(loaded.world.block_radius(), blocks);
+        }
+    }
+
+    #[test]
     fn saving_old_preferences_drops_manual_tuning_and_keeps_other_choices() {
         let json = r#"{
             "theme": "dark",

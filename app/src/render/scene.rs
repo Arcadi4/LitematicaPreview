@@ -1551,6 +1551,29 @@ mod tests {
     use crate::world::terrain::tests::{cut_cells, shaded};
     use litematica_preview_core::CutGroup;
 
+    #[test]
+    fn opposite_cut_columns_keep_their_own_rows_across_zero() {
+        let radius = crate::preferences::WorldSettings::MAX_DISTANCE as i32;
+        let mut texels = vec![0; (GROUND_SIDE * GROUND_SIDE * 4) as usize];
+        let west = Cells::flat(0, 15..16, 3..5);
+        let east = Cells::flat(0, 0..2, 15..16);
+        write_ground_tile(&mut texels, -radius, -1, west.rows(0));
+        write_ground_tile(&mut texels, radius, -1, east.rows(0));
+
+        let side = GROUND_SIDE as usize;
+        let word = |x: usize, z: usize| {
+            let at = (z * side + x) * 4;
+            u32::from_le_bytes(texels[at..at + 4].try_into().unwrap())
+        };
+        let east = radius as usize * 4;
+        let west = side - east;
+        assert_eq!(word(west + 3, side - 4), 0x1_8000);
+        assert_eq!(word(west, side - 3), 0x1_8000);
+        assert_eq!(word(east + 3, side - 1), 0x1_0003);
+        assert_eq!(word(east, side - 3), 0x1_0000);
+        assert_eq!(word(east, 0), 0);
+    }
+
     fn part(indices: Vec<u8>) -> Part {
         Part {
             alpha_mode: 2,

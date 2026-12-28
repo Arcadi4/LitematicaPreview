@@ -338,6 +338,10 @@ impl App {
                     )));
                     changed = true;
                 }
+                Event::PackReady => {
+                    self.set_download(None);
+                    changed = true;
+                }
                 Event::Failed(message) | Event::TextureFailed(message) => {
                     self.fail(message);
                     return true;
@@ -374,9 +378,6 @@ impl App {
         self.info = Some(info);
         self.loading = false;
         self.first_draw = Some(textured);
-        if textured {
-            self.set_download(None);
-        }
     }
 
     pub(crate) fn render_preview(
@@ -413,8 +414,6 @@ impl App {
         }
     }
 
-    /// Never start the pack request merely because the worker finished. A
-    /// hidden or zero-sized viewport may not have drawn the colored scene yet.
     pub(crate) fn preview_drawn(&mut self) {
         let Some(textured) = self.first_draw.take() else {
             return;

@@ -6,9 +6,14 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      web-release:
+        type: boolean
+        required: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -17,6 +22,7 @@ permissions:
 jobs:
   check:
     name: Check (${{ matrix.name }})
+    if: ${{ !inputs.web-release }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -58,8 +64,56 @@ jobs:
       - name: Check
         run: just check
 
+  web:
+    name: Build and exercise the WebGPU viewer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-web
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Read wasm-bindgen version from Cargo.lock
+        id: bindgen
+        run: |
+          awk -F '"' '/^name = "wasm-bindgen"$/ { getline; print "version=" $2; exit }' Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+
+      - name: Package WebAssembly and static assets
+        run: cargo xtask package-web
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Test rotation and schematic replacement during a delayed texture download
+        run: |
+          npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
+          npx --no-install playwright install --with-deps --no-shell chromium
+          xvfb-run -a node packaging/web/smoke.mjs
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.web-release
+        with:
+          name: LitematicaPreview-${{ github.ref_name }}-web
+          path: target/web
+          if-no-files-found: error
+          overwrite: true
+
   workflow-lint:
     name: Lint workflows
+    if: ${{ !inputs.web-release }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +127,7 @@ jobs:
   # an existing cache entry.
   release-cache:
     name: Warm release cache (${{ matrix.name }})
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.web-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

@@ -163,6 +163,16 @@ jobs:
             artifacts/LitematicaPreview-*-x86_64.dmg
           if-no-files-found: error
 
+  web:
+    name: Build web release
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') && needs.check.outputs.prerelease != 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      web-release: true
+
   publish:
     name: Publish release
     runs-on: ubuntu-latest
@@ -233,6 +243,59 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         shell: bash
         run: just release-apt "$GITHUB_REF_NAME"
+
+  deploy-web:
+    name: Deploy Workers Static Assets
+    needs: [check, web, publish]
+    if: >-
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.check.outputs.prerelease != 'true' &&
+      needs.web.result == 'success' &&
+      needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: deploy-litematica-web
+      cancel-in-progress: false
+    steps:
+      - name: Check for a newer stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: LitematicaPreview-${{ github.ref_name }}-web
+          path: target/web
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install Cloudflare CLI
+        run: npm install --global cf@1.4.0
+
+      - name: Deploy the latest stable release to litematica.arcadia.moe
+        if: steps.release.outputs.latest == github.ref_name
+        working-directory: packaging/web
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_WEB_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WEB_API_TOKEN }}
+        run: |
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::notice::Web deployment skipped. Set CLOUDFLARE_WEB_ACCOUNT_ID and CLOUDFLARE_WEB_API_TOKEN."
+            exit 0
+          fi
+          cf deploy ../../target/web --tag "$GITHUB_REF_NAME"
 
   homebrew:
     name: Publish Homebrew Cask

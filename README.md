@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
 
-**[Download for Windows, macOS and Linux](https://github.com/Arcadi4/LitematicaPreview/releases)**
+**[Download for Windows, macOS and Linux](https://github.com/Arcadi4/LitematicaPreview/releases)** · **[Open in your browser](https://litematica.arcadia.moe/)**
 
 [Features](#features) · [Install](#install) · [Controls](#controls) · [Limits](#limits)
 
@@ -26,6 +26,8 @@
 </p>
 
 A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
+
+The [web viewer](https://litematica.arcadia.moe/) runs the same Rust app, Rune interface and renderer in a browser with WebGPU. Try **Medieval Cottage** or open a schematic. The file stays on your device. You can turn and zoom the build while `pack.zip` downloads. A notification shows progress. Nucleation's block colors appear first, then the textures replace them automatically. For world previews and shader packs, use the desktop app.
 
 ## Features
 
@@ -139,6 +141,44 @@ just dev      # run the app
 just preview  # optimized build
 just check    # formatting, lints and tests
 ```
+
+### Web viewer
+
+Add the WebAssembly target and install the `wasm-bindgen` CLI version that matches `Cargo.lock`. The local server uses Python 3.
+
+```bash
+rustup target add wasm32-unknown-unknown
+version=$(awk -F '"' '/^name = "wasm-bindgen"$/ { getline; print $2; exit }' Cargo.lock)
+cargo install wasm-bindgen-cli --locked --version "=$version"
+just dev-web
+```
+
+Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
+
+To run the same browser check as CI, build the site first, then use Node.js 24:
+
+```bash
+npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
+npx playwright install --no-shell chromium
+node packaging/web/smoke.mjs
+```
+
+### Deploy the web viewer
+
+Use [Cloudflare Workers Static Assets](https://developers.cloudflare.com/cf/projects/#deploy-a-static-assets-directory). The [Worker configuration](packaging/web/cloudflare.config.ts) connects `litematica-preview` to `litematica.arcadia.moe`. Set `CLOUDFLARE_ACCOUNT_ID` to the account that owns the `arcadia.moe` zone and `CLOUDFLARE_API_TOKEN` to a dedicated deployment token. Do not use the desktop download mirror's credentials.
+
+Creating the Worker requires Workers **Admin** at product scope. To attach the domain, grant **Workers Routes Write** for `arcadia.moe`. Once configured, use **Editor** scoped to this Worker for releases that do not change the domain. See [Workers permissions](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains).
+
+Set `RELEASE_TAG` to the version you built, for example `v1.2.0`. The dry run checks the package locally. The last command publishes it.
+
+```bash
+npm install --global cf@1.4.0
+just package-web
+(cd packaging/web && cf deploy ../../target/web --dry-run)
+cargo xtask deploy-web --tag "${RELEASE_TAG:?Set RELEASE_TAG first}"
+```
+
+For automated releases, set the GitHub Actions variable `CLOUDFLARE_WEB_ACCOUNT_ID` and secret `CLOUDFLARE_WEB_API_TOKEN`. The release workflow deploys the tested assets only for the latest stable tag after publication. Without both settings it skips deployment. Pull requests never deploy.
 
 ## Credits
 

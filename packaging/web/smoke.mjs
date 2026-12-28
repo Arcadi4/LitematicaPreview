@@ -9,6 +9,7 @@ import { PNG } from "pngjs";
 const root = join(import.meta.dirname, "../../target/web");
 const types = {
   ".html": "text/html",
+  ".ico": "image/x-icon",
   ".js": "text/javascript",
   ".ttf": "font/ttf",
   ".wasm": "application/wasm",
@@ -17,6 +18,7 @@ const types = {
 
 // Send real pack bytes over HTTP. Hold the connection open until the viewer
 // has reported progress and accepted input, regardless of runner speed.
+let finishViewer;
 let pack;
 let requests = 0;
 const server = createServer((request, response) => {
@@ -28,6 +30,11 @@ const server = createServer((request, response) => {
       "Content-Type": types[extname(file)] ?? "application/octet-stream",
       "Content-Length": bytes.length,
     });
+    if (!finishViewer && file.endsWith("/viewer_bg.wasm")) {
+      const half = Math.ceil(bytes.length / 2);
+      finishViewer = () => response.end(bytes.subarray(half));
+      return response.write(bytes.subarray(0, half));
+    }
     if (!file.endsWith("/pack.zip")) return response.end(bytes);
     requests++;
     const quarter = Math.floor(bytes.length / 4);
@@ -79,12 +86,12 @@ async function smoke(page) {
     if (message.type() === "error") console.error(message.text());
   });
   page.setDefaultTimeout(90_000);
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "commit" });
+  await page.getByText("Downloading viewer… 50%").waitFor();
+  finishViewer();
   const demo = page.getByRole("button", { name: "Medieval Cottage", exact: true });
   await demo.waitFor();
-  assert.equal(requests, 0, "pack requested before opening a schematic");
-  // Rune exposes the control's bounds but the canvas receives pointer input.
-  await demo.click({ force: true });
+  await page.locator("#startup").waitFor({ state: "detached" });
   // Rune paints into a fixed canvas. The document root has no layout height.
   const scene = name => page.locator(`html[data-scene="${name}"]`).waitFor({ state: "attached" });
   const toast = page.getByRole("region", { name: "Notifications" })
@@ -94,9 +101,12 @@ async function smoke(page) {
   const progressPast = sent => page.waitForFunction(
     limit => Number(document.documentElement.dataset.packBytes) > limit, sent,
   );
-  await scene("colors");
   await progressPast(0);
   await toast.waitFor({ state: "attached" });
+  assert.equal(requests, 1, "expected textures to download on the home screen");
+  // Rune exposes the control's bounds but the canvas receives pointer input.
+  await demo.click({ force: true });
+  await scene("colors");
   const { response, bytes, quarter } = pack;
   const colors = await frame(page, "Colored blocks visible before textures");
   response.write(bytes.subarray(quarter, 2 * quarter));
@@ -124,11 +134,15 @@ async function smoke(page) {
   await frame(page, "Textures replace colored blocks on the current schematic", replacement);
   await toast.waitFor({ state: "detached" });
   assert.equal(await caption.count(), 1, "texturing restored an earlier schematic");
+  await page.getByRole("button", { name: "Home", exact: true }).click({ force: true });
+  await demo.waitFor();
+  await caption.waitFor({ state: "detached" });
 
   // Rune can request these fonts before or after exposing the Unicode caption.
   const name = "中世纪小屋 by Linvin_.litematic";
   await picker.setInputFiles(`fixtures/demos/${name}`);
   await page.getByText(name, { exact: true }).waitFor({ state: "attached" });
+  await scene("textures");
   await Promise.all(["Regular", "Medium", "SemiBold"].map(async weight => {
     const file = `Inter-${weight}.ttf`;
     const font = fonts.get(file) ?? await page.waitForResponse(`**/${file}`);

@@ -15,6 +15,7 @@ use super::wire;
 pub(crate) enum Event {
     Mesh { data: wire::Event, textured: bool },
     Progress { received: u32, total: u32 },
+    PackReady,
     Failed(String),
     TextureFailed(String),
 }
@@ -134,6 +135,7 @@ impl Loader {
     pub(crate) fn retry(&mut self) {
         self.colors_visible = false;
         self.submit(Change::Model);
+        self.download_pack();
     }
 
     pub(crate) fn set_pack(&mut self, bytes: Option<Vec<u8>>) {
@@ -181,19 +183,11 @@ impl Loader {
         }
     }
 
-    /// Called after the compositor has drawn the untextured scene.
-    pub(crate) fn colors_shown(&mut self) {
-        if self.colors_visible || self.vanilla.is_some() {
+    fn download_pack(&mut self) {
+        if self.vanilla.is_some() || self.download.is_some() {
             return;
         }
-        self.colors_visible = true;
         let Some(wake) = &self.wake else { return };
-        if self.download.is_some() {
-            // Its callbacks may all have fired while the replacement was busy.
-            // Poll again now that the current scene can accept the upgrade.
-            wake();
-            return;
-        }
         let request = if self.reload_pack {
             "reload-pack"
         } else {
@@ -205,6 +199,16 @@ impl Loader {
                 self.error = Some(message(error));
                 wake();
             }
+        }
+    }
+
+    pub(crate) fn colors_shown(&mut self) {
+        self.colors_visible = true;
+        // The last download callback may have fired while the mesher was busy.
+        if self.download.is_some()
+            && let Some(wake) = &self.wake
+        {
+            wake();
         }
     }
 
@@ -240,8 +244,8 @@ impl Loader {
                 }
             });
         }
-        // The shared download can outlive a file. Upgrade only the current completed scene.
-        if !self.colors_visible {
+        // Cache the pack at home, but don't replace a mesh before its first frame.
+        if self.mesher.is_some() && !self.colors_visible {
             return None;
         }
         let reply = self.download.as_ref()?.next()?;
@@ -256,8 +260,10 @@ impl Loader {
             Ok(pack) => {
                 self.vanilla = Some(pack);
                 self.reload_pack = false;
-                self.submit(Change::Vanilla);
-                None
+                if self.colors_visible {
+                    self.submit(Change::Vanilla);
+                }
+                Some(Event::PackReady)
             }
             Err(error) => {
                 // An incomplete or wrongly sized response may also be cached.

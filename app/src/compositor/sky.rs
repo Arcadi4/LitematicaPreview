@@ -27,7 +27,7 @@ struct SkyInputs {
     night: bool,
     pane: [f32; 4],
     dock: [f32; 4],
-    selection: [f32; 4],
+    selections: [[f32; 4]; 2],
     nav: [f32; 4],
 }
 
@@ -128,7 +128,7 @@ impl Sky {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("celestial layout"),
-            size: size_of::<[[f32; 4]; 6]>() as u64,
+            size: size_of::<[[f32; 4]; 7]>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -231,7 +231,7 @@ impl Sky {
             night,
             pane,
             dock: rect(THEME_DOCK),
-            selection: rect("theme-dock/indicator"),
+            selections: [rect("theme/indicator"), rect("language/indicator")],
             nav: rect("section-Appearance"),
         };
         if !self.moving && self.inputs == Some(inputs) {
@@ -247,7 +247,8 @@ impl Sky {
                 ],
                 pane,
                 inputs.dock,
-                inputs.selection,
+                inputs.selections[0],
+                inputs.selections[1],
                 inputs.nav,
                 [self.aim[0], self.aim[1], 0.0, 0.0],
             ];

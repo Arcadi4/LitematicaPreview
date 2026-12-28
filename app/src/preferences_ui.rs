@@ -363,6 +363,7 @@ fn appearance(s: &App, k: &Kit) -> El {
         t!("preferences.appearance.dark"),
     ];
     let theme = SegmentedControl::new(&themes, Some(selected))
+        .key("theme")
         .label(theme_label)
         .width(Some(264.0))
         .on_pick(|s: &mut App, index, _| {
@@ -414,15 +415,14 @@ fn appearance(s: &App, k: &Kit) -> El {
             )
             .child(control)
     };
-    let footer = col().key(THEME_DOCK).padding(5.0).child(
-        col()
-            .padding(10.0)
-            .gap(8.0)
-            .radius(k.radius.md)
-            .fill(k.c.bg_base)
-            .child(choice(theme_label, theme))
-            .child(choice(language_label, language)),
-    );
+    let footer = col()
+        .key(THEME_DOCK)
+        .padding(15.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(k.c.bg_base)
+        .child(choice(theme_label, theme))
+        .child(choice(language_label, language));
     col()
         .w_full()
         .h_full()

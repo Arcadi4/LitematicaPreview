@@ -2,7 +2,7 @@ struct Layout {
     window: vec4f, // width, height, night blend, animation time
     pane: vec4f,
     dock: vec4f,
-    selection: vec4f,
+    selections: array<vec4f, 2>,
     nav: vec4f,
     aim: vec4f,
 }
@@ -197,8 +197,15 @@ fn pane_coverage(edge: f32) -> f32 {
 fn over(fg: vec4f, bg: vec4f) -> vec4f { return fg + bg * (1.0 - fg.a); }
 fn ink(c: vec3f, alpha: f32) -> vec4f { return vec4f(c * alpha, alpha); }
 
+fn canopy(p: vec2f) -> f32 {
+    let cell = floor(p);
+    let f = smoothstep(vec2f(0), vec2f(1), fract(p));
+    return mix(mix(hash(cell), hash(cell + vec2f(1,0)), f.x),
+               mix(hash(cell + vec2f(0,1)), hash(cell + 1.0), f.x), f.y);
+}
+
 // The projected shadow and the bevel normal use the same raised surface and area-light position.
-fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f {
+fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f, illumination: f32) -> vec4f {
     if r.z <= 0.0 { return vec4f(0); }
     let v = p - r.xy - 0.5*r.zw;
     if any(abs(v) > r.zw*0.5 + 38.0) { return vec4f(0); }
@@ -220,7 +227,7 @@ fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f 
     let edge = exp(-abs(d + 0.85) * 1.1);
     let bevel = exp(-max(-d,0.0) / (height + 1.2));
     let falloff = 1.0 / (1.0 + dot(light,light)/(lamp_z*lamp_z*8.0));
-    let incident = falloff * (0.70 + 0.65*shafts(atan2(-light.y,-light.x)));
+    let incident = falloff * illumination;
     let diffuse = (0.09 + 0.49*max(facing,0.0)*bevel) * incident;
     let normal = normalize(vec3f(0.32*v/(0.5*r.zw) + 0.68*bevel*outward, 1.0));
     let halfway = normalize(normalize(vec3f(light,lamp_z)) + normalize(vec3f(eye,1.0)));
@@ -234,6 +241,26 @@ fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f 
     return over(highlight, ink(vec3f(0.005,0.009,0.014), shadow + unlit));
 }
 
+fn dock_light(p: vec2f, source: vec2f) -> vec4f {
+    let local = p - ui.dock.xy;
+    if any(local < vec2f(-24.0)) || any(local > ui.dock.zw + 24.0) { return vec4f(0); }
+    let ray = p - source;
+    let beams = shafts(atan2(ray.y, ray.x));
+    // Project a canopy between the moving light and the opaque controls.
+    let sway = vec2f(sin(0.48*ui.window.w), cos(0.37*ui.window.w));
+    let leaf = (local - 0.36*ray + 3.0*sway) / vec2f(21.0, 14.0);
+    let gaps = smoothstep(0.34, 0.68, mix(canopy(leaf), canopy(2.7*leaf + sway*0.16), 0.35));
+    let direct = (0.36 + 0.95*beams) * gaps;
+    let shade = (1.0-gaps) * mix(0.14, 0.065, ui.window.z) * pane_coverage(rounded(p,ui.dock,10.0));
+    let panel = relief(p,ui.dock,10.0,8.0,source,0.27 + direct*0.70);
+    var surface = over(panel, ink(vec3f(0.025,0.035,0.055), shade));
+    for (var i = 0; i < 2; i++) {
+        let button = relief(p,ui.selections[i],6.0,2.0,source,0.75 + direct*0.55);
+        surface = over(button, surface);
+    }
+    return surface;
+}
+
 @fragment fn fs(v: Vertex) -> @location(0) vec4f {
     let size = ui.pane.zw;
     let source = v.source;
@@ -242,7 +269,7 @@ fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f 
         let edge = pane_edge(p);
         let inside = pane_coverage(edge);
         if inside == 1.0 {
-            return over(relief(p,ui.selection,6.0,2.0,source), relief(p,ui.dock,10.0,5.0,source));
+            return dock_light(p, source);
         }
         let center = ui.pane.xy + 0.5*size;
         // Amplify the sun's pan so the pane glow still sweeps with the camera turn.
@@ -251,7 +278,9 @@ fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f 
         let distance = max(0.0,edge);
         let rim = 0.58*exp(-distance*0.52) + 0.19*exp(-distance/27.0);
         let spill = ink(light_color(), (1.0-inside)*(0.28 + rim)*exp(-0.91*dot(delta,delta)));
-        return over(relief(p,ui.nav,6.0,3.2,source),spill);
+        if any(abs(p - ui.nav.xy - ui.nav.zw*0.5) > ui.nav.zw*0.5 + 12.0) { return spill; }
+        let ray = p - source;
+        return over(relief(p,ui.nav,6.0,3.2,source,0.70 + 0.65*shafts(atan2(ray.y,ray.x))),spill);
     }
     let p = v.uv * size;
     let centered = v.ray.xy/v.ray.z * max(size.x,size.y);
@@ -273,10 +302,5 @@ fn relief(p: vec2f, r: vec4f, radius: f32, height: f32, source: vec2f) -> vec4f 
         color = land.rgb + (1.0-land.a) * color;
     }
     color *= 1.0 - 0.60*smoothstep(0.76, 1.0, v.uv.y);
-    let dock = rounded(p + ui.pane.xy, ui.dock, 10.0);
-    if dock < 1.0 {
-        let metal = palette(vec3f(0.45,0.37,0.24),vec3f(0.17,0.21,0.32));
-        color = mix(color,metal,1.0-smoothstep(-0.5,0.5,dock));
-    }
     return ink(color,pane_coverage(pane_edge(p + ui.pane.xy)));
 }

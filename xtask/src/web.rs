@@ -17,7 +17,6 @@ const MAX_ASSET_BYTES: u64 = 25 * 1024 * 1024;
 const USAGE: &str = "\
 usage: cargo xtask dev-web [--port PORT]   Build and serve on 127.0.0.1:8080 (requires Python 3)
        cargo xtask package-web             Build static assets in target/web
-       cargo xtask deploy-web [--tag TAG]  Publish target/web with cf and CLOUDFLARE_ACCOUNT_ID
 
 Builds require the wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock.";
 
@@ -63,30 +62,6 @@ pub(crate) fn package(args: &[OsString]) -> Result<()> {
     ensure!(args.is_empty(), USAGE);
     build()?;
     Ok(())
-}
-
-pub(crate) fn deploy(args: &[OsString]) -> Result<()> {
-    if help(args) {
-        return Ok(());
-    }
-    match args {
-        [] => {}
-        [flag, tag] if flag == "--tag" && !tag.is_empty() => {}
-        _ => bail!(USAGE),
-    }
-    ensure!(
-        env::var("CLOUDFLARE_ACCOUNT_ID").is_ok_and(|id| !id.trim().is_empty()),
-        "Set CLOUDFLARE_ACCOUNT_ID to the account that owns arcadia.moe."
-    );
-    let root = crate::root();
-    ensure!(
-        root.join("target/web/index.html").is_file(),
-        "No web package found. Run `cargo xtask package-web` first."
-    );
-    run(Command::new("cf")
-        .current_dir(root.join("packaging/web"))
-        .args(["deploy", "../../target/web"])
-        .args(args))
 }
 
 fn run(command: &mut Command) -> Result<()> {

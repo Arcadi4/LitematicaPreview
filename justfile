@@ -80,9 +80,6 @@ package-macos *args:
 package-web *args:
     cargo xtask package-web "$@"
 
-deploy-web *args:
-    cargo xtask deploy-web "$@"
-
 publish-homebrew *args:
     cargo xtask publish-homebrew "$@"
 

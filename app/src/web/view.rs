@@ -286,6 +286,16 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
         .key("files")
         .gap(2.0)
         .child(
+            IconButton::new(Icon::Home.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label("Home")
+                .help("Close the schematic and return home")
+                .on_press(App::home)
+                .build(kit)
+                .key("home"),
+        )
+        .child(
             IconButton::new(Icon::OpenFiles.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)

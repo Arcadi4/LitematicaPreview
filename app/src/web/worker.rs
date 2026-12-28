@@ -125,6 +125,14 @@ impl Loader {
         self.retry();
     }
 
+    pub(crate) fn close(&mut self) {
+        self.cancel();
+        self.file = None;
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.mesher = None;
         self.busy = false;

@@ -224,6 +224,28 @@ impl App {
         }
     }
 
+    pub(crate) fn home(&mut self) {
+        io::cancel_open();
+        self.loader.close();
+        self.stop_flying();
+        self.camera = Camera::new();
+        self.demo_menu.close();
+        self.camera_menu.close();
+        self.options_menu.close();
+        self.name = None;
+        self.info = None;
+        self.bounds = None;
+        self.opening = None;
+        self.waiting_for_device = None;
+        self.restart();
+        if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
+            gpu.displayed = None;
+        }
+        if let Some(root) = document_root() {
+            let _ = root.remove_attribute("data-scene");
+        }
+    }
+
     pub(crate) fn clear_pack(&mut self) {
         self.pack_name = None;
         self.restart();

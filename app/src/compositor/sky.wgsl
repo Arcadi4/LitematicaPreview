@@ -61,13 +61,20 @@ fn stars(p: vec2f) -> f32 {
     return core * smoothstep(0.62, 1.0, seed) * twinkle;
 }
 
+fn openings(turn: f32, count: f32) -> f32 {
+    let x = fract(turn)*count;
+    let a = hash(vec2f(floor(x), count));
+    let b = hash(vec2f((floor(x) + 1.0) % count, count));
+    return mix(a, b, smoothstep(0.0, 1.0, fract(x)));
+}
+
 fn shafts_at(angle: f32, t: f32) -> f32 {
-    let drift = 0.040*sin(0.34*t + 2.0*angle) + 0.019*sin(0.46*t - 3.0*angle);
-    let a = angle + drift;
-    let fan = 0.5 + 0.5 * sin(17.0*a + 2.8*sin(5.0*a) + 1.1*cos(9.0*a));
-    let streak = 0.5 + 0.5 * cos(31.0*a + 1.7*sin(7.0*a));
-    let transmission = 1.0 + 0.11*sin(0.51*t + 4.0*angle);
-    return transmission * (0.54*pow(fan, 2.8) + 0.28*pow(streak, 7.0));
+    let turn = (angle + 0.024*sin(0.34*t + 2.0*angle) + 0.012*sin(0.46*t - 3.0*angle)) / 6.2831853;
+    let fan = openings(turn, 36.0);
+    let gaps = openings(turn + 0.002*sin(0.29*t), 108.0);
+    let streaks = openings(turn, 256.0);
+    let light = smoothstep(0.31, 0.83, 0.62*fan + 0.38*gaps);
+    return light * (0.34 + 0.48*gaps + 0.18*streaks);
 }
 
 // Blend the two drift patterns, not their clock rates: changing the rate of an
@@ -85,16 +92,14 @@ fn shafts(angle: f32) -> f32 {
 fn sky(uv: vec2f, p: vec2f, body_size: f32) -> vec3f {
     let night = ui.window.z;
     let horizon = smoothstep(0.0, 0.74, uv.y);
-    let zenith = palette(vec3f(0.32, 0.56, 0.68), vec3f(0.028, 0.038, 0.098));
-    let mist = palette(vec3f(0.94, 0.78, 0.60), vec3f(0.23, 0.30, 0.46));
+    let zenith = palette(vec3f(0.22, 0.43, 0.54), vec3f(0.028, 0.038, 0.098));
+    let mist = palette(vec3f(0.78, 0.59, 0.42), vec3f(0.20, 0.26, 0.41));
     let glow = mix(mist, linear(vec3f(0.99, 0.49, 0.31)), 0.56*twilight());
     var color = mix(zenith, glow, horizon * horizon);
     let r = length(p) / body_size;
-    let angle = atan2(p.y, p.x + 0.0001);
-    let beams = shafts(angle) * exp(-0.63*r);
     let scatter = 0.52*exp(-0.52*r) + 1.0/(1.0 + 3.6*r*r);
     let warm = palette(vec3f(1.0, 0.69, 0.26), vec3f(0.53, 0.65, 0.91));
-    color += warm * (scatter + beams * mix(1.6, 0.32, night));
+    color += warm * scatter;
     color = mix(color, vec3f(1.0, 0.99, 0.93), (1.0-night) * 0.62 * exp(-1.7*r));
     if night > 0.0 {
         color += vec3f(0.63,0.77,1.0) * night * stars(p) * smoothstep(1.0,3.0,r) * (1.0 - 0.85*horizon);
@@ -197,11 +202,15 @@ fn pane_coverage(edge: f32) -> f32 {
 fn over(fg: vec4f, bg: vec4f) -> vec4f { return fg + bg * (1.0 - fg.a); }
 fn ink(c: vec3f, alpha: f32) -> vec4f { return vec4f(c * alpha, alpha); }
 
-fn canopy(p: vec2f) -> f32 {
-    let cell = floor(p);
-    let f = smoothstep(vec2f(0), vec2f(1), fract(p));
-    return mix(mix(hash(cell), hash(cell + vec2f(1,0)), f.x),
-               mix(hash(cell + vec2f(0,1)), hash(cell + 1.0), f.x), f.y);
+// The top corners subtend a widening shadow below each raised control.
+fn umbra(p: vec2f, source: vec2f, rect: vec4f) -> f32 {
+    let behind = p.y - rect.y;
+    if behind <= 0.0 || rect.z <= 0.0 || rect.y <= source.y { return 0.0; }
+    let scale = (rect.y - source.y) / max(1.0, p.y - source.y);
+    let x = mix(source.x, p.x, scale);
+    let distance = abs(x - rect.x - 0.5*rect.z) - 0.5*rect.z + 3.0;
+    let blur = 1.0 + 0.13*behind;
+    return 1.0 - smoothstep(-blur, blur, distance);
 }
 
 // The projected shadow and the bevel normal use the same raised surface and area-light position.
@@ -246,19 +255,34 @@ fn dock_light(p: vec2f, source: vec2f) -> vec4f {
     if any(local < vec2f(-24.0)) || any(local > ui.dock.zw + 24.0) { return vec4f(0); }
     let ray = p - source;
     let beams = shafts(atan2(ray.y, ray.x));
-    // Project a canopy between the moving light and the opaque controls.
-    let sway = vec2f(sin(0.48*ui.window.w), cos(0.37*ui.window.w));
-    let leaf = (local - 0.36*ray + 3.0*sway) / vec2f(21.0, 14.0);
-    let gaps = smoothstep(0.34, 0.68, mix(canopy(leaf), canopy(2.7*leaf + sway*0.16), 0.35));
-    let direct = (0.36 + 0.95*beams) * gaps;
-    let shade = (1.0-gaps) * mix(0.14, 0.065, ui.window.z) * pane_coverage(rounded(p,ui.dock,10.0));
-    let panel = relief(p,ui.dock,10.0,8.0,source,0.27 + direct*0.70);
-    var surface = over(panel, ink(vec3f(0.025,0.035,0.055), shade));
+    let on_panel = pane_coverage(rounded(p,ui.dock,10.0));
+    var shadow = 0.0;
     for (var i = 0; i < 2; i++) {
-        let button = relief(p,ui.selections[i],6.0,2.0,source,0.75 + direct*0.55);
+        shadow = max(shadow, umbra(p,source,ui.selections[i]));
+    }
+    let direct = (1.0-shadow)*beams;
+    let shade = (0.13 + 0.15*shadow) * (1.0-direct) * on_panel;
+    let panel = relief(p,ui.dock,10.0,8.0,source,0.28 + 1.4*direct);
+    var surface = over(panel, ink(vec3f(0.008,0.016,0.030), shade));
+    for (var i = 0; i < 2; i++) {
+        let button = relief(p,ui.selections[i],6.0,2.0,source,0.74 + 0.72*beams);
         surface = over(button, surface);
     }
     return surface;
+}
+
+// Both halves of the horizon atlas have the same coverage. Trace only from
+// the skyline to the receiver, where the tree silhouettes can interrupt a ray.
+fn tree_visibility(uv: vec2f, centered: vec2f, rect: vec4f) -> f32 {
+    let at_skyline = centered.x * (rect.y - 0.5*ui.pane.w) / centered.y;
+    let start = vec2f(0.5 + at_skyline/rect.z, 0.0);
+    var visibility = 1.0;
+    for (var i = 0; i < 8; i++) {
+        let sample_uv = mix(start, uv, (f32(i)+0.5)/8.0);
+        let cover = textureSampleLevel(horizon,horizon_sampler,sample_uv,0.0).a;
+        visibility *= 1.0 - 0.48*smoothstep(0.32,0.90,cover);
+    }
+    return visibility;
 }
 
 @fragment fn fs(v: Vertex) -> @location(0) vec4f {
@@ -288,6 +312,11 @@ fn dock_light(p: vec2f, source: vec2f) -> vec4f {
     let body_size = clamp(min(size.x,size.y)*0.110, 36.0, 80.0);
     var color = sky(world_px/size,centered,body_size);
     let rect = horizon_rect();
+    let ray = p + ui.pane.xy - source;
+    let angle = atan2(ray.y, ray.x + 0.0001);
+    let r = length(ray) / body_size;
+    let dock_shadow = umbra(p + ui.pane.xy, source, ui.dock);
+    var beams = shafts(angle) * (1.0-dock_shadow);
     if world_px.y >= rect.y {
         let uv = (world_px-rect.xy)/rect.zw;
         // Keep the linear filter footprint inside each half of the baked texture.
@@ -300,7 +329,16 @@ fn dock_light(p: vec2f, source: vec2f) -> vec4f {
             land = mix(land, textureSampleLevel(horizon,horizon_sampler,night_uv,0.0), night);
         }
         color = land.rgb + (1.0-land.a) * color;
+        if beams > 0.0 {
+            beams *= mix(0.12, 1.0, tree_visibility(day_uv,centered,rect));
+        }
     }
     color *= 1.0 - 0.60*smoothstep(0.76, 1.0, v.uv.y);
+    let fan = smoothstep(-0.25,0.90,sin(angle));
+    let scattering = mix(0.36,1.0,fan) * exp(-0.34*r) * smoothstep(0.5,0.85,r);
+    let sunbeam = palette(vec3f(1.0,0.68,0.23), vec3f(0.53,0.69,1.0));
+    let rays = scattering * beams * mix(1.8,0.42,ui.window.z);
+    color *= 1.0 - 0.40*dock_shadow;
+    color += sunbeam * rays;
     return ink(color,pane_coverage(pane_edge(p + ui.pane.xy)));
 }

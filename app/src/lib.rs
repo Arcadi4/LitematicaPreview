@@ -29,6 +29,7 @@ mod diorama;
 #[cfg(not(target_arch = "wasm32"))]
 mod download;
 mod icons;
+mod layer_rail;
 #[cfg(not(target_arch = "wasm32"))]
 mod library;
 #[cfg(not(target_arch = "wasm32"))]

@@ -8,15 +8,16 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use litematica_preview_core::{MeshBatch, PreviewInfo};
-use rune::{AppHandle, Key, KeyEvent, Tx, Waker, wgpu};
+use rune::{AppHandle, Key, KeyEvent, Live, Tx, Waker, wgpu};
 use rune_kit::MenuState;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::compositor::ViewerCompositor;
+use crate::layer_rail::SectionEntry;
 use crate::preferences::{Action, Preferences};
 use crate::render::camera::Camera;
 use crate::render::context::{LiveScene, RenderError};
-use crate::section::{Bounds, LayerRange};
+use crate::section::{self, Bounds, LayerRange, Mode, Rail};
 use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
 use crate::web::worker::{Event, Loader};
 use crate::web::{io, wire};
@@ -120,6 +121,11 @@ pub(crate) struct App {
     pub(crate) pack_name: Option<String>,
     pub(crate) info: Option<PreviewInfo>,
     pub(crate) camera: Camera,
+    pub(crate) section_drag: Option<section::Drag>,
+    pub(crate) section_hover: bool,
+    pub(crate) section_entry: Option<SectionEntry>,
+    pub(crate) section_rail: Live<[f32; 4]>,
+    pub(crate) section_wheel_accum: f32,
     pub(crate) spectator: bool,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) movement: HashSet<(Action, FlightKey)>,
@@ -159,6 +165,11 @@ impl App {
             pack_name: None,
             info: None,
             camera: Camera::new(),
+            section_drag: None,
+            section_hover: false,
+            section_entry: None,
+            section_rail: Live::new([0.0; 4]),
+            section_wheel_accum: 0.0,
             spectator: false,
             look_previous: None,
             movement: HashSet::new(),
@@ -231,13 +242,12 @@ impl App {
         io::cancel_open();
         self.loader.close();
         self.stop_flying();
-        self.camera = Camera::new();
+        self.reset_camera();
         self.demo_menu.close();
         self.camera_menu.close();
         self.options_menu.close();
         self.name = None;
         self.info = None;
-        self.bounds = None;
         self.opening = None;
         self.waiting_for_device = None;
         self.restart();
@@ -401,12 +411,11 @@ impl App {
             drop(slot);
             self.name = self.opening.take();
             self.stop_flying();
-            self.camera = Camera::new();
+            self.reset_camera();
             self.camera
                 .set_orthographic(self.preferences.schematic_orthographic);
             self.camera.set_grid(self.grid);
             self.camera.set_model_bounds(min, max);
-            self.bounds = None;
             self.info = Some(PreviewInfo {
                 min,
                 max,
@@ -435,7 +444,7 @@ impl App {
             self.camera.update_model_bounds(info.min, info.max);
         }
         self.bounds = Some(bounds);
-        self.set_section(self.camera.section());
+        self.apply_section(self.camera.section());
         self.info = Some(info);
         self.loading = false;
         self.first_draw = Some(textured);
@@ -523,23 +532,29 @@ impl App {
         });
     }
 
-    pub(crate) fn bounds(&self) -> Option<Bounds> {
-        self.bounds
+    fn reset_camera(&mut self) {
+        self.camera = Camera::new();
+        self.bounds = None;
+        self.section_drag = None;
+        self.section_hover = false;
+        self.section_entry = None;
+        self.section_wheel_accum = 0.0;
+    }
+
+    pub(crate) fn rail(&self) -> Option<Rail> {
+        Some(Rail {
+            bounds: self.bounds?,
+            mode: Mode::Range,
+        })
     }
 
     pub(crate) fn section(&self) -> Option<LayerRange> {
         self.camera.section()
     }
 
-    pub(crate) fn set_section(&mut self, section: Option<LayerRange>) {
+    pub(crate) fn apply_section(&mut self, section: Option<LayerRange>) {
         self.camera
             .set_section(self.bounds.and_then(|b| b.section(section?)));
-    }
-
-    pub(crate) fn step_section(&mut self, step: i32) {
-        if let Some(bounds) = self.bounds {
-            self.camera.set_section(bounds.step(self.section(), step));
-        }
     }
 
     pub(crate) fn toggle_grid(&mut self) {

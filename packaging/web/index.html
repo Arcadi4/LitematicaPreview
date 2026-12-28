@@ -28,6 +28,23 @@
       #startup h1 { font-size: 1.5rem; margin: 0; }
       #startup p { color: #d1d1d1; }
       #startup a { color: #8cd4ff; }
+      /* Rune Kit's Soft Radar, visible before the WASM runtime is available. */
+      @property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+      @keyframes radar { to { --sweep: 360deg; } }
+      #status { display: flex; align-items: center; justify-content: center; gap: 0.6rem; }
+      #status.busy::before {
+        content: "";
+        flex: none;
+        width: 20px;
+        height: 20px;
+        background: radial-gradient(circle, currentColor 1.5px, transparent 2px),
+          conic-gradient(from var(--sweep), #fff3 50%, currentColor 96%, #fff3);
+        mask: radial-gradient(circle, black 1px, transparent 1.6px) 0 0 / 4px 4px;
+        animation: radar 1.8s linear infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #status.busy::before { animation: none; }
+      }
     </style>
   </head>
   <body>
@@ -52,6 +69,7 @@
       const retry = document.getElementById("retry");
       const slow = document.getElementById("slow");
       retry.onclick = () => location.reload();
+      status.classList.add("busy");
       let timer;
       function watchStartup() {
         clearTimeout(timer);
@@ -67,6 +85,7 @@
         if (error) console.error(error);
         clearTimeout(timer);
         download.hidden = slow.hidden = true;
+        status.classList.remove("busy");
         retry.hidden = false;
         status.textContent = message;
         document.body.append(startup);

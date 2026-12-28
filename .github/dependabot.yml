@@ -12,9 +12,6 @@ updates:
         patterns:
           - "*"
     ignore:
-      # v2 requires an archive API migration and v3.0.0 fails compilation by design.
-      - dependency-name: "bincode"
-        update-types: ["version-update:semver-major"]
       - dependency-name: "nucleation"
       - dependency-name: "schematic-mesher"
 

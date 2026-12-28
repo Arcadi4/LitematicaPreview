@@ -1,4 +1,3 @@
-// cf deploy ../../target/web reads CLOUDFLARE_ACCOUNT_ID from the environment.
 // No entrypoint: worker.js is the browser's mesh worker, not server code.
 export default {
   worker: {

@@ -24,7 +24,6 @@ commands:
   package-linux [--apt]
   package-macos <aarch64|x86_64> [--allow-unsigned] [--binary PATH]
   package-web
-  deploy-web [--tag TAG]
   publish-homebrew vX.Y.Z [--repair]
   apt-publish --deb FILE [--dry-run]
   release-check vX.Y.Z[-pre]
@@ -59,7 +58,6 @@ fn run() -> Result<()> {
         "package-linux" => linux::run(&rest),
         "package-macos" => macos::run(&rest),
         "package-web" => web::package(&rest),
-        "deploy-web" => web::deploy(&rest),
         "publish-homebrew" => homebrew::run(&rest),
         "apt-publish" => apt::run(&rest),
         "release-check" => release::check(&rest),

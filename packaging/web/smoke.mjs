@@ -86,6 +86,28 @@ async function smoke(page) {
     if (message.type() === "error") console.error(message.text());
   });
   page.setDefaultTimeout(90_000);
+  // Hold subsequent worker replies until the first chunk is visible and interactive.
+  await page.addInitScript(() => {
+    const queued = [];
+    let held = true;
+    window.releaseChunks = () => {
+      held = false;
+      for (const [worker, data] of queued) worker.dispatchEvent(new MessageEvent("message", { data }));
+      queued.length = 0;
+    };
+    window.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        let replies = 0;
+        this.addEventListener("message", event => {
+          // The mesher sends bounds before the first batch; the downloader sends progress arrays.
+          if (!held || !(event.data instanceof Uint8Array) || ++replies <= 2) return;
+          event.stopImmediatePropagation();
+          queued.push([this, event.data]);
+        });
+      }
+    };
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "commit" });
   await page.getByText("Downloading viewer… 50%").waitFor();
   finishViewer();
@@ -106,9 +128,10 @@ async function smoke(page) {
   assert.equal(requests, 1, "expected textures to download on the home screen");
   // Rune exposes the control's bounds but the canvas receives pointer input.
   await demo.click({ force: true });
-  await scene("colors");
+  const building = page.getByRole("status", { name: "Building preview…", exact: true });
+  await building.waitFor({ state: "attached" });
   const { response, bytes, quarter } = pack;
-  const colors = await frame(page, "Colored blocks visible before textures");
+  const colors = await frame(page, "First chunk visible while meshing");
   response.write(bytes.subarray(quarter, 2 * quarter));
   await progressPast(quarter);
 
@@ -116,7 +139,11 @@ async function smoke(page) {
   await page.mouse.down();
   await page.mouse.move(656, 372, { steps: 8 });
   await page.mouse.up();
-  const rotated = await frame(page, "Camera responds during download", colors);
+  const partial = await frame(page, "Camera responds during meshing", colors);
+  assert.equal(await building.count(), 1);
+  await page.evaluate(() => window.releaseChunks());
+  await scene("colors");
+  const rotated = await frame(page, "Remaining chunks fill the rotated view", partial);
 
   const root = page.locator("html");
   const received = Number(await root.getAttribute("data-pack-bytes"));

@@ -18,7 +18,7 @@ path = "src/bin/perf-load.rs"
 managed-install = []
 
 [build-dependencies]
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
+lz4_flex = { version = "1", default-features = false, features = ["std"] }
 nucleation = { version = "0.22", features = ["meshing"] }
 rayon = "1"
 schematic-mesher = "0.2.2"
@@ -71,7 +71,7 @@ litematica-preview-core = "0.5.1"
 litematica-shaderpack = { path = "../shaderpack" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 wincode = { version = "0.6", features = ["derive"] }
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
+lz4_flex = { version = "1", default-features = false, features = ["std"] }
 rayon = "1"
 schematic-mesher = "0.2.2"
 nucleation = { version = "0.22", features = ["meshing"] }

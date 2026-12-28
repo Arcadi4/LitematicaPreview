@@ -929,4 +929,5 @@ impl Patch {
 }
 
 #[cfg(test)]
+#[path = "terrain/tests.rs"]
 pub(crate) mod tests;

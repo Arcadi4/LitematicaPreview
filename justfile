@@ -25,6 +25,9 @@ prepare:
 dev *args:
     cargo {{core_patch}} run -p {{app}} {{locked}} -- "$@"
 
+dev-web *args:
+    cargo xtask dev-web "$@"
+
 open *paths:
     cargo {{core_patch}} run -p {{app}} {{locked}} -- --open "$@"
 
@@ -73,6 +76,12 @@ package-linux *args:
 
 package-macos *args:
     cargo xtask package-macos "$@"
+
+package-web *args:
+    cargo xtask package-web "$@"
+
+deploy-web *args:
+    cargo xtask deploy-web "$@"
 
 publish-homebrew *args:
     cargo xtask publish-homebrew "$@"

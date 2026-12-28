@@ -1,20 +1,25 @@
 //! Map the current preview stage from the GPU into a CPU image.
 //!
 //! Encoding and copying a frame is a one-shot command, not a presentation
-//! path: the copy is submitted under the renderer lock and waited on by the
-//! command's blocking worker, never by the UI or render threads.
+//! path. A worker waits for the copy on desktop. WebGPU notifies the browser
+//! task when the mapped rows are ready.
 
 use crate::preview_image::PreviewImage;
 use crate::render::context::RenderError;
 use rune::wgpu;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+#[cfg(not(target_arch = "wasm32"))]
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 /// A submitted texture-to-buffer copy whose pixels have not been mapped yet.
 pub struct CaptureJob {
+    #[cfg(not(target_arch = "wasm32"))]
     device: wgpu::Device,
     buffer: wgpu::Buffer,
     width: u32,
@@ -25,7 +30,7 @@ pub struct CaptureJob {
 
 impl CaptureJob {
     pub(crate) fn new(
-        device: wgpu::Device,
+        #[cfg(not(target_arch = "wasm32"))] device: wgpu::Device,
         buffer: wgpu::Buffer,
         width: u32,
         height: u32,
@@ -33,6 +38,7 @@ impl CaptureJob {
         format: wgpu::TextureFormat,
     ) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             device,
             buffer,
             width,
@@ -44,6 +50,7 @@ impl CaptureJob {
 
     /// Waits for and reads back the copied rows, returning tightly packed RGBA.
     /// The wait is bounded so a stalled device cannot hang the command.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn finish(self) -> Result<PreviewImage, RenderError> {
         let map_result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
             Arc::new(Mutex::new(None));
@@ -82,7 +89,28 @@ impl CaptureJob {
                 }
             }
         }
+        self.read_image()
+    }
 
+    /// The browser drives WebGPU callbacks. Yield to its event loop until the copy completes.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn png(self) -> Result<Vec<u8>, String> {
+        let (sender, mapped) = futures_channel::oneshot::channel();
+        self.buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        mapped
+            .await
+            .map_err(|_| String::from("The preview image readback was cancelled."))?
+            .map_err(|error| format!("The preview image could not be mapped: {error}"))?;
+        self.read_image()
+            .map_err(|error| error.to_string())?
+            .png_bytes()
+    }
+
+    fn read_image(self) -> Result<PreviewImage, RenderError> {
         let row_bytes = usize::try_from(self.width)
             .ok()
             .and_then(|width| width.checked_mul(4))

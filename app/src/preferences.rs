@@ -642,7 +642,9 @@ pub struct Preferences {
     pub invert_mouse: bool,
     /// Reverses the wheel for zoom, layer steps, and spectator flight speed.
     pub invert_scroll: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub auto_update: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub update_source: crate::update::Source,
     #[serde(default)]
     pub world: WorldSettings,
@@ -671,7 +673,9 @@ impl Default for Preferences {
             world_orthographic: true,
             invert_mouse: false,
             invert_scroll: false,
+            #[cfg(not(target_arch = "wasm32"))]
             auto_update: true,
+            #[cfg(not(target_arch = "wasm32"))]
             update_source: crate::update::Source::default(),
             world: WorldSettings::default(),
             shader_time: DEFAULT_SHADER_TIME,
@@ -889,10 +893,12 @@ impl Preferences {
         self.invert_scroll = enabled;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_auto_update(&mut self, enabled: bool) {
         self.auto_update = enabled;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_update_source(&mut self, source: crate::update::Source) {
         self.update_source = source;
     }

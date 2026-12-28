@@ -13,20 +13,25 @@
 //! only consumes it. Scene state lives in [`crate::render::scene::Scene`];
 //! camera math lives in [`crate::render::camera::Camera`].
 
+#[cfg(not(target_arch = "wasm32"))]
 mod pages;
 
 use crate::preferences::WorldBackground;
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::capture::CaptureJob;
 use crate::render::daylight::{Daylight, DaylightFrame};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::render::pack::renderer::{PackRenderer, ScenePack};
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::sun::ShadowView;
-use crate::render::upload::{DeviceStatus, UploadPermit, UploadWindow};
+use crate::render::upload::UploadPermit;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::upload::{DeviceStatus, UploadWindow};
 use crate::section::{HiddenLiquids, LayerRange};
 use crate::world::terrain::TerrainUpdate;
 use litematica_preview_core::{MaterialMaps, MeshBatch, PreviewInfo, Texture};
+#[cfg(not(target_arch = "wasm32"))]
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World;
 use nucleation::meshing::ResourcePackSource;
@@ -36,6 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Opaque backdrop for browser thumbnails, which never expose transparency.
+#[cfg(not(target_arch = "wasm32"))]
 const THUMBNAIL_CLEAR: [f64; 3] = [0.00335, 0.00518, 0.00802];
 
 /// Points between the edge of a cut and the end of the line drawn around it.
@@ -101,7 +107,9 @@ pub struct LiveScene {
     format: wgpu::TextureFormat,
     samples: u32,
     scene: Option<Scene>,
+    #[cfg(not(target_arch = "wasm32"))]
     pages: pages::FilePages,
+    #[cfg(not(target_arch = "wasm32"))]
     device_status: Arc<DeviceStatus>,
     /// Source or final model bounds; used to fit canonical thumbnails.
     model_bounds: Option<([f32; 3], [f32; 3])>,
@@ -124,6 +132,7 @@ pub struct LiveScene {
     clock: f32,
     transition: ColumnTransition,
     /// The shader pack that replaces the built-in lighting in perspective views.
+    #[cfg(not(target_arch = "wasm32"))]
     pack: ScenePack,
     /// Presentation and attachment targets shared by every fork of one scene.
     targets: Arc<Mutex<Targets>>,
@@ -142,6 +151,7 @@ struct EncodedFrame {
     grid_visible: bool,
     hidden_liquids: HiddenLiquids,
     revision: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     complete: bool,
     daylight: Option<DaylightFrame>,
 }
@@ -181,6 +191,7 @@ struct Targets {
     /// Scene, layer and revision of the cut that `Pipelines::write_ground` last uploaded.
     ground: Option<(u64, i32, u64)>,
     /// The compiled shader pack of the scene drawn last, kept for the next one that uses it.
+    #[cfg(not(target_arch = "wasm32"))]
     pack: Option<PackRenderer>,
 }
 
@@ -205,7 +216,9 @@ impl LiveScene {
             format: TARGET_FORMAT,
             samples,
             scene: None,
+            #[cfg(not(target_arch = "wasm32"))]
             pages: pages::FilePages::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             device_status: DeviceStatus::passive(device.clone()),
             model_bounds: None,
             has_visible_batch: false,
@@ -218,6 +231,7 @@ impl LiveScene {
             daylight: OnceLock::new(),
             clock: 0.0,
             transition: ColumnTransition::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             pack: ScenePack::default(),
             targets: Arc::new(Mutex::new(Targets::default())),
             id: next_scene_id(),
@@ -241,7 +255,9 @@ impl LiveScene {
             format: self.format,
             samples: self.samples,
             scene: None,
+            #[cfg(not(target_arch = "wasm32"))]
             pages: pages::FilePages::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             device_status: Arc::clone(&self.device_status),
             model_bounds: None,
             has_visible_batch: false,
@@ -254,6 +270,7 @@ impl LiveScene {
             daylight: OnceLock::new(),
             clock: 0.0,
             transition: self.transition,
+            #[cfg(not(target_arch = "wasm32"))]
             pack: ScenePack::default(),
             targets: Arc::clone(&self.targets),
             id: next_scene_id(),
@@ -284,6 +301,7 @@ impl LiveScene {
     }
 
     /// A staging-credit window sized for `workers` concurrent uploaders.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_window(&self, workers: usize) -> Arc<UploadWindow> {
         Arc::new(UploadWindow::with_device(
             &self.device_status,
@@ -298,7 +316,10 @@ impl LiveScene {
     /// these bounds (or from [`Self::model_bounds`]).
     pub fn prepare(&mut self, min: [f32; 3], max: [f32; 3]) {
         self.scene = Some(Scene::new(self.device.clone(), self.queue.clone()));
-        self.pages = pages::FilePages::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pages = pages::FilePages::default();
+        }
         self.model_bounds = Some((min, max));
         self.has_visible_batch = false;
         self.revision = self.revision.wrapping_add(1);
@@ -322,6 +343,12 @@ impl LiveScene {
         }
         self.revision = self.revision.wrapping_add(1);
         Ok(())
+    }
+
+    /// Attach a worker-delivered batch directly on the browser's GPU thread.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn attach_web(&mut self, batch: &MeshBatch) -> Result<(), RenderError> {
+        self.attach(batch, UploadPermit::web(&self.device))
     }
 
     /// Publish column and patch replacements together. The scene takes
@@ -350,6 +377,7 @@ impl LiveScene {
             return;
         };
         scene.finish(metadata);
+        #[cfg(not(target_arch = "wasm32"))]
         self.pages.finish();
         self.model_bounds = Some((metadata.min, metadata.max));
         self.revision = self.revision.wrapping_add(1);
@@ -405,7 +433,10 @@ impl LiveScene {
     /// targets are kept for the next [`Self::encode`], which clears them.
     pub fn clear(&mut self) {
         self.scene = None;
-        self.pages = pages::FilePages::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pages = pages::FilePages::default();
+        }
         self.model_bounds = None;
         self.has_visible_batch = false;
         self.revision = self.revision.wrapping_add(1);
@@ -488,6 +519,7 @@ impl LiveScene {
 
     /// Sets the dimension for both built-in and pack lighting. A matching pack takes over
     /// perspective views once all geometry has the vertex layout packs read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_shader_pack(&mut self, pack: Option<Arc<Pack>>, world: World, minute: f32) {
         if self.pack.set(pack, minute) || self.world != world {
             self.world = world;
@@ -496,6 +528,7 @@ impl LiveScene {
     }
 
     /// Bypasses the pack for both live frames and captures without dropping its GPU resources.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_shader_paused(&mut self, paused: bool) {
         if self.pack.paused != paused {
             self.pack.paused = paused;
@@ -505,16 +538,19 @@ impl LiveScene {
 
     /// Whether the shader pack wants more frames of an unchanged scene, for effects that build up
     /// over time.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pack_settling(&self) -> bool {
         self.pack.is_settling()
     }
 
     /// Why the shader pack stopped drawing this scene. Cleared by setting another one.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pack_error(&self) -> Option<&str> {
         self.pack.error()
     }
 
     pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
         self.pack.pass_time(dt);
         let Some(scene) = &mut self.scene else {
             return false;
@@ -562,19 +598,20 @@ impl LiveScene {
     /// [`Self::revision`], no commands are recorded and the second item is
     /// `false`. Encoding any other scene overwrites the cache.
     ///
-    /// A shader pack draws the frame in a submission of its own, ahead of `encoder`, and also
-    /// draws unchanged frames while [`Self::pack_settling`]. If it fails, this frame and later
-    /// ones use the built-in lighting and [`Self::pack_error`] says why.
+    /// On desktop, a shader pack draws in its own submission ahead of `encoder`. A failed
+    /// pack falls back to the built-in lighting for this and subsequent frames.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         size: (u32, u32),
         camera: &Camera,
     ) -> Result<(wgpu::TextureView, bool), RenderError> {
+        #[cfg(not(target_arch = "wasm32"))]
         self.device_status.check().map_err(RenderError::Device)?;
         let size = backing_size(size, self.max_texture_side());
         let grid = camera.frame_camera(true);
         let scene_frame = self.scene_frame(camera, size.1);
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.request_pages(camera, scene_frame) {
             let mut targets = self.targets.lock();
             if targets
@@ -595,11 +632,15 @@ impl LiveScene {
         }
         let grid_visible = camera.grid_visible();
         let hidden_liquids = camera.hidden_liquids();
+        #[cfg(not(target_arch = "wasm32"))]
         let pack = self.pack.drawing(self.world, camera, self.scene.as_ref());
-        let mut daylight = self.diorama;
-        if daylight.is_none() && pack.is_none() {
-            daylight = self.world_sky(camera);
-        }
+        let daylight = self.diorama.or_else(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if pack.is_some() {
+                return None;
+            }
+            self.world_sky(camera)
+        });
         let mut targets = self.targets.lock();
         let unchanged = targets
             .presentation
@@ -615,7 +656,9 @@ impl LiveScene {
                     && last.hidden_liquids == hidden_liquids
                     && last.daylight == daylight
             });
-        if !self.pack.wants_frame(pack.is_some(), !unchanged) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let unchanged = !self.pack.wants_frame(pack.is_some(), !unchanged);
+        if unchanged {
             return Ok((
                 targets
                     .presentation
@@ -627,22 +670,27 @@ impl LiveScene {
             ));
         }
         targets.ensure_presentation(&self.device, self.format, size);
-        let mut content = EncodedFrame {
+        let content = EncodedFrame {
             size,
             grid,
             scene: scene_frame,
             grid_visible,
             hidden_liquids,
             revision: self.revision,
+            #[cfg(not(target_arch = "wasm32"))]
             complete: self.pages.complete(),
             daylight,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.pack.is_set() {
             targets.pack = None;
         }
         if let Some(scene) = &mut self.scene {
             scene.expose(camera.drawn_layers());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut content = content;
+        #[cfg(not(target_arch = "wasm32"))]
         if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
             scene.sort_blended(camera.eye_position());
             let target = targets
@@ -705,8 +753,8 @@ impl LiveScene {
 
     /// Renders the scene into a one-shot capture target and submits the copy.
     ///
-    /// The caller waits for [`CaptureJob::finish`] on a background task. The
-    /// presentation texture, its MSAA/depth attachments and the host camera
+    /// The caller reads back the job outside the render lock. The presentation
+    /// texture, its MSAA/depth attachments and the host camera
     /// are untouched; only the shared camera and environment uniforms, the scene's sky
     /// uniform and the shadow map are rewritten, and the next scene pass refreshes them before
     /// it draws. A shader pack draws into targets of its own, and its errors are returned.
@@ -715,10 +763,12 @@ impl LiveScene {
         size: (u32, u32),
         camera: &Camera,
     ) -> Result<CaptureJob, RenderError> {
+        #[cfg(not(target_arch = "wasm32"))]
         self.device_status.check().map_err(RenderError::Device)?;
         if !self.has_visible_batch || self.scene.is_none() {
             return Err(RenderError::Capture(t!("capture.no_preview").into()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.require_capture_pages(camera)?;
         let (width, height) = backing_size(size, self.max_texture_side());
         let extent = wgpu::Extent3d {
@@ -761,23 +811,7 @@ impl LiveScene {
         if let Some(scene) = &mut self.scene {
             scene.expose(camera.drawn_layers());
         }
-        let pack = self.pack.drawing(self.world, camera, self.scene.as_ref());
-        if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
-            scene.sort_blended(camera.eye_position());
-            let frame = self
-                .pack
-                .frame(self.id, self.model_bounds.unwrap_or_default());
-            PackRenderer::shared(
-                &mut self.targets.lock().pack,
-                &self.device,
-                &self.queue,
-                &pack,
-            )
-            .and_then(|renderer| renderer.capture(&view, (width, height), camera, scene, &frame))
-            .map_err(RenderError::Capture)?;
-        } else {
-            self.encode_capture(&mut encoder, &view, (width, height), camera)?;
-        }
+        self.encode_capture(&mut encoder, &view, (width, height), camera)?;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -797,6 +831,7 @@ impl LiveScene {
         );
         self.queue.submit(Some(encoder.finish()));
         Ok(CaptureJob::new(
+            #[cfg(not(target_arch = "wasm32"))]
             self.device.clone(),
             buffer,
             width,
@@ -806,14 +841,31 @@ impl LiveScene {
         ))
     }
 
-    /// Draws a capture with the built-in lighting.
+    /// Draws a capture with the same lighting as the live frame.
     fn encode_capture(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         size: (u32, u32),
         camera: &Camera,
     ) -> Result<(), RenderError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pack) = self.pack.drawing(self.world, camera, self.scene.as_ref())
+            && let Some(scene) = &mut self.scene
+        {
+            scene.sort_blended(camera.eye_position());
+            let frame = self
+                .pack
+                .frame(self.id, self.model_bounds.unwrap_or_default());
+            return PackRenderer::shared(
+                &mut self.targets.lock().pack,
+                &self.device,
+                &self.queue,
+                &pack,
+            )
+            .and_then(|renderer| renderer.capture(view, size, camera, scene, &frame))
+            .map_err(RenderError::Capture);
+        }
         let (depth, color) = attachments(&self.device, size, self.format, self.samples);
         self.pipelines.write_cameras(
             &self.queue,
@@ -1069,6 +1121,7 @@ fn preferred_samples(device: &wgpu::Device) -> u32 {
 /// orientation and submits a copy for readback. The grid is omitted: browser
 /// thumbnails show only the model. Camera uniforms are left holding this
 /// canonical frame; callers sharing them with a live view must restore.
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn capture_scene_thumbnail(
     device: &wgpu::Device,
@@ -1193,6 +1246,7 @@ fn capture_scene_thumbnail(
 /// accepts decoded batches, and captures one canonical square image with no
 /// presentation state or host camera. [`Self::from_device`] builds one on a
 /// shared device; [`Self::new`] requests a headless device of its own.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ThumbnailRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1206,6 +1260,7 @@ pub struct ThumbnailRenderer {
     has_geometry: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ThumbnailRenderer {
     /// Requests a dedicated headless device (Metal on macOS, Vulkan on Linux,
     /// DX12 on Windows) and starts an empty scene. This crate owns that device,
@@ -1340,6 +1395,7 @@ impl ThumbnailRenderer {
 
 /// Requests the platform adapter and device used by a headless thumbnail
 /// renderer.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn request_headless_device()
 -> Result<(wgpu::Device, wgpu::Queue, wgpu::Adapter), RenderError> {
     let (backends, backend_label) = headless_backend();
@@ -1366,6 +1422,7 @@ pub(crate) fn request_headless_device()
     Ok((device, queue, adapter))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn headless_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let adapter_limits = adapter.limits();
     let max_buffer_size = adapter_limits.max_buffer_size;
@@ -1374,6 +1431,7 @@ fn headless_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     limits
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn headless_backend() -> (wgpu::Backends, &'static str) {
     cfg_select! {
         windows => (wgpu::Backends::DX12, "Direct3D 12"),
@@ -1403,7 +1461,7 @@ const _: () = {
     assert!(CAMERA_UNIFORM_BYTES == 96, "camera uniform layout drifted");
 };
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::{LiveScene, backing_size, padded_stride};
     use crate::preferences::WorldBackground;

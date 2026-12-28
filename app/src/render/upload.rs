@@ -1,23 +1,32 @@
 //! Session-local credits for queue-write staging. Wait only outside renderer locks.
 //! Each reservation also accounts for its staging bytes; only the GPU callback
 //! or dropping an unused permit returns them.
+//! WebGPU writes from WASM memory directly, without native staging workers.
 
 use rune::wgpu;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, Weak};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
 const POLL_SLICE: Duration = Duration::from_millis(25);
+#[cfg(not(target_arch = "wasm32"))]
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Staging bytes reserved but not yet returned by the GPU.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 type DeviceFailure = Arc<Mutex<Option<String>>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct DeviceStatus {
     device: wgpu::Device,
     failure: DeviceFailure,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DeviceStatus {
     /// Installs the crate's uncaptured-error and device-lost handlers on
     /// `device`, taking over both callbacks. Use only for a device this crate
@@ -67,6 +76,7 @@ impl DeviceStatus {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check(failure: &DeviceFailure) -> Result<(), String> {
     match failure.lock() {
         Ok(error) => error
@@ -76,6 +86,7 @@ fn check(failure: &DeviceFailure) -> Result<(), String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fail(failure: &DeviceFailure, message: String) {
     if let Ok(mut error) = failure.lock()
         && error.is_none()
@@ -84,6 +95,7 @@ fn fail(failure: &DeviceFailure, message: String) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Progress {
     pending: usize,
@@ -92,12 +104,14 @@ struct Progress {
     waiting_since: Option<Instant>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct UploadState {
     progress: Mutex<Progress>,
     changed: Condvar,
     failure: DeviceFailure,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl UploadState {
     /// Returns the bytes and credit owned by an unused permit or GPU callback.
     fn release(&self, reserved_bytes: usize, submitted: bool) {
@@ -115,6 +129,7 @@ impl UploadState {
 
 /// An empty window admits one oversized batch; anything else must fit in both
 /// the free credit budget and the pending-byte budget.
+#[cfg(not(target_arch = "wasm32"))]
 fn admits(progress: &Progress, capacity: usize, bytes: usize) -> bool {
     if progress.pending >= capacity {
         return false;
@@ -128,12 +143,14 @@ fn admits(progress: &Progress, capacity: usize, bytes: usize) -> bool {
 }
 
 /// Workers may hold a window for as long as they like: it never keeps the device alive.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct UploadWindow {
     device: Weak<DeviceStatus>,
     capacity: usize,
     state: Arc<UploadState>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl UploadWindow {
     pub fn with_device(device: &Arc<DeviceStatus>, capacity: usize) -> Self {
         let state = Arc::new(UploadState {
@@ -259,18 +276,37 @@ impl UploadWindow {
 /// return only from the GPU callback.
 pub struct UploadPermit {
     device: wgpu::Device,
+    #[cfg(not(target_arch = "wasm32"))]
     state: Option<Arc<UploadState>>,
+    #[cfg(not(target_arch = "wasm32"))]
     reserved_bytes: usize,
 }
 
 impl UploadPermit {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn web(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+        }
+    }
+
     pub(crate) fn check(&self, device: &wgpu::Device) -> Result<(), String> {
         if &self.device != device {
             return Err(t!("graphics.upload.wrong_device").to_owned());
         }
-        check(&self.state.as_ref().unwrap().failure)
+        #[cfg(not(target_arch = "wasm32"))]
+        check(&self.state.as_ref().unwrap().failure)?;
+        Ok(())
     }
 
+    /// Submit immediately without waiting for a completion callback on the browser thread.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn submit(self, queue: &wgpu::Queue) -> Result<(), String> {
+        queue.submit([]);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn submit(mut self, queue: &wgpu::Queue) -> Result<(), String> {
         let state = Arc::clone(self.state.as_ref().unwrap());
         let reserved_bytes = self.reserved_bytes;
@@ -291,6 +327,7 @@ impl UploadPermit {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for UploadPermit {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
@@ -299,7 +336,7 @@ impl Drop for UploadPermit {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

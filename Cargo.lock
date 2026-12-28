@@ -168,6 +168,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bincode"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd6a120d2e16b3e1b4a24bd70f23b12d3e16b81f113364a26935f8db7245452d"
+
+[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1303,7 +1309,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 name = "litematica-preview"
 version = "1.0.0-rc.4"
 dependencies = [
- "bincode",
+ "bincode 3.0.0",
  "directories",
  "flate2",
  "image",
@@ -1528,7 +1534,7 @@ checksum = "066e5d132373df2babb202016300024ff715b2c3d5348ee08679d2a019602bba"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "bincode",
+ "bincode 1.3.3",
  "blake3",
  "bytemuck",
  "cesu8",

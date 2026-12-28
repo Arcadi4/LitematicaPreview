@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use bincode::Options;
 use lz4_flex::block::{compress_prepend_size, decompress_into, uncompressed_size};
 use rayon::prelude::*;
 use schematic_mesher::resource_pack::{
@@ -9,6 +8,7 @@ use schematic_mesher::resource_pack::{
     ResourcePack, TextureData,
 };
 use serde::{Deserialize, Serialize};
+use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig, serialize_into};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -29,7 +29,7 @@ enum Definition<'a> {
     Multipart(Cow<'a, [MultipartCase]>),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(SchemaWrite, SchemaRead)]
 struct Texture<'a, Frames> {
     path: &'a str,
     width: u32,
@@ -39,7 +39,7 @@ struct Texture<'a, Frames> {
     animation: Option<Animation<Frames>>,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(SchemaWrite, SchemaRead, Debug, PartialEq)]
 pub(super) struct Animation<Frames = Vec<(u32, Option<u32>)>> {
     frametime: u32,
     interpolate: bool,
@@ -152,9 +152,15 @@ fn check_texture(
     Ok(())
 }
 
+fn read_record<'a, T: SchemaRead<'a, DefaultConfig, Dst = T>>(
+    input: &mut &'a [u8],
+) -> Result<T, Error> {
+    Ok(T::get(input)?)
+}
+
 fn write_block(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Error> {
     let compressed = compress_prepend_size(data);
-    bincode::serialize_into(&mut *out, &compressed.len())?;
+    serialize_into(&mut *out, &compressed.len())?;
     if out.len() + compressed.len() > MAX_ARCHIVE {
         return Err("pack archive too large".into());
     }
@@ -172,7 +178,7 @@ pub fn encode(pack: &ResourcePack) -> Result<Vec<u8>, Error> {
         return Err("too many namespaces".into());
     }
     let mut out = Vec::new();
-    bincode::serialize_into(&mut out, &names.len())?;
+    serialize_into(&mut out, &names.len())?;
     let mut json = Vec::new();
     for name in names {
         let models = pack.models.get(name).into_iter().flatten();
@@ -192,7 +198,7 @@ pub fn encode(pack: &ResourcePack) -> Result<Vec<u8>, Error> {
         if name.len() > MAX_PATH {
             return Err("namespace too long".into());
         }
-        bincode::serialize_into(&mut out, &(name, entries.len(), textures.len()))?;
+        serialize_into(&mut out, &(name, entries.len(), textures.len()))?;
         entries.sort_by_key(|(path, _)| *path);
         for chunk in entries.chunks(CHUNK) {
             // Bound the intermediate JSON before canonicalizing nested hash maps.
@@ -233,7 +239,7 @@ pub fn encode(pack: &ResourcePack) -> Result<Vec<u8>, Error> {
                 frame_count: data.frame_count,
                 animation: data.animation.as_ref().map(Animation::from),
             };
-            bincode::serialize_into(&mut out, &texture)?;
+            serialize_into(&mut out, &texture)?;
             write_block(&mut out, &data.pixels)?;
         }
         if out.len() > MAX_ARCHIVE {
@@ -270,21 +276,20 @@ struct Namespace<'a> {
     textures: Vec<(&'a str, TextureData, Block<'a>)>,
 }
 
-// Bincode prefixes sequences with a usize. Read counts before reserving any memory.
+// Read sequence lengths before reserving memory so the archive budget applies first.
 fn index(bytes: &[u8]) -> Result<Vec<Namespace<'_>>, Error> {
     if bytes.len() > MAX_ARCHIVE {
         return Err("pack archive too large".into());
     }
     let mut budget = Budget::new();
-    let mut input =
-        bincode::Deserializer::from_slice(bytes, bincode::options().with_fixint_encoding());
-    let count = usize::deserialize(&mut input)?;
+    let mut input = bytes;
+    let count: usize = read_record(&mut input)?;
     if count > MAX_NAMESPACES {
         return Err("too many namespaces".into());
     }
     let mut namespaces = Vec::with_capacity(count);
     for _ in 0..count {
-        let (name, entries, textures): (&str, usize, usize) = Deserialize::deserialize(&mut input)?;
+        let (name, entries, textures): (&str, usize, usize) = read_record(&mut input)?;
         if name.len() > MAX_PATH {
             return Err("namespace too long".into());
         }
@@ -296,13 +301,13 @@ fn index(bytes: &[u8]) -> Result<Vec<Namespace<'_>>, Error> {
             textures: Vec::with_capacity(textures.min(4096)),
         };
         for start in (0..entries).step_by(CHUNK) {
-            let block = Block::read(Deserialize::deserialize(&mut input)?, &mut budget, MAX_JSON)?;
+            let block = Block::read(read_record(&mut input)?, &mut budget, MAX_JSON)?;
             namespace
                 .definitions
                 .push(((entries - start).min(CHUNK), block));
         }
         for _ in 0..textures {
-            let texture = Texture::<usize>::deserialize(&mut input)?;
+            let texture: Texture<usize> = read_record(&mut input)?;
             if texture.path.len() > 4096 {
                 return Err("texture path too long".into());
             }
@@ -311,7 +316,7 @@ fn index(bytes: &[u8]) -> Result<Vec<Namespace<'_>>, Error> {
                     budget.frames(n)?;
                     let mut frames = Vec::with_capacity(n);
                     for _ in 0..n {
-                        let (index, time) = Deserialize::deserialize(&mut input)?;
+                        let (index, time) = read_record(&mut input)?;
                         frames.push(AnimFrame { index, time });
                     }
                     Some(frames)
@@ -328,11 +333,7 @@ fn index(bytes: &[u8]) -> Result<Vec<Namespace<'_>>, Error> {
             } else {
                 None
             };
-            let block = Block::read(
-                Deserialize::deserialize(&mut input)?,
-                &mut budget,
-                MAX_TEXTURE,
-            )?;
+            let block = Block::read(read_record(&mut input)?, &mut budget, MAX_TEXTURE)?;
             check_texture(
                 texture.width,
                 texture.height,
@@ -353,7 +354,7 @@ fn index(bytes: &[u8]) -> Result<Vec<Namespace<'_>>, Error> {
         }
         namespaces.push(namespace);
     }
-    if u8::deserialize(&mut input).is_ok() {
+    if !input.is_empty() {
         return Err("trailing pack data".into());
     }
     Ok(namespaces)
@@ -473,7 +474,8 @@ mod tests {
     fn rejects_invalid_lengths_before_expanding_blocks() {
         assert!(decode(&u64::MAX.to_le_bytes()).is_err());
         let header = (1usize, "example", 0usize, 1usize);
-        let mut bytes = bincode::serialize(&header).unwrap();
+        let mut bytes = Vec::new();
+        serialize_into(&mut bytes, &header).unwrap();
         let texture = Texture {
             path: "block/side",
             width: 1,
@@ -482,7 +484,7 @@ mod tests {
             frame_count: 1,
             animation: None::<Animation<usize>>,
         };
-        bincode::serialize_into(&mut bytes, &texture).unwrap();
+        serialize_into(&mut bytes, &texture).unwrap();
         let start = bytes.len();
         bytes.extend_from_slice(&u64::MAX.to_le_bytes());
         assert!(decode(&bytes).is_err());
@@ -512,7 +514,8 @@ mod tests {
                 frames: Some(usize::MAX),
             }),
         };
-        let bytes = bincode::serialize(&(1usize, "example", 0usize, 1usize, texture)).unwrap();
+        let mut bytes = Vec::new();
+        serialize_into(&mut bytes, &(1usize, "example", 0usize, 1usize, texture)).unwrap();
         assert!(decode(&bytes).is_err());
         let mut pack = ResourcePack::new();
         pack.add_texture(
@@ -525,7 +528,8 @@ mod tests {
 
     #[test]
     fn expansion_budget_is_shared_across_namespaces() {
-        let mut bytes = bincode::serialize(&5usize).unwrap();
+        let mut bytes = Vec::new();
+        serialize_into(&mut bytes, &5usize).unwrap();
         for name in ["a", "b", "c", "d", "e"] {
             let texture = Texture {
                 path: "block/large",
@@ -535,8 +539,8 @@ mod tests {
                 frame_count: 1,
                 animation: None::<Animation<usize>>,
             };
-            bincode::serialize_into(&mut bytes, &(name, 0usize, 1usize, texture)).unwrap();
-            bincode::serialize_into(&mut bytes, &(4usize, 128u32 << 20)).unwrap();
+            serialize_into(&mut bytes, &(name, 0usize, 1usize, texture)).unwrap();
+            serialize_into(&mut bytes, &(4usize, 128u32 << 20)).unwrap();
         }
         // Only inspect the declared sizes, without allocating any pixel buffers.
         assert!(index(&bytes).is_err());

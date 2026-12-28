@@ -10,17 +10,14 @@ use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World as ShaderWorld;
 use parking_lot::Mutex;
-use rune::{
-    Drag, Key, KeyEvent, Live, Phase, PhysicalInput, PhysicalKeyCode, PointerPress, TextEdit, Tx,
-    Waker, WheelEvent, wgpu,
-};
+use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
 
 use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
 use crate::packs_ui::PackUi;
-use crate::preferences::{Action, HoldKey, Preferences};
+use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
@@ -32,13 +29,13 @@ use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
+use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
 use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
 mod preference_writer;
 
-pub(crate) const VIEWPORT: &str = "schematic-viewport";
 pub(crate) const SECTION_ENTRY: &str = "section-entry";
 /// Rows above and below the ones on screen that get thumbnails too.
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
@@ -47,7 +44,6 @@ const NOTICE_SECONDS: f64 = 5.0;
 /// Minimum interval between camera updates sent to the region worker.
 const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
 const STREAM_VIEW_BLOCKS: f64 = 8.0;
-pub(crate) const ZOOM_STEP: f32 = 0.88;
 
 type Handler = Box<dyn FnOnce(&mut App, &mut Tx) -> bool + Send>;
 
@@ -434,12 +430,6 @@ pub(crate) struct SectionEntry {
     pub invalid: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum FlightKey {
-    Key(Option<PhysicalKeyCode>),
-    Modifier(HoldKey),
-}
-
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) preferences_path: PathBuf,
@@ -520,7 +510,7 @@ pub(crate) struct App {
     /// The rail's drawn rect, read by drag handlers for a stable y mapping.
     pub(crate) section_rail: Live<[f32; 4]>,
     section_wheel_accum: f32,
-    pub(crate) drag_previous: [f32; 2],
+    drag_previous: [f32; 2],
     drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) diorama: Diorama,
@@ -549,8 +539,8 @@ pub(crate) struct App {
     load_id: u64,
     load_started: Option<Instant>,
     load_cost: Duration,
-    last_poll: Option<f64>,
-    movement: HashSet<(Action, FlightKey)>,
+    pub(crate) last_poll: Option<f64>,
+    pub(crate) movement: HashSet<(Action, FlightKey)>,
     pub(crate) started: bool,
     auto_check_pending: bool,
     update_choice: (bool, update::Source),
@@ -785,37 +775,7 @@ impl App {
             .last_poll
             .replace(now)
             .map_or(0.0, |last| (now - last).clamp(0.0, 0.1));
-        tx.set_pointer_mode(if self.spectator {
-            rune::PointerMode::locked()
-        } else {
-            rune::PointerMode::FREE
-        });
-        if self.spectator {
-            let [dx, dy] = tx.take_raw_pointer_motion();
-            if dx != 0.0 || dy != 0.0 {
-                self.look_camera(dx, dy);
-                changed = true;
-            }
-            let _ = tx.take_raw_pointer_buttons();
-        }
-        if self.spectator
-            && (!self.movement.is_empty()
-                || self.active_tab().is_some_and(|tab| tab.camera.coasting()))
-        {
-            use Action::*;
-            let held = |action| self.movement.iter().any(|(key, _)| *key == action);
-            let axis = |plus, minus| f32::from(held(plus)) - f32::from(held(minus));
-            let (forward, right, up) = (
-                axis(FlyForward, FlyBackward),
-                axis(FlyRight, FlyLeft),
-                axis(FlyUp, FlyDown),
-            );
-            if let Some(camera) = self.camera_mut() {
-                camera.fly_move(forward, right, up, dt as f32);
-                changed = true;
-            }
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
+        changed |= self.poll_flight(dt, tx);
         let mut arrived = false;
         if let Some(camera) = self.active_tab_mut().map(|tab| &mut tab.camera) {
             arrived = camera.is_animating();
@@ -945,8 +905,24 @@ impl App {
     pub(crate) fn active_tab_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
     }
+}
 
-    pub(crate) fn camera_mut(&mut self) -> Option<&mut Camera> {
+impl Viewport for App {
+    fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+
+    fn drag_previous(&mut self) -> &mut [f32; 2] {
+        &mut self.drag_previous
+    }
+
+    fn set_projection(&mut self, orthographic: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.camera.set_orthographic(orthographic);
+        }
+    }
+
+    fn camera_mut(&mut self) -> Option<&mut Camera> {
         let tab = self.active_tab_mut()?;
         if !tab.camera.has_bounds() {
             return None;
@@ -955,14 +931,7 @@ impl App {
         Some(&mut tab.camera)
     }
 
-    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
-        let stream = self.streamer.as_ref()?;
-        let camera = &self.active_tab()?.camera;
-        let (origin, ray) = camera.ray(point);
-        stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
-    }
-
-    pub(crate) fn start_drag(&mut self, point: [f32; 2], panning: bool) {
+    fn start_drag(&mut self, point: [f32; 2], panning: bool) {
         self.drag_previous = point;
         if self.spectator || self.streamer.is_none() {
             return;
@@ -981,33 +950,21 @@ impl App {
         }
     }
 
-    /// Drag the active camera by a mouse delta; `panning` moves the model instead of orbiting.
-    pub(crate) fn drag_camera(&mut self, dx: f32, dy: f32, panning: bool) {
-        let sign = self.mouse_sign();
+    fn pan_camera(&mut self, dx: f32, dy: f32) {
         let from = self.drag_previous;
         let height = self.drag_height;
         let Some(camera) = self.camera_mut() else {
             return;
         };
-        if panning && camera.is_world() {
-            camera.pan_ground(from, [from[0] + dx * sign, from[1] + dy * sign], height);
+        if camera.is_world() {
+            camera.pan_ground(from, [from[0] + dx, from[1] + dy], height);
             self.ground_pivot(height);
-        } else if panning {
-            camera.pan(dx * sign, dy * sign);
         } else {
-            camera.orbit(dx * sign, dy * sign);
+            camera.pan(dx, dy);
         }
     }
 
-    /// Turn the active spectator camera by a mouse-look delta in pixels.
-    pub(crate) fn look_camera(&mut self, dx: f32, dy: f32) {
-        let sign = self.mouse_sign();
-        if let Some(camera) = self.camera_mut() {
-            camera.fly_look(dx * sign, dy * sign);
-        }
-    }
-
-    pub(crate) fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
+    fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
         let hit = self.pick(point);
         let Some(camera) = self.camera_mut() else {
             return;
@@ -1017,6 +974,44 @@ impl App {
         if camera.is_world() {
             self.ground_pivot(height);
         }
+    }
+
+    fn fit_camera(&mut self, tx: &mut Tx) {
+        self.stop_flying();
+        self.resolve_home(false);
+        let reduced = self.reduced_motion.get();
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if reduced {
+            camera.fit();
+        } else {
+            camera.animate_fit(tx.clock());
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
+        self.stop_flying();
+        let reduced = self.reduced_motion.get();
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if reduced {
+            camera.zoom(factor);
+        } else {
+            camera.animate_zoom(factor, tx.clock());
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    }
+}
+
+impl App {
+    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
+        let stream = self.streamer.as_ref()?;
+        let camera = &self.active_tab()?.camera;
+        let (origin, ray) = camera.ray(point);
+        stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
     }
 
     /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
@@ -1047,69 +1042,6 @@ impl App {
         let height = tab.camera.focus()[1];
         let height = ceiling(&tab.camera).map_or(height, |top| height.min(f64::from(top) + 0.5));
         self.ground_pivot(height);
-    }
-
-    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
-        let sign = self.scroll_sign() as f32;
-        if self.spectator {
-            if !wheel.momentum
-                && let Some(camera) = self.camera_mut()
-            {
-                let steps = wheel
-                    .ticks
-                    .unwrap_or_else(|| wheel.unrouted_dy.unwrap_or(wheel.dy) / 48.0);
-                camera.adjust_speed(steps * sign);
-            }
-        } else {
-            self.zoom_at([wheel.x, wheel.y], Camera::wheel_factor(-wheel.dy * sign));
-        }
-    }
-
-    /// Wheel direction multiplier. Rune reports wheel-up as a positive delta, matching
-    /// Windows scrolling: zooming in and stepping layers up.
-    fn scroll_sign(&self) -> i32 {
-        if self.preferences.invert_scroll {
-            -1
-        } else {
-            1
-        }
-    }
-
-    fn mouse_sign(&self) -> f32 {
-        if self.preferences.invert_mouse {
-            -1.0
-        } else {
-            1.0
-        }
-    }
-
-    pub(crate) fn fit_camera(&mut self, tx: &mut Tx) {
-        self.stop_flying();
-        self.resolve_home(false);
-        let reduced = self.reduced_motion.get();
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if reduced {
-            camera.fit();
-        } else {
-            camera.animate_fit(tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
-    }
-
-    pub(crate) fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
-        self.stop_flying();
-        let reduced = self.reduced_motion.get();
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if reduced {
-            camera.zoom(factor);
-        } else {
-            camera.animate_zoom(factor, tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
     }
 
     pub(crate) fn open_dialog(&mut self, tx: &mut Tx) {
@@ -1561,7 +1493,7 @@ impl App {
         }
     }
 
-    fn browse_step(&mut self, delta: isize, tx: &mut Tx) -> bool {
+    pub(crate) fn browse_step(&mut self, delta: isize, tx: &mut Tx) -> bool {
         self.browse_direction = delta.signum();
         let Some(tab) = self.active_tab() else {
             return false;
@@ -2833,13 +2765,6 @@ impl App {
         }
     }
 
-    fn release_flight(&mut self, tx: &mut Tx) {
-        if self.spectator {
-            self.stop_flying();
-            tx.set_pointer_mode(rune::PointerMode::FREE);
-        }
-    }
-
     pub(crate) fn stop_flying(&mut self) {
         if !self.spectator {
             return;
@@ -3055,115 +2980,7 @@ impl App {
         true
     }
 
-    fn press_flight_key(&mut self, action: Action, key: FlightKey, tx: &mut Tx) {
-        if action == Action::FlyExit {
-            self.release_flight(tx);
-        } else if !tx.key_repeat() {
-            if self.movement.is_empty() {
-                self.last_poll = Some(tx.clock());
-            }
-            self.movement.insert((action, key));
-        }
-    }
-
-    fn flight_chord(
-        &mut self,
-        event: &KeyEvent,
-        physical: Option<PhysicalKeyCode>,
-        tx: &mut Tx,
-    ) -> bool {
-        let Some(action) = self.preferences.flight_action(event, tx) else {
-            return false;
-        };
-        self.press_flight_key(action, FlightKey::Key(physical), tx);
-        true
-    }
-
-    fn flight_modifier(&mut self, hold: HoldKey, down: bool, tx: &mut Tx) -> bool {
-        let Some(action) = self.preferences.flight_modifier(hold) else {
-            return false;
-        };
-        let key = FlightKey::Modifier(hold);
-        if down {
-            self.press_flight_key(action, key, tx);
-            true
-        } else {
-            self.movement.remove(&(action, key))
-        }
-    }
-
-    pub(crate) fn flight_input(&mut self, input: &PhysicalInput, tx: &mut Tx) -> bool {
-        if !self.spectator {
-            return false;
-        }
-        match input {
-            PhysicalInput::FocusLost => {
-                self.release_flight(tx);
-                true
-            }
-            PhysicalInput::Modifiers(mods) => {
-                // A flags-only change need not have a corresponding modifier key press.
-                let mut changed = false;
-                for hold in [
-                    HoldKey::Control,
-                    HoldKey::Shift,
-                    HoldKey::Alt,
-                    HoldKey::Super,
-                ] {
-                    let down = hold.held(*mods);
-                    let held = self
-                        .movement
-                        .iter()
-                        .any(|&(_, key)| key == FlightKey::Modifier(hold));
-                    if held != down {
-                        changed |= self.flight_modifier(hold, down, tx);
-                        if !self.spectator {
-                            break;
-                        }
-                    }
-                }
-                changed
-            }
-            PhysicalInput::Key {
-                key,
-                pressed: false,
-                ..
-            } => {
-                let before = self.movement.len();
-                self.movement
-                    .retain(|&(_, held)| held != FlightKey::Key(Some(*key)));
-                self.movement.len() != before
-            }
-            PhysicalInput::Key {
-                key: PhysicalKeyCode::Space,
-                mods,
-                text: None,
-                ..
-            } => {
-                let event = KeyEvent {
-                    key: Key::Text(" ".into()),
-                    mods: *mods,
-                };
-                self.flight_chord(&event, Some(PhysicalKeyCode::Space), tx)
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn flight_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.spectator {
-            return false;
-        }
-        if let Key::Modifier { modifier, pressed } = event.key {
-            return HoldKey::from_modifier(modifier).is_some_and(|hold| {
-                self.flight_modifier(hold, pressed || hold.held(event.mods), tx)
-            });
-        }
-        self.flight_chord(event, tx.physical_key(), tx)
-    }
-
     pub(crate) fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        use Action::*;
         if self.flight_key(event, tx) {
             return true;
         }
@@ -3220,78 +3037,18 @@ impl App {
         if self.spectator || self.active.is_none() || tx.text_focused() {
             return false;
         }
-        let bound = |action| self.preferences.matches_binding(action, event, tx);
-        if bound(ToggleSpectator) {
-            self.toggle_flying(tx);
-            return true;
-        }
-        if matches!(event.key, Key::Escape) && matches!(self.preview, Preview::Loading(..)) {
+        if matches!(event.key, Key::Escape)
+            && matches!(self.preview, Preview::Loading(..))
+            && !self
+                .preferences
+                .matches_binding(Action::ToggleSpectator, event, tx)
+        {
             if let Some(id) = self.active {
                 self.close_tab(id, tx);
             }
             return true;
         }
-        if bound(Fit) {
-            self.fit_camera(tx);
-            return true;
-        }
-        if bound(ZoomIn) || bound(ZoomOut) {
-            let factor = if bound(ZoomIn) {
-                ZOOM_STEP
-            } else {
-                ZOOM_STEP.recip()
-            };
-            self.zoom_camera(factor, tx);
-            return true;
-        }
-        if tx.focused().is_some_and(|key| key != VIEWPORT) {
-            return false;
-        }
-        if bound(LayerUp) || bound(LayerDown) {
-            let step = if event.mods.shift { 8 } else { 1 };
-            self.step_section(if bound(LayerUp) { step } else { -step });
-            return true;
-        }
-        if bound(PreviousFile) {
-            return self.browse_step(-1, tx);
-        }
-        if bound(NextFile) {
-            return self.browse_step(1, tx);
-        }
-        for (action, dx, dy) in [
-            (OrbitLeft, -18.0, 0.0),
-            (OrbitRight, 18.0, 0.0),
-            (OrbitUp, 0.0, -18.0),
-            (OrbitDown, 0.0, 18.0),
-        ] {
-            if bound(action) {
-                if let Some(camera) = self.camera_mut() {
-                    camera.arrow(dx, dy, event.mods.shift);
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn key_up(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if let Key::Modifier {
-            modifier,
-            pressed: false,
-        } = event.key
-        {
-            return HoldKey::from_modifier(modifier).is_some_and(|hold| {
-                !hold.held(event.mods) && self.flight_modifier(hold, false, tx)
-            });
-        }
-        let before = self.movement.len();
-        self.movement
-            .retain(|&(action, held)| match (held, tx.physical_key()) {
-                (FlightKey::Modifier(_), _) => true,
-                (FlightKey::Key(Some(down)), Some(up)) => down != up,
-                (FlightKey::Key(_), _) => !self.preferences.matches_release(action, event),
-            });
-        self.movement.len() != before
+        viewport::key(self, event, tx)
     }
 }
 
@@ -3307,7 +3064,8 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::texture_packs::test_pack;
-    use rune::{Env, Mods, Runtime};
+    use crate::viewport::ZOOM_STEP;
+    use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 
     include!("app/materials_tests.rs");
 

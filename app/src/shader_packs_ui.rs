@@ -1279,6 +1279,7 @@ mod tests {
     use crate::preview::Metadata;
     use crate::render::camera::Camera;
     use crate::source::Source;
+    use crate::viewport::Viewport;
 
     const VERTEX: &str = "#version 120\nvoid main() {\n    gl_Position = ftransform();\n}\n";
     const FRAGMENT: &str = "#version 120\n\

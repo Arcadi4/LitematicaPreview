@@ -7,6 +7,7 @@ pub const EXTENSIONS: &[&str] = &[
     ".nbt",
     ".snbt",
     ".mcstructure",
+    #[cfg(not(target_arch = "wasm32"))]
     ".mca",
     ".nusn",
 ];
@@ -22,7 +23,7 @@ pub fn is_supported_path(path: &Path) -> bool {
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::EXTENSIONS;
 

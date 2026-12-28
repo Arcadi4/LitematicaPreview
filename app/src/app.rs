@@ -10,10 +10,11 @@ use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World as ShaderWorld;
 use parking_lot::Mutex;
-use rune::{Drag, Key, KeyEvent, Live, Phase, PointerPress, TextEdit, Tx, Waker, WheelEvent, wgpu};
+use rune::{Key, KeyEvent, Live, PointerPress, TextEdit, Tx, Waker, wgpu};
 
 use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
+use crate::layer_rail::SectionEntry;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
 use crate::packs_ui::PackUi;
@@ -23,7 +24,7 @@ use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange, Mode, Rail};
+use crate::section::{self, Bounds, HiddenLiquids, LayerRange, Mode, Rail};
 use crate::shader_packs::{ShaderPackLibrary, ShaderPackState};
 use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
@@ -36,7 +37,6 @@ use crate::{formats, library_ui, preferences_ui, preview_image, resources, updat
 
 mod preference_writer;
 
-pub(crate) const SECTION_ENTRY: &str = "section-entry";
 /// Rows above and below the ones on screen that get thumbnails too.
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
@@ -423,13 +423,6 @@ impl Notice {
     }
 }
 
-/// A layer being typed into the rail's readout.
-pub(crate) struct SectionEntry {
-    pub edge: Edge,
-    pub edit: TextEdit,
-    pub invalid: bool,
-}
-
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) preferences_path: PathBuf,
@@ -509,7 +502,7 @@ pub(crate) struct App {
     pub(crate) section_entry: Option<SectionEntry>,
     /// The rail's drawn rect, read by drag handlers for a stable y mapping.
     pub(crate) section_rail: Live<[f32; 4]>,
-    section_wheel_accum: f32,
+    pub(crate) section_wheel_accum: f32,
     drag_previous: [f32; 2],
     drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
@@ -2573,176 +2566,15 @@ impl App {
         })
     }
 
-    fn section_bounds(&self) -> Option<Bounds> {
-        self.rail().map(|rail| rail.bounds)
-    }
-
     pub(crate) fn section(&self) -> Option<LayerRange> {
         self.active_tab()?.camera.section()
     }
 
-    fn apply_section(&mut self, section: Option<LayerRange>) {
+    pub(crate) fn apply_section(&mut self, section: Option<LayerRange>) {
         if let Some(tab) = self.active_tab_mut() {
             tab.camera.set_section(section);
         }
         self.reground();
-    }
-
-    pub(crate) fn set_section(&mut self, range: LayerRange) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        self.apply_section(bounds.section(range));
-    }
-
-    pub(crate) fn reset_section(&mut self) {
-        self.apply_section(None);
-        self.section_drag = None;
-    }
-
-    pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
-        if self.rail().is_some_and(Rail::is_ceiling) {
-            self.step_section(delta);
-        } else {
-            self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
-        }
-    }
-
-    pub(crate) fn limit_section_edge(&mut self, edge: Edge, to_max: bool) {
-        self.move_section_edge(edge, |current, bounds| match (edge, to_max) {
-            (Edge::High, true) => bounds.max,
-            (Edge::High, false) => current.low,
-            (Edge::Low, true) => current.high,
-            (Edge::Low, false) => bounds.min,
-        });
-    }
-
-    pub(crate) fn set_section_edge(&mut self, edge: Edge, value: i32) {
-        self.move_section_edge(edge, |_, _| value);
-    }
-
-    fn move_section_edge(&mut self, edge: Edge, target: impl FnOnce(LayerRange, Bounds) -> i32) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let current = self.section().unwrap_or_else(|| bounds.all());
-        self.set_section(current.with_edge(edge, target(current, bounds), bounds));
-    }
-
-    pub(crate) fn edit_section_edge(&mut self, edge: Edge, tx: &mut Tx) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let range = self.section().unwrap_or_else(|| bounds.all());
-        self.section_entry = Some(SectionEntry {
-            edge,
-            edit: TextEdit::new(range.edge(edge).to_string()),
-            invalid: false,
-        });
-        tx.focus_when_shown(SECTION_ENTRY, false);
-    }
-
-    pub(crate) fn submit_section_entry(&mut self, tx: &mut Tx) {
-        let Some(entry) = &mut self.section_entry else {
-            return;
-        };
-        let Some(layer) = section::parse_layer(&entry.edit.text) else {
-            entry.invalid = true;
-            return;
-        };
-        let edge = entry.edge;
-        self.set_section_edge(edge, layer);
-        self.close_section_entry(tx);
-    }
-
-    pub(crate) fn close_section_entry(&mut self, tx: &mut Tx) {
-        self.section_entry = None;
-        tx.focus(VIEWPORT, false);
-    }
-
-    pub(crate) fn step_section(&mut self, delta: i32) {
-        if delta == 0 {
-            return;
-        }
-        let Some(rail) = self.rail() else {
-            return;
-        };
-        self.apply_section(rail.step(self.section(), delta));
-    }
-
-    pub(crate) fn section_drag(&mut self, drag: &mut Drag, tx: &mut Tx) {
-        let Some(rail) = self.rail() else {
-            return;
-        };
-        let [_, rail_y, _, rail_h] = self.section_rail.get();
-        if rail_h <= 0.0 {
-            return;
-        }
-        let y = drag.window_point()[1] - rail_y;
-        match drag.phase {
-            Phase::Down => {
-                if drag.clicks == 2 {
-                    self.reset_section();
-                } else {
-                    let mut state = rail.drag(self.section(), y, rail_h);
-                    if let Some(edge) = state.edge() {
-                        tx.focus(
-                            match edge {
-                                Edge::High => "section-high",
-                                Edge::Low => "section-low",
-                            },
-                            false,
-                        );
-                    }
-                    if rail.is_ceiling() {
-                        let precise = tx.mods().shift;
-                        self.set_section(state.follow(y, precise, rail.bounds));
-                    }
-                    self.section_drag = Some(state);
-                }
-            }
-            Phase::Move => {
-                if let Some(state) = &mut self.section_drag {
-                    let range = state.follow(y, tx.mods().shift, rail.bounds);
-                    self.set_section(range);
-                }
-            }
-            Phase::Up => {
-                let cancelled = drag.cancelled();
-                let restored = self.section_drag.and_then(section::Drag::from);
-                self.section_drag = None;
-                if cancelled {
-                    self.apply_section(restored);
-                }
-            }
-        }
-        tx.instant();
-    }
-
-    pub(crate) fn section_wheel(&mut self, wheel: &WheelEvent) -> bool {
-        if self.section_bounds().is_none() {
-            return false;
-        }
-        if wheel.momentum {
-            return true;
-        }
-        let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
-        if dy == 0.0 {
-            return false;
-        }
-        let sign = self.scroll_sign();
-        let steps = if let Some(ticks) = wheel.ticks {
-            (ticks * sign as f32).round() as i32
-        } else {
-            self.section_wheel_accum += dy;
-            let steps = (self.section_wheel_accum / 24.0).trunc() as i32;
-            self.section_wheel_accum -= steps as f32 * 24.0;
-            steps * sign
-        };
-        if steps != 0 {
-            self.step_section(steps * if wheel.mods.shift { 8 } else { 1 });
-        }
-        true
     }
 
     pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
@@ -3063,8 +2895,10 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::section::Edge;
     use crate::texture_packs::test_pack;
     use crate::viewport::ZOOM_STEP;
+    use rune::WheelEvent;
     use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 
     include!("app/materials_tests.rs");

@@ -1,18 +1,19 @@
 //! Browser shell for the shared Rune schematic viewport.
 
 use litematica_preview_core::Liquid;
-use rune::{Cx, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Cx, El, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    Placement, RangeHandle, RangeSlider, Spinner, Toast, ToastRegion,
+    Placement, Spinner, Toast, ToastRegion,
 };
 
 use crate::app::App;
 use crate::formats;
 use crate::icons::Icon;
+use crate::layer_rail::{RAIL_INSET, section_rail};
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
-use crate::section::{Bounds, Edge};
+use crate::section;
 use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
 use crate::web::io;
 
@@ -245,11 +246,7 @@ fn stage(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
         .child(options(s, kit, layers));
     preview
         .child(header(s, kit, width, layers))
-        .children(
-            s.bounds()
-                .filter(|bounds| bounds.min < bounds.max)
-                .map(|bounds| section(s, kit, width, bounds)),
-        )
+        .children(section_rail(s, kit))
         .child(
             viewport::footer()
                 .child(camera)
@@ -422,51 +419,21 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     menu.build(kit, layers)
 }
 
-fn section(s: &App, kit: &Kit, width: f32, bounds: Bounds) -> El {
-    let range = s.section().unwrap_or_else(|| bounds.all());
-    let slider = RangeSlider::new("section", range.low as f32, range.high as f32)
-        .label("Visible layers")
-        .low_label("Bottom layer")
-        .high_label("Top layer")
-        .range(bounds.min as f32..=bounds.max as f32)
-        .step(1.0)
-        .width((width - 184.0).clamp(70.0, 180.0))
-        .control_size(ControlSize::Small)
-        .on_change(move |s: &mut App, handle, value, _| {
-            let edge = match handle {
-                RangeHandle::Low => Edge::Low,
-                RangeHandle::High => Edge::High,
-            };
-            s.set_section(bounds.section(range.with_edge(edge, value as i32, bounds)));
-        })
-        .build(kit);
-    viewport_overlay(kit)
-        .key("layers")
-        .pin(Some(CAPTION_INSET), None, None, Some(50.0))
-        .gap(8.0)
-        .child(
-            text(format!("Layers {}–{}", range.low, range.high))
-                .font(kit.ty.small)
-                .color(kit.c.text_base),
-        )
-        .child(slider)
-        .child(
-            IconButton::new(Icon::Refresh.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label("Show all layers")
-                .help("Show all layers")
-                .disabled(s.section().is_none())
-                .on_press(|s: &mut App| s.set_section(None))
-                .build(kit)
-                .key("reset-section"),
-        )
-}
-
 fn toasts(s: &App, kit: &Kit, width: f32) -> El {
-    let width = (width - 32.0).min(320.0);
-    let bottom = if s.info.is_some() { 96.0 } else { 16.0 };
-    let mut region = ToastRegion::new().pin(None, None, Some(16.0), Some(bottom));
+    let right = if s.rail().is_some() {
+        RAIL_INSET + section::RAIL_WIDTH + 8.0
+    } else {
+        16.0
+    };
+    let width = (width - right - 16.0).min(320.0);
+    let bottom = if s.info.is_some() { 56.0 } else { 16.0 };
+    let mut region = ToastRegion::new().pin(None, None, Some(right), Some(bottom));
+    let entry = |toast: Toast| {
+        toast
+            .build(kit)
+            .transition(Transition::opacity())
+            .animated_changes()
+    };
     let spinner = || Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit);
     if let Some((received, total)) = s.download {
         let mut toast = Toast::new("pack-download", "Downloading Minecraft textures")
@@ -481,7 +448,7 @@ fn toasts(s: &App, kit: &Kit, width: f32) -> El {
             None if received > 0 => toast.description(format!("{:.1} MiB received", mib(received))),
             None => toast,
         };
-        region = region.toast(toast.build(kit));
+        region = region.toast(entry(toast));
     }
     if s.loading || s.capturing {
         let status = if s.capturing {
@@ -489,12 +456,9 @@ fn toasts(s: &App, kit: &Kit, width: f32) -> El {
         } else {
             "Building preview…"
         };
-        region = region.toast(
-            Toast::new("busy", status)
-                .width(width)
-                .lead(spinner())
-                .build(kit),
-        );
+        region = region.toast(entry(
+            Toast::new("busy", status).width(width).lead(spinner()),
+        ));
     }
     if let Some(message) = &s.notice {
         let mut toast = Toast::new("notice", message.as_str())
@@ -505,7 +469,7 @@ fn toasts(s: &App, kit: &Kit, width: f32) -> El {
         if s.can_retry {
             toast = toast.action(kit, "Retry", true, |s: &mut App, _| s.retry());
         }
-        region = region.toast(toast.build(kit));
+        region = region.toast(entry(toast));
     }
     region.build(kit).instant_changes()
 }

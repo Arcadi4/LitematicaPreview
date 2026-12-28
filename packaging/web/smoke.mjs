@@ -141,9 +141,36 @@ async function smoke(page) {
   await page.mouse.up();
   const partial = await frame(page, "Camera responds during meshing", colors);
   assert.equal(await building.count(), 1);
+  // Rune's accessibility mirror can retain the previous layout until the next state change.
+  const progressY = async () => {
+    const { data, width, height } = PNG.sync.read(await page.screenshot());
+    for (let y = height - 1; y > height / 2; y--) {
+      let blue = 0;
+      for (let x = width / 2; x < width; x++) {
+        const i = (y * width + x) * 4;
+        if (data[i + 2] - data[i] > 100 && ++blue > 100) return y;
+      }
+    }
+    assert.fail("Missing texture download progress bar");
+  };
+  const stacked = await progressY();
   await page.evaluate(() => window.releaseChunks());
   await scene("colors");
   const rotated = await frame(page, "Remaining chunks fill the rotated view", partial);
+  await building.waitFor({ state: "detached" });
+  assert.ok(await progressY() > stacked + 40,
+    "texture download did not return to the bottom of the notification stack");
+  const top = page.getByRole("slider", { name: "Top visible layer" });
+  const bottom = page.getByRole("slider", { name: "Bottom visible layer" });
+  const high = await top.boundingBox();
+  const low = await bottom.boundingBox();
+  assert.ok(high.x > page.viewportSize().width * 0.9 && high.x === low.x && high.y < low.y,
+    "layer handles should share a vertical track at the right edge");
+  await page.mouse.move(high.x + high.width / 2, high.y + high.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(high.x + high.width / 2, (high.y + low.y) / 2, { steps: 8 });
+  await page.mouse.up();
+  await frame(page, "Dragging the top handle cuts the schematic", rotated);
 
   const root = page.locator("html");
   const received = Number(await root.getAttribute("data-pack-bytes"));

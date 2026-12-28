@@ -113,15 +113,21 @@ fn materials_dismiss_without_closing_the_preview() {
 #[test]
 fn materials_depend_on_streaming_not_the_camera_mode() {
     let mut rt = open_materials(world_app(Some(64)), vec![("minecraft:stone".into(), 64)]);
-    rt.update(|s, _| s.streamer = Some(world::Streamer::idle(s.load_id, &[(64.0, false)])));
+    rt.update(|s, _| {
+        s.streamer = Some(world::Streamer::idle(s.load_id, &[(64.0, false)]));
+        s.preview = Preview::Ready(Metadata {
+            block_count: 1_234_567,
+            triangle_count: 98_765,
+            ..metadata(0)
+        });
+    });
     draw(&mut rt);
     assert!(rt.find("toggle-materials").is_none());
     assert!(rt.find("materials-panel").is_none());
-    assert!(rt.elements().iter().any(|e| {
-        e.text
-            .as_deref()
-            .is_some_and(|text| text.contains("64 blocks"))
-    }));
+    let elements = rt.elements();
+    for label in ["1,234,567 blocks", "98,765 triangles"] {
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some(label)));
+    }
 }
 
 #[test]

@@ -1189,41 +1189,47 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
                             .key("retry-preview")
                     }),
             ),
-        Preview::Ready(data) if !s.streaming() => {
+        Preview::Ready(data) => {
             let blocks = format!("{} blocks", number(data.block_count as u64));
             let triangles = format!("{} triangles", number(data.triangle_count));
             viewport_overlay(kit)
                 .key("preview-metadata")
                 .gap(8.0)
-                .child(materials_toggle(kit, blocks, s.materials.open))
-                .child(
-                    text(triangles)
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .shrink()
-                        .min_w(0.0)
-                        .wrap()
-                        .inert(),
-                )
+                .child(block_count(s, kit, blocks))
+                .child(caption_detail(kit, triangles))
         }
-        Preview::Ready(data) => preview_metadata(
-            kit,
-            format!(
-                "{} blocks  ·  {} triangles",
-                data.block_count, data.triangle_count
-            ),
-        ),
-        Preview::None => preview_metadata(kit, "Preparing preview…".into()),
+        Preview::None => viewport_overlay(kit)
+            .key("preview-metadata")
+            .child(caption_detail(kit, "Preparing preview…".into())),
     }
 }
 
-fn materials_toggle(kit: &Kit, blocks: String, open: bool) -> El {
+fn caption_detail(kit: &Kit, label: String) -> El {
+    text(label)
+        .font(kit.ty.small)
+        .color(kit.c.text_muted)
+        .shrink()
+        .min_w(0.0)
+        .wrap()
+        .inert()
+}
+
+fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
+    let count = row()
+        .center_y()
+        .px(6.0)
+        .h(IconButtonMetrics::kit(kit).small.size);
+    let label = |blocks: String| text(blocks).font(kit.ty.small);
+    if s.streaming() {
+        return count.child(label(blocks).color(kit.c.text_base)).inert();
+    }
+    let open = s.materials.open;
     let (chevron, ink) = if open {
         (kit.glyph.chevron_up, kit.c.text_accent)
     } else {
         (kit.glyph.chevron_down, kit.c.text_base)
     };
-    row()
+    count
         .key("toggle-materials")
         .role("button")
         .label("View materials")
@@ -1234,10 +1240,7 @@ fn materials_toggle(kit: &Kit, blocks: String, open: bool) -> El {
         .focus_ring(2.0, 1.0, kit.c.border_focus)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .center_y()
         .gap(4.0)
-        .px(6.0)
-        .h(IconButtonMetrics::kit(kit).small.size)
         .radius(4.0)
         .fill(if open {
             kit.alpha(kit.c.bg_accent, 0.14)
@@ -1246,7 +1249,7 @@ fn materials_toggle(kit: &Kit, blocks: String, open: bool) -> El {
         })
         .hover(kit.c.hover)
         .on_press(App::toggle_materials)
-        .child(text(blocks).font(kit.ty.small).color(ink).a11y_hidden())
+        .child(label(blocks).color(ink).a11y_hidden())
         .child(icon(chevron, 12.0).color(ink).a11y_hidden())
 }
 
@@ -1636,17 +1639,6 @@ fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("save-image"),
         )
-}
-
-fn preview_metadata(kit: &Kit, counts: String) -> El {
-    viewport_overlay(kit).key("preview-metadata").inert().child(
-        text(counts)
-            .font(kit.ty.small)
-            .color(kit.c.text_muted)
-            .shrink()
-            .min_w(0.0)
-            .wrap(),
-    )
 }
 
 fn toast_entry(toast: El) -> El {

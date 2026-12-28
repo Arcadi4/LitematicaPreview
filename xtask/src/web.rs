@@ -177,6 +177,8 @@ fn build() -> Result<PathBuf> {
         .arg(wasm))
     .context("Install wasm-bindgen-cli matching the wasm-bindgen version in Cargo.lock")?;
     copy_inter_fonts(&root, &bundle)?;
+    fs::copy(root.join("assets/app.ico"), bundle.join("app.ico"))?;
+    let wasm_bytes = fs::metadata(bundle.join("viewer_bg.wasm"))?.len();
 
     let templates = root.join("packaging/web");
     let bytes = fs::copy(root.join("assets/pack.zip"), bundle.join("pack.zip"))?;
@@ -194,7 +196,9 @@ fn build() -> Result<PathBuf> {
     let index = fs::read_to_string(templates.join("index.html"))?;
     fs::write(
         staging.path().join("index.html"),
-        index.replace("__ASSET_HASH__", &version),
+        index
+            .replace("__ASSET_HASH__", &version)
+            .replace("__WASM_BYTES__", &wasm_bytes.to_string()),
     )?;
     fs::copy(templates.join("_headers"), staging.path().join("_headers"))?;
 

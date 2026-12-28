@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <base href="./assets/__ASSET_HASH__/">
     <title>Litematica Preview</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%238cd4ff' d='M16 1 30 8 16 15 2 8Z'/%3E%3Cpath fill='%234c9fd6' d='M2 10 15 17V31L2 24Z'/%3E%3Cpath fill='%232c6696' d='M30 10 17 17V31L30 24Z'/%3E%3C/svg%3E">
+    <link rel="icon" href="./app.ico">
     <style>
       body { margin: 0; background: #191919; }
       #startup {
@@ -21,7 +21,10 @@
         color: #fafafa;
         font: 1rem/1.5 system-ui, sans-serif;
       }
-      #startup section { max-width: 30rem; }
+      #startup section { width: min(22rem, 100%); text-align: center; }
+      #startup img { display: block; margin: 0 auto 0.75rem; }
+      #startup progress { width: 100%; height: 0.65rem; accent-color: #8cd4ff; }
+      #startup button { margin-right: 1rem; font: inherit; cursor: pointer; }
       #startup h1 { font-size: 1.5rem; margin: 0; }
       #startup p { color: #d1d1d1; }
       #startup a { color: #8cd4ff; }
@@ -30,24 +33,49 @@
   <body>
     <main id="startup">
       <section>
+        <img src="./app.ico" alt="" width="56" height="56">
         <h1>Litematica Preview</h1>
-        <p id="status" role="status">Loading the viewer…</p>
+        <p id="status" role="status">Connecting to the viewer…</p>
+        <progress id="download" aria-label="Viewer download"></progress>
+        <p id="slow" hidden>Startup is taking longer than expected.</p>
         <noscript><p>Enable JavaScript to open the viewer.</p></noscript>
-        <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">Download the desktop app</a>
+        <p>
+          <button type="button" id="retry" hidden>Retry</button>
+          <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">Download the desktop app</a>
+        </p>
       </section>
     </main>
     <script type="module">
       const startup = document.getElementById("startup");
       const status = document.getElementById("status");
+      const download = document.getElementById("download");
+      const retry = document.getElementById("retry");
+      const slow = document.getElementById("slow");
+      retry.onclick = () => location.reload();
+      let timer;
+      function watchStartup() {
+        clearTimeout(timer);
+        slow.hidden = retry.hidden = true;
+        timer = setTimeout(() => {
+          slow.hidden = retry.hidden = false;
+        }, 15000);
+      }
+
       const gpuHelp = "This viewer needs WebGPU. Use HTTPS or localhost, update your browser and enable hardware acceleration.";
 
       function fail(message, error) {
         if (error) console.error(error);
+        clearTimeout(timer);
+        download.hidden = slow.hidden = true;
+        retry.hidden = false;
         status.textContent = message;
         document.body.append(startup);
       }
 
-      window.addEventListener("runepresent", () => startup.remove(), { once: true });
+      window.addEventListener("runepresent", () => {
+        clearTimeout(timer);
+        startup.remove();
+      }, { once: true });
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
         fail(gpuHelp, event.detail.reason);
@@ -61,8 +89,36 @@
         fail(gpuHelp);
       } else {
         try {
-          const { default: init } = await import("./viewer.js");
-          await init();
+          watchStartup();
+          const [{ default: init }, response] = await Promise.all([
+            import("./viewer.js"),
+            fetch("./viewer_bg.wasm"),
+          ]);
+          if (!response.ok || !response.body) throw new Error(`Viewer download: HTTP ${response.status}`);
+
+          // Fetch streams decoded bytes, but a CDN's Content-Length can be compressed.
+          download.max = __WASM_BYTES__;
+          download.value = 0;
+          const stream = response.body.pipeThrough(new TransformStream({
+            transform(chunk, controller) {
+              const previous = Math.floor(download.position * 100);
+              download.value += chunk.byteLength;
+              const percent = Math.floor(download.position * 100);
+              if (percent !== previous || download.value === chunk.byteLength) {
+                status.textContent = `Downloading viewer… ${percent}%`;
+              }
+              watchStartup();
+              controller.enqueue(chunk);
+            },
+            flush() {
+              download.removeAttribute("value");
+              status.textContent = "Starting graphics…";
+              watchStartup();
+            },
+          }));
+          await init({ module_or_path: new Response(stream, {
+            headers: { "Content-Type": "application/wasm" },
+          }) });
         } catch (error) {
           fail("The viewer could not start. Check your connection and reload the page. " + gpuHelp, error);
         }

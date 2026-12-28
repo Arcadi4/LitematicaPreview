@@ -155,7 +155,7 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
-To run the same browser check as CI, build the site first, then use Node.js 24:
+To run the browser smoke test, build the site first, then use Node.js 24:
 
 ```bash
 npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
@@ -165,20 +165,21 @@ node packaging/web/smoke.mjs
 
 ### Deploy the web viewer
 
-Use [Cloudflare Workers Static Assets](https://developers.cloudflare.com/cf/projects/#deploy-a-static-assets-directory). The [Worker configuration](packaging/web/cloudflare.config.ts) connects `litematica-preview` to `litematica.arcadia.moe`. Set `CLOUDFLARE_ACCOUNT_ID` to the account that owns the `arcadia.moe` zone and `CLOUDFLARE_API_TOKEN` to a dedicated deployment token. Do not use the desktop download mirror's credentials.
+[Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) watches `main` on `Arcadi4/LitematicaPreview`. Cloudflare builds and deploys the viewer independently of desktop releases. Pull requests do not deploy. GitHub Actions needs no web deployment credentials.
 
-Creating the Worker requires Workers **Admin** at product scope. To attach the domain, grant **Workers Routes Write** for `arcadia.moe`. Once configured, use **Editor** scoped to this Worker for releases that do not change the domain. See [Workers permissions](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains).
+Use these settings for the `litematica-preview` Worker, with the repository root as the working directory and preview builds disabled:
 
-Set `RELEASE_TAG` to the version you built, for example `v1.2.0`. The dry run checks the package locally. The last command publishes it.
+| Setting | Command |
+| --- | --- |
+| Build | `bash packaging/web/build.sh` |
+| Deploy | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+
+The [Worker configuration](packaging/web/cloudflare.config.ts) sets the custom domain to `litematica.arcadia.moe`. To check the static assets locally without publishing:
 
 ```bash
-npm install --global cf@1.4.0
 just package-web
-(cd packaging/web && cf deploy ../../target/web --dry-run)
-cargo xtask deploy-web --tag "${RELEASE_TAG:?Set RELEASE_TAG first}"
+(cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web --dry-run)
 ```
-
-For automated releases, set the GitHub Actions variable `CLOUDFLARE_WEB_ACCOUNT_ID` and secret `CLOUDFLARE_WEB_API_TOKEN`. The release workflow deploys the tested assets only for the latest stable tag after publication. Without both settings it skips deployment. Pull requests never deploy.
 
 ## Credits
 

@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 
 use js_sys::Function;
-use litematica_preview_core::{PreviewOptions, load_chunks, resource_pack_overlay};
+use litematica_preview_core::{
+    PreviewOptions, decode_with_options, load_chunks, resource_pack_overlay,
+};
 use nucleation::meshing::ResourcePackSource;
 use wasm_bindgen::prelude::*;
 
@@ -34,6 +36,7 @@ pub fn mesh(
     vanilla: Option<Vec<u8>>,
     overlay: Option<Vec<u8>>,
     max_side: u32,
+    need_bounds: bool,
     emit: &Function,
 ) -> Result<(), JsValue> {
     if data.len() > MAX_SCHEMATIC_BYTES {
@@ -69,7 +72,7 @@ pub fn mesh(
             }
         }
         let pack = packs.merged.as_ref().unwrap_or(&packs.base);
-        stream(data, pack, max_side, emit).map_err(JsValue::from)
+        stream(data, pack, max_side, need_bounds, emit).map_err(JsValue::from)
     })
 }
 
@@ -77,6 +80,7 @@ fn stream(
     data: &[u8],
     pack: &ResourcePackSource,
     max_side: u32,
+    need_bounds: bool,
     emit: &Function,
 ) -> Result<(), String> {
     // Core's pull stream starts a native thread even for a one-job window.
@@ -95,6 +99,18 @@ fn stream(
             .map(|_| ())
             .map_err(|_| "Could not transfer preview data to the viewer.".to_owned())
     };
+    if need_bounds {
+        // Core's inline stream only returns bounds at completion. Drop the compact
+        // source before meshing so the first chunk can use the full model's frame.
+        let source =
+            decode_with_options(data, &crate::formats::decode_limits(), options, || Ok(()))
+                .map_err(|error| error.to_string())?;
+        let (x, y, z) = source.content_origin();
+        let (w, h, d) = source.content_dimensions();
+        let min = [x, y, z].map(|v| v as f32 - 0.5);
+        let max = [min[0] + w as f32, min[1] + h as f32, min[2] + d as f32];
+        send(Event::Bounds { min, max })?;
+    }
     let info = load_chunks(
         data,
         pack,

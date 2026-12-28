@@ -163,6 +163,7 @@ impl Loader {
             &JsValue::UNDEFINED,
             &self.max_side.into(),
         );
+        request.set(4, (change == Change::Model || idle.is_none()).into());
         if let Some(pack) = &self.vanilla {
             // A warm worker reuses parsed archives. An empty overlay removes the cached layer.
             let install = idle.is_none() || change == Change::Vanilla;
@@ -224,6 +225,18 @@ impl Loader {
         if let Some(error) = self.error.take() {
             return Some(self.failure(error));
         }
+        if let Some(download) = &self.download
+            && let Some(reply) = download
+                .replies
+                .borrow_mut()
+                .pop_front_if(|value| Array::is_array(value))
+        {
+            let progress = reply.unchecked_into::<Array>();
+            return Some(Event::Progress {
+                received: progress.get(0).as_f64()? as u32,
+                total: progress.get(1).as_f64()? as u32,
+            });
+        }
         if self.busy {
             let reply = self.mesher.as_ref()?.next()?;
             let result = match reply.dyn_into::<Uint8Array>() {
@@ -257,12 +270,6 @@ impl Loader {
             return None;
         }
         let reply = self.download.as_ref()?.next()?;
-        if let Some(progress) = reply.dyn_ref::<Array>() {
-            return Some(Event::Progress {
-                received: progress.get(0).as_f64()? as u32,
-                total: progress.get(1).as_f64()? as u32,
-            });
-        }
         self.download = None;
         match reply.dyn_into::<Uint8Array>() {
             Ok(pack) => {

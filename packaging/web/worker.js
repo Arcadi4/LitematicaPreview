@@ -46,8 +46,8 @@ self.onmessage = async ({ data }) => {
       await viewer.default()
       mesh = viewer.mesh
     }
-    const [bytes, vanilla, overlay, maxSide] = data
-    mesh(bytes, vanilla, overlay, maxSide, transfer)
+    const [bytes, vanilla, overlay, maxSide, needBounds] = data
+    mesh(bytes, vanilla, overlay, maxSide, needBounds, transfer)
   } catch (error) {
     // mesh throws an Error for a bad vanilla archive, strings for input failures.
     self.postMessage(mesh && error?.constructor === Error ? error : String(error))

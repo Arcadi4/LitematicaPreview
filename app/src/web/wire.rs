@@ -14,6 +14,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Event {
+    Bounds {
+        min: [f32; 3],
+        max: [f32; 3],
+    },
     Batch(#[serde(with = "Batch")] MeshBatch),
     Done {
         #[serde(with = "Info")]

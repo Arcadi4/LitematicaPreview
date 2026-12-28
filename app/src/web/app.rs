@@ -93,13 +93,17 @@ pub(crate) struct GpuResources {
 }
 
 impl GpuResources {
+    fn prepare(&mut self, min: [f32; 3], max: [f32; 3]) {
+        let mut scene = self.factory.fork();
+        scene.prepare(min, max);
+        self.building = Some(scene);
+    }
+
     fn attach(&mut self, batch: &MeshBatch) -> Result<(), RenderError> {
-        let scene = self.building.get_or_insert_with(|| {
-            let mut scene = self.factory.fork();
-            // The stream's exact bounds are only known at finish.
-            scene.prepare(batch.info.min, batch.info.max);
-            scene
-        });
+        if self.building.is_none() {
+            self.prepare(batch.info.min, batch.info.max);
+        }
+        let scene = self.building.as_mut().unwrap();
         scene.attach_web(batch)
     }
 }
@@ -127,8 +131,7 @@ pub(crate) struct App {
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
-    /// Present only until the first successful mesh of a new file. A texture
-    /// upgrade and a device reload both preserve the current view.
+    /// Consumed when the first drawable chunk takes over the viewport.
     opening: Option<String>,
     waiting_for_device: Option<Vec<u8>>,
     /// Whether the next scene to reach the compositor uses the texture pack.
@@ -262,8 +265,19 @@ impl App {
         // The pack download belongs to the viewer, not the mesh being replaced.
         self.first_draw = None;
         self.loading = self.opening.is_some() || self.name.is_some();
+        self.discard_build();
+    }
+
+    fn discard_build(&mut self) {
         if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
             gpu.building = None;
+            if gpu.displayed.is_none() {
+                if self.opening.is_none() {
+                    self.opening = self.name.take();
+                }
+                self.info = None;
+                self.bounds = None;
+            }
         }
     }
 
@@ -278,9 +292,7 @@ impl App {
     }
 
     fn fail(&mut self, message: String) {
-        if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
-            gpu.building = None;
-        }
+        self.discard_build();
         self.first_draw = None;
         self.loading = false;
         self.set_download(None);
@@ -319,15 +331,20 @@ impl App {
         while let Some(event) = self.loader.next() {
             match event {
                 Event::Mesh {
+                    data: wire::Event::Bounds { min, max },
+                    ..
+                } => self.gpu.borrow_mut().as_mut().unwrap().prepare(min, max),
+                Event::Mesh {
                     data: wire::Event::Batch(batch),
                     ..
                 } => {
-                    let result = self.gpu.borrow_mut().as_mut().unwrap().attach(&batch);
+                    let result = self.attach(&batch);
                     if let Err(error) = result {
                         self.loader.cancel();
                         self.fail(error.to_string());
                         return true;
                     }
+                    changed = true;
                     uploaded += batch.geometry.len();
                     if uploaded >= 4 * 1024 * 1024 || !batch.textures.is_empty() {
                         tx.wake_after(Duration::ZERO);
@@ -373,6 +390,36 @@ impl App {
         changed
     }
 
+    fn attach(&mut self, batch: &MeshBatch) -> Result<(), RenderError> {
+        let mut slot = self.gpu.borrow_mut();
+        let gpu = slot.as_mut().unwrap();
+        gpu.attach(batch)?;
+        // Keep the complete color scene visible during a texture-only rebuild.
+        if self.opening.is_some() && !batch.parts.is_empty() {
+            let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
+            gpu.displayed = None;
+            drop(slot);
+            self.name = self.opening.take();
+            self.stop_flying();
+            self.camera = Camera::new();
+            self.camera
+                .set_orthographic(self.preferences.schematic_orthographic);
+            self.camera.set_grid(self.grid);
+            self.camera.set_model_bounds(min, max);
+            self.bounds = None;
+            self.info = Some(PreviewInfo {
+                min,
+                max,
+                ..batch.info
+            });
+        } else if gpu.displayed.is_none()
+            && let Some(info) = &mut self.info
+        {
+            info.triangle_count += batch.info.triangle_count;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, info: PreviewInfo, bounds: Bounds, textured: bool) {
         {
             let mut slot = self.gpu.borrow_mut();
@@ -381,15 +428,7 @@ impl App {
             scene.finish(&info);
             gpu.displayed = Some(scene);
         }
-        if let Some(name) = self.opening.take() {
-            self.name = Some(name);
-            self.stop_flying();
-            self.camera = Camera::new();
-            self.camera
-                .set_orthographic(self.preferences.schematic_orthographic);
-            self.camera.set_grid(self.grid);
-            self.camera.set_model_bounds(info.min, info.max);
-        } else if self
+        if self
             .info
             .is_none_or(|old| old.min != info.min || old.max != info.max)
         {
@@ -411,7 +450,7 @@ impl App {
     ) -> Option<(wgpu::TextureView, bool)> {
         let mut slot = self.gpu.borrow_mut();
         let gpu = slot.as_mut()?;
-        let scene = gpu.displayed.as_mut()?;
+        let scene = gpu.displayed.as_mut().or(gpu.building.as_mut())?;
         self.camera.resize(width, height);
         gpu.size = Some(size);
         match scene.encode(encoder, size, &self.camera) {

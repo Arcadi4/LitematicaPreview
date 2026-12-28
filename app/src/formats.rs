@@ -1,5 +1,25 @@
 use std::path::Path;
 
+use nucleation::formats::limits::DecodeLimits;
+
+/// Foreground previews keep the historical representation limits.
+pub fn decode_limits() -> DecodeLimits {
+    DecodeLimits {
+        max_input_bytes: isize::MAX as usize,
+        max_decompressed_bytes: isize::MAX as usize,
+        max_dimension: i32::MAX as usize,
+        max_volume: isize::MAX as usize / std::mem::size_of::<usize>(),
+        max_regions: usize::MAX,
+        max_palette_entries: usize::MAX,
+        max_entities: usize::MAX,
+        max_block_entities: usize::MAX,
+        max_nbt_depth: 64,
+        max_nbt_string_bytes: isize::MAX as usize,
+        max_nbt_collection_items: usize::MAX,
+        max_nbt_nodes: usize::MAX,
+    }
+}
+
 pub const EXTENSIONS: &[&str] = &[
     ".litematic",
     ".schem",

@@ -29,6 +29,7 @@ pub(crate) const RULER_PADDING: f32 = 8.0;
 /// Pointer travel that reaches the rail while a drag is precise.
 const PRECISE_SPEED: f32 = 0.125;
 /// Rail points either side of the marker where a dragged cut sticks to it.
+#[cfg(not(target_arch = "wasm32"))]
 const SNAP_DISTANCE: f32 = 6.0;
 
 /// Liquids a view leaves out.
@@ -93,6 +94,7 @@ impl Bounds {
     }
 
     /// The section that hides every layer above `high`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn ceiling(self, high: i32) -> Option<LayerRange> {
         self.section(LayerRange {
             low: self.min,
@@ -101,6 +103,7 @@ impl Bounds {
     }
 
     /// The cut nearest to `marker`: one below it when it is the top layer, which cuts nothing.
+    #[cfg(not(target_arch = "wasm32"))]
     fn snap(self, marker: i32) -> i32 {
         marker.min(self.max - 1).max(self.min)
     }
@@ -184,6 +187,7 @@ pub(crate) enum Mode {
     Range,
     /// Only the top edge, hiding everything above it in a world. `marker` is the highest loaded
     /// layer, where drags stick and the first step down from no cut lands.
+    #[cfg(not(target_arch = "wasm32"))]
     Ceiling { marker: Option<i32> },
 }
 
@@ -195,23 +199,27 @@ pub(crate) struct Rail {
 
 impl Rail {
     pub(crate) fn is_ceiling(self) -> bool {
-        matches!(self.mode, Mode::Ceiling { .. })
+        self.mode != Mode::Range
     }
 
     pub(crate) fn step(self, section: Option<LayerRange>, delta: i32) -> Option<LayerRange> {
-        let Mode::Ceiling { marker } = self.mode else {
-            return self.bounds.step(section, delta);
-        };
-        let high = match (section, marker) {
-            (None, Some(marker)) if delta < 0 => self.bounds.snap(marker),
-            _ => section.map_or(self.bounds.max, |cut| cut.high) + delta,
-        };
-        self.bounds.ceiling(high)
+        match self.mode {
+            Mode::Range => self.bounds.step(section, delta),
+            #[cfg(not(target_arch = "wasm32"))]
+            Mode::Ceiling { marker } => {
+                let high = match (section, marker) {
+                    (None, Some(marker)) if delta < 0 => self.bounds.snap(marker),
+                    _ => section.map_or(self.bounds.max, |cut| cut.high) + delta,
+                };
+                self.bounds.ceiling(high)
+            }
+        }
     }
 
     pub(crate) fn drag(self, section: Option<LayerRange>, y: f32, rail_h: f32) -> Drag {
         match self.mode {
             Mode::Range => Drag::start(section, y, self.bounds, rail_h),
+            #[cfg(not(target_arch = "wasm32"))]
             Mode::Ceiling { marker } => Drag::ceiling(section, y, marker, self.bounds, rail_h),
         }
     }
@@ -229,8 +237,10 @@ impl Rail {
 
     /// Centre of the marker, level with a handle on the same layer.
     pub(crate) fn marker_y(self, rail_h: f32) -> Option<f32> {
-        let Mode::Ceiling { marker } = self.mode else {
-            return None;
+        let marker = match self.mode {
+            Mode::Range => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Mode::Ceiling { marker } => marker,
         };
         Some(handle_top(marker?, self.bounds, rail_h) + CAP_HEIGHT * 0.5)
     }
@@ -320,6 +330,7 @@ impl Grab {
 }
 
 /// Pulls a dragged world cut to the marker while the handle is close to it.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
 struct Magnet {
     /// Fixed at the press, because streaming moves it.
@@ -330,6 +341,7 @@ struct Magnet {
     stuck: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Magnet {
     fn new(marker: Option<i32>) -> Self {
         Self {
@@ -371,6 +383,7 @@ enum Axis {
         span: i32,
     },
     /// The top edge of a world cut.
+    #[cfg(not(target_arch = "wasm32"))]
     Ceiling(Magnet),
 }
 
@@ -418,6 +431,7 @@ impl Drag {
 
     /// The gesture a press at `y` starts on a world cut. Off the handle, the press itself moves
     /// the cut there.
+    #[cfg(not(target_arch = "wasm32"))]
     fn ceiling(
         section: Option<LayerRange>,
         y: f32,
@@ -450,6 +464,7 @@ impl Drag {
         bounds: Bounds,
         rail_h: f32,
     ) -> LayerRange {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Axis::Ceiling(Magnet {
             marker: Some(marker),
             stuck: true,
@@ -478,6 +493,7 @@ impl Drag {
                     high: low + *span,
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Axis::Ceiling(magnet) => LayerRange {
                 low: bounds.min,
                 high: magnet.pull(self.grab.position(), precise, bounds, rail_h),
@@ -489,6 +505,7 @@ impl Drag {
     pub(crate) fn edge(self) -> Option<Edge> {
         match self.axis {
             Axis::Edge { edge, .. } => Some(edge),
+            #[cfg(not(target_arch = "wasm32"))]
             Axis::Ceiling(_) => Some(Edge::High),
             Axis::Body { .. } => None,
         }
@@ -500,6 +517,7 @@ impl Drag {
     }
 
     /// The marker as it was at the press.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn marker(self) -> Option<i32> {
         match self.axis {
             Axis::Ceiling(magnet) => magnet.marker,
@@ -512,8 +530,9 @@ impl Drag {
         match self.axis {
             Axis::Edge {
                 edge: Edge::High, ..
-            }
-            | Axis::Ceiling(_) => current.high,
+            } => current.high,
+            #[cfg(not(target_arch = "wasm32"))]
+            Axis::Ceiling(_) => current.high,
             Axis::Edge { .. } | Axis::Body { .. } => current.low,
         }
     }

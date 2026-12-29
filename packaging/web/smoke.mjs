@@ -155,6 +155,45 @@ async function failedReplacement(page) {
   await frame(page, "Texture pack applied to the surviving schematic");
 }
 
+async function failedStream(page, previous) {
+  const save = button(page, "Save PNG");
+  const picker = page.locator("#viewer-file");
+  await page.evaluate(() => window.holdChunks(2));
+  await picker.setInputFiles(`fixtures/formats/${classic}`);
+  await page.getByText(classic, { exact: true }).waitFor({ state: "attached" });
+  await page.waitForFunction(() => window.chunkHeld());
+  const partial = await frame(page, "Candidate visible before mesh failure", previous);
+  assert.ok(await save.isDisabled(), "partial geometry must not be exportable");
+  await page.evaluate(() => window.failChunks("model"));
+  await alert(page).waitFor({ state: "attached" });
+  if (previous) {
+    const restored = await frame(page, "Restored the rotated and cut schematic", partial);
+    assert.ok(different(restored, previous) < 100, "the previous camera or cut changed");
+    assert.ok(await save.isEnabled());
+    const download = page.waitForEvent("download");
+    await save.click({ force: true });
+    assert.equal((await download).suggestedFilename(), "Medieval Cottage.png");
+  } else {
+    await button(page, "Medieval Cottage").waitFor();
+    assert.equal(await save.count(), 0, "failed first document was retained");
+  }
+  await button(page, "Close").click({ force: true });
+  await alert(page).waitFor({ state: "detached" });
+}
+
+async function retryReplacement(page) {
+  await page.evaluate(() => window.holdChunks());
+  await page.locator("#viewer-file").setInputFiles(`fixtures/demos/${cottage}`);
+  await page.waitForFunction(() => window.chunkHeld());
+  await page.evaluate(() => window.failChunks("worker"));
+  await button(page, "Retry").waitFor();
+  assert.equal(await page.getByText(classic, { exact: true }).count(), 1);
+  await button(page, "Retry").click({ force: true });
+  await page.getByText(cottage, { exact: true }).waitFor({ state: "attached" });
+  await button(page, "Save PNG").and(page.locator(':not([aria-disabled="true"])')).waitFor();
+  assert.equal(await alert(page).count(), 0);
+}
+
 async function spectator(page) {
   const hint = page.getByText(/Drag to look/);
   await button(page, "Spectator mode").click({ force: true });
@@ -279,12 +318,18 @@ async function smoke(page) {
     const queued = [];
     let held = true;
     let remaining = 2; // Initial bounds and first batch.
-    window.holdChunks = () => { held = true; };
+    window.holdChunks = (pass = 0) => { held = true; remaining = pass; };
     window.chunkHeld = () => queued.length > 0;
     window.releaseChunks = () => {
       held = false;
       for (const [worker, data] of queued) worker.dispatchEvent(new MessageEvent("message", { data }));
       queued.length = 0;
+    };
+    window.failChunks = kind => {
+      const [[worker]] = queued;
+      queued.length = 0;
+      worker.dispatchEvent(new MessageEvent("message", { data: { kind, message: "Stream failed" } }));
+      held = false;
     };
     window.Worker = class extends Worker {
       constructor(...args) {
@@ -357,7 +402,8 @@ async function smoke(page) {
   await page.mouse.down();
   await page.mouse.move(high.x + high.width / 2, (high.y + low.y) / 2, { steps: 8 });
   await page.mouse.up();
-  await frame(page, "Dragging the top handle cuts the schematic", rotated);
+  const cut = await frame(page, "Dragging the top handle cuts the schematic", rotated);
+  await failedStream(page, cut);
 
   const root = page.locator("html");
   const received = Number(await root.getAttribute("data-pack-bytes"));
@@ -376,9 +422,19 @@ async function smoke(page) {
   await toast.waitFor({ state: "detached" });
   assert.equal(await caption.count(), 1, "texturing restored an earlier schematic");
   await failedReplacement(page);
+  await retryReplacement(page);
   await button(page, "Home").click({ force: true });
   await demo.waitFor();
   await caption.waitFor({ state: "detached" });
+  await failedStream(page);
+  await picker.setInputFiles("assets/pack.zip");
+  await button(page, "Remove pack").waitFor();
+  await picker.setInputFiles({ name: "broken.schematic", mimeType: "application/octet-stream",
+    buffer: Buffer.from("not a schematic") });
+  await alert(page).waitFor({ state: "attached" });
+  assert.equal(await button(page, "Remove pack").count(), 1, "decode failure lost pending pack");
+  await button(page, "Close").click({ force: true });
+  await button(page, "Remove pack").click({ force: true });
 
   // Rune can request these fonts before or after exposing the Unicode caption.
   await picker.setInputFiles(`fixtures/demos/${cottage}`);

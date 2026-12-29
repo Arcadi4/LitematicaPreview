@@ -1,12 +1,33 @@
 use litematica_preview_core::Liquid;
-use rune::{Cx, El, Spring, SpringPair, Transition, col, icon, text};
+use rune::{Cx, El, Spring, SpringPair, Transition, col, el, icon, text};
 use rune_kit::{Kit, Menu, MenuItem};
 
 use crate::app::App;
 use crate::icons::Icon;
 use crate::layer_rail::section_rail;
 use crate::section::HiddenLiquids;
-use crate::viewport::CAPTION_INSET;
+use crate::viewport::{CAPTION_INSET, SCENE_EFFECT};
+
+pub(crate) const WELCOME_EMBLEM: &str = "welcome-emblem";
+
+pub(crate) fn welcome_emblem(s: &App) -> El {
+    // Leave room for the glass shadow without shifting the welcome layout.
+    let emblem = rune::effect(SCENE_EFFECT)
+        .key(WELCOME_EMBLEM)
+        .absolute(-16.0, -16.0)
+        .size(88.0, 88.0)
+        .a11y_hidden();
+    let emblem = if s.reduced_motion.get() {
+        emblem.inert()
+    } else {
+        // The compositor reads Rune's pointer directly, including when it leaves the slot.
+        emblem
+            .on_pointer_move_any(|_, tx| tx.live_only())
+            .on_hover_change_any(|_, tx| tx.live_only())
+            .wheel_passes_below()
+    };
+    el().size(56.0, 56.0).child(emblem)
+}
 
 pub(crate) fn stage_rail(s: &App, cx: &Cx<App>, kit: &Kit) -> Option<El> {
     let stage = cx.layout_with("preview", |r| (r[1], r[3]));

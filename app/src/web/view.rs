@@ -16,11 +16,9 @@ use crate::materials_ui;
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
 use crate::section;
-use crate::viewer_ui::{drop_overlay, liquid_items, stage_rail, toast_entry};
+use crate::viewer_ui::{drop_overlay, liquid_items, stage_rail, toast_entry, welcome_emblem};
 use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
 use crate::web::io;
-
-pub(crate) const WELCOME_EMBLEM: &str = "welcome-emblem";
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
@@ -163,28 +161,13 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                 ),
         );
     }
-    // Extend into the padding and gap without moving the heading or taking presses.
-    let emblem = rune::effect(viewport::SCENE_EFFECT)
-        .key(WELCOME_EMBLEM)
-        .absolute(-16.0, -16.0)
-        .size(88.0, 88.0)
-        .a11y_hidden();
-    let emblem = if s.reduced_motion.get() {
-        emblem.inert()
-    } else {
-        // The compositor reads Rune's pointer directly, including when it leaves the slot.
-        emblem
-            .on_pointer_move_any(|_, tx| tx.live_only())
-            .on_hover_change_any(|_, tx| tx.live_only())
-            .wheel_passes_below()
-    };
     let content = col()
         .w_full()
         .max_w(560.0)
         .items_center()
         .gap(16.0)
         .padding(16.0)
-        .child(el().size(56.0, 56.0).child(emblem))
+        .child(welcome_emblem(s))
         .child(
             col()
                 .items_center()

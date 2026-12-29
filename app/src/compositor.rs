@@ -1,4 +1,3 @@
-#[cfg(target_arch = "wasm32")]
 mod emblem;
 #[cfg(not(target_arch = "wasm32"))]
 mod sky;
@@ -20,6 +19,7 @@ use crate::app::GpuResources;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::preferences_ui::SKY;
 use crate::render::upload::OwnedBuffer;
+use crate::viewer_ui::WELCOME_EMBLEM;
 use crate::viewport::{SCENE_EFFECT, VIEWPORT};
 
 #[derive(Default)]
@@ -28,7 +28,6 @@ pub(crate) struct ViewerCompositor {
     blit: Option<Blit>,
     #[cfg(target_arch = "wasm32")]
     gpu: Option<crate::app::GpuSlot>,
-    #[cfg(target_arch = "wasm32")]
     emblem: Option<emblem::Emblem>,
     #[cfg(not(target_arch = "wasm32"))]
     sky: Option<sky::Sky>,
@@ -58,6 +57,7 @@ impl Compositor<App> for ViewerCompositor {
         if self.device != Some(device_key) {
             self.device = Some(device_key);
             self.blit = None;
+            self.emblem = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.sky = None;
@@ -65,7 +65,6 @@ impl Compositor<App> for ViewerCompositor {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                self.emblem = None;
                 self.gpu = Some(frame.rt.state.gpu.clone());
             }
             frame.rt.state.set_gpu(frame.device, frame.queue);
@@ -75,8 +74,7 @@ impl Compositor<App> for ViewerCompositor {
             return;
         }
         let Some((rect, _)) = frame.rt.presented(VIEWPORT) else {
-            #[cfg(target_arch = "wasm32")]
-            if let Some((rect, _)) = frame.rt.presented(crate::view::WELCOME_EMBLEM) {
+            if let Some((rect, _)) = frame.rt.presented(WELCOME_EMBLEM) {
                 let emblem = self
                     .emblem
                     .get_or_insert_with(|| emblem::Emblem::new(frame));
@@ -90,10 +88,7 @@ impl Compositor<App> for ViewerCompositor {
             frame.draw_ui();
             return;
         };
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.emblem = None;
-        }
+        self.emblem = None;
         let [_, _, width, height] = rect;
         let scale = frame.rt.env().scale;
         if width < 1.0 || height < 1.0 {

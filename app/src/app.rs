@@ -519,7 +519,6 @@ pub(crate) struct App {
     /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
     oversized: HashMap<Source, FileVersion>,
     pub(crate) images: Option<rune::ImageCache>,
-    pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
     file_watch: FileWatch,
     pub(crate) pack_library: TexturePackLibrary,
@@ -661,7 +660,6 @@ impl App {
             oversized: HashMap::new(),
             parsed_packs,
             images: None,
-            logo: None,
             cache_dir,
             file_watch: FileWatch::default(),
             pack_library,
@@ -696,9 +694,7 @@ impl App {
     }
 
     pub(crate) fn setup(&mut self, wake: Waker) {
-        let images = rune::ImageCache::new(wake.clone());
-        self.logo = Some(images.load(resources::APP_ICON));
-        self.images = Some(images);
+        self.images = Some(rune::ImageCache::new(wake.clone()));
         let dispatch = Dispatch {
             send: self.send.clone(),
             wake,

@@ -4,7 +4,9 @@
 use rune::wgpu;
 
 use crate::render::camera::Camera;
-use crate::render::math::{Mat4, Vec3, add3, sub3};
+use crate::render::math::{Mat4, Vec3};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::math::{add3, sub3};
 use crate::render::sun;
 
 const VALUES: usize = 44;
@@ -12,6 +14,7 @@ const VALUES: usize = 44;
 const PIECES: u32 = 192;
 const CUBE_VERTICES: u32 = 36;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct DaylightView {
     /// The orbit's centre in source space.
     pub centre: Vec3,
@@ -37,6 +40,7 @@ pub(crate) struct DaylightFrame {
 }
 
 impl DaylightFrame {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new(camera: &Camera, view: &DaylightView) -> Self {
         let frame = camera.frame_camera(false);
         let [right, up] = camera.lens();

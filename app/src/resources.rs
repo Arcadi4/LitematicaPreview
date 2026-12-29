@@ -22,6 +22,7 @@ pub(crate) const VANILLA_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR")
 /// Mojang sun and full moon, cropped to their luminous discs from the Minecraft Wiki
 /// [sun](https://minecraft.wiki/w/File:EnvSprite_sun.png) and
 /// [moon](https://minecraft.wiki/w/File:EnvSprite_full-moon.png) sprites.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
 pub(crate) const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.png"));

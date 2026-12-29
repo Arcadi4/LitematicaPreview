@@ -581,6 +581,7 @@ impl WorldSettings {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum TabShortcut {
     Close,
     Previous,
@@ -589,6 +590,7 @@ pub(crate) enum TabShortcut {
     Index(usize),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TabShortcut {
     fn find(platform: KeyPlatform, matches: impl Fn(Chord) -> bool) -> Option<Self> {
         let primary = |key| Chord::new(ChordKey::Char(key)).with(ChordMod::Primary);
@@ -780,6 +782,7 @@ impl Preferences {
             .find(|&action| self.keys(action).contains(&KeyChord::Hold(hold)))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn tab_shortcut(&self, event: &KeyEvent, tx: &Tx) -> Option<TabShortcut> {
         let shortcut = TabShortcut::find(tx.key_platform(), |chord| chord.matches_tx(event, tx))?;
         // Explicit bindings saved before tab shortcuts existed take precedence.
@@ -844,6 +847,7 @@ impl Preferences {
         if self.keys(action).iter().any(|bound| bound.conflicts(key)) {
             return Ok(());
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if action.mode() == Mode::Preview
             && let KeyChord::Chord(chord) = key
         {

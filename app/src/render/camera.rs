@@ -631,6 +631,7 @@ impl Camera {
     }
 
     /// Where a point in front of the eye appears, from -1 to 1 rightward and upward.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn project(&self, point: Vec3) -> [f32; 2] {
         let FrameCamera {
             view_projection: m,

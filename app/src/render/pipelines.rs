@@ -10,6 +10,7 @@
 //!   once and translucent layers still stack in blend order.
 
 use crate::preferences::WorldSettings;
+use crate::render::Shared;
 use crate::render::camera::{Camera, FrameCamera};
 use crate::render::daylight::Daylight;
 use crate::render::scene::ColumnTransition;
@@ -17,7 +18,7 @@ use crate::render::sun::{SHADOW_SIDE, ShadowView};
 use crate::render::upload::{OwnedBuffer, OwnedView};
 use litematica_preview_core::{SHADER_VERTEX_STRIDE, VERTEX_STRIDE};
 use rune::wgpu;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 /// Uniform byte length of the shader `Camera` struct: `mat4x4<f32>` plus the
 /// 16-aligned offset and section vector.
@@ -535,14 +536,15 @@ impl TerrainPipelines {
 /// Compiled pipelines and the state they share, cheap to clone.
 #[derive(Clone)]
 pub struct Pipelines {
-    views: Arc<Views>,
+    views: Shared<Views>,
     /// Compiled by the first scene with a sky.
-    daylight: Arc<OnceLock<Daylight>>,
+    daylight: Shared<OnceLock<Daylight>>,
     depth_format: wgpu::TextureFormat,
     camera_layout: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
     part_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
+    #[cfg(not(target_arch = "wasm32"))]
     motion_layout: wgpu::BindGroupLayout,
     pub(super) settled: wgpu::BindGroup,
     #[cfg(target_arch = "wasm32")]
@@ -556,7 +558,7 @@ pub struct Pipelines {
     compact: MeshPipelines,
     float: MeshPipelines,
     /// Compiled by [`Self::prepare`]; most sessions never use a shader pack.
-    shaded: Arc<OnceLock<MeshPipelines>>,
+    shaded: Shared<OnceLock<MeshPipelines>>,
 }
 
 impl Pipelines {
@@ -764,12 +766,13 @@ impl Pipelines {
             depth_format,
             camera_layout,
             shadow_sampler,
-            views: Arc::new(views),
-            daylight: Arc::default(),
+            views: Shared::new(views),
+            daylight: Shared::default(),
             #[cfg(not(target_arch = "wasm32"))]
             terrain: TerrainPipelines::new(&compiler, device, queue, &part_layout),
             part_layout,
             texture_layout,
+            #[cfg(not(target_arch = "wasm32"))]
             motion_layout,
             settled,
             #[cfg(target_arch = "wasm32")]
@@ -780,11 +783,12 @@ impl Pipelines {
             compiler,
             compact,
             float,
-            shaded: Arc::default(),
+            shaded: Shared::default(),
         }
     }
 
     /// The same pipelines with cameras, environment and shadow map of their own.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sibling(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let views = Views::new(
             device,
@@ -794,7 +798,7 @@ impl Pipelines {
             &self.shadow_sampler,
         );
         Self {
-            views: Arc::new(views),
+            views: Shared::new(views),
             ..self.clone()
         }
     }
@@ -810,6 +814,7 @@ impl Pipelines {
             .sibling(device)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn column_motion(
         &self,
         device: &wgpu::Device,
@@ -825,6 +830,7 @@ impl Pipelines {
     }
 
     /// Uploads the blocks that a cut goes through, laid out by `Scene::ground`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn write_ground(&self, queue: &wgpu::Queue, texels: &[u8]) {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {

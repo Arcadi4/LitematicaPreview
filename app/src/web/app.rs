@@ -635,7 +635,7 @@ impl App {
             self.stop_flying();
             self.clear_section_input();
             self.previous_view = Some(PreviousView {
-                camera: std::mem::replace(&mut self.camera, Camera::new()),
+                camera: std::mem::take(&mut self.camera),
                 info: self.info.take(),
                 bounds: self.bounds.take(),
                 materials: std::mem::take(&mut self.materials),

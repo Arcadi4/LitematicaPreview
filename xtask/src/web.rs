@@ -192,6 +192,13 @@ fn build() -> Result<PathBuf> {
         .arg(wasm))
     .context("Install wasm-bindgen-cli matching the wasm-bindgen version in Cargo.lock")?;
     copy_rune_assets(&root, &bundle)?;
+    for (source, name) in [
+        ("LICENSE", "LitematicaPreview-LICENSE.txt"),
+        ("app/icons/LICENSE", "Fluent-Icons-LICENSE.txt"),
+        ("app/fonts/OFL.txt", "NotoSansSC-OFL.txt"),
+    ] {
+        fs::copy(root.join(source), bundle.join(name))?;
+    }
     fs::copy(root.join("assets/app.ico"), bundle.join("app.ico"))?;
     let wasm_bytes = fs::metadata(bundle.join("viewer_bg.wasm"))?.len();
 

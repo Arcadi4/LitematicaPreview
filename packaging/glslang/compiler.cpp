@@ -2,10 +2,15 @@
 #include <glslang/Public/resource_limits_c.h>
 #include <memory>
 
+EM_JS(void, startup_error, (), {
+    shaderResult = new Error('glslang did not start');
+});
+
 EM_JS(void, shader_error, (const char* message, const char* log, const char* debug), {
     let detail = UTF8ToString(message);
     if (log) detail += ': Log:\n' + UTF8ToString(log) + '\nDebugLog:\n' + UTF8ToString(debug);
     shaderResult = new Error(detail);
+    shaderResult.name = 'ShaderError';
 });
 
 EM_JS(void, shader_words, (const unsigned* words, size_t count), {
@@ -27,7 +32,7 @@ static glslang_resource_t resource_limits() {
 extern "C" void compile_shader(unsigned stage, const char* text) {
     static const bool initialized = glslang_initialize_process();
     if (!initialized) {
-        return shader_error("glslang did not start", nullptr, nullptr);
+        return startup_error();
     }
 
     static const auto limits = resource_limits();

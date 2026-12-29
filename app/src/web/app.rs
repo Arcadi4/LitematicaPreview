@@ -23,7 +23,8 @@ use crate::render::context::{LiveScene, RenderError};
 use crate::resources::Demo;
 use crate::section::{Bounds, LayerRange, Mode, Rail};
 use crate::view;
-use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
+use crate::viewport::flight::FlightKey;
+use crate::viewport::{self, Viewport};
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
 
@@ -351,7 +352,7 @@ impl App {
         self.loader.cancel();
         self.stop_flying();
         self.reset_camera();
-        self.close_menus();
+        self.close_view_menus();
         self.info = None;
         self.materials = Materials::default();
         self.active = None;
@@ -463,7 +464,7 @@ impl App {
             gpu.building = None;
         }
         if let Some(view) = self.previous_view.take() {
-            self.close_menus();
+            self.close_view_menus();
             self.stop_flying();
             self.rail_input.reset();
             self.camera = view.camera;
@@ -647,7 +648,7 @@ impl App {
         if self.pending.is_some() && !batch.parts.is_empty() && self.previous_view.is_none() {
             let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
             drop(slot);
-            self.close_menus();
+            self.close_view_menus();
             self.stop_flying();
             self.rail_input.reset();
             self.previous_view = Some(PreviousView {
@@ -844,35 +845,6 @@ impl App {
         self.camera.set_grid(self.grid);
     }
 
-    fn close_menus(&mut self) {
-        self.camera_menu.close();
-        self.view_menu.close();
-        self.texture_menu.close();
-        self.demo_menu.close();
-        self.language_menu.close();
-    }
-
-    pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
-        if self.spectator {
-            self.release_flight(tx);
-        } else if self.info.is_some() {
-            self.close_materials(tx);
-            self.camera.set_sensitivity(self.preferences.sensitivity);
-            self.camera.enter_flight(self.preferences.fov);
-            self.spectator = true;
-            self.close_menus();
-            tx.focus(VIEWPORT, false);
-        }
-    }
-
-    pub(crate) fn stop_flying(&mut self) {
-        if self.spectator {
-            self.camera.leave_flight(|_, _| None);
-            self.spectator = false;
-            self.movement.clear();
-        }
-    }
-
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.flight_key(event, tx) {
             return true;
@@ -898,6 +870,25 @@ impl App {
 }
 
 impl Viewport for App {
+    fn flight_camera(&mut self) -> Option<&mut Camera> {
+        self.info.as_ref()?;
+        Some(&mut self.camera)
+    }
+
+    fn leave_flight(&mut self) {
+        self.camera.leave_flight(|_, _| None);
+    }
+
+    fn view_menus(&mut self) -> impl IntoIterator<Item = &mut MenuState> {
+        [
+            &mut self.camera_menu,
+            &mut self.view_menu,
+            &mut self.texture_menu,
+            &mut self.demo_menu,
+            &mut self.language_menu,
+        ]
+    }
+
     fn camera_mut(&mut self) -> Option<&mut Camera> {
         self.camera.has_bounds().then_some(&mut self.camera)
     }

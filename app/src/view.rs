@@ -24,7 +24,7 @@ use crate::viewer_ui::{
     caption, drop_overlay, overlay_fade, page_transition, stage_rail, toast_entry, toast_right,
     view_options, welcome_content,
 };
-use crate::viewport::{self, viewport_overlay};
+use crate::viewport::{self, toolbar, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -742,7 +742,7 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     if s.spectator
         && let Some(camera) = active
     {
-        return viewport::flight_controls(kit, camera, shortcut);
+        return toolbar::flight_controls(kit, camera, shortcut);
     }
     let options = view_options(
         s,
@@ -764,14 +764,14 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         PackKind::Shader,
         layers,
     ));
-    viewport::Toolbar {
+    toolbar::Toolbar {
         camera: active,
         loaded,
         compact: false,
         grid: (!s.streaming()).then_some(s.grid),
         options,
         textures,
-        shaders: Some(viewport::ShaderControls {
+        shaders: Some(toolbar::ShaderControls {
             control: shaders,
             active: s.shader_packs.active.is_some(),
         }),

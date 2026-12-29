@@ -19,7 +19,7 @@ use crate::viewer_ui::{
     caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
     welcome_content,
 };
-use crate::viewport::{self, CAPTION_INSET, viewport_overlay};
+use crate::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
 use crate::web::io;
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -273,7 +273,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let shortcut = |action: Action| s.preferences.binding(action).label();
     let scene = viewport::stage(s.spectator).mount_whole();
     if s.spectator {
-        let footer = viewport::flight_controls(kit, &s.camera, shortcut, cx.pointer_locked());
+        let footer = toolbar::flight_controls(kit, &s.camera, shortcut, cx.pointer_locked());
         return viewport::preview(scene, col(), None, None, footer);
     }
     let options = view_options(
@@ -294,7 +294,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     } else {
         None
     };
-    let footer = viewport::Toolbar {
+    let footer = toolbar::Toolbar {
         camera: Some(&s.camera),
         loaded: true,
         compact: width < if kit.touch_controls() { 520.0 } else { 400.0 },

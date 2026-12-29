@@ -156,13 +156,30 @@ async function failedReplacement(page) {
 }
 
 async function spectator(page) {
-  const hint = page.getByText(/^Click to look/);
+  const hint = page.getByText(/Drag to look/);
   await button(page, "Spectator mode").click({ force: true });
   await hint.waitFor({ state: "attached" });
+  await page.bringToFront();
+  const before = await frame(page, "Spectator view before dragging");
+  // Deny one request even where Chromium grants real pointer lock (Linux).
+  await page.evaluate(() => {
+    HTMLCanvasElement.prototype.requestPointerLock = async () => {
+      delete HTMLCanvasElement.prototype.requestPointerLock;
+      throw new DOMException("Pointer lock denied", "NotAllowedError");
+    };
+  });
+  await page.mouse.move(512, 352);
+  await page.mouse.down();
+  await page.mouse.move(592, 352, { steps: 8 });
+  await page.mouse.up();
+  assert.ok(await page.evaluate(() => !document.pointerLockElement &&
+    !Object.hasOwn(HTMLCanvasElement.prototype, "requestPointerLock")),
+    "expected the canvas to request pointer lock and be refused");
+  await frame(page, "Dragging turns the spectator camera without pointer lock", before);
+
   await page.evaluate(() => {
     document.addEventListener("pointerlockerror", () => { window.lockDenied = true; }, { once: true });
   });
-  await page.bringToFront();
   await page.mouse.click(512, 352);
   await page.waitForFunction(() => document.pointerLockElement || window.lockDenied);
   if (await page.evaluate(() => document.pointerLockElement instanceof HTMLCanvasElement)) {

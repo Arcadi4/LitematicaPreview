@@ -10,7 +10,7 @@ use crate::preview::vanilla_pack;
 
 pub(crate) fn display_name(id: &str) -> String {
     static NAMES: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
-        bincode::deserialize(include_bytes!(concat!(env!("OUT_DIR"), "/block_names.bin")))
+        wincode::deserialize(include_bytes!(concat!(env!("OUT_DIR"), "/block_names.bin")))
             .expect("decode bundled block names")
     });
     let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));

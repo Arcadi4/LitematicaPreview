@@ -19,7 +19,7 @@ fn block_names(pack: &Path) -> Vec<u8> {
         .iter()
         .filter_map(|(key, name)| Some((key.strip_prefix("block.minecraft.")?, name)))
         .collect();
-    bincode::serialize(&names).expect("encode block names")
+    wincode::serialize(&names).expect("encode block names")
 }
 
 fn main() {

@@ -61,8 +61,6 @@ pub fn set_worker_language(chinese: bool) {
     }
 }
 
-// Only commit a new document after its entire request succeeds. A materials
-// request normally has no inputs, but can restore a discarded worker's cache.
 fn with_document<T>(
     data: Option<Vec<u8>>,
     vanilla: Option<Vec<u8>>,
@@ -72,8 +70,10 @@ fn with_document<T>(
         chunk_size: Some(16),
         ..PreviewOptions::default()
     };
-    let pending = data
-        .map(|bytes| {
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(bytes) = data {
+            // A failed replacement can replay the committed Blob on a fresh worker.
+            cache.document = None;
             let source = decode_with_options(&bytes, &decode_limits(), options, || Ok(()))
                 .map_err(|error| {
                     wire::failure(
@@ -83,13 +83,11 @@ fn with_document<T>(
                 })?;
             let bounds =
                 occupied_bounds(&source).map_err(|error| wire::failure("model", &error))?;
-            Ok::<_, JsValue>(Document { source, bounds })
-        })
-        .transpose()?;
-    CACHE.with_borrow_mut(|cache| {
-        let document = pending
+            cache.document = Some(Document { source, bounds });
+        }
+        let document = cache
+            .document
             .as_ref()
-            .or(cache.document.as_ref())
             .ok_or_else(|| wire::failure("model", t!("web_worker.model.none")))?;
         if let Some(bytes) = vanilla {
             cache.packs.colors = None;
@@ -97,11 +95,7 @@ fn with_document<T>(
             cache.packs.vanilla =
                 Some(vanilla_pack(&bytes).map_err(|error| wire::failure("vanilla", &error))?);
         }
-        let result = run(document, &mut cache.packs, options)?;
-        if pending.is_some() {
-            cache.document = pending;
-        }
-        Ok(result)
+        run(document, &mut cache.packs, options)
     })
 }
 

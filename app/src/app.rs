@@ -30,7 +30,8 @@ use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
-use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
+use crate::viewport::flight::FlightKey;
+use crate::viewport::{self, VIEWPORT, Viewport};
 use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
@@ -897,6 +898,32 @@ impl App {
 }
 
 impl Viewport for App {
+    fn flight_camera(&mut self) -> Option<&mut Camera> {
+        if !matches!(self.preview, Preview::Ready(_)) {
+            return None;
+        }
+        self.camera_mut()
+    }
+
+    fn leave_flight(&mut self) {
+        let streamer = self.streamer.as_ref();
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
+            let (ceiling, hidden) = (ceiling(&tab.camera), tab.camera.hidden_liquids());
+            tab.camera
+                .leave_flight(|eye, forward| streamer?.pick(eye, forward, ceiling, hidden));
+        }
+    }
+
+    fn view_menus(&mut self) -> impl IntoIterator<Item = &mut rune_kit::MenuState> {
+        [
+            &mut self.camera_menu,
+            &mut self.view_menu,
+            &mut self.dimension_menu,
+            &mut self.texture_ui.picker,
+            &mut self.shader_ui.packs.picker,
+        ]
+    }
+
     fn preferences(&self) -> &Preferences {
         &self.preferences
     }
@@ -1627,23 +1654,6 @@ impl App {
         self.section_wheel_accum = 0.0;
         self.section_entry = None;
         self.close_view_menus();
-    }
-
-    fn close_view_menus(&mut self) -> bool {
-        let mut closed = false;
-        for menu in [
-            &mut self.camera_menu,
-            &mut self.view_menu,
-            &mut self.dimension_menu,
-            &mut self.texture_ui.picker,
-            &mut self.shader_ui.packs.picker,
-        ] {
-            if menu.is_open() {
-                menu.close();
-                closed = true;
-            }
-        }
-        closed
     }
 
     fn start_preview(&mut self, cached: Option<ParkedPreview>) {
@@ -2553,41 +2563,6 @@ impl App {
             tab.camera.set_section(section);
         }
         self.reground();
-    }
-
-    pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
-        if self.spectator {
-            self.release_flight(tx);
-        } else if matches!(self.preview, Preview::Ready(_)) {
-            let fov = self.preferences.fov;
-            let sensitivity = self.preferences.sensitivity;
-            let Some(camera) = self.camera_mut() else {
-                return;
-            };
-            camera.set_sensitivity(sensitivity);
-            camera.enter_flight(fov);
-            self.close_materials(tx);
-            tx.set_pointer_mode(rune::PointerMode::locked());
-            self.spectator = true;
-            self.close_view_menus();
-            self.look_previous = None;
-            tx.focus(VIEWPORT, false);
-        }
-    }
-
-    pub(crate) fn stop_flying(&mut self) {
-        if !self.spectator {
-            return;
-        }
-        let streamer = self.streamer.as_ref();
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
-            let (ceiling, hidden) = (ceiling(&tab.camera), tab.camera.hidden_liquids());
-            tab.camera
-                .leave_flight(|eye, forward| streamer?.pick(eye, forward, ceiling, hidden));
-        }
-        self.spectator = false;
-        self.movement.clear();
-        self.look_previous = None;
     }
 
     pub(crate) fn open_page(&mut self, page: Page) {

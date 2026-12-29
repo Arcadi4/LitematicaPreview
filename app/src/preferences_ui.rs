@@ -1771,19 +1771,19 @@ mod tests {
         );
 
         app.recording = Some(Action::FlyForward);
-        let shift = PhysicalInput::Key {
-            key: PhysicalKeyCode::ShiftLeft,
+        let ctrl = PhysicalInput::Key {
+            key: PhysicalKeyCode::ControlLeft,
             mods: Mods::default(),
             pressed: true,
             repeat: false,
             text: None,
             consumed_mods: Mods::default(),
         };
-        assert!(record_physical_input(&mut app, &shift, &mut tx));
+        assert!(record_physical_input(&mut app, &ctrl, &mut tx));
         assert_eq!(app.recording, None);
         assert_eq!(
             app.preferences.binding(Action::FlyForward).label(),
-            KeyChord::Hold(HoldKey::Shift).label()
+            KeyChord::Hold(HoldKey::Control).label()
         );
         remove_preferences(&app);
     }

@@ -4267,20 +4267,21 @@ mod tests {
     fn flight_tracks_modifier_keys_and_flags_independently_of_forward_motion() {
         let mut rt = flight_runtime(Preferences::default());
         let start = flight_step(&mut rt);
-        // AppKit sends the key transition before the new flags.
-        let ctrl = PhysicalKeyCode::ControlLeft;
-        rt.physical_input(physical(ctrl, true, Mods::NONE));
         rt.physical_input(PhysicalInput::Modifiers(Mods::CTRL));
+        rt.step_headless(0.0);
+        assert_eq!(flight_step(&mut rt), start);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+        // AppKit sends the key transition before the new flags.
+        let shift = PhysicalKeyCode::ShiftLeft;
+        rt.physical_input(physical(shift, true, Mods::NONE));
+        rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
         rt.step_headless(0.0);
         let down = flight_step(&mut rt);
         assert!(down[1] < start[1]);
         let w = PhysicalKeyCode::KeyW;
         let forward = KeyEvent {
-            key: Key::Command('w'),
-            mods: Mods {
-                cmd: true,
-                ..Mods::CTRL
-            },
+            key: Key::Text("W".into()),
+            mods: Mods::SHIFT,
         };
         rt.key_with(forward, w, Some('w'));
         rt.step_headless(0.0);
@@ -4291,7 +4292,7 @@ mod tests {
             ..Mods::CTRL
         };
         rt.physical_input(PhysicalInput::Modifiers(both));
-        rt.physical_input(physical(ctrl, false, both));
+        rt.physical_input(physical(PhysicalKeyCode::ControlLeft, false, both));
         rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
         rt.step_headless(0.0);
         for _ in 0..5 {
@@ -4300,6 +4301,7 @@ mod tests {
         let still_descending = flight_step(&mut rt);
         let next = flight_step(&mut rt);
         assert!(next[1] < still_descending[1] - 0.5 && next[2] < still_descending[2]);
+        rt.physical_input(physical(shift, false, Mods::SHIFT));
         rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
         for _ in 0..12 {
             flight_step(&mut rt);
@@ -4327,7 +4329,7 @@ mod tests {
     }
 
     #[test]
-    fn rebound_vertical_keys_replace_space_and_both_descent_modifiers() {
+    fn rebound_vertical_keys_replace_space_and_shift() {
         let mut preferences = Preferences::default();
         for (action, letter) in [(Action::FlyUp, 'e'), (Action::FlyDown, 'q')] {
             let event = KeyEvent::from(Key::Text(letter.to_string()));
@@ -4362,9 +4364,15 @@ mod tests {
     }
 
     #[test]
-    fn descending_and_moving_forward_does_not_close_the_tab() {
+    fn custom_control_descent_and_forward_motion_do_not_close_the_tab() {
         let mut app = ready_app(None);
         app.preferences = Preferences::default();
+        app.preferences
+            .assign_binding(
+                Action::FlyDown,
+                crate::preferences::KeyChord::Hold(crate::preferences::HoldKey::Control),
+            )
+            .unwrap();
         let mut tx = Tx::default();
         app.toggle_flying(&mut tx);
         let mods = Mods {

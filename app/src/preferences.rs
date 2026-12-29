@@ -7,7 +7,7 @@
 //!
 //! Bindings are stored as Rune [`Chord`] specs (`"f"`, `"shift+minus"`, `"space"`), so they
 //! follow keyboard layouts through [`Chord::matches_tx`]. A whole modifier held on its own
-//! (Control or Shift for descending in spectator mode) is matched against Rune's
+//! (such as Shift for descending in spectator mode) is matched against Rune's
 //! `Key::Modifier` events and modifier state. A chord without Shift also matches its Shift-held
 //! form, so `f` accepts both `f` and `F`, and `left` accepts Shift+Left, which the viewer
 //! reads as a pan.
@@ -234,7 +234,7 @@ impl Action {
     }
 }
 
-/// A modifier held on its own as a binding, such as Control for descending in spectator mode.
+/// A modifier held on its own as a binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HoldKey {
     Control,
@@ -652,6 +652,8 @@ pub struct Preferences {
     /// The folder that opens in the sidebar at launch.
     pub library_folder: Option<PathBuf>,
     bindings: BTreeMap<String, Binding>,
+    #[serde(default)]
+    bindings_version: u8,
 }
 
 impl Default for Preferences {
@@ -675,6 +677,7 @@ impl Default for Preferences {
             shader_time: DEFAULT_SHADER_TIME,
             library_folder: None,
             bindings,
+            bindings_version: 1,
         }
     }
 }
@@ -729,27 +732,10 @@ impl Preferences {
         result.map_err(|error| t!("settings.error.save", error = error))
     }
 
-    fn stored_keys(&self, action: Action) -> &[KeyChord] {
+    fn keys(&self, action: Action) -> &[KeyChord] {
         self.bindings
             .get(action.key())
             .map_or(&[], |binding| &binding.keys)
-    }
-
-    fn keys(&self, action: Action) -> &[KeyChord] {
-        const CTRL: KeyChord = KeyChord::Hold(HoldKey::Control);
-        const SHIFT: KeyChord = KeyChord::Hold(HoldKey::Shift);
-        let keys = self.stored_keys(action);
-        // Keep Shift assignable and give saved default controls the same alias as new ones.
-        if action == Action::FlyDown
-            && keys == [CTRL]
-            && !SPECTATOR_ACTIONS
-                .iter()
-                .any(|&other| self.stored_keys(other).contains(&SHIFT))
-        {
-            &[CTRL, SHIFT]
-        } else {
-            keys
-        }
     }
 
     pub fn binding(&self, action: Action) -> Binding {
@@ -858,11 +844,7 @@ impl Preferences {
             if *other == action {
                 continue;
             }
-            if self
-                .stored_keys(*other)
-                .iter()
-                .any(|bound| bound.conflicts(key))
-            {
+            if self.keys(*other).iter().any(|bound| bound.conflicts(key)) {
                 return Err(Conflict {
                     used_by: other.title(),
                 });
@@ -931,6 +913,18 @@ impl Preferences {
     /// Fills in shipped bindings that a file predates and resolves overlaps that a hand-edited
     /// file introduced. The first action in canonical order keeps a key.
     fn normalized(mut self) -> Self {
+        if self.bindings_version == 0 {
+            // Only migrate the old default if Shift is free. Later Ctrl rebindings are intentional.
+            if self.keys(Action::FlyDown) == [KeyChord::Hold(HoldKey::Control)]
+                && self.flight_modifier(HoldKey::Shift).is_none()
+            {
+                self.bindings.insert(
+                    Action::FlyDown.key().to_owned(),
+                    default_binding(Action::FlyDown),
+                );
+            }
+            self.bindings_version = 1;
+        }
         self.set_sensitivity(self.sensitivity);
         self.set_fov(self.fov);
         self.world = self.world.sanitized();
@@ -976,7 +970,7 @@ fn default_binding(action: Action) -> Binding {
         Action::FlyLeft => "a",
         Action::FlyRight => "d",
         Action::FlyUp => "space",
-        Action::FlyDown => "ctrl",
+        Action::FlyDown => "shift",
     };
     Binding::parse(spec)
 }
@@ -1152,7 +1146,7 @@ mod tests {
         );
         assert!(preferences.binding(Action::FlyDown).matches(
             &event(Key::Modifier {
-                modifier: Modifier::ControlLeft,
+                modifier: Modifier::ShiftLeft,
                 pressed: true
             }),
             &tx
@@ -1226,7 +1220,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_descends_with_saved_defaults_but_yields_to_a_spectator_rebinding() {
+    fn saved_descent_defaults_migrate_once_without_overwriting_custom_controls() {
         let mut preferences: Preferences =
             serde_json::from_str(r#"{"bindings":{"flyDown":"ctrl"}}"#).unwrap();
         preferences = preferences.normalized();
@@ -1242,15 +1236,24 @@ mod tests {
             preferences.flight_action(&shift, &tx),
             Some(Action::FlyDown)
         );
+        assert_eq!(preferences.flight_modifier(HoldKey::Control), None);
         preferences
-            .assign_binding(Action::FlyForward, key_chord(&shift).unwrap())
+            .assign_binding(Action::FlyDown, KeyChord::Hold(HoldKey::Control))
             .unwrap();
         let saved = serde_json::to_vec(&preferences).unwrap();
         let loaded = serde_json::from_slice::<Preferences>(&saved)
             .unwrap()
             .normalized();
-        assert_eq!(loaded.flight_action(&shift, &tx), Some(Action::FlyForward));
-        assert!(!loaded.binding(Action::FlyDown).matches(&shift, &tx));
+        assert_eq!(loaded.flight_action(&shift, &tx), None);
+        let custom: Preferences =
+            serde_json::from_str(r#"{"bindings":{"flyDown":"ctrl","flyForward":"shift"}}"#)
+                .unwrap();
+        let custom = custom.normalized();
+        assert_eq!(custom.flight_action(&shift, &tx), Some(Action::FlyForward));
+        assert_eq!(
+            custom.flight_modifier(HoldKey::Control),
+            Some(Action::FlyDown)
+        );
         assert_eq!(
             loaded.flight_modifier(HoldKey::Control),
             Some(Action::FlyDown)

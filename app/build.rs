@@ -24,7 +24,9 @@ fn block_names(pack: &Path) -> Vec<u8> {
 
 fn main() {
     let out = std::env::var_os("OUT_DIR").unwrap();
-    rune_i18n::codegen::generate(Path::new("i18n"), Path::new(&out))
+    // Both the browser UI and its mesh worker need translations before their first frame.
+    let options = rune_i18n::codegen::Options::new().with_later(false);
+    rune_i18n::codegen::generate_with(Path::new("i18n"), Path::new(&out), options)
         .expect("embed the interface translations");
     let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
     println!("cargo:rerun-if-changed={}", pack.display());

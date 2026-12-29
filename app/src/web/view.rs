@@ -1,13 +1,12 @@
 //! Browser shell for the shared Rune schematic viewport.
 
-use rune::{Cx, El, TextStyle, Tx, col, el, row, text};
+use rune::{Cx, El, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     Placement, Spinner, Toast, ToastRegion,
 };
 
 use crate::app::App;
-use crate::formats;
 use crate::i18n::Language;
 use crate::icons::Icon;
 use crate::layer_rail::RAIL_INSET;
@@ -17,19 +16,22 @@ use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
 use crate::section;
 use crate::viewer_ui::{
-    drop_overlay, liquid_items, stage_rail, toast_entry, toast_right, welcome_emblem,
+    caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
+    welcome_content,
 };
-use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
+use crate::viewport::{self, CAPTION_INSET, viewport_overlay};
 use crate::web::io;
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
     let kit = Kit::neutral(s.preferences.theme.is_dark(cx.system_dark()));
     let mut layers = vec![toasts(s, cx, &kit)];
+    let touch_kit = cx.touch_controls().then(|| kit.with_touch_controls(true));
+    let controls = touch_kit.as_ref().unwrap_or(&kit);
     let content = if s.info.is_some() {
-        stage(s, cx, &kit, &mut layers)
+        stage(s, cx, controls, &kit, &mut layers).transition(rune::Transition::none())
     } else {
-        welcome(s, &kit, cx.window_height())
+        welcome(s, controls, cx).transition(page_transition())
     };
     let mut viewer = col()
         .key("viewer")
@@ -38,8 +40,16 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(kit.c.bg_base)
         .on_key_up(App::key_up)
         .child(content);
+    if !s.presented {
+        viewer = viewer.on_mount_any(|tx| {
+            tx.after_presented(|s: &mut App, _, tx| {
+                s.presented = true;
+                tx.animated();
+            });
+        });
+    }
     if s.info.is_none() {
-        viewer = viewer.child(language_menu(s, &kit, &mut layers).pin(
+        viewer = viewer.child(language_menu(s, controls, &mut layers).pin(
             None,
             Some(12.0),
             Some(12.0),
@@ -112,7 +122,7 @@ fn clear_pack(s: &mut App) {
     s.clear_pack();
 }
 
-fn welcome(s: &App, kit: &Kit, height: f32) -> El {
+fn welcome(s: &App, kit: &Kit, cx: &Cx<App>) -> El {
     let mut demos = col()
         .key("demos")
         .w_full()
@@ -162,36 +172,9 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                 ),
         );
     }
-    let content = col()
-        .w_full()
-        .max_w(560.0)
-        .items_center()
-        .gap(16.0)
-        .padding(16.0)
-        .child(welcome_emblem(s))
-        .child(
-            col()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("Litematica Preview")
-                        .role("heading")
-                        .level(1)
-                        .font(TextStyle {
-                            size: 22.0,
-                            weight: 600.0,
-                            line_height: 28.0,
-                            ..kit.ty.ui_medium
-                        })
-                        .color(kit.c.text_base),
-                )
-                .child(
-                    text(t!("web.welcome.drop"))
-                        .font(kit.ty.ui)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                ),
-        )
+    let actions = row()
+        .gap(8.0)
+        .center_y()
         .child(
             Button::new(t!("web.open"))
                 .icon(Icon::OpenFiles.glyph())
@@ -202,19 +185,28 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                 .key("open-file"),
         )
         .child(
-            text(formats::EXTENSIONS.join("   "))
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap(),
-        )
+            Button::new(t!("view.textures.title"))
+                .icon(Icon::BoxMultiple.glyph())
+                .control_size(ControlSize::Large)
+                .help(t!("web.options.open_pack"))
+                .on_press(pick(true))
+                .build(kit)
+                .key("open-textures"),
+        );
+    let examples = col()
+        .w_full()
+        .items_center()
+        .gap(12.0)
         .children(s.pack_name().map(|name| {
             row()
                 .center_y()
+                .max_w(280.0)
                 .gap(6.0)
                 .child(
                     text(name)
                         .font(kit.ty.small)
                         .color(kit.c.text_base)
+                        .min_w(0.0)
                         .truncate()
                         .shrink(),
                 )
@@ -230,7 +222,6 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
             text(t!("web.examples.title"))
                 .role("heading")
                 .level(2)
-                .mt(8.0)
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_muted),
         )
@@ -240,18 +231,35 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                 .font(kit.ty.small)
                 .color(kit.c.text_faint),
         );
-    // Center when there is room; keep the first action reachable on short screens.
-    let page = col().key("welcome").w_full().h_full().items_center();
-    if height >= 560.0 {
-        page.center().child(content)
-    } else {
-        kit.scroll_bar(
-            page.scroll(rune::ScrollSpec {
+    let ready = s.presented || s.reduced_motion.get();
+    let height = cx.window_height();
+    // Let the last example scroll clear of notifications without recentering on progress.
+    let clearance = match (
+        cx.layout_with("welcome-content", |r| r[1] + r[3]),
+        cx.layout_with("demos", |r| r[1] + r[3]),
+        cx.layout_with("toast-region", |r| r[1]),
+    ) {
+        (Some(end), Some(bottom), Some(toast)) => (height - toast + 16.0 - (end - bottom)).max(0.0),
+        _ => 0.0,
+    };
+    let content = welcome_content(s, kit, t!("web.welcome.drop"), actions, examples, ready)
+        .key("welcome-content")
+        .max_w(560.0)
+        .min_h(height)
+        .padding(16.0)
+        .center();
+    kit.scroll_bar(
+        col()
+            .key("welcome")
+            .w_full()
+            .h_full()
+            .items_center()
+            .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
-            .child(content),
-        )
-    }
+            .child(content)
+            .children((clearance > 0.0).then(|| el().h(clearance).inert())),
+    )
 }
 
 fn show_rail(s: &App, width: f32) -> bool {
@@ -260,50 +268,48 @@ fn show_rail(s: &App, width: f32) -> bool {
     !s.spectator && (!s.materials.open || width >= side_by_side)
 }
 
-fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
+fn stage(s: &App, cx: &Cx<App>, kit: &Kit, panel_kit: &Kit, layers: &mut Vec<El>) -> El {
     let shortcut = |action: Action| s.preferences.binding(action).label();
-    let scene = viewport::stage(s.spectator);
+    let scene = viewport::stage(s.spectator).mount_whole();
     if s.spectator {
         let footer = viewport::flight_controls(kit, &s.camera, shortcut, cx.pointer_locked());
         return viewport::preview(scene, col(), None, None, footer);
     }
-    let camera = viewport::camera_controls(kit, false, shortcut)
-        .child(control_divider(kit))
-        .child(viewport::camera_menu(
-            s,
-            kit,
-            layers,
-            Some(&s.camera),
-            true,
-            false,
-        ))
-        .child(viewport::spectator_button(
-            kit,
-            true,
-            shortcut(Action::ToggleSpectator),
-        ));
-    let appearance = viewport_overlay(kit)
-        .key("appearance-controls")
-        .role("group")
-        .label(t!("view.appearance"))
-        .gap(2.0)
-        .child(viewport::grid_toggle(kit, s.grid))
-        .child(options(s, kit, layers));
+    let options = view_options(
+        s,
+        kit,
+        layers,
+        s.camera.hidden_liquids(),
+        |s, liquid| {
+            let mut hidden = s.camera.hidden_liquids();
+            hidden.toggle(liquid);
+            s.camera.set_hidden_liquids(hidden);
+        },
+        |menu| theme_items(s, menu),
+    );
     let width = cx.window_width();
     let rail = if show_rail(s, width) {
         stage_rail(s, cx, kit)
     } else {
         None
     };
-    let footer = viewport::footer()
-        .child(camera)
-        .child(el().grow(1.0).inert())
-        .child(appearance);
+    let footer = viewport::Toolbar {
+        camera: Some(&s.camera),
+        loaded: true,
+        compact: width < if kit.touch_controls() { 520.0 } else { 400.0 },
+        grid: Some(s.grid),
+        options,
+        textures: texture_menu(s, kit, layers),
+        shaders: None,
+    }
+    .build(s, kit, layers);
     viewport::preview(
         scene,
-        col().child(header(s, kit, width, layers)),
+        col()
+            .transition(page_transition())
+            .child(header(s, kit, width, layers)),
         rail,
-        materials_ui::panel(s, kit),
+        materials_ui::panel(s, panel_kit),
         footer,
     )
 }
@@ -356,11 +362,9 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .key("open-file"),
         )
         .child(demos.build(kit, layers));
-    let mut caption = viewport_overlay(kit)
+    let mut metadata = viewport_overlay(kit)
         .key("preview-metadata")
         .gap(8.0)
-        .shrink()
-        .min_w(0.0)
         .child(
             text(s.name().unwrap_or_default())
                 .font(kit.ty.small_medium)
@@ -371,9 +375,9 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
         );
     if let Some(info) = &s.info {
         let blocks = t!("view.blocks", count = number(info.block_count as u64));
-        caption = caption.child(materials_ui::block_count(s, kit, blocks));
+        metadata = metadata.child(materials_ui::block_count(s, kit, blocks));
         if width >= 620.0 {
-            caption = caption.child(
+            metadata = metadata.child(
                 text(t!("view.triangles", count = number(info.triangle_count)))
                     .font(kit.ty.small)
                     .color(kit.c.text_muted)
@@ -396,34 +400,45 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("save-image"),
         );
-    row()
-        .key("preview-header")
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(files)
-        .child(caption)
-        .child(el().grow(1.0).inert())
-        .child(export)
+    let actions = row().w_full().center_y().gap(6.0).child(files);
+    let spacer = el().grow(1.0).inert();
+    if kit.touch_controls() && width < 440.0 {
+        col()
+            .key("preview-header")
+            .w_full()
+            .items_start()
+            .child(actions.child(spacer).child(export))
+            .child(caption(metadata).max_w_full())
+    } else {
+        actions
+            .key("preview-header")
+            .child(caption(metadata))
+            .child(spacer)
+            .child(export)
+    }
 }
 
-fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let hidden = s.camera.hidden_liquids();
+fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let title = t!("view.textures.title");
     let pack_name = s.pack_name();
-    let trigger = IconButton::new(Icon::Eye.glyph())
-        .variant(IconButtonVariant::GhostMuted)
+    let trigger = Button::new(title)
+        .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label(t!("view.options.title"))
-        .help(t!("web.options.choose"))
-        .expanded(s.options_menu.is_open())
-        .pressed(hidden.any() || pack_name.is_some())
-        .build(kit);
-    let mut menu = Menu::new("view-options")
-        .label(t!("view.options.title"))
+        .trailing(icon(kit.glyph.chevron_up, 12.0).color(kit.c.icon_muted))
+        .help(t!("view.textures.choose"))
+        .expanded(s.texture_menu.is_open())
+        .pressed(pack_name.is_some())
+        .build(kit)
+        .px(6.0)
+        .key("toggle-textures");
+    let mut menu = Menu::new("texture-picker")
+        .label(title)
         .placement(Placement::TopEnd)
+        .boundary(viewport::VIEWPORT)
+        .max_width(288.0)
         .trigger(trigger)
-        .open_state(&s.options_menu, |s: &mut App| &mut s.options_menu);
-    if s.options_menu.is_open() {
+        .open_state(&s.texture_menu, |s: &mut App| &mut s.texture_menu);
+    if s.texture_menu.is_open() {
         menu = menu.item(
             MenuItem::new(t!("web.options.open_pack"))
                 .key("import-pack")
@@ -438,34 +453,39 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                     .on_select(clear_pack),
             );
         }
-        menu = liquid_items(menu.separator(), hidden, |s, liquid| {
-            let mut hidden = s.camera.hidden_liquids();
-            hidden.toggle(liquid);
-            s.camera.set_hidden_liquids(hidden);
-        });
-        menu = menu
-            .separator()
-            .group_label(t!("preferences.appearance.theme"));
-        for (key, label, theme) in [
-            ("System", t!("preferences.appearance.system"), Theme::System),
-            ("Light", t!("preferences.appearance.light"), Theme::Light),
-            ("Dark", t!("preferences.appearance.dark"), Theme::Dark),
-        ] {
-            menu = menu.item(
-                MenuItem::new(label)
-                    .key(key)
-                    .radio(s.preferences.theme == theme)
-                    .on_select(move |s: &mut App| s.set_theme(theme)),
-            );
-        }
     }
     menu.build(kit, layers)
+}
+
+fn theme_items(s: &App, mut menu: Menu) -> Menu {
+    menu = menu
+        .separator()
+        .group_label(t!("preferences.appearance.theme"));
+    for (key, label, theme) in [
+        ("System", t!("preferences.appearance.system"), Theme::System),
+        ("Light", t!("preferences.appearance.light"), Theme::Light),
+        ("Dark", t!("preferences.appearance.dark"), Theme::Dark),
+    ] {
+        menu = menu.item(
+            MenuItem::new(label)
+                .key(key)
+                .radio(s.preferences.theme == theme)
+                .on_select(move |s: &mut App| s.set_theme(theme)),
+        );
+    }
+    menu
 }
 
 fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     let right = toast_right(cx, 16.0);
     let width = (cx.window_width() - right - 16.0).min(320.0);
-    let bottom = if s.info.is_some() { 56.0 } else { 16.0 };
+    let bottom = if s.info.is_none() {
+        16.0
+    } else if cx.touch_controls() {
+        68.0
+    } else {
+        56.0
+    };
     let mut region = ToastRegion::new().pin(None, None, Some(right), Some(bottom));
     let entry = |toast: Toast| toast_entry(toast.build(kit));
     let alert = |key: &str, message: &str| {

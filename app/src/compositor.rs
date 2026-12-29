@@ -17,6 +17,7 @@ use crate::app::App;
 use crate::app::GpuResources;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::preferences_ui::SKY;
+use crate::render::upload::OwnedBuffer;
 use crate::viewport::{SCENE_EFFECT, VIEWPORT};
 
 #[derive(Default)]
@@ -269,7 +270,7 @@ struct Blit {
     slot: SlotPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    scene: wgpu::Buffer,
+    scene: OwnedBuffer,
     inputs: SceneUniform,
     bindings: Vec<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
@@ -329,7 +330,7 @@ impl Blit {
             slot,
             layout,
             sampler,
-            scene,
+            scene: OwnedBuffer(scene),
             inputs: Default::default(),
             bindings: Vec::new(),
         }

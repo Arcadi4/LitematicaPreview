@@ -2,8 +2,12 @@
 
 pub(super) mod transition;
 
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::render::camera::{Camera, Frustum};
@@ -13,11 +17,11 @@ use crate::render::pack::sort::QuadSorter;
 use crate::render::pipelines::{
     GROUND_COLUMNS, GROUND_SIDE, GROUND_TILE, MeshLayout, PART_UNIFORM_BYTES, Pipelines,
 };
-use crate::render::upload::UploadPermit;
+use crate::render::upload::{OwnedBuffer, OwnedView, UploadPermit};
 use crate::section::{HiddenLiquids, LayerRange};
-use crate::world::surface::Cells;
-use crate::world::terrain::{
-    Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, at_layer, tile,
+use crate::terrain::{
+    Caps, Cells, Coord, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw,
+    at_layer, tile,
 };
 use litematica_preview_core::{
     CapRange, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo,
@@ -27,8 +31,6 @@ use nucleation::meshing::ResourcePackSource;
 use rune::wgpu;
 pub use transition::ColumnTransition;
 use transition::Transitions;
-
-type Coord = (i32, i32, i32);
 
 /// Chunk XZ, local XZ and layer, sizes, normal and tint. See `Patch::pack`.
 const TERRAIN_INSTANCE_STRIDE: usize = 24;
@@ -68,7 +70,7 @@ struct Part {
     sorter: Option<QuadSorter>,
     /// Replaces the batch's own indices once the cut or the order changed. Each change gets a
     /// new buffer, because a frame recorded earlier may still be waiting to draw the old one.
-    own_indices: Option<wgpu::Buffer>,
+    own_indices: Option<OwnedBuffer>,
 }
 
 impl Part {
@@ -128,7 +130,7 @@ impl Part {
     fn indices<'a>(&'a self, geometry: &'a wgpu::Buffer) -> (&'a wgpu::Buffer, Range<u64>) {
         let (buffer, start) = self
             .own_indices
-            .as_ref()
+            .as_deref()
             .map_or((geometry, self.index_offset), |buffer| (buffer, 0));
         let length = self.index_count as u64 * self.index_size as u64;
         (buffer, start..start + length)
@@ -164,11 +166,7 @@ fn quads(indices: &[u8], index_size: usize) -> Vec<usize> {
 }
 
 /// Uploads packed indices, or nothing when none are left to draw.
-fn upload_indices(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    bytes: &[u8],
-) -> Option<wgpu::Buffer> {
+fn upload_indices(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> Option<OwnedBuffer> {
     if bytes.is_empty() {
         return None;
     }
@@ -179,7 +177,7 @@ fn upload_indices(
         mapped_at_creation: false,
     });
     queue.write_buffer(&buffer, 0, bytes);
-    Some(buffer)
+    Some(OwnedBuffer(buffer))
 }
 
 fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -231,7 +229,9 @@ impl GeometryBatch {
 }
 
 struct IndexedBatch {
-    geometry: wgpu::Buffer,
+    geometry: OwnedBuffer,
+    #[cfg(target_arch = "wasm32")]
+    _uniform: OwnedBuffer,
     layout: MeshLayout,
     /// Source-space quantization frame; see [`MeshBatch`].
     origin: [f32; 3],
@@ -254,12 +254,17 @@ struct Exposed {
     section: Option<LayerRange>,
     parts: Vec<Part>,
     /// Shared with other batches. `None` without parts.
+    #[cfg(target_arch = "wasm32")]
+    geometry: Option<Rc<OwnedBuffer>>,
+    #[cfg(not(target_arch = "wasm32"))]
     geometry: Option<wgpu::Buffer>,
 }
 
 impl Exposed {
     fn draws(&self, section: Option<LayerRange>) -> impl Iterator<Item = (&wgpu::Buffer, &Part)> {
         let geometry = self.geometry.as_ref().filter(|_| self.section == section);
+        #[cfg(target_arch = "wasm32")]
+        let geometry = geometry.map(|buffer| &buffer.0);
         geometry
             .into_iter()
             .flat_map(|geometry| self.parts.iter().map(move |part| (geometry, part)))
@@ -305,7 +310,7 @@ impl IndexedBatch {
         let caps = caps.iter().map(move |range| {
             let part = &self.parts[range.part];
             let indices = range.first_index..range.first_index + range.index_count;
-            (&self.geometry, part, indices, 0)
+            (&self.geometry.0, part, indices, 0)
         });
         let exposed = self
             .exposed
@@ -324,7 +329,7 @@ impl IndexedBatch {
                 } else {
                     0
                 };
-                (&self.geometry, part, 0..part.index_count, instance)
+                (&self.geometry.0, part, 0..part.index_count, instance)
             });
         caps.chain(ordinary)
     }
@@ -382,6 +387,7 @@ struct BlockTexture {
     /// Decodes sRGB, for the built-in lighting.
     binding: wgpu::BindGroup,
     /// The stored values, which shader packs decode themselves.
+    #[cfg(not(target_arch = "wasm32"))]
     stored: wgpu::TextureView,
 }
 
@@ -417,7 +423,7 @@ impl TerrainPatch {
 
 /// The ground-grid geometry built once from the completed model bounds.
 struct Grid {
-    buffer: wgpu::Buffer,
+    buffer: OwnedBuffer,
     count: u32,
 }
 
@@ -427,8 +433,11 @@ pub struct Scene {
     queue: wgpu::Queue,
     /// Stream-global texture slots; a slot fills with its first-use pixels.
     textures: Vec<Option<BlockTexture>>,
+    /// Slots are append-only, so one shared owner covers every draw of this stream.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) texture_owners: Rc<RefCell<Vec<OwnedView>>>,
     /// Normals and specular that line up with texture 0.
-    materials: [Option<wgpu::TextureView>; 2],
+    materials: [Option<OwnedView>; 2],
     resource_pack: Option<Arc<ResourcePackSource>>,
     batches: Vec<GeometryBatch>,
     batch_by_coord: HashMap<Coord, usize>,
@@ -452,6 +461,8 @@ impl Scene {
             device,
             queue,
             textures: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            texture_owners: Rc::default(),
             materials: [None, None],
             resource_pack: None,
             batches: Vec::new(),
@@ -487,7 +498,9 @@ impl Scene {
         permit.check(&self.device).map_err(RenderError::Device)?;
         self.validate_batch(batch)?;
         self.write_batch(pipelines, batch, Caps::default(), placement);
-        permit.submit(&self.queue).map_err(RenderError::Device)
+        #[cfg(not(target_arch = "wasm32"))]
+        permit.submit(&self.queue).map_err(RenderError::Device)?;
+        Ok(())
     }
 
     pub(super) fn evict_page(&mut self, slot: usize) {
@@ -556,11 +569,13 @@ impl Scene {
             let mut caps = batch.caps.clone();
             caps.sort_unstable_by_key(|r| (r.layer, r.part));
             IndexedBatch {
-                geometry,
+                geometry: OwnedBuffer(geometry),
                 layout,
                 origin: batch.origin,
                 extent: batch.extent,
                 transform: pipelines.bind_part(&self.device, &uniform),
+                #[cfg(target_arch = "wasm32")]
+                _uniform: OwnedBuffer(uniform),
                 has_blend: batch.parts.iter().any(|part| part.alpha_mode == 2)
                     || batch.shaded_caps.is_some(),
                 parts: batch
@@ -636,11 +651,14 @@ impl Scene {
         let view = gpu.create_view(&wgpu::TextureViewDescriptor::default());
         self.textures[slot] = Some(BlockTexture {
             binding: pipelines.bind_texture(&self.device, &view, texture.repeat),
+            #[cfg(not(target_arch = "wasm32"))]
             stored: gpu.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(wgpu::TextureFormat::Rgba8Unorm),
                 ..Default::default()
             }),
         });
+        #[cfg(target_arch = "wasm32")]
+        self.texture_owners.borrow_mut().push(OwnedView(view));
     }
 
     fn create_texture(
@@ -695,7 +713,9 @@ impl Scene {
                 wgpu::TextureFormat::Rgba8Unorm,
                 &[],
             );
-            Some(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            Some(OwnedView(
+                texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            ))
         });
         Ok(())
     }
@@ -703,7 +723,7 @@ impl Scene {
     /// Normals and specular with the UVs of texture 0, each absent when the resource pack has
     /// no map of that kind.
     pub(crate) fn pack_materials(&self) -> [Option<&wgpu::TextureView>; 2] {
-        self.materials.each_ref().map(Option::as_ref)
+        self.materials.each_ref().map(Option::as_deref)
     }
 
     pub(crate) fn set_resource_pack(&mut self, pack: Arc<ResourcePackSource>) {
@@ -896,7 +916,9 @@ impl Scene {
                 Role::Seam => self.transitions.seam(&self.device, &self.queue, patch),
             }
         }
-        permit.submit(&self.queue).map_err(RenderError::Device)
+        #[cfg(not(target_arch = "wasm32"))]
+        permit.submit(&self.queue).map_err(RenderError::Device)?;
+        Ok(())
     }
 
     pub(super) fn ground_revision(&self) -> u64 {
@@ -1062,7 +1084,7 @@ impl Scene {
                 leaving,
                 ..
             } = placed;
-            let parts = batch.parts.iter().map(|part| (&batch.geometry, part));
+            let parts = batch.parts.iter().map(|part| (&batch.geometry.0, part));
             // Everything else lies behind the plane of the cut.
             parts
                 .chain(batch.exposed.draws(section))
@@ -1096,6 +1118,7 @@ impl Scene {
     }
 
     /// The texture's stored values without sRGB decoding, as shader packs expect them.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pack_texture(&self, index: u32) -> Option<&wgpu::TextureView> {
         self.textures
             .get(index as usize)?
@@ -1169,6 +1192,8 @@ impl Scene {
                 mapped_at_creation: false,
             });
             self.queue.write_buffer(&geometry, 0, &bytes);
+            #[cfg(target_arch = "wasm32")]
+            let geometry = Rc::new(OwnedBuffer(geometry));
             for batch in written {
                 batch.exposed.geometry = Some(geometry.clone());
             }
@@ -1228,7 +1253,7 @@ impl Scene {
             .collect::<Vec<u8>>();
         self.queue.write_buffer(&buffer, 0, &bytes);
         self.grid = Some(Grid {
-            buffer,
+            buffer: OwnedBuffer(buffer),
             count: lines.len() as u32 / 3,
         });
     }
@@ -1331,12 +1356,15 @@ impl Scene {
         let moving = |batch: &GeometryBatch| {
             transitions.is_some_and(|t| batch.coord.is_some_and(|c| t.moving(c)))
         };
-        for (key, patch) in &self.patches {
-            let motion = transitions.and_then(|t| t.binding(*key));
-            self.draw_patch(draw, pass, patch, Role::Merged, motion);
-        }
-        for (patch, motion) in transitions.into_iter().flat_map(Transitions::seams) {
-            self.draw_patch(draw, pass, patch, Role::Seam, Some(motion));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for (key, patch) in &self.patches {
+                let motion = transitions.and_then(|t| t.binding(*key));
+                self.draw_patch(draw, pass, patch, Role::Merged, motion);
+            }
+            for (patch, motion) in transitions.into_iter().flat_map(Transitions::seams) {
+                self.draw_patch(draw, pass, patch, Role::Seam, Some(motion));
+            }
         }
         for batch in self.batches.iter().filter(|batch| !moving(batch)) {
             self.draw_batch(draw, pass, batch, tile_motion(batch.coord), Phase::Solid);
@@ -1344,6 +1372,7 @@ impl Scene {
         if let Some(transitions) = transitions {
             draw.in_flight = true;
             for flight in self.flights(transitions, camera) {
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(patch) = flight.terrain {
                     self.draw_patch(draw, pass, patch, Role::Column, Some(flight.motion));
                 }
@@ -1394,6 +1423,7 @@ impl Scene {
         flights
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn draw_patch(
         &self,
         draw: &mut Draw,
@@ -1415,6 +1445,7 @@ impl Scene {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn draw_instances<'a>(
         &self,
         draw: &mut Draw,
@@ -1426,14 +1457,15 @@ impl Scene {
     ) {
         let interior = draw.interior && role == Role::Column;
         if draw.pipeline != Some(Bound::Terrain(interior)) {
+            let terrain = &draw.pipelines.terrain;
             pass.set_pipeline(if draw.shadow {
-                draw.pipelines.terrain_shadow()
+                &terrain.shadow
             } else if interior {
-                draw.pipelines.terrain_interior()
+                &terrain.interior
             } else {
-                draw.pipelines.terrain_pipeline()
+                &terrain.opaque
             });
-            pass.set_bind_group(1, draw.pipelines.terrain_part(), &[0]);
+            pass.set_bind_group(1, &terrain.part, &[0]);
             draw.pipeline = Some(Bound::Terrain(interior));
         }
         if draw.animating {
@@ -1460,6 +1492,7 @@ impl Scene {
         {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if !blended && let (Some(caps), Some(section)) = (&batch.caps, draw.section) {
             let ranges = caps.at(section.high);
             if !ranges.is_empty() {
@@ -1536,6 +1569,7 @@ struct Flight<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Bound {
     /// Whether the terrain pipeline draws back faces.
+    #[cfg(not(target_arch = "wasm32"))]
     Terrain(bool),
     Scene(MeshLayout, u32),
 }
@@ -1587,7 +1621,7 @@ fn cut_matches(part: &Part, update: &CutPartUpdate) -> bool {
         && part.cut_indices.as_deref() == Some(update.indices.as_slice())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::render::context::TARGET_FORMAT;

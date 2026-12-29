@@ -11,6 +11,7 @@ use litematica_preview_core::{MeshBatch, PreviewInfo};
 use rune::{AppHandle, Key, KeyEvent, Live, Tx, Waker, wgpu};
 use rune_kit::MenuState;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::Blob;
 
 use crate::compositor::ViewerCompositor;
 use crate::layer_rail::SectionEntry;
@@ -19,7 +20,7 @@ use crate::render::camera::Camera;
 use crate::render::context::{LiveScene, RenderError};
 use crate::section::{self, Bounds, LayerRange, Mode, Rail};
 use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
-use crate::web::worker::{Event, Loader};
+use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
 use crate::{resources, view};
 
@@ -63,12 +64,13 @@ fn update(f: impl FnOnce(&mut App) + Send + 'static) {
     });
 }
 
-pub(crate) fn open_file(name: String, bytes: Vec<u8>) {
-    update(move |s| s.open_file(name, bytes));
-}
-
-pub(crate) fn drop_hover(inside: bool) {
-    update(move |s| s.dropping = inside);
+pub(crate) fn open_file(name: String, bytes: Blob) {
+    let id = io::stash_file(&name, bytes);
+    update(move |s| {
+        if let Some(bytes) = io::take_file(id) {
+            s.open_file(name, bytes);
+        }
+    });
 }
 
 pub(crate) fn error(message: String) {
@@ -109,6 +111,20 @@ impl GpuResources {
     }
 }
 
+struct LocalFile {
+    name: String,
+    bytes: Blob,
+}
+
+#[derive(PartialEq)]
+enum Presentation {
+    Incomplete,
+    Interrupted,
+    FirstFrame { textured: bool },
+    Colors,
+    Textures,
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
@@ -118,7 +134,6 @@ pub(crate) struct App {
     pub(crate) logo: Option<rune::Image>,
     pub(crate) dropping: bool,
     pub(crate) name: Option<String>,
-    pub(crate) pack_name: Option<String>,
     pub(crate) info: Option<PreviewInfo>,
     pub(crate) camera: Camera,
     pub(crate) section_drag: Option<section::Drag>,
@@ -127,21 +142,22 @@ pub(crate) struct App {
     pub(crate) section_rail: Live<[f32; 4]>,
     pub(crate) section_wheel_accum: f32,
     pub(crate) spectator: bool,
-    pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) movement: HashSet<(Action, FlightKey)>,
     pub(crate) last_poll: Option<f64>,
     pub(crate) loading: bool,
     pub(crate) download: Option<(u64, Option<u64>)>,
+    pub(crate) download_error: Option<String>,
     pub(crate) notice: Option<String>,
     pub(crate) can_retry: bool,
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
-    /// Consumed when the first drawable chunk takes over the viewport.
-    opening: Option<String>,
-    waiting_for_device: Option<Vec<u8>>,
-    /// Whether the next scene to reach the compositor uses the texture pack.
-    first_draw: Option<bool>,
+    active: Option<Blob>,
+    pending: Option<LocalFile>,
+    retry_file: Option<LocalFile>,
+    overlay: Option<LocalFile>,
+    pending_overlay: Option<LocalFile>,
+    presentation: Presentation,
     bounds: Option<Bounds>,
     drag_previous: [f32; 2],
     grid: bool,
@@ -162,7 +178,6 @@ impl App {
             logo: None,
             dropping: false,
             name: None,
-            pack_name: None,
             info: None,
             camera: Camera::new(),
             section_drag: None,
@@ -171,19 +186,22 @@ impl App {
             section_rail: Live::new([0.0; 4]),
             section_wheel_accum: 0.0,
             spectator: false,
-            look_previous: None,
             movement: HashSet::new(),
             last_poll: None,
             loading: false,
             download: None,
+            download_error: None,
             notice: None,
             can_retry: false,
             capturing: false,
             gpu: GpuSlot::default(),
             loader: Loader::new(),
-            opening: None,
-            waiting_for_device: None,
-            first_draw: None,
+            active: None,
+            pending: None,
+            retry_file: None,
+            overlay: None,
+            pending_overlay: None,
+            presentation: Presentation::Incomplete,
             bounds: None,
             drag_previous: [0.0; 2],
             grid: false,
@@ -193,6 +211,7 @@ impl App {
     fn setup(&mut self, wake: Waker) {
         self.logo = Some(rune::ImageCache::new(wake.clone()).load(resources::APP_ICON));
         self.loader.set_waker(wake);
+        self.retry_download();
     }
 
     pub(crate) fn save_preferences(&self) {
@@ -211,36 +230,33 @@ impl App {
             building: None,
             size: None,
         }));
-        if let Some(bytes) = self.waiting_for_device.take() {
-            self.loader
-                .open(bytes, device.limits().max_texture_dimension_2d);
-        } else if self.opening.is_some() || self.name.is_some() {
-            self.retry();
+        if self.active.is_some() {
+            self.presentation = Presentation::Interrupted;
         }
+        self.rebuild();
     }
 
-    pub(crate) fn open_file(&mut self, name: String, bytes: Vec<u8>) {
+    pub(crate) fn open_file(&mut self, name: String, bytes: Blob) {
+        self.dismiss();
         if Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
         {
-            self.pack_name = Some(name);
-            self.restart();
-            self.loader.set_pack(Some(bytes));
-            return;
-        }
-        self.opening = Some(name);
-        self.restart();
-        if let Some(gpu) = self.gpu.borrow().as_ref() {
-            self.loader.open(bytes, gpu.factory.max_texture_side());
+            self.pending_overlay = Some(LocalFile { name, bytes });
+            if self.loader.has_textures() {
+                self.rebuild();
+            } else {
+                self.retry_download();
+            }
         } else {
-            self.waiting_for_device = Some(bytes);
+            self.pending = Some(LocalFile { name, bytes });
+            self.rebuild();
         }
     }
 
     pub(crate) fn home(&mut self) {
         io::cancel_open();
-        self.loader.close();
+        self.loader.cancel();
         self.stop_flying();
         self.reset_camera();
         self.demo_menu.close();
@@ -248,45 +264,113 @@ impl App {
         self.options_menu.close();
         self.name = None;
         self.info = None;
-        self.opening = None;
-        self.waiting_for_device = None;
-        self.restart();
+        self.active = None;
+        self.pending = None;
+        self.presentation = Presentation::Incomplete;
+        self.loading = false;
+        self.dismiss();
         if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
             gpu.displayed = None;
+            gpu.building = None;
+            gpu.factory.release_targets();
         }
         if let Some(root) = document_root() {
             let _ = root.remove_attribute("data-scene");
         }
     }
 
+    pub(crate) fn pack_name(&self) -> Option<&str> {
+        self.pending_overlay
+            .as_ref()
+            .or(self.overlay.as_ref())
+            .map(|pack| pack.name.as_str())
+    }
+
     pub(crate) fn clear_pack(&mut self) {
-        self.pack_name = None;
-        self.restart();
-        self.loader.set_pack(None);
+        self.dismiss();
+        self.pending_overlay = None;
+        self.overlay = None;
+        if self.loader.has_textures() {
+            self.rebuild();
+        }
+    }
+
+    pub(crate) fn dismiss_download_error(&mut self) {
+        self.download_error = None;
+    }
+
+    pub(crate) fn retry_download(&mut self) {
+        self.download_error = self.loader.download_pack().err();
+    }
+
+    pub(crate) fn applying_textures(&self) -> bool {
+        self.loading
+            && self.pending.is_none()
+            && matches!(
+                self.presentation,
+                Presentation::FirstFrame { .. } | Presentation::Colors | Presentation::Textures
+            )
     }
 
     pub(crate) fn retry(&mut self) {
-        self.restart();
-        self.loader.retry();
+        self.pending = self.retry_file.take();
+        self.dismiss();
+        self.rebuild();
     }
 
-    fn restart(&mut self) {
-        self.dismiss();
-        // The pack download belongs to the viewer, not the mesh being replaced.
-        self.first_draw = None;
-        self.loading = self.opening.is_some() || self.name.is_some();
+    fn upgrade(&mut self) {
+        if self.presentation == Presentation::Colors && !self.loading && self.loader.has_textures()
+        {
+            self.rebuild();
+        }
+    }
+
+    fn rebuild(&mut self) {
         self.discard_build();
+        if self.loading && self.active.is_some() && self.presentation == Presentation::Incomplete {
+            self.presentation = Presentation::Interrupted;
+        }
+        let file = self
+            .pending
+            .as_ref()
+            .map(|file| &file.bytes)
+            .or(self.active.as_ref());
+        let Some(file) = file else { return };
+        self.loading = true;
+        let Some(max_side) = self
+            .gpu
+            .borrow()
+            .as_ref()
+            .map(|gpu| gpu.factory.max_texture_side())
+        else {
+            self.loader.cancel();
+            return;
+        };
+        let overlay = self
+            .pending_overlay
+            .as_ref()
+            .or(self.overlay.as_ref())
+            .map(|pack| &pack.bytes);
+        if let Err(error) = self
+            .loader
+            .build(file, self.pending.is_some(), overlay, max_side)
+        {
+            self.fail(Failure::Worker, error);
+        }
     }
 
     fn discard_build(&mut self) {
         if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
-            gpu.building = None;
-            if gpu.displayed.is_none() {
-                if self.opening.is_none() {
-                    self.opening = self.name.take();
-                }
-                self.info = None;
-                self.bounds = None;
+            // A superseded stream may already be the document on screen.
+            if gpu.displayed.is_none()
+                && gpu
+                    .building
+                    .as_ref()
+                    .is_some_and(LiveScene::has_visible_batch)
+            {
+                gpu.displayed = gpu.building.take();
+            } else {
+                gpu.building = None;
             }
         }
     }
@@ -294,19 +378,53 @@ impl App {
     pub(crate) fn dismiss(&mut self) {
         self.notice = None;
         self.can_retry = false;
+        self.retry_file = None;
     }
 
-    fn show_error(&mut self, message: String, retry: bool) {
+    pub(crate) fn show_error(&mut self, message: String, retry: bool) {
         self.notice = Some(message);
         self.can_retry = retry;
     }
 
-    fn fail(&mut self, message: String) {
+    fn fail(&mut self, kind: Failure, message: String) {
+        if kind == Failure::Model && self.loader.uses_overlay() {
+            self.pending_overlay = None;
+        }
+        self.loader.cancel();
         self.discard_build();
-        self.first_draw = None;
         self.loading = false;
-        self.set_download(None);
-        self.show_error(message, true);
+        if kind == Failure::Vanilla {
+            self.download_error = Some(message);
+            if self.pending.is_some() || self.presentation == Presentation::Interrupted {
+                self.rebuild();
+            }
+            return;
+        }
+        if kind == Failure::Overlay {
+            if self.pending_overlay.take().is_none() {
+                self.overlay = None;
+            }
+            self.show_error(message, false);
+            if self.pending.is_some() || self.presentation == Presentation::Interrupted {
+                self.rebuild();
+            } else {
+                self.upgrade();
+            }
+            return;
+        }
+        let failed = self.pending.take();
+        let replacing = failed.is_some() && self.active.is_some();
+        if kind == Failure::Worker && self.active.is_none() {
+            self.retry_file = failed;
+        }
+        self.show_error(message, kind == Failure::Worker);
+        if replacing {
+            if self.presentation == Presentation::Interrupted {
+                self.rebuild();
+            } else {
+                self.upgrade();
+            }
+        }
     }
 
     fn set_download(&mut self, progress: Option<(u64, Option<u64>)>) {
@@ -338,6 +456,7 @@ impl App {
         }
         // Bound upload work per turn so orbiting the previous scene stays responsive.
         let mut uploaded = 0;
+        let mut batches = 0;
         while let Some(event) = self.loader.next() {
             match event {
                 Event::Mesh {
@@ -350,13 +469,13 @@ impl App {
                 } => {
                     let result = self.attach(&batch);
                     if let Err(error) = result {
-                        self.loader.cancel();
-                        self.fail(error.to_string());
+                        self.fail(Failure::Model, error.to_string());
                         return true;
                     }
                     changed = true;
                     uploaded += batch.geometry.len();
-                    if uploaded >= 4 * 1024 * 1024 || !batch.textures.is_empty() {
+                    batches += 1;
+                    if batches >= 16 || uploaded >= 4 * 1024 * 1024 || !batch.textures.is_empty() {
                         tx.wake_after(Duration::ZERO);
                         break;
                     }
@@ -389,10 +508,16 @@ impl App {
                 }
                 Event::PackReady => {
                     self.set_download(None);
+                    self.upgrade();
                     changed = true;
                 }
-                Event::Failed(message) | Event::TextureFailed(message) => {
-                    self.fail(message);
+                Event::DownloadFailed(message) => {
+                    self.set_download(None);
+                    self.download_error = Some(message);
+                    changed = true;
+                }
+                Event::Failed(kind, message) => {
+                    self.fail(kind, message);
                     return true;
                 }
             }
@@ -405,11 +530,15 @@ impl App {
         let gpu = slot.as_mut().unwrap();
         gpu.attach(batch)?;
         // Keep the complete color scene visible during a texture-only rebuild.
-        if self.opening.is_some() && !batch.parts.is_empty() {
+        if !batch.parts.is_empty()
+            && let Some(file) = self.pending.take()
+        {
             let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
             gpu.displayed = None;
             drop(slot);
-            self.name = self.opening.take();
+            self.active = Some(file.bytes);
+            self.name = Some(file.name);
+            self.presentation = Presentation::Incomplete;
             self.stop_flying();
             self.reset_camera();
             self.camera
@@ -433,7 +562,14 @@ impl App {
         {
             let mut slot = self.gpu.borrow_mut();
             let gpu = slot.as_mut().unwrap();
-            let mut scene = gpu.building.take().expect("a completed mesh has batches");
+            let Some(mut scene) = gpu.building.take().filter(LiveScene::has_visible_batch) else {
+                drop(slot);
+                self.fail(
+                    Failure::Model,
+                    "The schematic has no visible geometry.".into(),
+                );
+                return;
+            };
             scene.finish(&info);
             gpu.displayed = Some(scene);
         }
@@ -447,7 +583,10 @@ impl App {
         self.apply_section(self.camera.section());
         self.info = Some(info);
         self.loading = false;
-        self.first_draw = Some(textured);
+        if textured && let Some(pack) = self.pending_overlay.take() {
+            self.overlay = Some(pack);
+        }
+        self.presentation = Presentation::FirstFrame { textured };
     }
 
     pub(crate) fn render_preview(
@@ -485,14 +624,20 @@ impl App {
     }
 
     pub(crate) fn preview_drawn(&mut self) {
-        let Some(textured) = self.first_draw.take() else {
+        let Presentation::FirstFrame { textured } = self.presentation else {
             return;
         };
         if let Some(root) = document_root() {
             let _ = root.set_attribute("data-scene", if textured { "textures" } else { "colors" });
         }
-        if !textured {
-            self.loader.colors_shown();
+        self.presentation = if textured {
+            Presentation::Textures
+        } else {
+            Presentation::Colors
+        };
+        if !textured && self.loader.has_textures() {
+            // Start the upgrade on the next UI turn, after the color frame was composed.
+            update(Self::upgrade);
         }
     }
 
@@ -572,7 +717,6 @@ impl App {
             self.camera_menu.close();
             self.options_menu.close();
             self.demo_menu.close();
-            tx.set_pointer_mode(rune::PointerMode::locked());
             tx.focus(VIEWPORT, false);
         }
     }
@@ -581,7 +725,6 @@ impl App {
         if self.spectator {
             self.camera.leave_flight(|_, _| None);
             self.spectator = false;
-            self.look_previous = None;
             self.movement.clear();
         }
     }
@@ -594,7 +737,7 @@ impl App {
             return false;
         }
         if event.is_command('o') && !event.mods.alt && !event.mods.shift {
-            if let Err(message) = io::pick() {
+            if let Err(message) = io::pick(false) {
                 self.show_error(message, false);
             }
             return true;
@@ -620,24 +763,12 @@ impl Viewport for App {
         &mut self.drag_previous
     }
 
-    fn fit_camera(&mut self, tx: &mut Tx) {
-        self.stop_flying();
-        if self.reduced_motion.get() {
-            self.camera.fit();
-        } else {
-            self.camera.animate_fit(tx.clock());
-            tx.wake_after(FRAME);
-        }
+    fn reduced_motion(&self) -> bool {
+        self.reduced_motion.get()
     }
 
-    fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
+    fn prepare_orbit(&mut self, _fitting: bool) {
         self.stop_flying();
-        if self.reduced_motion.get() {
-            self.camera.zoom(factor);
-        } else {
-            self.camera.animate_zoom(factor, tx.clock());
-            tx.wake_after(FRAME);
-        }
     }
 
     fn set_projection(&mut self, orthographic: bool) {

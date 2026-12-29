@@ -1,7 +1,5 @@
 //! Reads the files of a pack.
 
-mod world;
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, DirEntry, File, FileType};
@@ -13,7 +11,6 @@ use zip::ZipArchive;
 
 use crate::conditional::split_comments;
 use crate::types::PackError;
-pub use world::World;
 
 const MAX_BYTES: u64 = 512 << 20;
 const MAX_FILES: usize = 20_000;
@@ -27,6 +24,13 @@ const MAX_INCLUDE_DEPTH: usize = 32;
 pub struct PackSource {
     name: String,
     files: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum World {
+    Overworld,
+    Nether,
+    End,
 }
 
 /// The source files of one program.

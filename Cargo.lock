@@ -1390,9 +1390,9 @@ dependencies = [
 
 [[package]]
 name = "litematica-preview-core"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9604aef7f77f694122c6eab3c68f4ee17498c33cb24c38edd82e7a2d337fcfbf"
+checksum = "8abde7eadb490d7854aa8a6b8f1b00d363da08488d79c185dad678005a676025"
 dependencies = [
  "flate2",
  "image",
@@ -1830,9 +1830,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.5"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
+checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "quartz_nbt"

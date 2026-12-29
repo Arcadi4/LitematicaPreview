@@ -25,9 +25,37 @@ pub(crate) trait Viewport {
     fn camera_mut(&mut self) -> Option<&mut Camera>;
     fn preferences(&self) -> &Preferences;
     fn drag_previous(&mut self) -> &mut [f32; 2];
-    fn fit_camera(&mut self, tx: &mut Tx);
-    fn zoom_camera(&mut self, factor: f32, tx: &mut Tx);
+    fn reduced_motion(&self) -> bool;
+    fn prepare_orbit(&mut self, fitting: bool);
     fn set_projection(&mut self, orthographic: bool);
+
+    fn fit_camera(&mut self, tx: &mut Tx) {
+        self.prepare_orbit(true);
+        let reduced = self.reduced_motion();
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if reduced {
+            camera.fit();
+        } else {
+            camera.animate_fit(tx.clock());
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
+        self.prepare_orbit(false);
+        let reduced = self.reduced_motion();
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if reduced {
+            camera.zoom(factor);
+        } else {
+            camera.animate_zoom(factor, tx.clock());
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    }
 
     fn start_drag(&mut self, point: [f32; 2], _panning: bool) {
         *self.drag_previous() = point;
@@ -103,25 +131,31 @@ impl App {
         }
     }
 
-    pub(crate) fn release_flight(&mut self, tx: &mut Tx) {
+    pub(crate) fn release_flight(&mut self, _tx: &mut Tx) {
         if self.spectator {
             self.stop_flying();
-            tx.set_pointer_mode(rune::PointerMode::FREE);
+            #[cfg(not(target_arch = "wasm32"))]
+            _tx.set_pointer_mode(rune::PointerMode::FREE);
         }
     }
 
     pub(crate) fn poll_flight(&mut self, dt: f64, tx: &mut Tx) -> bool {
         if !self.spectator {
+            #[cfg(not(target_arch = "wasm32"))]
             tx.set_pointer_mode(rune::PointerMode::FREE);
             return false;
         }
-        tx.set_pointer_mode(rune::PointerMode::locked());
-        let [dx, dy] = tx.take_raw_pointer_motion();
-        let mut changed = dx != 0.0 || dy != 0.0;
-        if changed {
-            self.look_camera(dx, dy);
+        let mut changed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tx.set_pointer_mode(rune::PointerMode::locked());
+            let [dx, dy] = tx.take_raw_pointer_motion();
+            if dx != 0.0 || dy != 0.0 {
+                self.look_camera(dx, dy);
+                changed = true;
+            }
+            let _ = tx.take_raw_pointer_buttons();
         }
-        let _ = tx.take_raw_pointer_buttons();
         if !self.movement.is_empty() || self.camera_mut().is_some_and(|camera| camera.coasting()) {
             use Action::*;
             let held = |action| self.movement.iter().any(|(key, _)| *key == action);
@@ -323,7 +357,7 @@ pub(crate) fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-pub(crate) fn stage() -> El {
+pub(crate) fn stage(spectator: bool) -> El {
     let model = rune::effect(SCENE_EFFECT)
         .key(VIEWPORT)
         .label("Schematic viewport")
@@ -356,15 +390,6 @@ pub(crate) fn stage() -> El {
                 Phase::Up => *s.drag_previous() = [0.0; 2],
             }
         })
-        .on_pointer_move_local(|s: &mut App, point, tx| {
-            if !s.spectator || tx.pointer_mode() != rune::PointerMode::FREE {
-                return;
-            }
-            let now = [point.x, point.y];
-            if let Some(last) = s.look_previous.replace(now) {
-                s.look_camera(now[0] - last[0], now[1] - last[1]);
-            }
-        })
         .on_magnify(|s: &mut App, event, _| {
             if s.spectator {
                 return false;
@@ -372,6 +397,23 @@ pub(crate) fn stage() -> El {
             s.zoom_at([event.x, event.y], (1.0 + event.delta).recip());
             true
         });
+    let model = if spectator {
+        #[cfg(target_arch = "wasm32")]
+        let model = model.pointer_lock(|s: &mut App, [dx, dy], _| s.look_camera(dx, dy));
+        #[cfg(not(target_arch = "wasm32"))]
+        let model = model.on_pointer_move_local(|s: &mut App, point, tx| {
+            if !s.spectator || tx.pointer_mode() != rune::PointerMode::FREE {
+                return;
+            }
+            let now = [point.x, point.y];
+            if let Some(last) = s.look_previous.replace(now) {
+                s.look_camera(now[0] - last[0], now[1] - last[1]);
+            }
+        });
+        model
+    } else {
+        model
+    };
     col()
         .key("preview")
         .w_full()
@@ -410,7 +452,16 @@ pub(crate) fn flight_controls(
     kit: &Kit,
     camera: &Camera,
     shortcut: impl Fn(Action) -> String,
+    #[cfg(target_arch = "wasm32")] pointer_locked: bool,
 ) -> El {
+    #[cfg(target_arch = "wasm32")]
+    let (look, escape) = if pointer_locked {
+        ("", "Esc to release")
+    } else {
+        ("Click to look · ", "Esc to exit")
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let (look, escape) = ("", "Esc to exit");
     let binding = |action| {
         let keys = shortcut(action);
         if keys.is_empty() {
@@ -437,7 +488,7 @@ pub(crate) fn flight_controls(
             )
             .child(
                 text(format!(
-                    "{:.1} blocks/s · Scroll for speed · Rise: {} · Descend: {} · Esc to exit",
+                    "{look}{:.1} blocks/s · Scroll for speed · Rise: {} · Descend: {} · {escape}",
                     camera.flight_speed(),
                     binding(Action::FlyUp),
                     binding(Action::FlyDown)

@@ -4,10 +4,47 @@
 //! WebGPU writes from WASM memory directly, without native staging workers.
 
 use rune::wgpu;
+use std::ops::Deref;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
+
+/// Rune defers WebGPU buffer destruction across pending encoders and submissions.
+pub(crate) struct OwnedBuffer(pub(crate) wgpu::Buffer);
+
+impl Deref for OwnedBuffer {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+/// The sole owner of a texture. Unlike buffers, it must outlive every encoder using a view.
+pub(crate) struct OwnedView(pub(crate) wgpu::TextureView);
+
+impl Deref for OwnedView {
+    type Target = wgpu::TextureView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for OwnedView {
+    fn drop(&mut self) {
+        self.0.texture().destroy();
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 const POLL_SLICE: Duration = Duration::from_millis(25);
@@ -296,13 +333,6 @@ impl UploadPermit {
         }
         #[cfg(not(target_arch = "wasm32"))]
         check(&self.state.as_ref().unwrap().failure)?;
-        Ok(())
-    }
-
-    /// Submit immediately without waiting for a completion callback on the browser thread.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn submit(self, queue: &wgpu::Queue) -> Result<(), String> {
-        queue.submit([]);
         Ok(())
     }
 

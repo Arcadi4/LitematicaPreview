@@ -5,10 +5,10 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use js_sys::{Array, Uint8Array};
+use js_sys::{Array, Object, Reflect, Uint8Array};
 use rune::Waker;
 use wasm_bindgen::prelude::*;
-use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
+use web_sys::{Blob, ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
 
 use super::wire;
 
@@ -16,8 +16,67 @@ pub(crate) enum Event {
     Mesh { data: wire::Event, textured: bool },
     Progress { received: u32, total: u32 },
     PackReady,
-    Failed(String),
-    TextureFailed(String),
+    DownloadFailed(String),
+    Failed(Failure, String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Failure {
+    Model,
+    Overlay,
+    Vanilla,
+    Worker,
+}
+
+enum Request<'a> {
+    Download {
+        reload: bool,
+    },
+    Mesh {
+        model: Option<&'a Blob>,
+        vanilla: Option<&'a Uint8Array>,
+        overlay: Option<&'a Blob>,
+        clear_overlay: bool,
+        max_side: u32,
+        need_bounds: bool,
+    },
+}
+
+impl Request<'_> {
+    fn send(self, worker: &Worker) -> Result<(), JsValue> {
+        let request = Object::new();
+        let set = |key: &str, value: &JsValue| Reflect::set(&request, &key.into(), value);
+        match self {
+            Self::Download { reload } => {
+                set("kind", &"download".into())?;
+                set("reload", &reload.into())?;
+            }
+            Self::Mesh {
+                model,
+                vanilla,
+                overlay,
+                clear_overlay,
+                max_side,
+                need_bounds,
+            } => {
+                set("kind", &"mesh".into())?;
+                set("maxSide", &max_side.into())?;
+                set("needBounds", &need_bounds.into())?;
+                if let Some(file) = model {
+                    set("model", file)?;
+                }
+                if let Some(pack) = vanilla {
+                    set("vanilla", pack)?;
+                }
+                if let Some(pack) = overlay {
+                    set("overlay", pack)?;
+                } else if clear_overlay {
+                    set("clearOverlay", &JsValue::TRUE)?;
+                }
+            }
+        }
+        worker.post_message(&request)
+    }
 }
 
 struct Task {
@@ -64,12 +123,12 @@ impl Task {
         })
     }
 
-    fn submit(idle: Option<Self>, wake: &Waker, request: &JsValue) -> Result<Self, JsValue> {
+    fn submit(idle: Option<Self>, wake: &Waker, request: Request<'_>) -> Result<Self, JsValue> {
         let task = match idle {
             Some(task) => task,
             None => Self::new(wake.clone())?,
         };
-        task.worker.post_message(request)?;
+        request.send(&task.worker)?;
         Ok(task)
     }
 
@@ -87,26 +146,27 @@ impl Drop for Task {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Change {
-    Model,
-    Overlay,
-    Vanilla,
+struct Mesher {
+    task: Task,
+    busy: bool,
+    textured: bool,
+    overlay: Option<Blob>,
+}
+
+#[derive(Default)]
+enum Pack {
+    #[default]
+    NotStarted,
+    Downloading(Task),
+    Ready(Uint8Array),
+    Failed,
 }
 
 #[derive(Default)]
 pub(crate) struct Loader {
     wake: Option<Waker>,
-    file: Option<Uint8Array>,
-    max_side: u32,
-    vanilla: Option<Uint8Array>,
-    overlay: Option<Uint8Array>,
-    mesher: Option<Task>,
-    busy: bool,
-    download: Option<Task>,
-    reload_pack: bool,
-    colors_visible: bool,
-    error: Option<String>,
+    mesher: Option<Mesher>,
+    pack: Pack,
 }
 
 impl Loader {
@@ -116,191 +176,135 @@ impl Loader {
 
     pub(crate) fn set_waker(&mut self, wake: Waker) {
         self.wake = Some(wake);
-        self.retry();
-    }
-
-    pub(crate) fn open(&mut self, bytes: Vec<u8>, max_side: u32) {
-        self.file = Some(Uint8Array::from(bytes.as_slice()));
-        self.max_side = max_side;
-        self.retry();
-    }
-
-    pub(crate) fn close(&mut self) {
-        self.cancel();
-        self.file = None;
-        if let Some(wake) = &self.wake {
-            wake();
-        }
     }
 
     pub(crate) fn cancel(&mut self) {
         self.mesher = None;
-        self.busy = false;
-        self.colors_visible = false;
-        self.error = None;
     }
 
-    pub(crate) fn retry(&mut self) {
-        self.colors_visible = false;
-        self.submit(Change::Model);
-        self.download_pack();
+    pub(crate) fn has_textures(&self) -> bool {
+        matches!(self.pack, Pack::Ready(_))
     }
 
-    pub(crate) fn set_pack(&mut self, bytes: Option<Vec<u8>>) {
-        self.overlay = bytes.as_deref().map(Uint8Array::from);
-        self.colors_visible = false;
-        self.submit(Change::Overlay);
+    pub(crate) fn uses_overlay(&self) -> bool {
+        self.mesher.as_ref().is_some_and(|m| m.overlay.is_some())
     }
 
-    fn submit(&mut self, change: Change) {
-        let (Some(file), Some(wake)) = (&self.file, &self.wake) else {
-            return;
+    pub(crate) fn download_pack(&mut self) -> Result<(), String> {
+        let reload = match self.pack {
+            Pack::NotStarted => false,
+            Pack::Failed => true,
+            _ => return Ok(()),
         };
-        let idle = self.mesher.take().filter(|_| !self.busy);
-        let request = Array::of4(
-            file,
-            &JsValue::UNDEFINED,
-            &JsValue::UNDEFINED,
-            &self.max_side.into(),
-        );
-        request.set(4, (change == Change::Model || idle.is_none()).into());
-        if let Some(pack) = &self.vanilla {
-            // A warm worker reuses parsed archives. An empty overlay removes the cached layer.
-            let install = idle.is_none() || change == Change::Vanilla;
-            if install {
-                request.set(1, pack.clone().into());
-            }
-            if install || change == Change::Overlay {
-                if let Some(overlay) = &self.overlay {
-                    request.set(2, overlay.clone().into());
-                } else if !install {
-                    request.set(2, Uint8Array::new_with_length(0).into());
-                }
-            }
-        }
-        self.error = None;
-        match Task::submit(idle, wake, &request) {
+        let wake = self.wake.as_ref().expect("viewer installed");
+        match Task::submit(None, wake, Request::Download { reload }) {
             Ok(task) => {
-                self.mesher = Some(task);
-                self.busy = true;
+                self.pack = Pack::Downloading(task);
+                Ok(())
             }
             Err(error) => {
-                self.busy = false;
-                self.error = Some(message(error));
-                wake();
+                self.pack = Pack::Failed;
+                Err(message(error))
             }
         }
     }
 
-    fn download_pack(&mut self) {
-        if self.vanilla.is_some() || self.download.is_some() {
-            return;
-        }
-        let Some(wake) = &self.wake else { return };
-        let request = if self.reload_pack {
-            "reload-pack"
-        } else {
-            "pack"
+    pub(crate) fn build(
+        &mut self,
+        file: &Blob,
+        opening: bool,
+        overlay: Option<&Blob>,
+        max_side: u32,
+    ) -> Result<(), String> {
+        let wake = self.wake.as_ref().expect("viewer installed");
+        // Only a completed stream can reuse the worker's decoded document and archives.
+        let idle = self.mesher.take().filter(|m| !m.busy);
+        let cached = idle.as_ref();
+        let need_bounds = opening || cached.is_none();
+        let vanilla = match &self.pack {
+            Pack::Ready(bytes) if !cached.is_some_and(|m| m.textured) => Some(bytes),
+            _ => None,
         };
-        match Task::submit(None, wake, &request.into()) {
-            Ok(task) => self.download = Some(task),
-            Err(error) => {
-                self.error = Some(message(error));
-                wake();
-            }
-        }
-    }
-
-    pub(crate) fn colors_shown(&mut self) {
-        self.colors_visible = true;
-        // The last download callback may have fired while the mesher was busy.
-        if self.download.is_some()
-            && let Some(wake) = &self.wake
-        {
-            wake();
-        }
+        let textured = self.has_textures();
+        let overlay = overlay.filter(|_| textured);
+        let changed = cached.and_then(|m| m.overlay.as_ref()) != overlay;
+        let request = Request::Mesh {
+            model: need_bounds.then_some(file),
+            vanilla,
+            overlay: overlay.filter(|_| changed),
+            clear_overlay: changed && overlay.is_none(),
+            max_side,
+            need_bounds,
+        };
+        let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
+        self.mesher = Some(Mesher {
+            task,
+            busy: true,
+            textured,
+            overlay: overlay.cloned(),
+        });
+        Ok(())
     }
 
     pub(crate) fn next(&mut self) -> Option<Event> {
-        if let Some(error) = self.error.take() {
-            return Some(self.failure(error));
-        }
-        if let Some(download) = &self.download
-            && let Some(reply) = download
-                .replies
-                .borrow_mut()
-                .pop_front_if(|value| Array::is_array(value))
+        if let Pack::Downloading(task) = &self.pack
+            && let Some(reply) = task.next()
         {
-            let progress = reply.unchecked_into::<Array>();
-            return Some(Event::Progress {
-                received: progress.get(0).as_f64()? as u32,
-                total: progress.get(1).as_f64()? as u32,
-            });
-        }
-        if self.busy {
-            let reply = self.mesher.as_ref()?.next()?;
-            let result = match reply.dyn_into::<Uint8Array>() {
-                Ok(bytes) => wire::decode(&bytes),
-                Err(error) => {
-                    // Only a rejected vanilla archive invalidates the downloaded bytes.
-                    if error.is_instance_of::<js_sys::Error>() {
-                        self.vanilla = None;
-                        self.reload_pack = true;
-                    }
-                    Err(message(error))
-                }
-            };
-            return Some(match result {
-                Ok(data) => {
-                    self.busy = !matches!(data, wire::Event::Done { .. });
-                    Event::Mesh {
-                        data,
-                        textured: self.vanilla.is_some(),
-                    }
-                }
-                Err(error) => {
-                    let failure = self.failure(error);
-                    self.cancel();
-                    failure
-                }
-            });
-        }
-        // Cache the pack at home, but don't replace a mesh before its first frame.
-        if self.mesher.is_some() && !self.colors_visible {
-            return None;
-        }
-        let reply = self.download.as_ref()?.next()?;
-        self.download = None;
-        match reply.dyn_into::<Uint8Array>() {
-            Ok(pack) => {
-                self.vanilla = Some(pack);
-                self.reload_pack = false;
-                if self.colors_visible {
-                    self.submit(Change::Vanilla);
-                }
-                Some(Event::PackReady)
+            if Array::is_array(&reply) {
+                let progress = reply.unchecked_into::<Array>();
+                return Some(Event::Progress {
+                    received: progress.get(0).as_f64()? as u32,
+                    total: progress.get(1).as_f64()? as u32,
+                });
             }
+            return Some(match reply.dyn_into::<Uint8Array>() {
+                Ok(bytes) => {
+                    self.pack = Pack::Ready(bytes);
+                    Event::PackReady
+                }
+                Err(error) => {
+                    self.pack = Pack::Failed;
+                    Event::DownloadFailed(message(error))
+                }
+            });
+        }
+        let mesher = self.mesher.as_mut().filter(|m| m.busy)?;
+        let reply = mesher.task.next()?;
+        let result = match reply.dyn_into::<Uint8Array>() {
+            Ok(bytes) => wire::decode(&bytes).map_err(|error| (Failure::Worker, error)),
             Err(error) => {
-                // An incomplete or wrongly sized response may also be cached.
-                self.reload_pack = true;
-                Some(Event::TextureFailed(message(error)))
+                let kind = match field(&error, "kind").as_deref() {
+                    Some("model") => Failure::Model,
+                    Some("overlay") => Failure::Overlay,
+                    Some("vanilla") => {
+                        self.pack = Pack::Failed;
+                        Failure::Vanilla
+                    }
+                    _ => Failure::Worker,
+                };
+                Err((kind, message(error)))
             }
-        }
-    }
-
-    fn failure(&self, error: String) -> Event {
-        if self.colors_visible {
-            Event::TextureFailed(error)
-        } else {
-            Event::Failed(error)
-        }
+        };
+        Some(match result {
+            Ok(data) => {
+                mesher.busy = !matches!(data, wire::Event::Done { .. });
+                Event::Mesh {
+                    data,
+                    textured: mesher.textured,
+                }
+            }
+            Err((kind, message)) => Event::Failed(kind, message),
+        })
     }
 }
 
+fn field(value: &JsValue, name: &str) -> Option<String> {
+    Reflect::get(value, &name.into()).ok()?.as_string()
+}
+
 fn message(value: JsValue) -> String {
-    if let Some(error) = value.dyn_ref::<js_sys::Error>() {
-        error.message().into()
-    } else {
-        value.as_string().unwrap_or_else(|| format!("{value:?}"))
-    }
+    value
+        .as_string()
+        .or_else(|| field(&value, "message"))
+        .unwrap_or_else(|| format!("{value:?}"))
 }

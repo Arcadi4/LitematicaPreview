@@ -13,7 +13,8 @@ use crate::icons::Icon;
 use crate::modrinth::{self, DownloadError, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
-use crate::view::{drop_overlay, replace};
+use crate::view::replace;
+use crate::viewer_ui::drop_overlay;
 use crate::viewport::VIEWPORT;
 use crate::{shader_packs_ui, texture_packs_ui};
 
@@ -392,10 +393,9 @@ pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce
         .h_full()
         .min_h(0.0)
         .child(kit.scroll_bar(wrap(scroll)))
-        .children(
-            s.dropping
-                .then(|| drop_overlay(kit, t!("packs.drop.title"), t!("packs.drop.help"))),
-        )
+        .children(s.dropping.then(|| {
+            drop_overlay(kit, t!("packs.drop.title"), Some(t!("packs.drop.help")))
+        }))
 }
 
 pub(crate) fn intro(kit: &Kit, copy: &str) -> El {

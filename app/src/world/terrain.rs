@@ -3,7 +3,6 @@
 //! everything in the shader layout, which has no tiled faces.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 
 use litematica_preview_core::{
@@ -11,87 +10,13 @@ use litematica_preview_core::{
     VERTEX_STRIDE,
 };
 
-use super::surface::Cells;
 use super::{Coord, WIDTH, WORLD_LAYERS};
+use crate::terrain::{
+    Caps, CutPartUpdate, CutUpdate, MOTION_BYTES, Patch, Role, SPAN, TerrainUpdate, TextureDraw,
+    tile,
+};
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
-pub(crate) const SPAN: i32 = 4;
-// Cap temporary column geometry even during mass eviction.
-pub(crate) const MOTION_BYTES: u64 = 8 << 20;
-
-pub(crate) fn tile((x, y, z): Coord) -> Coord {
-    // Center patches on grid intersections, including the world origin.
-    let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
-    (base(x), y, base(z))
-}
-
-/// How the renderer draws a [`Patch`]; each role owns one six-vertex range of
-/// `vertex_terrain` in `model.wgsl`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Role {
-    /// A stationary tile with cut faces cancelled between resident columns.
-    Merged,
-    /// One closed column, drawn only while it rises or sinks, or the caps of any column.
-    Column,
-    /// Neighbouring cut faces an entering column cancelled, drawn until it settles.
-    Seam,
-}
-
-impl Role {
-    pub(crate) fn vertices(self) -> Range<u32> {
-        let start = self as u32 * 6;
-        start..start + 6
-    }
-}
-
-pub(crate) type TextureDraw = (u32, Range<u32>);
-
-pub(crate) struct Patch {
-    pub coord: Coord,
-    pub role: Role,
-    pub bounds: ([f32; 3], [f32; 3]),
-    pub instances: Vec<u8>,
-    pub draws: Vec<TextureDraw>,
-}
-
-#[derive(Default)]
-pub(crate) struct Caps<B = Vec<u8>> {
-    pub instances: B,
-    pub draws: Vec<(i32, TextureDraw)>,
-}
-
-pub(crate) fn at_layer<T>(ranges: &[T], layer: i32, key: impl Fn(&T) -> i32) -> &[T] {
-    let start = ranges.partition_point(|r| key(r) < layer);
-    let rest = &ranges[start..];
-    &rest[..rest.partition_point(|r| key(r) == layer)]
-}
-
-impl<B> Caps<B> {
-    pub fn at(&self, layer: i32) -> &[(i32, TextureDraw)] {
-        at_layer(&self.draws, layer, |r| r.0)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct TerrainUpdate {
-    pub patches: Vec<Patch>,
-    pub cuts: Vec<CutUpdate>,
-    pub caps: Caps,
-    /// Where cuts at each layer of the new column go through solid ground.
-    pub ground: Arc<Cells>,
-}
-
-pub(crate) struct CutUpdate {
-    pub coord: Coord,
-    pub parts: Vec<CutPartUpdate>,
-}
-
-pub(crate) struct CutPartUpdate {
-    pub part_index: usize,
-    pub index_count: u32,
-    pub indices: Vec<u8>,
-}
-
 #[derive(Clone, Copy, Default)]
 struct Counts {
     bytes: usize,

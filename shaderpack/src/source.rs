@@ -77,24 +77,21 @@ impl PackSource {
             .unwrap_or(path.as_os_str())
             .to_string_lossy()
             .into_owned();
-        let mut loader = Loader {
-            origin: &name,
-            files: BTreeMap::new(),
-            bytes: 0,
-        };
+        let mut loader = Loader::new(name);
         if is_folder {
             loader.read_folder(path)?;
         } else {
-            loader.read_zip(path)?;
+            let file = File::open(path).map_err(|error| loader.unreadable(path, &error))?;
+            loader.read_zip(BufReader::new(file))?;
         }
-        let files = loader.files;
-        if files.is_empty() {
-            return Err(PackError::new(
-                name,
-                "not a shader pack: it has no `shaders` folder with files in it",
-            ));
-        }
-        Ok(Self { name, files })
+        loader.finish()
+    }
+
+    /// Like [`Self::open`] for a zip in memory. Supply the pack name without `.zip`.
+    pub fn from_zip(name: &str, bytes: &[u8]) -> Result<Self, PackError> {
+        let mut loader = Loader::new(name.to_owned());
+        loader.read_zip(io::Cursor::new(bytes))?;
+        loader.finish()
     }
 
     pub fn from_files(name: &str, files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
@@ -356,16 +353,36 @@ fn resolve(from: &str, target: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-struct Loader<'a> {
-    origin: &'a str,
+struct Loader {
+    origin: String,
     files: BTreeMap<String, Vec<u8>>,
     bytes: u64,
 }
 
-impl Loader<'_> {
-    fn read_zip(&mut self, path: &Path) -> Result<(), PackError> {
-        let file = File::open(path).map_err(|error| self.unreadable(path, &error))?;
-        let mut archive = ZipArchive::new(BufReader::new(file))
+impl Loader {
+    fn new(origin: String) -> Self {
+        Self {
+            origin,
+            files: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> Result<PackSource, PackError> {
+        if self.files.is_empty() {
+            return Err(PackError::new(
+                self.origin,
+                "not a shader pack: it has no `shaders` folder with files in it",
+            ));
+        }
+        Ok(PackSource {
+            name: self.origin,
+            files: self.files,
+        })
+    }
+
+    fn read_zip(&mut self, reader: impl Read + io::Seek) -> Result<(), PackError> {
+        let mut archive = ZipArchive::new(reader)
             .map_err(|error| self.error(format!("not a readable zip: {error}")))?;
 
         let mut entries = Vec::new();
@@ -503,7 +520,7 @@ impl Loader<'_> {
     }
 
     fn error(&self, message: impl Into<String>) -> PackError {
-        PackError::new(self.origin, message)
+        PackError::new(&self.origin, message)
     }
 
     fn unreadable(&self, path: &Path, error: &io::Error) -> PackError {

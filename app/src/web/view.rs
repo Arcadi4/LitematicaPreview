@@ -390,7 +390,7 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .control_size(ControlSize::Small)
                 .label(t!("web.save_png"))
                 .help(t!("web.save_png_help"))
-                .disabled(s.capturing || s.loading)
+                .disabled(!s.can_capture())
                 .on_press(App::capture)
                 .build(kit)
                 .key("save-image"),

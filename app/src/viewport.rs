@@ -82,6 +82,29 @@ pub(crate) enum FlightKey {
     Modifier(HoldKey),
 }
 
+/// Count discrete notches before applying the control's scale to continuous motion.
+/// Consume momentum without stepping, but let horizontal-only events bubble.
+pub(crate) fn vertical_steps(wheel: &WheelEvent, points: impl FnOnce(f32) -> f32) -> Option<f32> {
+    if wheel.momentum {
+        return Some(0.0);
+    }
+    let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
+    if wheel.ticks.unwrap_or(dy) == 0.0 {
+        return None;
+    }
+    Some(if let Some(ticks) = wheel.ticks {
+        ticks
+    } else if wheel.notch {
+        dy.signum()
+    } else {
+        points(dy)
+    })
+}
+
+fn flight_steps(wheel: &WheelEvent) -> f32 {
+    vertical_steps(wheel, |dy| dy / 48.0).unwrap_or_default()
+}
+
 impl App {
     fn mouse_sign(&self) -> f32 {
         if self.preferences().invert_mouse {
@@ -120,12 +143,10 @@ impl App {
     pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
         let sign = self.scroll_sign() as f32;
         if self.spectator {
-            if !wheel.momentum
+            let steps = flight_steps(wheel);
+            if steps != 0.0
                 && let Some(camera) = self.camera_mut()
             {
-                let steps = wheel
-                    .ticks
-                    .unwrap_or_else(|| wheel.unrouted_dy.unwrap_or(wheel.dy) / 48.0);
                 camera.adjust_speed(steps * sign);
             }
         } else {
@@ -697,4 +718,28 @@ pub(crate) fn grid_toggle(kit: &Kit, grid: bool) -> El {
         .on_press(App::toggle_grid)
         .build(kit)
         .key("toggle-grid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flight_notches_ignore_pixel_scale_and_respect_vertical_routing() {
+        for dy in [100.0, 200.0] {
+            let wheel = WheelEvent::new(0.0, dy).notch(true);
+            assert_eq!(flight_steps(&wheel), 1.0);
+            assert_eq!(flight_steps(&wheel.ticks(Some(-0.5))), -0.5);
+        }
+        let horizontal = WheelEvent::new(-200.0, 0.0).notch(true);
+        assert_eq!(flight_steps(&horizontal), 0.0);
+        assert_eq!(flight_steps(&horizontal.unrouted_dy(Some(-200.0))), -1.0);
+    }
+
+    #[test]
+    fn continuous_flight_scroll_keeps_fractional_steps_but_not_momentum() {
+        let wheel = WheelEvent::new(0.0, -12.0).precise(true);
+        assert_eq!(flight_steps(&wheel), -0.25);
+        assert_eq!(flight_steps(&wheel.momentum(true)), 0.0);
+    }
 }

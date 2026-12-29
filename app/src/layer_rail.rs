@@ -3,7 +3,7 @@ use rune_kit::{Kit, TextInput};
 
 use crate::app::App;
 use crate::section::{self, Bounds, Edge, LayerRange, Overlay, Rail};
-use crate::viewport::VIEWPORT;
+use crate::viewport::{VIEWPORT, vertical_steps};
 
 pub(crate) const RAIL_INSET: f32 = 12.0;
 pub(crate) const SECTION_ENTRY: &str = "section-entry";
@@ -165,24 +165,13 @@ impl App {
 }
 
 fn wheel_steps(wheel: &WheelEvent, sign: i32, accumulated: &mut f32) -> Option<i32> {
-    if wheel.momentum {
-        return Some(0);
-    }
-    let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
-    if wheel.ticks.unwrap_or(dy) == 0.0 {
-        return None;
-    }
-    let steps = if let Some(ticks) = wheel.ticks {
-        ticks.round() as i32
-    } else if wheel.notch {
-        dy.signum() as i32
-    } else {
+    let steps = vertical_steps(wheel, |dy| {
         *accumulated += dy;
-        let steps = (*accumulated / 24.0).trunc() as i32;
-        *accumulated -= steps as f32 * 24.0;
+        let steps = (*accumulated / 24.0).trunc();
+        *accumulated -= steps * 24.0;
         steps
-    };
-    Some(steps * sign * if wheel.mods.shift { 8 } else { 1 })
+    })?;
+    Some(steps.round() as i32 * sign * if wheel.mods.shift { 8 } else { 1 })
 }
 
 fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
@@ -594,7 +583,7 @@ mod tests {
     #[test]
     fn a_notch_without_ticks_moves_one_layer_regardless_of_pixel_delta() {
         let mut accumulated = 0.0;
-        let mut wheel = WheelEvent::new(0.0, 100.0).notch(true);
+        let mut wheel = WheelEvent::new(0.0, 200.0).notch(true);
         assert_eq!(wheel_steps(&wheel, 1, &mut accumulated), Some(1));
         assert_eq!(wheel_steps(&wheel, -1, &mut accumulated), Some(-1));
         wheel.dy = 0.0;

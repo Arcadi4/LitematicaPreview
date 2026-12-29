@@ -1,5 +1,9 @@
 {
   "capture.map": "无法映射预览图数据：{{error}}",
+  "capture.cancelled": "已取消读取预览图。",
+  "capture.canvas": "无法创建预览图画布。",
+  "capture.pixels": "无法绘制预览图。",
+  "capture.png": "无法将预览图编码为 PNG。",
   "capture.readback_timeout": "从显卡读取预览图超时。",
   "capture.readback": "无法从显卡读取预览图：{{error}}",
   "capture.dimensions_overflow": "计算预览图尺寸时发生溢出。",

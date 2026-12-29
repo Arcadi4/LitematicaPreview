@@ -62,8 +62,8 @@ pub(crate) fn liquid_items(
     toggle: fn(&mut App, Liquid),
 ) -> Menu {
     for (key, label, liquid) in [
-        ("hide-water", "Hide Water", Liquid::Water),
-        ("hide-lava", "Hide Lava", Liquid::Lava),
+        ("hide-water", t!("view.options.hide_water"), Liquid::Water),
+        ("hide-lava", t!("view.options.hide_lava"), Liquid::Lava),
     ] {
         menu = menu.item(
             MenuItem::new(label)

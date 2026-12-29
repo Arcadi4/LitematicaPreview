@@ -46,6 +46,7 @@ pub(crate) fn dimension_name(dimension: ShaderWorld) -> &'static str {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Original tree paths for the built-in world, independent of its display language.
 pub(crate) fn dimension_key(dimension: ShaderWorld) -> &'static str {
     match dimension {

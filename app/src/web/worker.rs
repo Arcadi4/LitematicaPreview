@@ -14,6 +14,7 @@ use super::wire;
 
 pub(crate) enum Event {
     Mesh { data: wire::Event, textured: bool },
+    Materials(Result<Vec<wire::MaterialRow>, String>),
     Progress { received: u32, total: u32 },
     PackReady,
     DownloadFailed(String),
@@ -40,16 +41,34 @@ enum Request<'a> {
         max_side: u32,
         need_bounds: bool,
     },
+    Materials {
+        model: Option<&'a Blob>,
+        vanilla: Option<&'a Uint8Array>,
+    },
 }
 
 impl Request<'_> {
     fn send(self, worker: &Worker) -> Result<(), JsValue> {
         let request = Object::new();
         let set = |key: &str, value: &JsValue| Reflect::set(&request, &key.into(), value);
+        let source = |model: Option<&Blob>, vanilla: Option<&Uint8Array>| -> Result<(), JsValue> {
+            set("chinese", &crate::i18n::is_chinese().into())?;
+            if let Some(file) = model {
+                set("model", file)?;
+            }
+            if let Some(pack) = vanilla {
+                set("vanilla", pack)?;
+            }
+            Ok(())
+        };
         match self {
             Self::Download { reload } => {
                 set("kind", &"download".into())?;
                 set("reload", &reload.into())?;
+            }
+            Self::Materials { model, vanilla } => {
+                set("kind", &"materials".into())?;
+                source(model, vanilla)?;
             }
             Self::Mesh {
                 model,
@@ -62,12 +81,7 @@ impl Request<'_> {
                 set("kind", &"mesh".into())?;
                 set("maxSide", &max_side.into())?;
                 set("needBounds", &need_bounds.into())?;
-                if let Some(file) = model {
-                    set("model", file)?;
-                }
-                if let Some(pack) = vanilla {
-                    set("vanilla", pack)?;
-                }
+                source(model, vanilla)?;
                 if let Some(pack) = overlay {
                     set("overlay", pack)?;
                 } else if clear_overlay {
@@ -102,12 +116,12 @@ impl Task {
                     .map(ErrorEvent::message)
                     .unwrap_or_default();
                 if detail.is_empty() {
-                    "Unable to start the preview worker.".into()
+                    t!("web_worker.start_failed").into()
                 } else {
-                    format!("Preview worker failed: {detail}").into()
+                    t!("web_worker.failed", detail = detail).into()
                 }
             } else {
-                "Unable to read the preview worker's response.".into()
+                t!("web_worker.response_failed").into()
             };
             queue.borrow_mut().push_back(reply);
             wake();
@@ -146,9 +160,16 @@ impl Drop for Task {
     }
 }
 
+#[derive(PartialEq)]
+enum Job {
+    Idle,
+    Mesh,
+    Materials,
+}
+
 struct Mesher {
     task: Task,
-    busy: bool,
+    job: Job,
     textured: bool,
     overlay: Option<Blob>,
 }
@@ -209,6 +230,35 @@ impl Loader {
         }
     }
 
+    fn vanilla(&self, cached: Option<&Mesher>) -> Option<&Uint8Array> {
+        match &self.pack {
+            Pack::Ready(bytes) if !cached.is_some_and(|m| m.textured) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn materials(&mut self, file: &Blob) -> Result<(), String> {
+        if self.mesher.as_ref().is_some_and(|m| m.job != Job::Idle) {
+            return Err(t!("web_worker.busy").into());
+        }
+        let wake = self.wake.as_ref().expect("viewer installed");
+        let mut idle = self.mesher.take();
+        // A failed replacement can leave the previous scene without a worker.
+        let request = Request::Materials {
+            model: idle.is_none().then_some(file),
+            vanilla: self.vanilla(idle.as_ref()),
+        };
+        let overlay = idle.as_mut().and_then(|m| m.overlay.take());
+        let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
+        self.mesher = Some(Mesher {
+            task,
+            job: Job::Materials,
+            textured: self.has_textures(),
+            overlay,
+        });
+        Ok(())
+    }
+
     pub(crate) fn build(
         &mut self,
         file: &Blob,
@@ -217,20 +267,17 @@ impl Loader {
         max_side: u32,
     ) -> Result<(), String> {
         let wake = self.wake.as_ref().expect("viewer installed");
-        // Only a completed stream can reuse the worker's decoded document and archives.
-        let idle = self.mesher.take().filter(|m| !m.busy);
+        // A busy worker owns its queue. Drop both, even if a materials reply
+        // has arrived but hasn't been polled yet.
+        let idle = self.mesher.take().filter(|m| m.job == Job::Idle);
         let cached = idle.as_ref();
         let need_bounds = opening || cached.is_none();
-        let vanilla = match &self.pack {
-            Pack::Ready(bytes) if !cached.is_some_and(|m| m.textured) => Some(bytes),
-            _ => None,
-        };
         let textured = self.has_textures();
         let overlay = overlay.filter(|_| textured);
         let changed = cached.and_then(|m| m.overlay.as_ref()) != overlay;
         let request = Request::Mesh {
             model: need_bounds.then_some(file),
-            vanilla,
+            vanilla: self.vanilla(cached),
             overlay: overlay.filter(|_| changed),
             clear_overlay: changed && overlay.is_none(),
             max_side,
@@ -239,7 +286,7 @@ impl Loader {
         let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
         self.mesher = Some(Mesher {
             task,
-            busy: true,
+            job: Job::Mesh,
             textured,
             overlay: overlay.cloned(),
         });
@@ -268,8 +315,20 @@ impl Loader {
                 }
             });
         }
-        let mesher = self.mesher.as_mut().filter(|m| m.busy)?;
+        let mesher = self.mesher.as_mut().filter(|m| m.job != Job::Idle)?;
         let reply = mesher.task.next()?;
+        if mesher.job == Job::Materials {
+            let result = reply
+                .dyn_into::<Uint8Array>()
+                .map_err(message)
+                .and_then(|bytes| wire::decode_materials(&bytes));
+            if result.is_ok() {
+                mesher.job = Job::Idle;
+            } else {
+                self.mesher = None;
+            }
+            return Some(Event::Materials(result));
+        }
         let result = match reply.dyn_into::<Uint8Array>() {
             Ok(bytes) => wire::decode(&bytes).map_err(|error| (Failure::Worker, error)),
             Err(error) => {
@@ -287,7 +346,9 @@ impl Loader {
         };
         Some(match result {
             Ok(data) => {
-                mesher.busy = !matches!(data, wire::Event::Done { .. });
+                if matches!(data, wire::Event::Done { .. }) {
+                    mesher.job = Job::Idle;
+                }
                 Event::Mesh {
                     data,
                     textured: mesher.textured,
@@ -303,8 +364,22 @@ fn field(value: &JsValue, name: &str) -> Option<String> {
 }
 
 fn message(value: JsValue) -> String {
-    value
-        .as_string()
-        .or_else(|| field(&value, "message"))
-        .unwrap_or_else(|| format!("{value:?}"))
+    if let Some(message) = value.as_string() {
+        return message;
+    }
+    let detail = || field(&value, "message").unwrap_or_else(|| format!("{value:?}"));
+    match field(&value, "reason").as_deref() {
+        Some("http") => t!(
+            "web_worker.download.http",
+            status = field(&value, "status").unwrap_or_default()
+        ),
+        Some("oversized") => t!("web_worker.download.oversized").into(),
+        Some("incomplete") => t!("web_worker.download.incomplete").into(),
+        Some("timeout") => t!("web_worker.download.timeout").into(),
+        Some("network") => t!("web_worker.download.failed", error = detail()),
+        Some("readModel") => t!("web_worker.model.read_failed").into(),
+        Some("readOverlay") => t!("web_worker.pack.read_failed").into(),
+        Some("unknownRequest") => t!("web_worker.unknown_request").into(),
+        _ => detail(),
+    }
 }

@@ -13,7 +13,6 @@ use crate::web::mesh::MAX_PACK_BYTES;
 use crate::{app, formats};
 
 const PICKER: &str = "viewer-file";
-const ONE_FILE: &str = "Choose one schematic or texture pack at a time.";
 
 thread_local! {
     // Rune queues Send updates, but browser files must stay on the UI thread.
@@ -55,14 +54,14 @@ pub(crate) fn cancel_pack() {
 fn document() -> Result<Document, String> {
     web_sys::window()
         .and_then(|window| window.document())
-        .ok_or_else(|| "The browser document is unavailable.".to_owned())
+        .ok_or_else(|| t!("web_io.document.unavailable").to_owned())
 }
 
 pub(crate) fn install() -> Result<(), String> {
     let document = document()?;
     let input: HtmlInputElement = document
         .create_element("input")
-        .map_err(|_| "Could not create the file picker.")?
+        .map_err(|_| t!("web_io.picker.create"))?
         .unchecked_into();
     input.set_id(PICKER);
     input.set_type("file");
@@ -72,7 +71,7 @@ pub(crate) fn install() -> Result<(), String> {
         let input: HtmlInputElement = event.current_target().unwrap().unchecked_into();
         if let Some(files) = input.files() {
             if files.length() != 1 {
-                app::error(ONE_FILE.into());
+                app::error(t!("web_io.file.one").into());
             } else if let Some(file) = files.get(0) {
                 open(file, input.accept() == ".zip", None);
             }
@@ -83,9 +82,9 @@ pub(crate) fn install() -> Result<(), String> {
     input.set_onchange(Some(change.into_js_value().unchecked_ref()));
     document
         .body()
-        .ok_or("The browser document is not ready.")?
+        .ok_or_else(|| t!("web_io.document.not_ready"))?
         .append_child(&input)
-        .map_err(|_| "Could not attach the file picker.")?;
+        .map_err(|_| t!("web_io.picker.attach"))?;
     Ok(())
 }
 
@@ -100,7 +99,7 @@ fn set_filter(input: &HtmlInputElement, pack_only: bool) {
 pub(crate) fn pick(pack_only: bool) -> Result<(), String> {
     let input: HtmlInputElement = document()?
         .get_element_by_id(PICKER)
-        .ok_or("The file picker is unavailable.")?
+        .ok_or_else(|| t!("web_io.picker.unavailable"))?
         .unchecked_into();
     set_filter(&input, pack_only);
     input.click();
@@ -115,7 +114,7 @@ pub(crate) fn drop_target(viewer: El) -> El {
         .on_drop_hover(|s: &mut App, inside, _| s.dropping = inside)
         .on_drop_file_handles(|_: &mut App, files, tx| {
             let [handle] = files else {
-                app::error(ONE_FILE.into());
+                app::error(t!("web_io.file.one").into());
                 return;
             };
             match handle
@@ -123,10 +122,7 @@ pub(crate) fn drop_target(viewer: El) -> El {
                 .and_then(|value| value.dyn_into::<File>().ok())
             {
                 Some(file) => open(file, false, tx.drag_id()),
-                None => app::error(format!(
-                    "Could not read {}. Choose the file again.",
-                    handle.name()
-                )),
+                None => app::error(t!("web_io.file.read", name = handle.name())),
             }
         })
         .on_drop_rejected_file_handles(|_: &mut App, files, tx| {
@@ -139,9 +135,9 @@ pub(crate) fn drop_target(viewer: El) -> El {
                 } else {
                     cancel_open();
                 }
-                app::error(ONE_FILE.into());
+                app::error(t!("web_io.file.one").into());
             } else if files.len() != 1 {
-                app::error(ONE_FILE.into());
+                app::error(t!("web_io.file.one").into());
             } else {
                 app::error(unsupported());
             }
@@ -149,9 +145,9 @@ pub(crate) fn drop_target(viewer: El) -> El {
 }
 
 fn unsupported() -> String {
-    format!(
-        "Choose a schematic ({}) or a .zip texture pack.",
-        formats::EXTENSIONS.join(", ")
+    t!(
+        "web_io.file.unsupported",
+        extensions = formats::EXTENSIONS.join(", ")
     )
 }
 
@@ -162,7 +158,7 @@ fn open(file: File, pack_only: bool, drag: Option<FileDragId>) {
         cancel_pack();
         MAX_PACK_BYTES
     } else if pack_only {
-        app::error("Choose a .zip texture pack.".into());
+        app::error(t!("web_io.file.pack_only").into());
         return;
     } else if formats::is_supported_path(Path::new(&name)) {
         cancel_open();
@@ -173,11 +169,15 @@ fn open(file: File, pack_only: bool, drag: Option<FileDragId>) {
     };
     let size = file.size();
     if size == 0.0 {
-        app::error(format!("{name} is empty."));
+        app::error(t!("web_io.file.empty", name = name));
         return;
     }
     if size > limit as f64 {
-        app::error(format!("{name} exceeds the {} MiB limit.", limit >> 20));
+        app::error(t!(
+            "web_io.file.too_large",
+            name = name,
+            limit = limit >> 20
+        ));
         return;
     }
     LAST_DROP.set(drag.map(|id| (id, pack)));
@@ -186,17 +186,16 @@ fn open(file: File, pack_only: bool, drag: Option<FileDragId>) {
 
 pub(crate) fn blob(bytes: &[u8]) -> Result<Blob, String> {
     Blob::new_with_u8_array_sequence(&Array::of1(&Uint8Array::from(bytes)))
-        .map_err(|_| "Could not create the schematic file.".to_owned())
+        .map_err(|_| t!("web_io.file.create").to_owned())
 }
 
 pub(crate) fn download(name: &str, png: &Blob) -> Result<(), String> {
     let document = document()?;
     let link: HtmlAnchorElement = document
         .create_element("a")
-        .map_err(|_| "Could not create the download link.")?
+        .map_err(|_| t!("web_io.download.link"))?
         .unchecked_into();
-    let url =
-        Url::create_object_url_with_blob(png).map_err(|_| "Could not create the PNG download.")?;
+    let url = Url::create_object_url_with_blob(png).map_err(|_| t!("web_io.download.png"))?;
     link.set_href(&url);
     link.set_download(name);
     link.click();
@@ -207,6 +206,6 @@ pub(crate) fn download(name: &str, png: &Blob) -> Result<(), String> {
     web_sys::window()
         .unwrap()
         .set_timeout_with_callback_and_timeout_and_arguments_0(release.unchecked_ref(), 30_000)
-        .map_err(|_| "Could not schedule cleanup of the PNG download.")?;
+        .map_err(|_| t!("web_io.download.cleanup"))?;
     Ok(())
 }

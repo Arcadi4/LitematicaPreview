@@ -1,3 +1,5 @@
+#[cfg(target_arch = "wasm32")]
+mod emblem;
 #[cfg(not(target_arch = "wasm32"))]
 mod sky;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +28,8 @@ pub(crate) struct ViewerCompositor {
     blit: Option<Blit>,
     #[cfg(target_arch = "wasm32")]
     gpu: Option<crate::app::GpuSlot>,
+    #[cfg(target_arch = "wasm32")]
+    emblem: Option<emblem::Emblem>,
     #[cfg(not(target_arch = "wasm32"))]
     sky: Option<sky::Sky>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -61,6 +65,7 @@ impl Compositor<App> for ViewerCompositor {
             }
             #[cfg(target_arch = "wasm32")]
             {
+                self.emblem = None;
                 self.gpu = Some(frame.rt.state.gpu.clone());
             }
             frame.rt.state.set_gpu(frame.device, frame.queue);
@@ -70,10 +75,25 @@ impl Compositor<App> for ViewerCompositor {
             return;
         }
         let Some((rect, _)) = frame.rt.presented(VIEWPORT) else {
+            #[cfg(target_arch = "wasm32")]
+            if let Some((rect, _)) = frame.rt.presented(crate::view::WELCOME_EMBLEM) {
+                let emblem = self
+                    .emblem
+                    .get_or_insert_with(|| emblem::Emblem::new(frame));
+                let texture = emblem.draw(frame, rect);
+                let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
+                blit.bind(frame.device, 0, texture);
+                blit.draw_scene(frame);
+                return;
+            }
             self.blit = None;
             frame.draw_ui();
             return;
         };
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.emblem = None;
+        }
         let [_, _, width, height] = rect;
         let scale = frame.rt.env().scale;
         if width < 1.0 || height < 1.0 {
@@ -386,7 +406,7 @@ impl Blit {
                 self.inputs = inputs;
             }
         }
-        let (_, binding) = self.bindings[0].as_ref().expect("bound preview texture");
+        let (_, binding) = self.bindings[0].as_ref().expect("bound scene texture");
         self.slot.draw_prepared(frame, |mark, _| {
             (mark == SCENE_EFFECT).then_some((binding, 0))
         });

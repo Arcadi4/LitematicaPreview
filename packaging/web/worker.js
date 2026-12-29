@@ -20,7 +20,7 @@ async function downloadPack(reload) {
       signal: controller.signal,
     })
     if (!response.ok || !response.body) {
-      throw new Error(`Unable to download textures (HTTP ${response.status}).`)
+      throw { reason: "http", status: String(response.status) }
     }
     const reader = response.body.getReader()
     const bytes = new Uint8Array(packSize)
@@ -32,7 +32,7 @@ async function downloadPack(reload) {
       if (!value.length) continue
       resetTimeout()
       if (value.length > packSize - received) {
-        throw new Error("The texture archive is larger than expected.")
+        throw { reason: "oversized" }
       }
       bytes.set(value, received)
       received += value.length
@@ -41,11 +41,11 @@ async function downloadPack(reload) {
         reported = received
       }
     }
-    if (received !== packSize) throw new Error("The texture download is incomplete.")
+    if (received !== packSize) throw { reason: "incomplete" }
     self.postMessage([received, packSize])
     transfer(bytes)
   } catch (error) {
-    if (controller.signal.aborted) throw new Error("The texture download timed out.")
+    if (controller.signal.aborted) throw { reason: "timeout" }
     throw error
   } finally {
     clearTimeout(timer)
@@ -57,29 +57,40 @@ async function readFile(blob, kind) {
   try {
     return new Uint8Array(await blob.arrayBuffer())
   } catch {
-    const file = kind === "model" ? "schematic" : "texture pack"
-    throw { kind, message: `Could not read the ${file}. Choose the file again.` }
+    throw { kind, reason: kind === "model" ? "readModel" : "readOverlay" }
   }
 }
 
-let mesh
+let viewer
 self.onmessage = async ({ data }) => {
   try {
     if (data.kind === "download") {
       await downloadPack(data.reload)
       return
     }
-    if (data.kind !== "mesh") throw new Error("Unknown preview worker request.")
-    if (!mesh) {
-      const viewer = await import("./viewer.js")
-      await viewer.default()
-      mesh = viewer.mesh
+    if (data.kind !== "mesh" && data.kind !== "materials") {
+      throw { reason: "unknownRequest" }
     }
+    if (!viewer) {
+      const module = await import("./viewer.js")
+      await module.default()
+      viewer = module
+    }
+    viewer.set_worker_language(data.chinese)
     const model = await readFile(data.model, "model")
+    if (data.kind === "materials") {
+      transfer(viewer.materials(model, data.vanilla))
+      return
+    }
     const overlay = data.clearOverlay ? new Uint8Array() : await readFile(data.overlay, "overlay")
-    mesh(model, data.vanilla, overlay, data.maxSide, data.needBounds, transfer)
+    viewer.mesh(model, data.vanilla, overlay, data.maxSide, data.needBounds, transfer)
   } catch (error) {
     const kind = data.kind === "download" ? "download" : error?.kind ?? "worker"
-    self.postMessage({ kind, message: error?.message ?? String(error) })
+    if (error?.reason) {
+      self.postMessage({ kind, ...error })
+    } else {
+      const reason = kind === "download" ? "network" : undefined
+      self.postMessage({ kind, reason, message: error?.message ?? String(error) })
+    }
   }
 }

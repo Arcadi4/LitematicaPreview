@@ -1,9 +1,7 @@
 use std::hash::Hash;
 
 use litematica_shaderpack::source::World as ShaderWorld;
-use rune::{
-    Cursor, Cx, Effect, El, Spring, SpringPair, Stagger, Transition, Tx, col, el, icon, row, text,
-};
+use rune::{Cx, Effect, El, Spring, SpringPair, Stagger, Transition, Tx, col, el, icon, row, text};
 use rune_kit::shell::{
     Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation,
     TabOverflow, TabStrip, Toolbar, toolbar_height,
@@ -18,6 +16,7 @@ use crate::formats;
 use crate::icons::Icon;
 use crate::layer_rail::RAIL_INSET;
 use crate::materials::number;
+use crate::materials_ui;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
 use crate::resources::{DIMENSIONS, dimension_name};
@@ -25,7 +24,7 @@ use crate::section;
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
 use crate::viewer_ui::{drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry};
-use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
+use crate::viewport::{self, control_divider, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -382,7 +381,7 @@ fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
         item = if tab.world.is_some() {
             item.icon(Icon::Globe.glyph())
         } else if let Some(image) = s.thumbnails.get(&tab.source) {
-            item.avatar(thumbnail(image))
+            item.avatar(viewport::thumbnail(image, 16.0))
         } else {
             item.icon(Icon::Cube.glyph())
         };
@@ -570,22 +569,16 @@ fn welcome(s: &App, kit: &Kit) -> El {
 }
 
 fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let mut scene = viewport::stage(s.spectator).key("preview-scene");
+    let mut scene = viewport::stage(s.spectator);
     if let Some(image) = s.placeholder() {
         scene = scene.child(load_placeholder(image));
     }
-    let mut space = col().w_full().h(0.0).grow(1.0).items_start();
-    if matches!(s.preview, Preview::Ready(_))
-        && let Some(rail) = stage_rail(s, cx, kit)
-    {
-        scene = scene.child(rail);
-        space = space.pr(section::RAIL_WIDTH + RAIL_INSET);
-    }
-    if s.materials.open && !s.streaming() && matches!(s.preview, Preview::Ready(_)) {
-        space = space.child(crate::materials_ui::panel(s, kit).max_h(352.0));
-    }
-    let inset = Some(CAPTION_INSET);
-    let mut controls = col().pin(inset, inset, inset, inset).gap(6.0).child(
+    let rail = if matches!(s.preview, Preview::Ready(_)) {
+        stage_rail(s, cx, kit)
+    } else {
+        None
+    };
+    let mut controls = col().child(
         row()
             .key("preview-header")
             .w_full()
@@ -609,13 +602,13 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .child(time),
         );
     }
-    col()
-        .key("preview")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(scene)
-        .child(controls.child(space).child(view_controls(s, kit, layers)))
+    viewport::preview(
+        scene,
+        controls,
+        rail,
+        materials_ui::panel(s, kit),
+        view_controls(s, kit, layers),
+    )
 }
 
 /// The cached thumbnail shown dimmed until the first geometry of a cold load draws.
@@ -719,7 +712,7 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
             viewport_overlay(kit)
                 .key("preview-metadata")
                 .gap(8.0)
-                .child(block_count(s, kit, blocks))
+                .child(materials_ui::block_count(s, kit, blocks))
                 .child(caption_detail(kit, triangles))
         }
         Preview::None => viewport_overlay(kit)
@@ -736,45 +729,6 @@ fn caption_detail(kit: &Kit, label: String) -> El {
         .min_w(0.0)
         .wrap()
         .inert()
-}
-
-fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
-    let count = row()
-        .center_y()
-        .px(6.0)
-        .h(IconButtonMetrics::kit(kit).small.size);
-    let label = |blocks: String| text(blocks).font(kit.ty.small);
-    if s.streaming() {
-        return count.child(label(blocks).color(kit.c.text_base)).inert();
-    }
-    let open = s.materials.open;
-    let (chevron, ink) = if open {
-        (kit.glyph.chevron_up, kit.c.text_accent)
-    } else {
-        (kit.glyph.chevron_down, kit.c.text_base)
-    };
-    count
-        .key("toggle-materials")
-        .role("button")
-        .label(t!("view.materials"))
-        .help(t!("view.materials"))
-        .a11y_value(&blocks)
-        .expanded(open)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, kit.c.border_focus)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .gap(4.0)
-        .radius(4.0)
-        .fill(if open {
-            kit.alpha(kit.c.bg_accent, 0.14)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover(kit.c.hover)
-        .on_press(App::toggle_materials)
-        .child(label(blocks).color(ink).a11y_hidden())
-        .child(icon(chevron, 12.0).color(ink).a11y_hidden())
 }
 
 /// Keep appearance options open for multiple changes. Switching preview mode reloads the tab.
@@ -1122,11 +1076,6 @@ fn back(kit: &Kit) -> El {
         .key("back")
 }
 
-pub(crate) fn thumbnail(image: &rune::Image) -> El {
-    el().size(16.0, 16.0)
-        .radius(3.0)
-        .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-}
 #[cfg(test)]
 mod tests {
     use super::*;

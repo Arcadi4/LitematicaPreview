@@ -11,8 +11,10 @@ use rune_kit::{
 
 use crate::app::App;
 use crate::icons::Icon;
+use crate::layer_rail::RAIL_INSET;
 use crate::preferences::{Action, HoldKey, Preferences};
 use crate::render::camera::{Camera, Preset};
+use crate::section;
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 pub(crate) const VIEWPORT: &str = "schematic-viewport";
@@ -360,7 +362,7 @@ pub(crate) fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub(crate) fn stage(spectator: bool) -> El {
     let model = rune::effect(SCENE_EFFECT)
         .key(VIEWPORT)
-        .label("Schematic viewport")
+        .label(t!("view.viewport"))
         .role("region")
         .focusable(true)
         // Rune handles Space as focused-control activation before the window's key handler.
@@ -415,7 +417,7 @@ pub(crate) fn stage(spectator: bool) -> El {
         model
     };
     col()
-        .key("preview")
+        .key("preview-scene")
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -425,6 +427,42 @@ pub(crate) fn stage(spectator: bool) -> El {
             true
         })
         .child(model)
+}
+
+/// Keep the controls beside the scene in the event tree, so scrolling the list
+/// (even at either end) never bubbles to the camera's wheel handler.
+pub(crate) fn preview(
+    scene: El,
+    controls: El,
+    rail: Option<El>,
+    materials: Option<El>,
+    footer: El,
+) -> El {
+    let mut space = col().w_full().h(0.0).grow(1.0).items_start();
+    if rail.is_some() {
+        space = space.pr(section::RAIL_WIDTH + RAIL_INSET);
+    }
+    let inset = Some(CAPTION_INSET);
+    col()
+        .key("preview")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(scene.children(rail))
+        .child(
+            controls
+                .pin(inset, inset, inset, inset)
+                .gap(6.0)
+                .child(space.children(materials))
+                .child(footer),
+        )
+}
+
+pub(crate) fn thumbnail(image: &rune::Image, size: f32) -> El {
+    rune::el()
+        .size(size, size)
+        .radius(3.0)
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
 }
 
 pub(crate) fn viewport_overlay(kit: &Kit) -> El {
@@ -440,12 +478,7 @@ pub(crate) fn control_divider(kit: &Kit) -> El {
 }
 
 pub(crate) fn footer() -> El {
-    let footer = row().key("preview-footer").center_y();
-    #[cfg(target_arch = "wasm32")]
-    let footer = footer.pin(Some(8.0), None, Some(8.0), Some(8.0));
-    #[cfg(not(target_arch = "wasm32"))]
-    let footer = footer.w_full();
-    footer
+    row().key("preview-footer").center_y().w_full()
 }
 
 pub(crate) fn flight_controls(
@@ -456,16 +489,19 @@ pub(crate) fn flight_controls(
 ) -> El {
     #[cfg(target_arch = "wasm32")]
     let (look, escape) = if pointer_locked {
-        ("", "Esc to release")
+        ("", t!("view.spectator.release"))
     } else {
-        ("Click to look · ", "Esc to exit")
+        (
+            t!("view.spectator.click_to_look"),
+            t!("view.spectator.exit"),
+        )
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (look, escape) = ("", "Esc to exit");
+    let (look, escape) = ("", t!("view.spectator.exit"));
     let binding = |action| {
         let keys = shortcut(action);
         if keys.is_empty() {
-            "Not bound".to_owned()
+            t!("view.spectator.not_bound").to_owned()
         } else {
             keys
         }
@@ -480,18 +516,20 @@ pub(crate) fn flight_controls(
                 IconButton::new(Icon::Person.glyph())
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .label("Leave spectator")
+                    .label(t!("view.spectator.leave"))
                     .shortcut(shortcut(Action::FlyExit))
                     .on_press(App::toggle_flying)
                     .build(kit)
                     .key("spectator"),
             )
             .child(
-                text(format!(
-                    "{look}{:.1} blocks/s · Scroll for speed · Rise: {} · Descend: {} · {escape}",
-                    camera.flight_speed(),
-                    binding(Action::FlyUp),
-                    binding(Action::FlyDown)
+                text(t!(
+                    "view.spectator.controls",
+                    look = look,
+                    speed = format_args!("{:.1}", camera.flight_speed()),
+                    rise = binding(Action::FlyUp),
+                    descend = binding(Action::FlyDown),
+                    escape = escape,
                 ))
                 .wrap()
                 .shrink()
@@ -502,20 +540,26 @@ pub(crate) fn flight_controls(
 }
 
 pub(crate) fn camera_controls(kit: &Kit, world: bool, shortcut: impl Fn(Action) -> String) -> El {
+    let zoom_out = t!("view.camera.zoom_out");
+    let zoom_in = t!("view.camera.zoom_in");
     viewport_overlay(kit)
         .key("view-controls")
         .role("group")
-        .label("Camera controls")
+        .label(t!("view.camera.controls"))
         .gap(2.0)
         .child(
             IconButton::new(Icon::FullScreen.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label(if world { "Home" } else { "Fit" })
-                .help(if world {
-                    "Return to the opened region"
+                .label(if world {
+                    t!("view.camera.home")
                 } else {
-                    "Fit the schematic in view"
+                    t!("view.camera.fit")
+                })
+                .help(if world {
+                    t!("view.camera.home_help")
+                } else {
+                    t!("view.camera.fit_help")
                 })
                 .shortcut(shortcut(Action::Fit))
                 .on_press(|s: &mut App, tx: &mut Tx| s.fit_camera(tx))
@@ -526,8 +570,8 @@ pub(crate) fn camera_controls(kit: &Kit, world: bool, shortcut: impl Fn(Action) 
             IconButton::new(Icon::ZoomOut.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label("Zoom out")
-                .help("Zoom out")
+                .label(zoom_out)
+                .help(zoom_out)
                 .shortcut(shortcut(Action::ZoomOut))
                 .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(ZOOM_STEP.recip(), tx))
                 .build(kit)
@@ -537,8 +581,8 @@ pub(crate) fn camera_controls(kit: &Kit, world: bool, shortcut: impl Fn(Action) 
             IconButton::new(Icon::ZoomIn.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label("Zoom in")
-                .help("Zoom in")
+                .label(zoom_in)
+                .help(zoom_in)
                 .shortcut(shortcut(Action::ZoomIn))
                 .on_press(|s: &mut App, tx: &mut Tx| s.zoom_camera(ZOOM_STEP, tx))
                 .build(kit)
@@ -550,8 +594,8 @@ pub(crate) fn spectator_button(kit: &Kit, loaded: bool, shortcut: String) -> El 
     IconButton::new(Icon::Person.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Spectator mode")
-        .help("Fly with the keyboard and mouse. Scroll to change speed.")
+        .label(t!("view.spectator.title"))
+        .help(t!("view.spectator.help"))
         .shortcut(shortcut)
         .disabled(!loaded)
         .on_press(App::toggle_flying)
@@ -569,33 +613,38 @@ pub(crate) fn camera_menu(
 ) -> El {
     let world = camera.is_some_and(Camera::is_world);
     let ortho = camera.is_some_and(Camera::is_orthographic);
-    let trigger = Button::new("Camera")
+    let title = t!("view.camera.title");
+    let trigger = Button::new(title)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .icon(Icon::Cube.glyph())
         .trailing(icon(kit.glyph.chevron_up, 12.0).color(kit.c.icon_muted))
-        .help("Choose a camera angle or projection")
+        .help(t!("view.camera.choose"))
         .expanded(s.camera_menu.is_open())
         .disabled(!loaded)
         .build(kit);
     let mut menu = Menu::new("camera-menu")
-        .label("Camera")
+        .label(title)
         .placement(Placement::TopStart)
         .trigger(trigger)
         .open_state(&s.camera_menu, |s: &mut App| &mut s.camera_menu);
     if s.camera_menu.is_open() {
-        menu = menu.group_label("Angle");
-        for (name, preset) in [
-            ("Isometric", Preset::Isometric),
-            ("Top", Preset::Top),
-            ("Front", Preset::Front),
+        menu = menu.group_label(t!("view.camera.angle"));
+        for (key, name, preset) in [
+            (
+                "view-Isometric",
+                t!("view.camera.isometric"),
+                Preset::Isometric,
+            ),
+            ("view-Top", t!("view.camera.top"), Preset::Top),
+            ("view-Front", t!("view.camera.front"), Preset::Front),
         ] {
             if world && matches!(preset, Preset::Front) {
                 continue;
             }
             menu = menu.item(
                 MenuItem::new(name)
-                    .key(format!("view-{name}"))
+                    .key(key)
                     .on_select_tx(move |s: &mut App, tx| {
                         let reduced = s.reduced_motion.get();
                         let Some(camera) = s.camera_mut() else {
@@ -616,14 +665,19 @@ pub(crate) fn camera_menu(
                 .radio(ortho == enabled)
                 .on_select(move |s: &mut App| s.set_projection(enabled))
         };
-        let mut orthographic = projection("Orthographic", "view-orthographic", true);
+        let mut orthographic =
+            projection(t!("view.camera.orthographic"), "view-orthographic", true);
         if shader {
-            orthographic = orthographic.description("Uses built-in lighting");
+            orthographic = orthographic.description(t!("view.camera.built_in_lighting"));
         }
         menu = menu
             .separator()
-            .group_label("Projection")
-            .item(projection("Perspective", "view-perspective", false))
+            .group_label(t!("view.camera.projection"))
+            .item(projection(
+                t!("view.camera.perspective"),
+                "view-perspective",
+                false,
+            ))
             .item(orthographic);
     }
     menu.build(kit, layers)
@@ -633,11 +687,11 @@ pub(crate) fn grid_toggle(kit: &Kit, grid: bool) -> El {
     IconButton::new(Icon::Grid.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label("Block grid")
+        .label(t!("view.grid.title"))
         .help(if grid {
-            "Hide the block grid"
+            t!("view.grid.hide")
         } else {
-            "Show the block grid"
+            t!("view.grid.show")
         })
         .pressed(grid)
         .on_press(App::toggle_grid)

@@ -10,15 +10,17 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
-glslang = "0.9.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
-libc = "0.2"
 naga = { version = "31.0.1", features = ["spv-in", "wgsl-out"] }
 rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
 rustc-hash = "2"
 serde_json = "1"
 spirv-webgpu-transform = "0.1.7"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Native GLSL compiler and its process exit handler.
+glslang = "0.9.1"
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

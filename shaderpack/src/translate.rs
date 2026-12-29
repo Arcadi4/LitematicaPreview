@@ -16,13 +16,14 @@
 //! `rewrite`, `glslang`, `split`, `naga-in`, `naga-validate`, `wgsl-out` or
 //! `rune`. Lines are those of the source text the caller passed.
 
+mod native;
+
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::{Once, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -3770,7 +3771,11 @@ fn compile(
 ) -> Result<String, PackError> {
     let fail = |(step, message): Failure| failure(name, stage, step, &message);
     let words = guard("glslang", || {
-        spirv(stage, &text.text).map_err(|log| glslang_message(&log, text))
+        let mut words =
+            native::compile(stage, &text.text).map_err(|log| glslang_message(&log, text))?;
+        truncate_remainders(&mut words);
+        limit_constants(&mut words);
+        Ok(words)
     })
     .map_err(fail)?;
     let adapt = |module: &mut naga::Module| {
@@ -3782,69 +3787,8 @@ fn compile(
     if let Some(trace) = trace {
         trace(stage, Artifact::Wgsl, &wgsl);
     }
-    guard("rune", || {
-        match backend {
-            Backend::Msl => rune_wgsl::compile_to_msl(&wgsl, &Default::default()).map(drop),
-            Backend::Hlsl => rune_wgsl::compile_to_hlsl(&wgsl, &Default::default()).map(drop),
-            Backend::Spirv => rune_wgsl::compile_to_spv(&wgsl, &Default::default()).map(drop),
-        }
-        .map_err(|error| match error.span {
-            Some(span) if span.line > 0 => {
-                let code = excerpt(&wgsl, span.line as usize - 1);
-                format!("{} [WGSL line {}: {code}]", error.message, span.line)
-            }
-            _ => error.message,
-        })
-    })
-    .map_err(fail)?;
+    guard("rune", || native::validate(backend, &wgsl)).map_err(fail)?;
     Ok(wgsl)
-}
-
-/// Held while glslang runs. Exiting the process destroys tables that glslang reads while other
-/// threads still run, so the exit waits for this lock and then keeps it.
-static GLSLANG: RwLock<()> = RwLock::new(());
-static EXIT_HANDLER: Once = Once::new();
-
-extern "C" fn stop_glslang() {
-    std::mem::forget(GLSLANG.write());
-}
-
-fn spirv(stage: Stage, text: &str) -> Result<Vec<u32>, String> {
-    use glslang::{
-        Compiler, CompilerOptions, Shader, ShaderInput, ShaderSource, ShaderStage, SourceLanguage,
-        SpirvVersion, Target, VulkanVersion,
-    };
-
-    let _running = GLSLANG.read();
-    let compiler = Compiler::acquire().ok_or("glslang did not start")?;
-    // SAFETY: the handler is safe to run at any time and does not unwind.
-    EXIT_HANDLER.call_once(|| unsafe {
-        libc::atexit(stop_glslang);
-    });
-    let source = ShaderSource::from(text);
-    let options = CompilerOptions {
-        source_language: SourceLanguage::GLSL,
-        target: Target::Vulkan {
-            version: VulkanVersion::Vulkan1_1,
-            spirv_version: SpirvVersion::SPIRV1_3,
-        },
-        version_profile: None,
-        ..Default::default()
-    };
-    let stage = match stage {
-        Stage::Vertex => ShaderStage::Vertex,
-        Stage::Fragment => ShaderStage::Fragment,
-        Stage::Compute => ShaderStage::Compute,
-    };
-    let input = ShaderInput::new(&source, stage, &options, None, None)
-        .map_err(|error| error.to_string())?;
-    let mut words = Shader::new(compiler, input)
-        .parse()
-        .and_then(|shader| shader.compile())
-        .map_err(|error| error.to_string())?;
-    truncate_remainders(&mut words);
-    limit_constants(&mut words);
-    Ok(words)
 }
 
 /// Replaces every `OpSMod` with `OpSRem`. naga reads the former with casts to

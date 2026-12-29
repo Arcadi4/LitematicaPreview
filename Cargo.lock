@@ -1403,6 +1403,7 @@ dependencies = [
  "regex",
  "rustc-hash 2.1.5",
  "schematic-mesher",
+ "serde",
  "serde_json",
  "zip 9.10.1",
 ]

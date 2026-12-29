@@ -1,3 +1,5 @@
+pub(crate) mod shader;
+
 use litematica_preview_core::Liquid;
 use rune::{
     Align, Cx, Effect, El, Spring, SpringPair, Stagger, TextStyle, Transition, col, el, icon, text,

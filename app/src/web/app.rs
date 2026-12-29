@@ -470,6 +470,7 @@ impl App {
             gpu.building = None;
         }
         if let Some(view) = self.previous_view.take() {
+            self.close_menus();
             self.stop_flying();
             self.clear_section_input();
             self.camera = view.camera;
@@ -635,7 +636,7 @@ impl App {
         if self.pending.is_some() && !batch.parts.is_empty() && self.previous_view.is_none() {
             let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
             drop(slot);
-            self.language_menu.close();
+            self.close_menus();
             self.stop_flying();
             self.clear_section_input();
             self.previous_view = Some(PreviousView {

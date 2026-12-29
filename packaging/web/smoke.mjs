@@ -511,6 +511,11 @@ async function recovery(page) {
     await top.and(page.locator(`[aria-valuenow="${layer}"]`)).waitFor({ timeout: 5000 });
   }
   const cut = await layers();
+  const grid = button(page.locator('[role="document"]'), "Block grid");
+  await grid.click({ force: true });
+  await page.getByRole("button", { name: "Block grid", pressed: true }).first().waitFor();
+  await grid.click({ force: true });
+  await page.getByRole("button", { name: "Block grid", pressed: true }).waitFor({ state: "detached" });
   const retry = button(page, "Retry");
   await page.getByRole("alert", { name: /timed out/i }).waitFor({ state: "attached" });
   packMode = "error";

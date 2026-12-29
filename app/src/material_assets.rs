@@ -6,6 +6,7 @@ use schematic_mesher::resolver::{ModelResolver, StateResolver};
 use schematic_mesher::resource_pack::{BlockModel, ModelElement, ResourcePack, TextureData};
 use schematic_mesher::{Direction, InputBlock};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::preview::vanilla_pack;
 
 pub(crate) fn display_name(id: &str) -> String {
@@ -36,33 +37,53 @@ pub(crate) fn display_name(id: &str) -> String {
 
 const SIZE: usize = 20;
 type Icon = [u8; SIZE * SIZE * 4];
+#[cfg(target_arch = "wasm32")]
+pub(crate) const THUMBNAIL_BYTES: usize = size_of::<Icon>();
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn thumbnail(id: &str) -> Option<Image> {
-    static IMAGES: LazyLock<ImageCache> = LazyLock::new(|| ImageCache::new(Arc::new(|| ())));
-    static TINTS: LazyLock<TintProvider> = LazyLock::new(TintProvider::new);
-
     let path = id.strip_prefix("minecraft:")?;
     let source = vanilla_pack().ok()?;
-    let pack = source.pack();
-    pack.get_blockstate(id)?;
     let mut pixels = [0; SIZE * SIZE * 4];
+    render_thumbnail(source.pack(), id, path, &mut pixels)?;
+    Some(thumbnail_image(&pixels))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn thumbnail_pixels(pack: &ResourcePack, id: &str) -> Option<Vec<u8>> {
+    let path = id.strip_prefix("minecraft:")?;
+    let mut pixels = Box::new([0; THUMBNAIL_BYTES]);
+    render_thumbnail(pack, id, path, &mut pixels)?;
+    let pixels: Box<[u8]> = pixels;
+    Some(pixels.into_vec())
+}
+
+pub(crate) fn thumbnail_image(pixels: &[u8]) -> Image {
+    static IMAGES: LazyLock<ImageCache> = LazyLock::new(|| ImageCache::new(Arc::new(|| ())));
+    IMAGES.rgba(SIZE as u32, SIZE as u32, pixels)
+}
+
+fn render_thumbnail(pack: &ResourcePack, id: &str, path: &str, pixels: &mut Icon) -> Option<()> {
+    static TINTS: LazyLock<TintProvider> = LazyLock::new(TintProvider::new);
+
+    pack.get_blockstate(id)?;
     if let Some(item) = pack.get_texture(&format!("item/{path}")) {
-        sprite(&mut pixels, item, [1.0; 4]);
+        sprite(pixels, item, [1.0; 4]);
     } else {
         let block = InputBlock::new(id);
         let tint = TINTS.get_tint(&block, 0);
         let model = model(pack, &block);
         if !model
             .as_ref()
-            .is_some_and(|m| project(&mut pixels, pack, m, tint))
+            .is_some_and(|m| project(pixels, pack, m, tint))
         {
             let texture = pack
                 .get_texture(&format!("block/{path}"))
                 .or_else(|| pack.get_texture(model.as_ref()?.resolve_texture("#particle")?))?;
-            sprite(&mut pixels, texture, tint);
+            sprite(pixels, texture, tint);
         }
     }
-    Some(IMAGES.rgba(SIZE as u32, SIZE as u32, pixels.as_slice()))
+    Some(())
 }
 
 fn model(pack: &ResourcePack, block: &InputBlock) -> Option<BlockModel> {
@@ -167,7 +188,7 @@ fn hit(element: &ModelElement, face: Direction, pixel: usize) -> Option<(f32, f3
     ((0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)).then_some((x, u, v))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

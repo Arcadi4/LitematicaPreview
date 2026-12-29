@@ -26,6 +26,10 @@ fn main() {
     let out = std::env::var_os("OUT_DIR").unwrap();
     rune_i18n::codegen::generate(Path::new("i18n"), Path::new(&out))
         .expect("embed the interface translations");
+    let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
+    println!("cargo:rerun-if-changed={}", pack.display());
+    fs::write(Path::new(&out).join("block_names.bin"), block_names(&pack))
+        .expect("write block names");
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         // The browser fetches pack.zip separately after the viewer starts.
         println!("cargo:rerun-if-changed=build.rs");
@@ -33,16 +37,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", icon.display());
         image::open(icon)
             .expect("load the app icon")
-            .resize(128, 128, image::imageops::FilterType::Lanczos3)
+            .resize(112, 112, image::imageops::FilterType::Lanczos3)
             .save(Path::new(&out).join("icon.png"))
             .expect("write the web app icon");
         return;
     }
 
-    let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
-    println!("cargo:rerun-if-changed={}", pack.display());
-    fs::write(Path::new(&out).join("block_names.bin"), block_names(&pack))
-        .expect("write block names");
     let source = ResourcePackSource::from_file(pack).expect("load the vanilla pack");
     let bytes = pack_archive::encode(source.pack()).expect("encode the vanilla pack");
     fs::write(Path::new(&out).join("vanilla.bin"), bytes).expect("write the vanilla pack");

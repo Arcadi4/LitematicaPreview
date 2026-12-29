@@ -114,35 +114,33 @@ impl CaptureJob {
             });
         mapped
             .await
-            .map_err(|_| String::from("The preview image readback was cancelled."))?
-            .map_err(|error| format!("The preview image could not be mapped: {error}"))?;
+            .map_err(|_| t!("capture.cancelled"))?
+            .map_err(|error| t!("capture.map", error = error))?;
 
         let encoding = {
             let image = self.read_image().map_err(|error| error.to_string())?;
             let canvas = OffscreenCanvas::new(image.width(), image.height())
-                .map_err(|_| "Could not create a canvas for the preview image.")?;
+                .map_err(|_| t!("capture.canvas"))?;
             let context: OffscreenCanvasRenderingContext2d = canvas
                 .get_context("2d")
                 .ok()
                 .flatten()
-                .ok_or("Could not open the preview image canvas.")?
+                .ok_or_else(|| t!("capture.canvas"))?
                 .unchecked_into();
             let pixels = ImageData::new_with_u8_clamped_array_and_sh(
                 Clamped(image.rgba()),
                 image.width(),
                 image.height(),
             )
-            .map_err(|_| "Could not prepare the preview pixels.")?;
+            .map_err(|_| t!("capture.pixels"))?;
             context
                 .put_image_data(&pixels, 0.0, 0.0)
-                .map_err(|_| "Could not draw the preview pixels.")?;
-            canvas
-                .convert_to_blob()
-                .map_err(|_| "Could not start encoding the preview as PNG.")?
+                .map_err(|_| t!("capture.pixels"))?;
+            canvas.convert_to_blob().map_err(|_| t!("capture.png"))?
         };
         let png = JsFuture::from(encoding)
             .await
-            .map_err(|_| "Could not encode the preview as PNG.")?;
+            .map_err(|_| t!("capture.png"))?;
         Ok(png.unchecked_into())
     }
 

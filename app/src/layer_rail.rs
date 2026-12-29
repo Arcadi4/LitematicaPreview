@@ -187,8 +187,8 @@ fn wheel_steps(wheel: &WheelEvent, sign: i32, accumulated: &mut f32) -> Option<i
 
 fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
     let (key, label) = match edge {
-        section::Edge::High => ("section-high", "Top visible layer"),
-        section::Edge::Low => ("section-low", "Bottom visible layer"),
+        section::Edge::High => ("section-high", t!("view.layers.top")),
+        section::Edge::Low => ("section-low", t!("view.layers.bottom")),
     };
     el().key(key)
         .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, top)
@@ -263,7 +263,7 @@ fn section_picker(kit: &Kit, bounds: Bounds, ruler: section::Ruler) -> El {
                 .hover(kit.alpha(kit.c.bg_accent, 0.14))
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(format!("Show layer {layer}"))
+                .label(t!("view.layers.show", layer = layer))
                 .on_press(move |s: &mut App| s.set_section(LayerRange::new(layer, layer)));
         }
         picker = picker.child(item);
@@ -276,8 +276,8 @@ fn section_picker(kit: &Kit, bounds: Bounds, ruler: section::Ruler) -> El {
 
 fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
     let (key, help) = match edge {
-        section::Edge::High => ("section-high-number", "Type the top visible layer"),
-        section::Edge::Low => ("section-low-number", "Type the bottom visible layer"),
+        section::Edge::High => ("section-high-number", t!("view.layers.edit_top")),
+        section::Edge::Low => ("section-low-number", t!("view.layers.edit_bottom")),
     };
     row()
         .key(key)
@@ -305,8 +305,8 @@ fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
 
 fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
     let label = match entry.edge {
-        section::Edge::High => "Top visible layer",
-        section::Edge::Low => "Bottom visible layer",
+        section::Edge::High => t!("view.layers.top"),
+        section::Edge::Low => t!("view.layers.bottom"),
     };
     let input = TextInput::new(&entry.edit)
         .label(label)
@@ -424,9 +424,9 @@ pub(crate) fn section_rail(
         .hover_group()
         .role("group")
         .label(if ceiling {
-            "Layer cut"
+            t!("view.layers.cut")
         } else {
-            "Layer section"
+            t!("view.layers.section")
         })
         .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
 
@@ -514,9 +514,9 @@ pub(crate) fn section_rail(
         .size(section::CAP_WIDTH, rail_h)
         .hover_passes_below()
         .help(if ceiling {
-            "Drag or click to hide everything above a layer. Drags stick to the line, which marks the highest loaded layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. Double-click to show every layer."
+            t!("view.layers.cut_help")
         } else {
-            "Drag the top or bottom edge to show a layer range. Hold Shift to drag slowly, or click a number to type a layer. Scroll to step. Double-click to show every layer."
+            t!("view.layers.section_help")
         })
         .cursor(if ceiling {
             Cursor::ResizeRow

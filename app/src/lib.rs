@@ -34,13 +34,10 @@ mod layer_rail;
 mod library;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_ui;
-#[cfg(not(target_arch = "wasm32"))]
 mod material_assets;
 #[cfg(not(target_arch = "wasm32"))]
 mod material_counts;
-#[cfg(not(target_arch = "wasm32"))]
 mod materials;
-#[cfg(not(target_arch = "wasm32"))]
 mod materials_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod memory;

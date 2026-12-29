@@ -1,0 +1,21 @@
+{
+  "web_io.document.unavailable": "浏览器文档不可用。",
+  "web_io.document.not_ready": "浏览器文档尚未就绪。",
+  "web_io.picker.create": "无法创建文件选择器。",
+  "web_io.picker.attach": "无法将文件选择器添加到页面。",
+  "web_io.picker.unavailable": "文件选择器不可用。",
+  "web_io.file.one": "每次只能选择一个投影文件或材质包。",
+  "web_io.file.read": "无法读取“{{name}}”。请重新选择文件。",
+  "web_io.file.unsupported": "请选择投影文件（{{extensions}}）或 .zip 格式的材质包。",
+  "web_io.file.pack_only": "请选择 .zip 格式的材质包。",
+  "web_io.file.empty": "“{{name}}”是空文件。",
+  "web_io.file.too_large": "“{{name}}”超过了 {{limit}} MiB 的大小限制。",
+  "web_io.file.create": "无法创建投影文件。",
+  "web_io.download.link": "无法创建下载链接。",
+  "web_io.download.png": "无法创建 PNG 下载任务。",
+  "web_io.download.cleanup": "无法安排清理 PNG 下载所用的临时资源。",
+  "web_io.wire.materials_too_large": "方块清单过大，无法在浏览器中显示。",
+  "web_io.wire.incomplete_materials": "预览线程返回的方块清单不完整。",
+  "web_io.wire.mesh_too_large": "此投影所需的显存过多，无法在浏览器中预览。",
+  "web_io.wire.incomplete_mesh": "预览线程返回的网格数据不完整。"
+}

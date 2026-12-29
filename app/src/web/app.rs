@@ -14,15 +14,18 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::Blob;
 
 use crate::compositor::ViewerCompositor;
+use crate::i18n::{self, Language};
 use crate::layer_rail::SectionEntry;
+use crate::materials::Materials;
 use crate::preferences::{Action, Preferences};
 use crate::render::camera::Camera;
 use crate::render::context::{LiveScene, RenderError};
+use crate::resources::Demo;
 use crate::section::{self, Bounds, LayerRange, Mode, Rail};
+use crate::view;
 use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
-use crate::{resources, view};
 
 const PREFERENCES: &str = "litematica-preview.preferences";
 const FRAME: Duration = Duration::from_millis(16);
@@ -32,6 +35,7 @@ thread_local! {
 }
 
 pub(crate) fn run() -> Result<(), String> {
+    rune::text::add_static_font(include_bytes!("../../fonts/NotoSansSC.ttf"));
     let spec = rune::AppSpec {
         setup: Some(App::setup),
         poll: Some(App::poll),
@@ -51,7 +55,7 @@ pub(crate) fn run() -> Result<(), String> {
         .compositor(ViewerCompositor::default());
     HANDLE
         .with(|slot| slot.set(app.handle()))
-        .map_err(|_| "The viewer is already running.")?;
+        .map_err(|_| t!("web.already_running"))?;
     io::install()?;
     app.try_run()
 }
@@ -68,7 +72,11 @@ pub(crate) fn open_file(name: String, bytes: Blob) {
     let id = io::stash_file(&name, bytes);
     update(move |s| {
         if let Some(bytes) = io::take_file(id) {
-            s.open_file(name, bytes);
+            s.open_file(LocalFile {
+                name,
+                bytes,
+                demo: None,
+            });
         }
     });
 }
@@ -83,6 +91,14 @@ fn storage() -> Option<web_sys::Storage> {
 
 fn document_root() -> Option<web_sys::Element> {
     web_sys::window()?.document()?.document_element()
+}
+
+fn apply_language(language: Language) {
+    language.apply();
+    if let Some(root) = document_root() {
+        let locale = if i18n::is_chinese() { "zh-Hans" } else { "en" };
+        let _ = root.set_attribute("lang", locale);
+    }
 }
 
 /// Shared with the compositor so Rune can release the old device even between polls.
@@ -114,6 +130,21 @@ impl GpuResources {
 struct LocalFile {
     name: String,
     bytes: Blob,
+    // Only the built-in examples have translated filenames.
+    demo: Option<Demo>,
+}
+
+impl Demo {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::MedievalCottage => t!("web.examples.medieval_cottage"),
+            Self::Cmis | Self::IrisSundae | Self::Yams => self.info().name,
+        }
+    }
+
+    fn filename(self) -> String {
+        format!("{}.litematic", self.label())
+    }
 }
 
 #[derive(PartialEq)]
@@ -129,12 +160,12 @@ pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) demo_menu: MenuState,
+    pub(crate) language_menu: MenuState,
     pub(crate) camera_menu: MenuState,
     pub(crate) options_menu: MenuState,
-    pub(crate) logo: Option<rune::Image>,
     pub(crate) dropping: bool,
-    pub(crate) name: Option<String>,
     pub(crate) info: Option<PreviewInfo>,
+    pub(crate) materials: Materials,
     pub(crate) camera: Camera,
     pub(crate) section_drag: Option<section::Drag>,
     pub(crate) section_hover: bool,
@@ -152,7 +183,7 @@ pub(crate) struct App {
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
-    active: Option<Blob>,
+    active: Option<LocalFile>,
     pending: Option<LocalFile>,
     retry_file: Option<LocalFile>,
     overlay: Option<LocalFile>,
@@ -165,20 +196,21 @@ pub(crate) struct App {
 
 impl App {
     fn new() -> Self {
-        let preferences = storage()
+        let preferences: Preferences = storage()
             .and_then(|store| store.get_item(PREFERENCES).ok().flatten())
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        apply_language(preferences.language);
         Self {
             preferences,
             reduced_motion: Cell::new(false),
             demo_menu: MenuState::new(),
+            language_menu: MenuState::new(),
             camera_menu: MenuState::new(),
             options_menu: MenuState::new(),
-            logo: None,
             dropping: false,
-            name: None,
             info: None,
+            materials: Materials::default(),
             camera: Camera::new(),
             section_drag: None,
             section_hover: false,
@@ -209,7 +241,6 @@ impl App {
     }
 
     fn setup(&mut self, wake: Waker) {
-        self.logo = Some(rune::ImageCache::new(wake.clone()).load(resources::APP_ICON));
         self.loader.set_waker(wake);
         self.retry_download();
     }
@@ -221,6 +252,20 @@ impl App {
         {
             let _ = store.set_item(PREFERENCES, &json);
         }
+    }
+
+    pub(crate) fn set_language(&mut self, language: Language) {
+        self.preferences.language = language;
+        apply_language(language);
+        for file in [&mut self.active, &mut self.pending, &mut self.retry_file]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(demo) = file.demo {
+                file.name = demo.filename();
+            }
+        }
+        self.save_preferences();
     }
 
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -236,20 +281,36 @@ impl App {
         self.rebuild();
     }
 
-    pub(crate) fn open_file(&mut self, name: String, bytes: Blob) {
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.active.as_ref().map(|file| file.name.as_str())
+    }
+
+    pub(crate) fn open_demo(&mut self, demo: Demo) {
+        io::cancel_open();
+        match io::blob(demo.info().bytes) {
+            Ok(bytes) => self.open_file(LocalFile {
+                name: demo.filename(),
+                bytes,
+                demo: Some(demo),
+            }),
+            Err(error) => self.show_error(error, false),
+        }
+    }
+
+    fn open_file(&mut self, file: LocalFile) {
         self.dismiss();
-        if Path::new(&name)
+        if Path::new(&file.name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
         {
-            self.pending_overlay = Some(LocalFile { name, bytes });
+            self.pending_overlay = Some(file);
             if self.loader.has_textures() {
                 self.rebuild();
             } else {
                 self.retry_download();
             }
         } else {
-            self.pending = Some(LocalFile { name, bytes });
+            self.pending = Some(file);
             self.rebuild();
         }
     }
@@ -260,10 +321,11 @@ impl App {
         self.stop_flying();
         self.reset_camera();
         self.demo_menu.close();
+        self.language_menu.close();
         self.camera_menu.close();
         self.options_menu.close();
-        self.name = None;
         self.info = None;
+        self.materials = Materials::default();
         self.active = None;
         self.pending = None;
         self.presentation = Presentation::Incomplete;
@@ -276,6 +338,20 @@ impl App {
         }
         if let Some(root) = document_root() {
             let _ = root.remove_attribute("data-scene");
+        }
+    }
+
+    pub(crate) fn materials_available(&self) -> bool {
+        self.bounds.is_some() && !self.spectator
+    }
+
+    pub(crate) fn request_materials(&mut self) {
+        let Some(file) = &self.active else { return };
+        if self.loading || !self.materials.begin(self.loader.has_textures()) {
+            return;
+        }
+        if let Err(error) = self.loader.materials(&file.bytes) {
+            self.materials.finish(Err(error));
         }
     }
 
@@ -330,12 +406,9 @@ impl App {
         if self.loading && self.active.is_some() && self.presentation == Presentation::Incomplete {
             self.presentation = Presentation::Interrupted;
         }
-        let file = self
-            .pending
-            .as_ref()
-            .map(|file| &file.bytes)
-            .or(self.active.as_ref());
+        let file = self.pending.as_ref().or(self.active.as_ref());
         let Some(file) = file else { return };
+        self.materials.interrupt();
         self.loading = true;
         let Some(max_side) = self
             .gpu
@@ -351,9 +424,9 @@ impl App {
             .as_ref()
             .or(self.overlay.as_ref())
             .map(|pack| &pack.bytes);
-        if let Err(error) = self
-            .loader
-            .build(file, self.pending.is_some(), overlay, max_side)
+        if let Err(error) =
+            self.loader
+                .build(&file.bytes, self.pending.is_some(), overlay, max_side)
         {
             self.fail(Failure::Worker, error);
         }
@@ -393,38 +466,32 @@ impl App {
         self.loader.cancel();
         self.discard_build();
         self.loading = false;
-        if kind == Failure::Vanilla {
+        let recover = if kind == Failure::Vanilla {
             self.download_error = Some(message);
-            if self.pending.is_some() || self.presentation == Presentation::Interrupted {
-                self.rebuild();
-            }
-            return;
-        }
-        if kind == Failure::Overlay {
+            true
+        } else if kind == Failure::Overlay {
             if self.pending_overlay.take().is_none() {
                 self.overlay = None;
             }
             self.show_error(message, false);
+            true
+        } else {
+            let failed = self.pending.take();
+            let replacing = failed.is_some() && self.active.is_some();
+            if kind == Failure::Worker && self.active.is_none() {
+                self.retry_file = failed;
+            }
+            self.show_error(message, kind == Failure::Worker);
+            replacing
+        };
+        if recover {
             if self.pending.is_some() || self.presentation == Presentation::Interrupted {
                 self.rebuild();
             } else {
                 self.upgrade();
             }
-            return;
         }
-        let failed = self.pending.take();
-        let replacing = failed.is_some() && self.active.is_some();
-        if kind == Failure::Worker && self.active.is_none() {
-            self.retry_file = failed;
-        }
-        self.show_error(message, kind == Failure::Worker);
-        if replacing {
-            if self.presentation == Presentation::Interrupted {
-                self.rebuild();
-            } else {
-                self.upgrade();
-            }
-        }
+        self.request_materials();
     }
 
     fn set_download(&mut self, progress: Option<(u64, Option<u64>)>) {
@@ -499,6 +566,10 @@ impl App {
                     );
                     return true;
                 }
+                Event::Materials(result) => {
+                    self.materials.finish(result);
+                    changed = true;
+                }
                 Event::Progress { received, total } => {
                     self.set_download(Some((
                         received.into(),
@@ -536,8 +607,9 @@ impl App {
             let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
             gpu.displayed = None;
             drop(slot);
-            self.active = Some(file.bytes);
-            self.name = Some(file.name);
+            self.active = Some(file);
+            self.language_menu.close();
+            self.materials = Materials::default();
             self.presentation = Presentation::Incomplete;
             self.stop_flying();
             self.reset_camera();
@@ -564,10 +636,7 @@ impl App {
             let gpu = slot.as_mut().unwrap();
             let Some(mut scene) = gpu.building.take().filter(LiveScene::has_visible_batch) else {
                 drop(slot);
-                self.fail(
-                    Failure::Model,
-                    "The schematic has no visible geometry.".into(),
-                );
+                self.fail(Failure::Model, t!("web.no_geometry").into());
                 return;
             };
             scene.finish(&info);
@@ -587,6 +656,7 @@ impl App {
             self.overlay = Some(pack);
         }
         self.presentation = Presentation::FirstFrame { textured };
+        self.request_materials();
     }
 
     pub(crate) fn render_preview(
@@ -661,7 +731,7 @@ impl App {
             }
         };
         self.capturing = true;
-        let source = self.name.as_deref().unwrap_or("Preview");
+        let source = self.name().unwrap_or_else(|| t!("settings.mode.preview"));
         let name = Path::new(source)
             .with_extension("png")
             .to_string_lossy()
@@ -711,12 +781,14 @@ impl App {
         if self.spectator {
             self.release_flight(tx);
         } else if self.info.is_some() {
+            self.close_materials(tx);
             self.camera.set_sensitivity(self.preferences.sensitivity);
             self.camera.enter_flight(self.preferences.fov);
             self.spectator = true;
             self.camera_menu.close();
             self.options_menu.close();
             self.demo_menu.close();
+            self.language_menu.close();
             tx.focus(VIEWPORT, false);
         }
     }
@@ -731,6 +803,9 @@ impl App {
 
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.flight_key(event, tx) {
+            return true;
+        }
+        if matches!(event.key, Key::Escape) && self.close_materials(tx) {
             return true;
         }
         if self.spectator || tx.text_focused() {

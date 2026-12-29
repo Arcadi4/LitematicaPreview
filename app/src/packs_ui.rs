@@ -393,9 +393,10 @@ pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce
         .h_full()
         .min_h(0.0)
         .child(kit.scroll_bar(wrap(scroll)))
-        .children(s.dropping.then(|| {
-            drop_overlay(kit, t!("packs.drop.title"), Some(t!("packs.drop.help")))
-        }))
+        .children(
+            s.dropping
+                .then(|| drop_overlay(kit, t!("packs.drop.title"), Some(t!("packs.drop.help")))),
+        )
 }
 
 pub(crate) fn intro(kit: &Kit, copy: &str) -> El {

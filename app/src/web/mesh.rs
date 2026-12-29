@@ -1,8 +1,8 @@
-//! Synchronous entry point of the dedicated browser worker, never the UI thread.
+//! Synchronous entry points of the dedicated browser worker, never the UI thread.
 
 use std::cell::RefCell;
 
-use js_sys::Function;
+use js_sys::{Function, Uint8Array};
 use litematica_preview_core::{
     DecodedSchematic, PreviewOptions, decode_with_options, load_decoded_chunks,
     resource_pack_overlay,
@@ -13,6 +13,8 @@ use wasm_bindgen::prelude::*;
 use super::colors;
 use super::wire::{self, Event};
 use crate::formats::{OccupiedBounds, decode_limits, occupied_bounds};
+use crate::i18n::Language;
+use crate::material_assets::thumbnail_pixels;
 
 pub(crate) const MAX_PACK_BYTES: usize = 128 * 1024 * 1024;
 // Include first-use pixels and draw metadata. The browser can queue every
@@ -26,16 +28,96 @@ struct Document {
 
 struct Cache {
     document: Option<Document>,
-    base: Option<ResourcePackSource>,
+    packs: Packs,
+}
+
+struct Packs {
+    colors: Option<ResourcePackSource>,
+    vanilla: Option<ResourcePackSource>,
     merged: Option<ResourcePackSource>,
 }
 
 thread_local! {
     static CACHE: RefCell<Cache> = const { RefCell::new(Cache {
         document: None,
-        base: None,
-        merged: None,
+        packs: Packs {
+            colors: None,
+            vanilla: None,
+            merged: None,
+        },
     }) };
+}
+
+// A reused worker has its own WASM instance and may outlive a language change.
+#[wasm_bindgen]
+pub fn set_worker_language(chinese: bool) {
+    if chinese != crate::i18n::is_chinese() {
+        let language = if chinese {
+            Language::SimplifiedChinese
+        } else {
+            Language::English
+        };
+        language.apply();
+    }
+}
+
+// Only commit a new document after its entire request succeeds. A materials
+// request normally has no inputs, but can restore a discarded worker's cache.
+fn with_document<T>(
+    data: Option<Vec<u8>>,
+    vanilla: Option<Vec<u8>>,
+    run: impl FnOnce(&Document, &mut Packs, PreviewOptions) -> Result<T, JsValue>,
+) -> Result<T, JsValue> {
+    let options = PreviewOptions {
+        chunk_size: Some(16),
+        ..PreviewOptions::default()
+    };
+    let pending = data
+        .map(|bytes| {
+            let source = decode_with_options(&bytes, &decode_limits(), options, || Ok(()))
+                .map_err(|error| {
+                    wire::failure(
+                        "model",
+                        &t!("web_worker.model.decode_failed", error = error),
+                    )
+                })?;
+            let bounds =
+                occupied_bounds(&source).map_err(|error| wire::failure("model", &error))?;
+            Ok::<_, JsValue>(Document { source, bounds })
+        })
+        .transpose()?;
+    CACHE.with_borrow_mut(|cache| {
+        let document = pending
+            .as_ref()
+            .or(cache.document.as_ref())
+            .ok_or_else(|| wire::failure("model", t!("web_worker.model.none")))?;
+        if let Some(bytes) = vanilla {
+            cache.packs.colors = None;
+            cache.packs.merged = None;
+            cache.packs.vanilla =
+                Some(vanilla_pack(&bytes).map_err(|error| wire::failure("vanilla", &error))?);
+        }
+        let result = run(document, &mut cache.packs, options)?;
+        if pending.is_some() {
+            cache.document = pending;
+        }
+        Ok(result)
+    })
+}
+
+#[wasm_bindgen]
+pub fn materials(data: Option<Vec<u8>>, vanilla: Option<Vec<u8>>) -> Result<Uint8Array, JsValue> {
+    with_document(data, vanilla, |document, packs, _| {
+        let counts = document.source.block_counts();
+        // Never use the color stand-ins or a user overlay for item artwork.
+        let pack = packs.vanilla.as_ref().map(ResourcePackSource::pack);
+        wire::encode_materials(counts.into_iter().map(|(id, count)| wire::MaterialRow {
+            icon: pack.and_then(|pack| thumbnail_pixels(pack, &id)),
+            id,
+            count,
+        }))
+        .map_err(|error| wire::failure("materials", &error))
+    })
 }
 
 /// Omit data to remesh the last completed document. A new base resets its
@@ -49,62 +131,40 @@ pub fn mesh(
     need_bounds: bool,
     emit: &Function,
 ) -> Result<(), JsValue> {
-    let options = PreviewOptions {
-        chunk_size: Some(16),
-        ..PreviewOptions::default()
-    };
-    let pending = data
-        .map(|bytes| {
-            let source = decode_with_options(&bytes, &decode_limits(), options, || Ok(()))
-                .map_err(|error| wire::failure("model", &error.to_string()))?;
-            let bounds =
-                occupied_bounds(&source).map_err(|error| wire::failure("model", &error))?;
-            Ok::<_, JsValue>(Document { source, bounds })
-        })
-        .transpose()?;
-    CACHE.with_borrow_mut(|cache| {
-        let document = pending
-            .as_ref()
-            .or(cache.document.as_ref())
-            .ok_or_else(|| wire::failure("model", "No schematic is open."))?;
-        if let Some(bytes) = vanilla {
-            cache.merged = None;
-            cache.base =
-                Some(vanilla_pack(&bytes).map_err(|error| wire::failure("vanilla", &error))?);
-        } else if cache.base.is_none() {
-            cache.base = Some(colors::pack().map_err(|error| wire::failure("model", &error))?);
+    with_document(data, vanilla, |document, packs, options| {
+        if packs.vanilla.is_none() && packs.colors.is_none() {
+            packs.colors = Some(colors::pack().map_err(|error| wire::failure("model", &error))?);
         }
-        let base = cache.base.as_ref().expect("base pack initialized");
+        let base = packs
+            .vanilla
+            .as_ref()
+            .or(packs.colors.as_ref())
+            .expect("base pack initialized");
         if let Some(bytes) = overlay {
-            cache.merged = None;
+            packs.merged = None;
             if bytes.len() > MAX_PACK_BYTES {
                 return Err(wire::failure(
                     "overlay",
-                    "Choose a texture pack no larger than 128 MiB.",
+                    &t!("web_worker.pack.too_large", limit = MAX_PACK_BYTES >> 20),
                 ));
             }
             if !bytes.is_empty() {
-                cache.merged = Some(
-                    resource_pack_overlay(base, &bytes)
-                        .map_err(|error| wire::failure("overlay", &error))?,
-                );
+                packs.merged = Some(resource_pack_overlay(base, &bytes).map_err(|error| {
+                    wire::failure("overlay", &t!("web_worker.pack.invalid", error = error))
+                })?);
             }
         }
-        let pack = cache.merged.as_ref().unwrap_or(base);
+        let pack = packs.merged.as_ref().unwrap_or(base);
         stream(document, pack, options, max_side, need_bounds, emit)
-            .map_err(|error| wire::failure("model", &error))?;
-        if pending.is_some() {
-            cache.document = pending;
-        }
-        Ok(())
+            .map_err(|error| wire::failure("model", &error))
     })
 }
 
 fn vanilla_pack(bytes: &[u8]) -> Result<ResourcePackSource, String> {
     let pack = ResourcePackSource::from_bytes(bytes)
-        .map_err(|error| format!("Could not read pack.zip: {error}"))?;
+        .map_err(|error| t!("web_worker.pack.vanilla_read_failed", error = error))?;
     if pack.pack().texture_count() == 0 {
-        return Err("No block textures in pack.zip.".into());
+        return Err(t!("web_worker.pack.no_textures").into());
     }
     Ok(pack)
 }
@@ -123,7 +183,7 @@ fn stream(
         remaining -= bytes.length() as usize;
         emit.call1(&JsValue::UNDEFINED, &bytes)
             .map(|_| ())
-            .map_err(|_| "Could not transfer preview data to the viewer.".to_owned())
+            .map_err(|_| t!("web_worker.transfer_failed").to_owned())
     };
     let bounds = &document.bounds;
     if need_bounds {
@@ -142,9 +202,7 @@ fn stream(
                 .iter()
                 .any(|texture| texture.width.max(texture.height) > max_side)
             {
-                return Err(format!(
-                    "A texture exceeds the GPU limit of {max_side} pixels."
-                ));
+                return Err(t!("web_worker.pack.gpu_limit", limit = max_side));
             }
             send(Event::Batch(batch))
         },

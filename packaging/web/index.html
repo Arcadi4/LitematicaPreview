@@ -3,11 +3,59 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
     <base href="./assets/__ASSET_HASH__/">
     <title>Litematica Preview</title>
     <link rel="icon" href="./app.ico">
+    <script>
+      // Match Rune's first supported language and script before WASM is available.
+      function startupLanguage(saved) {
+        if (saved === "en" || saved === "zh-Hans") return saved;
+        const languages = navigator.languages?.length ? navigator.languages : [navigator.language];
+        for (const tag of languages) {
+          try {
+            const { language, script } = new Intl.Locale(tag).maximize();
+            if (language === "en" && script === "Latn") return "en";
+            if (language === "zh" && script === "Hans") return "zh-Hans";
+          } catch (error) {
+            if (!(error instanceof RangeError)) throw error;
+          }
+        }
+        return "en";
+      }
+
+      let savedLanguage;
+      try {
+        const preferences = JSON.parse(localStorage.getItem("litematica-preview.preferences"));
+        savedLanguage = preferences?.language;
+        const theme = preferences?.theme;
+        if (theme === "light" || theme === "dark") document.documentElement.style.colorScheme = theme;
+      } catch (error) {
+        // Use system settings if storage is blocked or the JSON is invalid.
+        if (error.name !== "SecurityError" && !(error instanceof SyntaxError)) throw error;
+      }
+      document.documentElement.lang = startupLanguage(savedLanguage);
+    </script>
     <style>
-      body { margin: 0; background: #191919; }
+      @font-face {
+        font-family: Inter;
+        src: url("./Inter-Regular.ttf") format("truetype");
+        font-display: swap;
+      }
+      @font-face {
+        font-family: Inter;
+        src: url("./Inter-SemiBold.ttf") format("truetype");
+        font-weight: 600;
+        font-display: swap;
+      }
+      :root {
+        color-scheme: light dark;
+        --paper: light-dark(#fff, #191919);
+        --text: light-dark(#1a1b1d, #f2f2f3);
+        --muted: light-dark(#60646c, #b2b5ba);
+        --ink: #307dee;
+      }
+      body { margin: 0; background: var(--paper); }
       #startup {
         position: fixed;
         inset: 0;
@@ -16,84 +64,76 @@
         flex-direction: column;
         align-items: center;
         overflow: auto;
-        padding: max(0.75rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
-          max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
-        color-scheme: dark;
-        background:
-          radial-gradient(ellipse 44% 47% at 50% 36%, #347eac66, transparent),
-          radial-gradient(ellipse 65% 64% at 0% 20%, #0d405488, transparent),
-          radial-gradient(ellipse 60% 65% at 100% 32%, #392e7288, transparent),
-          linear-gradient(#050c21, #102546 38%, #080f25 80%, #060b1b);
-        color: #f6fbff;
-        font: 0.9rem/1.55 system-ui, sans-serif;
+        padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+          max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+        background: var(--paper);
+        color: var(--muted);
+        font: 13px/20px Inter, system-ui, sans-serif;
         text-align: center;
+        overflow-wrap: anywhere;
       }
-      #startup > * { flex: none; }
-      #startup .sky {
-        position: fixed;
-        inset: 0;
-        z-index: -1;
-        width: 100%;
-        height: 100%;
-        pointer-events: none;
-        mask-image: linear-gradient(black 35%, #0004);
-      }
-      #startup .aurora { filter: blur(14px); opacity: 0.5; }
-      #startup .scene {
-        width: min(100%, 60vh, 35rem);
-        margin-top: auto;
-      }
-      #startup .island { display: block; width: 100%; }
-      @media (pointer: fine) and (prefers-reduced-motion: no-preference) {
-        #startup:not(.failed) .scene {
-          translate: var(--offset, 0px 0px);
-          transition: translate 0.3s ease-out;
-        }
-      }
+      /* Align the icon, title and status with Rune's welcome screen. */
       #startup section {
-        width: min(100%, 29rem);
-        margin: clamp(0.5rem, 2.5vh, 2rem) 0 auto;
-        text-wrap: balance;
+        flex: none;
+        width: min(100%, 360px);
+        min-height: 392px;
+        margin-block: auto;
       }
+      #startup img { display: block; margin: 0 auto 16px; }
       #startup h1 {
         margin: 0;
-        font: 650 clamp(1.6rem, min(7.8vw, 5.6vh), 2.75rem)/1.15 "Avenir Next", system-ui, sans-serif;
-        letter-spacing: -0.04em;
-        text-shadow: 0 2px 20px #79cbff38;
+        color: var(--text);
+        font-size: 22px;
+        line-height: 28px;
+        font-weight: 600;
       }
-      #startup h1 span { color: #b6edff; font-weight: 500; }
-      #startup p { margin: 0.8rem 0 0; color: #c3d4ec; }
+      #startup p { margin: 6px 0 0; }
+      #startup .scene {
+        width: min(100%, 300px);
+        aspect-ratio: 320 / 164;
+        margin: 16px auto;
+      }
+      #startup .island { --p: 0; display: block; width: 100%; height: 100%; }
+      #startup.failed .scene { display: none; }
       #startup button {
-        margin-top: 1rem;
-        padding: 0.6rem 1.6rem;
-        border: 1px solid #85e7ff77;
-        border-radius: 0.6rem;
-        background: #407ea733;
-        color: #e1faff;
+        margin: 12px auto 0;
+        padding: 6px 20px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--text);
+        color: var(--paper);
         font: inherit;
+        font-weight: 600;
         cursor: pointer;
       }
-      #startup button:hover { background: #407ea766; }
+      #startup button:hover { background: var(--muted); }
       #startup a {
-        display: inline-flex;
+        display: flex;
+        width: fit-content;
+        margin-inline: auto;
         align-items: center;
-        gap: 0.55rem;
-        min-height: 2.75rem;
-        margin-top: 1rem;
-        color: #9eb3d0;
-        font-size: 0.85rem;
+        gap: 6px;
+        min-height: 44px;
+        color: inherit;
+        font-size: 12px;
         text-decoration: none;
       }
-      #startup a:hover { color: #c1f7ff; }
-      #startup :focus-visible { outline: 2px solid #80efff; outline-offset: 4px; }
+      #startup a:hover { color: var(--text); text-decoration: underline; }
+      #startup :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
       #download {
         position: absolute;
         width: 1px;
         height: 1px;
         clip-path: inset(50%);
       }
+      #status {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+      }
       #percent {
-        color: #fff;
+        color: color-mix(in srgb, var(--ink) 75%, var(--text));
         font-weight: 600;
         font-variant-numeric: tabular-nums;
       }
@@ -101,120 +141,102 @@
       /* Rune Kit's Soft Radar, visible before the WASM runtime is available. */
       @property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
       @keyframes radar { to { --sweep: 360deg; } }
-      #status.busy {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 0.6rem;
-      }
       #status.busy::before {
         content: "";
         flex: none;
         width: 20px;
         height: 20px;
-        color: #87eaff;
+        color: var(--ink);
         background: radial-gradient(circle, currentColor 1.5px, transparent 2px),
-          conic-gradient(from var(--sweep), #fff3 50%, currentColor 96%, #fff3);
+          conic-gradient(from var(--sweep), #307dee33 50%, currentColor 96%, #307dee33);
         mask: radial-gradient(circle, black 1px, transparent 1.6px) 0 0 / 4px 4px;
       }
       @media (prefers-reduced-motion: no-preference) {
         #status.busy::before { animation: radar 1.8s linear infinite; }
       }
-      @media (max-height: 32rem) {
-        #startup .scene { width: min(100%, 44vh); }
-        #startup:has(#retry:not([hidden])) .scene { width: min(100%, 26vh); }
-        #startup a, #startup p, #startup button { margin-top: 0.4rem; }
+      @media (max-height: 559px) {
+        #startup section { min-height: 0; margin-block: 0; }
+        #startup .scene { width: min(100%, 300px, 55vh); margin-block: 12px 8px; }
       }
     </style>
-    <noscript><style>#status, #download { display: none; }</style></noscript>
+    <noscript><style>#status, #download, #startup .scene { display: none; }</style></noscript>
   </head>
   <body>
     <main id="startup">
-      <svg class="sky" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-        <defs>
-          <linearGradient id="north" x1="0.35" y1="0" x2="0" y2="1">
-            <stop stop-color="#3298bc" stop-opacity="0"/>
-            <stop offset=".7" stop-color="#25d6c2" stop-opacity=".16"/>
-            <stop offset="1" stop-color="#57ffda" stop-opacity=".55"/>
-          </linearGradient>
-          <linearGradient id="east" x1=".6" y1="0" x2="1" y2="1">
-            <stop stop-color="#4262e4" stop-opacity="0"/>
-            <stop offset=".7" stop-color="#6172ff" stop-opacity=".19"/>
-            <stop offset="1" stop-color="#a59bff" stop-opacity=".48"/>
-          </linearGradient>
-          <pattern id="stardust" width="511" height="407" patternUnits="userSpaceOnUse">
-            <g stroke="#d2f2ff" stroke-linecap="round">
-              <path opacity=".53" d="M14 82h.1M43 32h.1M126 10h.1M177 53h.1M202 47h.1M248 116h.1
-                M337 25h.1M369 73h.1M438 102h.1M482 19h.1M99 130h.1M58 207h.1M135 188h.1
-                M166 148h.1M300 219h.1M398 187h.1M448 230h.1M480 165h.1M22 310h.1M105 287h.1
-                M214 239h.1M270 267h.1M318 298h.1M467 331h.1M397 370h.1M235 388h.1M76 395h.1"/>
-              <path opacity=".8" stroke-width="1.6" d="M116 73h.1M268 22h.1M390 132h.1
-                M28 159h.1M209 172h.1M84 249h.1M166 349h.1M363 280h.1M493 382h.1"/>
-            </g>
-          </pattern>
-        </defs>
-        <svg class="aurora" viewBox="0 0 1440 900" preserveAspectRatio="none">
-          <path fill="url(#north)" d="M-60-60H930L770 429C486 377 550 128 286 258S44 299-60 238Z"/>
-          <path fill="url(#north)" opacity=".6" d="M-60 0H640L551 276C377 88 185 530-60 361Z"/>
-          <path fill="url(#east)" d="M550-50H1500V225C1252 108 1219 344 984 299S863 410 725 433Z"/>
-          <path fill="url(#east)" opacity=".65" d="M862 0H1500V358C1345 106 1180 435 1000 323Z"/>
-        </svg>
-        <rect width="100%" height="100%" fill="url(#stardust)"/>
-        <g fill="#e0faff" opacity=".65">
-          <circle cx="9%" cy="18%" r="1.4"/>
-          <circle cx="31%" cy="9%" r="1.1"/>
-          <circle cx="76%" cy="24%" r="1.5"/>
-          <circle cx="19%" cy="54%" r="1.3"/>
-          <circle cx="89%" cy="48%" r="1.2"/>
-          <circle cx="65%" cy="69%" r="1"/>
-        </g>
-      </svg>
-      <div class="scene">__STARTUP_ISLAND__</div>
       <section>
-        <h1>Litematica <span>Preview</span></h1>
-        <progress id="download" aria-label="Viewer download"></progress>
-        <p id="status">
-          <span id="phase" role="status">Connecting to the viewer…</span>
+        <img src="./app.ico" alt="" width="56" height="56">
+        <h1>Litematica Preview</h1>
+        <progress id="download"></progress>
+        <p id="status" class="busy">
+          <span id="phase" role="status"></span>
           <span id="percent" aria-hidden="true"></span>
         </p>
-        <p id="slow" hidden>Startup is taking longer than expected.</p>
-        <noscript><p>Enable JavaScript to open the viewer.</p></noscript>
-        <button type="button" id="retry" hidden>Retry</button>
+        <p id="slow" role="status" hidden></p>
+        <noscript>
+          <p>Enable JavaScript to open the viewer.</p>
+          <p lang="zh-Hans">请启用 JavaScript 以打开查看器。</p>
+        </noscript>
+        <button type="button" id="retry" hidden></button>
+        <div class="scene" aria-hidden="true">__STARTUP_ISLAND__</div>
+        <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+            stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 1v9m-4-4 4 4 4-4M2 10v3q0 1 1 1h10q1 0 1-1v-3"/>
+          </svg>
+          <span id="desktop"><noscript>Download the desktop app / <span lang="zh-Hans">下载桌面版</span></noscript></span>
+        </a>
       </section>
-      <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">
-        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
-          stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M8 1v9m-4-4 4 4 4-4M2 10v3q0 1 1 1h10q1 0 1-1v-3"/>
-        </svg>
-        Download the desktop app
-      </a>
     </main>
     <script type="module">
       const startup = document.getElementById("startup");
-      const scene = startup.querySelector(".scene");
-      const island = scene.querySelector(".island");
+      const island = startup.querySelector(".island");
       const status = document.getElementById("status");
       const phase = document.getElementById("phase");
       const percentage = document.getElementById("percent");
       const download = document.getElementById("download");
       const retry = document.getElementById("retry");
       const slow = document.getElementById("slow");
-      retry.onclick = () => location.reload();
-      status.classList.add("busy");
+      const desktop = document.getElementById("desktop");
 
-      const effects = new AbortController();
-      if (matchMedia("(pointer: fine) and (prefers-reduced-motion: no-preference)").matches) {
-        startup.addEventListener("pointermove", event => {
-          if (event.pointerType === "touch") return;
-          const scale = 12 / Math.hypot(innerWidth, innerHeight);
-          const x = (event.clientX - innerWidth / 2) * scale;
-          const y = (event.clientY - innerHeight / 2) * scale;
-          scene.style.setProperty("--offset", `${x}px ${y}px`);
-        }, { signal: effects.signal });
-        startup.addEventListener("pointerleave", () => {
-          scene.style.removeProperty("--offset");
-        }, { signal: effects.signal });
+      const messages = {
+        en: {
+          download: "Viewer download",
+          connecting: "Connecting to the viewer…",
+          downloading: "Downloading viewer…",
+          graphics: "Starting graphics…",
+          slow: "Startup is taking longer than expected.",
+          retry: "Retry",
+          desktop: "Download the desktop app",
+          gpu: "This viewer needs WebGPU. Use HTTPS or localhost, update your browser and enable hardware acceleration.",
+          stopped: "The viewer stopped unexpectedly. Reload the page to try again.",
+          failed: "The viewer could not start. Check your connection and reload the page. ",
+        },
+        "zh-Hans": {
+          download: "查看器下载进度",
+          connecting: "正在连接查看器…",
+          downloading: "正在下载查看器…",
+          graphics: "正在初始化图形系统…",
+          slow: "启动时间比预期长。",
+          retry: "重试",
+          desktop: "下载桌面版",
+          gpu: "查看器需要 WebGPU。请通过 HTTPS 或 localhost 访问，更新浏览器并启用硬件加速。",
+          stopped: "查看器意外停止。请刷新页面重试。",
+          failed: "无法启动查看器。请检查网络连接并刷新页面。",
+        },
+      };
+
+      function localizeStartup() {
+        const text = messages[document.documentElement.lang];
+        download.setAttribute("aria-label", text.download);
+        slow.textContent = text.slow;
+        retry.textContent = text.retry;
+        desktop.textContent = text.desktop;
+        return text;
       }
+
+      const text = localizeStartup();
+      phase.textContent = text.connecting;
+      retry.onclick = () => location.reload();
 
       let timer;
       function watchStartup() {
@@ -225,33 +247,33 @@
         }, 15000);
       }
 
-      const gpuHelp = "This viewer needs WebGPU. Use HTTPS or localhost, update your browser and enable hardware acceleration.";
-
-      function fail(message, error) {
+      function fail(reason, error) {
         if (error) console.error(error);
-        effects.abort();
+        window.removeEventListener("runepresent", present);
         startup.classList.add("failed");
         clearTimeout(timer);
         download.hidden = slow.hidden = true;
         status.classList.remove("busy");
         retry.hidden = false;
         percentage.textContent = "";
-        phase.textContent = message;
+        // The user may have changed languages since the viewer started.
+        const current = localizeStartup();
+        phase.textContent = reason === "failed" ? current.failed + current.gpu : current[reason];
         document.body.append(startup);
       }
 
-      window.addEventListener("runepresent", () => {
-        effects.abort();
+      function present() {
         clearTimeout(timer);
         startup.remove();
-      }, { signal: effects.signal });
+      }
+      window.addEventListener("runepresent", present, { once: true });
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
-        fail(gpuHelp, event.detail.reason);
+        fail("gpu", event.detail.reason);
       });
       window.addEventListener("runepanic", event => {
         event.preventDefault();
-        fail("The viewer stopped unexpectedly. Reload the page to try again.", event.detail.message);
+        fail("stopped", event.detail.message);
       });
 
       async function trackDownload(body) {
@@ -268,7 +290,7 @@
           if (percent !== previous) {
             if (previous === -1) {
               status.classList.remove("busy");
-              phase.textContent = "Downloading viewer…";
+              phase.textContent = text.downloading;
             }
             percentage.textContent = `${percent}%`;
             island.style.setProperty("--p", percent / 100);
@@ -279,13 +301,13 @@
         }
         download.removeAttribute("value");
         percentage.textContent = "";
-        phase.textContent = "Starting graphics…";
+        phase.textContent = text.graphics;
         status.classList.add("busy");
         watchStartup();
       }
 
       if (!navigator.gpu) {
-        fail(gpuHelp);
+        fail("gpu");
       } else {
         const controller = new AbortController();
         try {
@@ -301,7 +323,7 @@
           await Promise.all([init({ module_or_path: response }), trackDownload(progress)]);
         } catch (error) {
           controller.abort();
-          fail("The viewer could not start. Check your connection and reload the page. " + gpuHelp, error);
+          fail("failed", error);
         }
       }
     </script>

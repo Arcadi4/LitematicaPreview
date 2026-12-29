@@ -53,7 +53,7 @@ pub(crate) struct OccupiedBounds {
 
 pub(crate) fn occupied_bounds(source: &DecodedSchematic) -> Result<OccupiedBounds, String> {
     if source.block_count() == 0 {
-        return Err("The schematic must contain at least one block.".into());
+        return Err(t!("preview.schematic.no_blocks").into());
     }
     let (x, y, z) = source.content_origin();
     let (width, height, depth) = source.content_dimensions();

@@ -1,7 +1,7 @@
 //! Loads Iris and OptiFine shader packs and translates their programs to WGSL.
 //!
 //! This crate never touches the GPU. The app's renderer reads the settings and
-//! modules described in `types` and owns every device resource.
+//! modules described in [`types`] and owns every device resource.
 
 pub mod conditional;
 pub mod directives;

@@ -27,7 +27,9 @@
 
 A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
 
-The [web viewer](https://litematica.arcadia.moe/) runs the same Rust app, Rune interface and renderer in a browser with WebGPU. Try **Medieval Cottage** or open a schematic. The file stays on your device. Textures download in the background when the viewer starts. You can open and rotate a build while the progress notification is visible. Nucleation's block colors appear until the textures are ready. Select **Home** to close the schematic and return to the examples. For world previews and shader packs, use the desktop app.
+The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. Your file stays on your device. You can rotate the build while textures download. Blocks use Nucleation's colors until the textures are ready. For world previews and shader packs, use the desktop app.
+
+Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
 ## Features
 

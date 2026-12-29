@@ -16,14 +16,22 @@ const types = {
   ".zip": "application/zip",
 };
 
-// Send real pack bytes over HTTP. Hold the connection open until the viewer
-// has reported progress and accepted input, regardless of runner speed.
+const cottage = "中世纪小屋 by Linvin_.litematic";
+const classic = "Classic.schematic";
+const url = () => `http://127.0.0.1:${server.address().port}/`;
+
 let finishViewer;
 let pack;
+let packMode = "progress";
 let requests = 0;
 const server = createServer((request, response) => {
   const path = new URL(request.url, "http://localhost").pathname;
   const file = path === "/" ? "index.html" : path;
+  const isPack = file.endsWith("/pack.zip");
+  if (isPack) {
+    requests++;
+    if (packMode === "error") return response.writeHead(503).end();
+  }
   readFile(join(root, file), (error, bytes) => {
     if (error) return response.writeHead(404).end();
     response.writeHead(200, {
@@ -35,11 +43,24 @@ const server = createServer((request, response) => {
       finishViewer = () => response.end(bytes.subarray(half));
       return response.write(bytes.subarray(0, half));
     }
-    if (!file.endsWith("/pack.zip")) return response.end(bytes);
-    requests++;
+    if (!isPack || packMode === "complete") return response.end(bytes);
     const quarter = Math.floor(bytes.length / 4);
-    pack = { response, bytes, quarter };
     response.write(bytes.subarray(0, quarter));
+    if (packMode === "stall") return;
+
+    // Slow software rendering must not trip the real download inactivity timer.
+    let sent = quarter;
+    const send = end => {
+      response.write(bytes.subarray(sent, end));
+      sent = end;
+    };
+    const keepAlive = setInterval(() => send(sent + 1), 5000);
+    response.once("close", () => clearInterval(keepAlive));
+    pack = {
+      quarter,
+      advance: () => send(2 * quarter),
+      finish: () => response.end(bytes.subarray(sent)),
+    };
   });
 });
 
@@ -70,11 +91,12 @@ async function frame(page, description, previous) {
   assert.fail(`No rendered frame for: ${description}`);
 }
 
-async function smoke(page) {
+function monitor(page) {
   const errors = [];
   const fonts = new Map();
   page.on("response", response => {
     const url = response.url();
+    if (packMode === "error" && url.endsWith("/pack.zip") && response.status() === 503) return;
     if (response.status() >= 400) errors.push(`${response.status()} ${url}`);
     if (url.endsWith(".ttf")) fonts.set(url.slice(url.lastIndexOf("/") + 1), response);
   });
@@ -84,12 +106,163 @@ async function smoke(page) {
   });
   page.on("console", message => {
     if (message.type() === "error") console.error(message.text());
+    if (/GPUValidationError|GPUOutOfMemoryError|GPUDevice.*lost/i.test(message.text())) {
+      errors.push(message.text());
+    }
   });
   page.setDefaultTimeout(90_000);
+  return { errors, fonts };
+}
+
+// Rune paints into a fixed canvas. The document root has no layout height.
+const scene = (page, name) =>
+  page.locator(`html[data-scene="${name}"]`).waitFor({ state: "attached" });
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+const alert = page => page.getByRole("alert", { name: /./ });
+async function startViewer(page, halfway) {
+  finishViewer = undefined;
+  await page.goto(url(), { waitUntil: "commit" });
+  await page.getByText(halfway).waitFor();
+  finishViewer();
+  await page.locator("#startup").waitFor({ state: "detached" });
+}
+
+
+async function failedReplacement(page) {
+  const picker = page.locator("#viewer-file");
+  const caption = page.getByText(classic, { exact: true });
+  await picker.setInputFiles({
+    name: "broken.litematic",
+    mimeType: "application/octet-stream",
+    buffer: Buffer.from("not a schematic"),
+  });
+  await alert(page).waitFor({ state: "attached" });
+  assert.equal(await button(page, "Retry").count(), 0, "invalid data cannot be retried");
+  assert.equal(await caption.count(), 1, "failed replacement displaced the current file");
+  await button(page, "Close").click({ force: true });
+  await alert(page).waitFor({ state: "detached" });
+
+  await page.evaluate(() => window.holdChunks());
+  await picker.setInputFiles("assets/pack.zip");
+  const applying = page.getByRole("status", { name: "Applying textures…", exact: true });
+  await applying.waitFor({ state: "attached" });
+  await page.waitForFunction(() => window.chunkHeld() || document.querySelector('[role="alert"][aria-label]'));
+  await page.evaluate(() => window.releaseChunks());
+  await applying.waitFor({ state: "detached" });
+  assert.equal(await alert(page).count(), 0, "changing packs retried the broken schematic");
+  assert.equal(await caption.count(), 1, "changing packs restored the wrong document");
+  await frame(page, "Texture pack applied to the surviving schematic");
+}
+
+async function spectator(page) {
+  const hint = page.getByText(/^Click to look/);
+  await button(page, "Spectator mode").click({ force: true });
+  await hint.waitFor({ state: "attached" });
+  await page.evaluate(() => {
+    document.addEventListener("pointerlockerror", () => { window.lockDenied = true; }, { once: true });
+  });
+  await page.bringToFront();
+  await page.mouse.click(512, 352);
+  await page.waitForFunction(() => document.pointerLockElement || window.lockDenied);
+  if (await page.evaluate(() => document.pointerLockElement instanceof HTMLCanvasElement)) {
+    await page.getByText(/Esc to release/).waitFor({ state: "attached" });
+    await page.evaluate(() => document.exitPointerLock());
+    await page.waitForFunction(() => !document.pointerLockElement);
+    await hint.waitFor({ state: "attached" });
+  } else {
+    assert.ok(!linux && await page.evaluate(() => window.lockDenied),
+      "spectator did not capture the canvas");
+    console.log("Headless Chromium denied pointer lock");
+  }
+  await button(page, "Leave spectator").click({ force: true });
+  await button(page, "Home").waitFor();
+}
+
+async function materials(page) {
+  await page.bringToFront();
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: url() });
+  const open = async (name, layers) => {
+    const palette = [...new Set(layers.flat())].map(id => `"minecraft:${id}"`);
+    const data = layers.flatMap((layer, y) => layer.map((id, x) =>
+      `{pos:[${x},${y},0],state:"minecraft:${id}"}`));
+    await page.locator("#viewer-file").setInputFiles({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from(`{DataVersion:3953,size:[${layers[0].length},${layers.length},1],
+        palette:[${palette}],data:[${data}],entities:[]}`),
+    });
+    await page.getByText(name, { exact: true }).waitFor({ state: "attached" });
+    await page.getByRole("status", { name: "Building preview…", exact: true })
+      .waitFor({ state: "detached" });
+  };
+  const panel = page.getByRole("region", { name: "Materials", exact: true });
+  const rows = panel.getByRole("listitem");
+  const expectRows = async (...expected) => {
+    await rows.nth(expected.length).waitFor({ state: "detached" });
+    for (const [index, [name, count]] of expected.entries()) {
+      const row = rows.nth(index);
+      await row.getByText(`${name} ${count}`, { exact: true }).waitFor({ state: "attached" });
+      await row.getByText(`0 + ${count}`, { exact: true }).waitFor({ state: "attached" });
+    }
+  };
+
+  await open("Layers.snbt", [
+    ["stone", "oak_log", "stone"],
+    ["oak_planks", "oak_planks", "oak_planks"],
+  ]);
+  // Hide every plank before the first count, not after warming the materials cache.
+  const top = page.getByRole("slider", { name: "Top visible layer" });
+  await top.and(page.locator('[aria-valuenow="1"]')).click({ force: true });
+  await page.keyboard.press("ArrowDown");
+  await top.and(page.locator('[aria-valuenow="0"]')).waitFor();
+  const view = button(page, "View materials");
+  await view.click({ force: true });
+  const planks = ["Oak Planks", 3];
+  const log = ["Oak Log", 1];
+  await expectRows(planks, ["Stone", 2], log);
+
+  await page.getByLabel("Search materials", { exact: true }).and(page.locator(":focus"))
+    .waitFor({ state: "attached" });
+  await page.keyboard.insertText("oak p");
+  await expectRows(planks);
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText("minecraft:oak_");
+  await expectRows(planks, log);
+  await button(panel, "Material").click({ force: true });
+  await expectRows(log, planks);
+  assert.equal(await panel.getByText("6 blocks", { exact: true }).count(), 1,
+    "the total must include hidden layers and filtered rows");
+
+  await button(panel, "Close materials").click({ force: true });
+  await panel.waitFor({ state: "detached" });
+  await view.click({ force: true });
+  await expectRows(log, planks);
+  await button(panel, "Copy list").click({ force: true });
+  await page.getByLabel("Materials copied.", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), [
+    "Material\tID\tCount\tStacks",
+    "Oak Log\tminecraft:oak_log\t1\t0 + 1",
+    "Oak Planks\tminecraft:oak_planks\t3\t0 + 3",
+  ].join("\n"));
+
+  await open("Replacement.snbt", [["dirt", "glass", "glass"]]);
+  await panel.waitFor({ state: "detached" });
+  await view.click({ force: true });
+  await expectRows(["Glass", 2], ["Dirt", 1]);
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "detached" });
+  console.log("Full materials, filtered clipboard order and replacement reset");
+}
+
+async function smoke(page) {
+  const { errors, fonts } = monitor(page);
   // Hold subsequent worker replies until the first chunk is visible and interactive.
   await page.addInitScript(() => {
     const queued = [];
     let held = true;
+    let remaining = 2; // Initial bounds and first batch.
+    window.holdChunks = () => { held = true; };
+    window.chunkHeld = () => queued.length > 0;
     window.releaseChunks = () => {
       held = false;
       for (const [worker, data] of queued) worker.dispatchEvent(new MessageEvent("message", { data }));
@@ -98,24 +271,21 @@ async function smoke(page) {
     window.Worker = class extends Worker {
       constructor(...args) {
         super(...args);
-        let replies = 0;
         this.addEventListener("message", event => {
-          // The mesher sends bounds before the first batch; the downloader sends progress arrays.
-          if (!held || !(event.data instanceof Uint8Array) || ++replies <= 2) return;
+          if (!held || !(event.data instanceof Uint8Array)) return;
+          if (remaining > 0) {
+            remaining--;
+            return;
+          }
           event.stopImmediatePropagation();
           queued.push([this, event.data]);
         });
       }
     };
   });
-  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "commit" });
-  await page.getByText("Downloading viewer… 50%").waitFor();
-  finishViewer();
+  await startViewer(page, "Downloading viewer… 50%");
   const demo = page.getByRole("button", { name: "Medieval Cottage", exact: true });
   await demo.waitFor();
-  await page.locator("#startup").waitFor({ state: "detached" });
-  // Rune paints into a fixed canvas. The document root has no layout height.
-  const scene = name => page.locator(`html[data-scene="${name}"]`).waitFor({ state: "attached" });
   const toast = page.getByRole("region", { name: "Notifications" })
     .getByRole("status", { name: "Downloading Minecraft textures", exact: true });
   // The worker coalesces progress events, so the last reported byte can
@@ -130,10 +300,9 @@ async function smoke(page) {
   await demo.click({ force: true });
   const building = page.getByRole("status", { name: "Building preview…", exact: true });
   await building.waitFor({ state: "attached" });
-  const { response, bytes, quarter } = pack;
   const colors = await frame(page, "First chunk visible while meshing");
-  response.write(bytes.subarray(quarter, 2 * quarter));
-  await progressPast(quarter);
+  pack.advance();
+  await progressPast(pack.quarter);
 
   await page.mouse.move(512, 352);
   await page.mouse.down();
@@ -155,7 +324,7 @@ async function smoke(page) {
   };
   const stacked = await progressY();
   await page.evaluate(() => window.releaseChunks());
-  await scene("colors");
+  await scene(page, "colors");
   const rotated = await frame(page, "Remaining chunks fill the rotated view", partial);
   await building.waitFor({ state: "detached" });
   assert.ok(await progressY() > stacked + 40,
@@ -174,37 +343,150 @@ async function smoke(page) {
 
   const root = page.locator("html");
   const received = Number(await root.getAttribute("data-pack-bytes"));
-  const caption = page.getByText("Classic.schematic", { exact: true });
+  const caption = page.getByText(classic, { exact: true });
   const picker = page.locator("#viewer-file");
-  await picker.setInputFiles("fixtures/formats/Classic.schematic");
+  await picker.setInputFiles(`fixtures/formats/${classic}`);
   await caption.waitFor({ state: "attached" });
   const replacement = await frame(page, "Replacement opens in color during download", rotated);
   assert.ok(Number(await root.getAttribute("data-pack-bytes")) >= received,
     "replacing the schematic reset download progress");
   await toast.waitFor({ state: "attached" });
 
-  response.end(bytes.subarray(2 * quarter));
-  await scene("textures");
+  pack.finish();
+  await scene(page, "textures");
   await frame(page, "Textures replace colored blocks on the current schematic", replacement);
   await toast.waitFor({ state: "detached" });
   assert.equal(await caption.count(), 1, "texturing restored an earlier schematic");
-  await page.getByRole("button", { name: "Home", exact: true }).click({ force: true });
+  await failedReplacement(page);
+  await button(page, "Home").click({ force: true });
   await demo.waitFor();
   await caption.waitFor({ state: "detached" });
 
   // Rune can request these fonts before or after exposing the Unicode caption.
-  const name = "中世纪小屋 by Linvin_.litematic";
-  await picker.setInputFiles(`fixtures/demos/${name}`);
-  await page.getByText(name, { exact: true }).waitFor({ state: "attached" });
-  await scene("textures");
+  await picker.setInputFiles(`fixtures/demos/${cottage}`);
+  const unicode = page.getByText(cottage, { exact: true });
+  await unicode.waitFor({ state: "attached" });
+  await scene(page, "textures");
   await Promise.all(["Regular", "Medium", "SemiBold"].map(async weight => {
     const file = `Inter-${weight}.ttf`;
     const font = fonts.get(file) ?? await page.waitForResponse(`**/${file}`);
     assert.ok(font.ok(), `${font.status()} ${font.url()}`);
     assert.equal(await font.finished(), null, `Incomplete font download: ${file}`);
   }));
+  await spectator(page);
+  for (const width of [1280, 896, 1024]) {
+    await page.setViewportSize({ width, height: 704 });
+    await picker.setInputFiles(`fixtures/formats/${classic}`);
+    await caption.waitFor({ state: "attached" });
+    await building.waitFor({ state: "detached" });
+    const blocks = await frame(page, `Replaced cottage at ${width}px`);
+    await picker.setInputFiles(`fixtures/demos/${cottage}`);
+    await unicode.waitFor({ state: "attached" });
+    await building.waitFor({ state: "detached" });
+    await frame(page, `Reopened cottage at ${width}px`, blocks);
+  }
+  await materials(page);
+  assert.equal(await alert(page).count(), 0);
   assert.equal(requests, 1, "expected a single texture download");
   assert.deepEqual(errors, []);
+}
+
+async function recovery(page) {
+  const { errors } = monitor(page);
+  packMode = "stall";
+  await page.goto(url());
+  await page.waitForFunction(() => Number(document.documentElement.dataset.packBytes) > 0);
+  await page.locator("#startup").waitFor({ state: "detached" });
+  // The top flame reaches into Y=10, but the last occupied block is at Y=9.
+  const fire = "minecraft:campfire{facing=south,lit=true}";
+  await page.locator("#viewer-file").setInputFiles({
+    name: "Campfire.snbt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(`{DataVersion:3953,size:[1,12,1],palette:["minecraft:stone","${fire}"],
+      data:[{pos:[0,0,0],state:"minecraft:stone"},{pos:[0,9,0],state:"${fire}"}],entities:[]}`),
+  });
+  await scene(page, "colors");
+  const top = page.getByRole("slider", { name: "Top visible layer" });
+  const bottom = page.getByRole("slider", { name: "Bottom visible layer" });
+  const high = await top.boundingBox();
+  const low = await bottom.boundingBox();
+  const header = await button(page, "Home").boundingBox();
+  const footer = await button(page, "View options").boundingBox();
+  assert.ok(header.y + header.height <= high.y && high.y < low.y && low.y + low.height <= footer.y,
+    "short viewport clips the layer rail or overlaps controls");
+  const layers = async () => ({
+    min: await bottom.getAttribute("aria-valuemin"),
+    max: await top.getAttribute("aria-valuemax"),
+    low: await bottom.getAttribute("aria-valuenow"),
+    high: await top.getAttribute("aria-valuenow"),
+  });
+  assert.deepEqual(await layers(), { min: "0", max: "9", low: "0", high: "9" });
+  const x = high.x + high.width / 2;
+  const y = (high.y + low.y) / 2;
+  await page.mouse.move(x, y);
+  for (const layer of [8, 7]) {
+    // Playwright's mouse.wheel emits continuous input. Supply the legacy notch metadata
+    // Chromium reports for a physical wheel at 2x, where the tick count is ambiguous.
+    await page.evaluate(({ x, y }) => {
+      const wheel = new WheelEvent("wheel", {
+        clientX: x, clientY: y, deltaY: 100, bubbles: true, cancelable: true,
+      });
+      Object.defineProperty(wheel, "wheelDeltaY", { value: -120 });
+      document.elementFromPoint(x, y).dispatchEvent(wheel);
+    }, { x, y });
+    await top.and(page.locator(`[aria-valuenow="${layer}"]`)).waitFor({ timeout: 5000 });
+  }
+  const cut = await layers();
+  const retry = button(page, "Retry");
+  await page.getByRole("alert", { name: /timed out/i }).waitFor({ state: "attached" });
+  packMode = "error";
+  await retry.click({ force: true });
+  await page.getByRole("alert", { name: /HTTP 503/ }).waitFor({ state: "attached" });
+  assert.deepEqual(await layers(), cut, "download failure lost the visible layer selection");
+  packMode = "complete";
+  await retry.click({ force: true });
+  await scene(page, "textures");
+  await alert(page).waitFor({ state: "detached" });
+  assert.deepEqual(await layers(), cut, "texture upgrade changed the layer bounds or cut");
+  assert.equal(requests, 4, "expected one download per startup and one per retry");
+  assert.deepEqual(errors, []);
+  console.log("Short HiDPI rail and cut survived a stalled pack, HTTP failure and retry");
+}
+
+async function language(page) {
+  const { errors } = monitor(page);
+  // Rune also mirrors the focused menu item under the application node.
+  const viewer = page.locator('[role="document"]');
+  const home = async (open, demo) => {
+    await button(viewer, open).waitFor();
+    await button(viewer, demo).waitFor();
+  };
+  const select = async (label, current, next) => {
+    await button(viewer, label).click({ force: true });
+    const menu = viewer.getByRole("menu", { name: label, exact: true });
+    await menu.getByRole("menuitemradio", { name: current, exact: true, checked: true }).waitFor();
+    await menu.getByRole("menuitemradio", { name: next, exact: true }).click({ force: true });
+  };
+
+  await startViewer(page, "正在下载查看器… 50%");
+  await home("打开文件…", "中世纪小屋");
+  await select("语言", "跟随系统", "English");
+  await home("Open File…", "Medieval Cottage");
+  await button(viewer, "Language").waitFor();
+
+  await page.reload();
+  await page.locator("#startup").waitFor({ state: "detached" });
+  await home("Open File…", "Medieval Cottage");
+  await select("Language", "English", "简体中文");
+  await home("打开文件…", "中世纪小屋");
+  await page.locator("#viewer-file").setInputFiles(`fixtures/formats/${classic}`);
+  await scene(page, "textures");
+  await button(viewer, "查看方块清单").click({ force: true });
+  const panel = viewer.getByRole("region", { name: "方块清单" });
+  await panel.getByRole("listitem").first().waitFor({ state: "attached" });
+  await button(panel, "复制清单").waitFor();
+  assert.deepEqual(errors, []);
+  console.log("Chinese browser startup, live language switching and saved English override");
 }
 
 const linux = process.platform === "linux";
@@ -225,7 +507,17 @@ const browser = await chromium.launch({
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  await smoke(await browser.newPage({ viewport: { width: 1024, height: 704 } }));
+  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  await smoke(page);
+  await page.close();
+  const short = await browser.newPage({
+    locale: "en-US",
+    viewport: { width: 800, height: 320 },
+    deviceScaleFactor: 2,
+  });
+  await recovery(short);
+  await short.close();
+  await language(await browser.newPage({ locale: "zh-CN" }));
 } finally {
   server.close();
   server.closeAllConnections();

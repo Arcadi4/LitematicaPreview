@@ -84,7 +84,7 @@
   "view.spectator.not_bound": "Not bound",
   "view.spectator.leave": "Leave spectator",
   "view.spectator.controls": "{{look}}{{speed}} blocks/s · Scroll for speed · Rise: {{rise}} · Descend: {{descend}} · {{escape}}",
-  "view.spectator.click_to_look": "Click to look · ",
+  "view.spectator.click_to_look": "Click to lock the mouse · Drag to look · ",
   "view.spectator.release": "Esc to release",
   "view.spectator.exit": "Esc to exit",
   "view.spectator.title": "Spectator mode",

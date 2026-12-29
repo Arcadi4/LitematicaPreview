@@ -286,7 +286,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
         .role("group")
         .label(t!("view.appearance"))
         .gap(2.0)
-        .child(viewport::grid_toggle(kit, s.camera.grid_visible()))
+        .child(viewport::grid_toggle(kit, s.grid))
         .child(options(s, kit, layers));
     let width = cx.window_width();
     let rail = if show_rail(s, width) {

@@ -1,6 +1,5 @@
 //! Minecraft dimension layout detection and the region streaming thread.
 
-mod common;
 pub(crate) mod demo;
 mod height;
 mod planner;
@@ -33,13 +32,15 @@ use crate::render::upload::UploadWindow;
 use crate::resources;
 use crate::section::HiddenLiquids;
 use crate::source::{Source, World, region_coord};
-use common::{Column, Coord, WIDTH, WORLD_LAYERS};
+use crate::terrain::{Coord, TerrainUpdate, WIDTH, WORLD_LAYERS};
 use surface::Heightfield;
 use terrain::Terrain;
 
 const STEP_BUDGET: Duration = Duration::from_millis(6);
 const INFO_INTERVAL: Duration = Duration::from_millis(50);
 const CANCELLED: &str = "The region stream was cancelled.";
+
+type Column = (i32, i32);
 
 pub(crate) struct Layout {
     pub world: World,
@@ -677,7 +678,7 @@ fn upload(
     state: &State,
     batch: Option<&MeshBatch>,
     removed: &[Coord],
-    update: &mut terrain::TerrainUpdate,
+    update: &mut TerrainUpdate,
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let mut bytes: usize = update

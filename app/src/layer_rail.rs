@@ -128,14 +128,14 @@ impl App {
                     }
                     if rail.is_ceiling() {
                         let precise = tx.mods().shift;
-                        self.set_section(state.follow(y, precise, rail.bounds));
+                        self.set_section(state.follow(y, precise, rail.bounds, rail_h));
                     }
                     self.section_drag = Some(state);
                 }
             }
             Phase::Move => {
                 if let Some(state) = &mut self.section_drag {
-                    let range = state.follow(y, tx.mods().shift, rail.bounds);
+                    let range = state.follow(y, tx.mods().shift, rail.bounds, rail_h);
                     self.set_section(range);
                 }
             }
@@ -155,27 +155,34 @@ impl App {
         if self.section_bounds().is_none() {
             return false;
         }
-        if wheel.momentum {
-            return true;
-        }
-        let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
-        if dy == 0.0 {
+        let Some(steps) = wheel_steps(wheel, self.scroll_sign(), &mut self.section_wheel_accum)
+        else {
             return false;
-        }
-        let sign = self.scroll_sign();
-        let steps = if let Some(ticks) = wheel.ticks {
-            (ticks * sign as f32).round() as i32
-        } else {
-            self.section_wheel_accum += dy;
-            let steps = (self.section_wheel_accum / 24.0).trunc() as i32;
-            self.section_wheel_accum -= steps as f32 * 24.0;
-            steps * sign
         };
-        if steps != 0 {
-            self.step_section(steps * if wheel.mods.shift { 8 } else { 1 });
-        }
+        self.step_section(steps);
         true
     }
+}
+
+fn wheel_steps(wheel: &WheelEvent, sign: i32, accumulated: &mut f32) -> Option<i32> {
+    if wheel.momentum {
+        return Some(0);
+    }
+    let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
+    if wheel.ticks.unwrap_or(dy) == 0.0 {
+        return None;
+    }
+    let steps = if let Some(ticks) = wheel.ticks {
+        ticks.round() as i32
+    } else if wheel.notch {
+        dy.signum() as i32
+    } else {
+        *accumulated += dy;
+        let steps = (*accumulated / 24.0).trunc() as i32;
+        *accumulated -= steps as f32 * 24.0;
+        steps
+    };
+    Some(steps * sign * if wheel.mods.shift { 8 } else { 1 })
 }
 
 fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
@@ -205,24 +212,22 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .on_set_value(move |s: &mut App, value, _| s.set_section_edge(edge, value as i32))
 }
 
-fn section_picker(kit: &Kit, bounds: Bounds, centre: i32, interactive: bool) -> El {
-    let rows = section::ruler_rows(centre, bounds);
-    let top = section::ruler_top(
-        section::edge_y(centre, bounds, section::RAIL_HEIGHT),
-        section::RAIL_HEIGHT,
-    );
-    let width = section::ruler_width(&rows);
+fn section_picker(kit: &Kit, bounds: Bounds, ruler: section::Ruler) -> El {
+    let rows = section::ruler_rows(ruler.centre, bounds);
+    let rows = &rows[ruler.trim..rows.len() - ruler.trim];
+    let interactive = ruler.readout_top.is_some();
+    let width = section::ruler_width(rows);
     let mut picker = col()
         .key("section-ruler")
-        .absolute(section::ruler_left(width), top)
+        .absolute(section::ruler_left(width), ruler.top)
         .w(width)
-        .h(section::RULER_HEIGHT)
-        .padding(8.0)
+        .h(ruler.height)
+        .padding(section::RULER_PADDING)
         .radius(6.0)
         .fill(kit.c.bg_base)
         .border(1.0, kit.c.border_base);
-    for (index, layer) in rows.into_iter().enumerate() {
-        let current = layer == Some(centre);
+    for (index, &layer) in rows.iter().enumerate() {
+        let current = layer == Some(ruler.centre);
         let key = layer.map_or_else(
             || format!("section-row-{index}"),
             |layer| format!("section-pick-{layer}"),
@@ -395,19 +400,26 @@ fn section_end_label(kit: &Kit, key: &'static str, top: f32, layer: i32) -> El {
         .a11y_hidden()
 }
 
-pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
+pub(crate) fn section_rail(
+    s: &App,
+    kit: &Kit,
+    stage_height: f32,
+    top: f32,
+    bottom: f32,
+) -> Option<El> {
+    let rail_h = section::rail_height(stage_height, top, bottom)?;
     let model = s.rail()?;
     let bounds = model.bounds;
     let Bounds { min, max } = bounds;
     let ceiling = model.is_ceiling();
     let section = s.section();
     let range = section.unwrap_or_else(|| bounds.all());
-    let band = model.band(range, section::RAIL_HEIGHT);
+    let band = model.band(range, rail_h);
     let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
 
     let mut rail = row()
         .key("section-rail")
-        .size(section::RAIL_WIDTH, section::RAIL_HEIGHT)
+        .size(section::RAIL_WIDTH, rail_h)
         .drawn_rect_into(&s.section_rail)
         .hover_group()
         .role("group")
@@ -424,11 +436,7 @@ pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             el().key("section-band")
                 .absolute(band_x, if full { 0.0 } else { band.top })
                 .w(section::KNOB_WIDTH)
-                .h(if full {
-                    section::RAIL_HEIGHT
-                } else {
-                    band.height
-                })
+                .h(if full { rail_h } else { band.height })
                 .radius(section::KNOB_WIDTH * 0.5)
                 .fill(if full {
                     kit.alpha(kit.c.layer_03, 0.5)
@@ -443,14 +451,14 @@ pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             el().key("section-track")
                 .absolute(section::TRACK_X - section::TRACK_WIDTH * 0.5, 0.0)
                 .w(section::TRACK_WIDTH)
-                .h(section::RAIL_HEIGHT)
+                .h(rail_h)
                 .radius(section::TRACK_WIDTH * 0.5)
                 .fill(kit.c.layer_03)
                 .group_opacity(0.8, 1.0)
                 .inert(),
         );
 
-    if let Some(y) = model.marker_y(section::RAIL_HEIGHT) {
+    if let Some(y) = model.marker_y(rail_h) {
         rail = rail.child(
             el().key("section-marker")
                 .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, y - 1.0)
@@ -503,7 +511,7 @@ pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     let mut press = el()
         .key("section-press")
         .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, 0.0)
-        .size(section::CAP_WIDTH, section::RAIL_HEIGHT)
+        .size(section::CAP_WIDTH, rail_h)
         .hover_passes_below()
         .help(if ceiling {
             "Drag or click to hide everything above a layer. Drags stick to the line, which marks the highest loaded layer. Hold Shift to drag slowly, or click the number to type a layer. Scroll to step. Double-click to show every layer."
@@ -540,23 +548,15 @@ pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
         .child(section_end_label(
             kit,
             "section-min-label",
-            section::RAIL_HEIGHT - 14.0,
+            rail_h - 14.0,
             min,
         ));
 
     let editing = s.section_entry.is_some();
-    match model.overlay(section, s.section_hover, s.section_drag, editing) {
-        Some(Overlay::Picker {
-            centre,
-            interactive,
-        }) => {
-            rail = rail.child(section_picker(kit, bounds, centre, interactive));
-            if interactive {
-                let ruler = section::ruler_top(
-                    section::edge_y(centre, bounds, section::RAIL_HEIGHT),
-                    section::RAIL_HEIGHT,
-                );
-                let top = section::readout_beside(ruler, section::RAIL_HEIGHT);
+    match model.overlay(section, s.section_hover, s.section_drag, editing, rail_h) {
+        Some(Overlay::Picker(ruler)) => {
+            rail = rail.child(section_picker(kit, bounds, ruler));
+            if let Some(top) = ruler.readout_top {
                 rail = rail.child(section_readout(s, kit, model, range, top));
             }
         }
@@ -566,7 +566,7 @@ pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
             } else {
                 band.height
             };
-            let top = section::readout_top(band.top + height * 0.5, section::RAIL_HEIGHT);
+            let top = section::readout_top(band.top + height * 0.5, rail_h);
             rail = rail.child(section_readout(s, kit, model, range, top));
         }
         None => {}
@@ -578,11 +578,45 @@ pub(crate) fn section_rail(s: &App, kit: &Kit) -> Option<El> {
     Some(
         row()
             .key("section-rail-layer")
-            .pin(None, Some(0.0), Some(0.0), Some(0.0))
+            .pin(None, Some(top), Some(0.0), Some(bottom))
             .w(section::RAIL_WIDTH + RAIL_INSET)
             .pr(RAIL_INSET)
             .items_center()
             .justify_end()
             .child(rail),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notch_without_ticks_moves_one_layer_regardless_of_pixel_delta() {
+        let mut accumulated = 0.0;
+        let mut wheel = WheelEvent::new(0.0, 100.0).notch(true);
+        assert_eq!(wheel_steps(&wheel, 1, &mut accumulated), Some(1));
+        assert_eq!(wheel_steps(&wheel, -1, &mut accumulated), Some(-1));
+        wheel.dy = 0.0;
+        assert_eq!(wheel_steps(&wheel, 1, &mut accumulated), None);
+        wheel.unrouted_dy = Some(-100.0);
+        wheel.mods.shift = true;
+        assert_eq!(wheel_steps(&wheel, 1, &mut accumulated), Some(-8));
+        wheel.ticks = Some(-2.0);
+        assert_eq!(wheel_steps(&wheel, -1, &mut accumulated), Some(16));
+    }
+
+    #[test]
+    fn only_continuous_motion_contributes_to_partial_layer_steps() {
+        let mut accumulated = 0.0;
+        let scroll = WheelEvent::new(0.0, 12.0).precise(true);
+        assert_eq!(wheel_steps(&scroll, 1, &mut accumulated), Some(0));
+        let notch = WheelEvent::new(0.0, -100.0).notch(true);
+        assert_eq!(wheel_steps(&notch, 1, &mut accumulated), Some(-1));
+        assert_eq!(
+            wheel_steps(&scroll.momentum(true), 1, &mut accumulated),
+            Some(0)
+        );
+        assert_eq!(wheel_steps(&scroll, 1, &mut accumulated), Some(1));
+    }
 }

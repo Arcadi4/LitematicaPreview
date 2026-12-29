@@ -5,12 +5,13 @@
 use std::sync::Arc;
 
 use bincode::Options;
-use js_sys::Uint8Array;
+use js_sys::{Object, Reflect, Uint8Array};
 use litematica_preview_core::{
     CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo, ShadedCaps,
     Texture,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use wasm_bindgen::JsValue;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Event {
@@ -25,6 +26,13 @@ pub(crate) enum Event {
         min_layer: i32,
         max_layer: i32,
     },
+}
+
+pub(super) fn failure(kind: &str, message: &str) -> JsValue {
+    let error = Object::new();
+    Reflect::set(&error, &"kind".into(), &kind.into()).unwrap();
+    Reflect::set(&error, &"message".into(), &message.into()).unwrap();
+    error.into()
 }
 
 const TOO_LARGE: &str = "This schematic needs too much GPU memory to preview in the browser.";

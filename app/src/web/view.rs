@@ -1,7 +1,6 @@
 //! Browser shell for the shared Rune schematic viewport.
 
-use litematica_preview_core::Liquid;
-use rune::{Cx, El, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Cx, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     Placement, Spinner, Toast, ToastRegion,
@@ -10,10 +9,11 @@ use rune_kit::{
 use crate::app::App;
 use crate::formats;
 use crate::icons::Icon;
-use crate::layer_rail::{RAIL_INSET, section_rail};
+use crate::layer_rail::RAIL_INSET;
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
 use crate::section;
+use crate::viewer_ui::{drop_overlay, liquid_items, stage_rail, toast_entry};
 use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
 use crate::web::io;
 
@@ -23,7 +23,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     let width = cx.window_width();
     let mut layers = vec![toasts(s, &kit, width)];
     let content = if s.info.is_some() {
-        stage(s, &kit, width, &mut layers)
+        stage(s, cx, &kit, &mut layers)
     } else {
         welcome(s, &kit, cx.window_height())
     };
@@ -35,37 +35,30 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_key_up(App::key_up)
         .child(content);
     if s.dropping {
-        layers.push(
-            col()
-                .key("drop-overlay")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .inert()
-                .center()
-                .gap(10.0)
-                .fill(kit.alpha(kit.c.bg_base, 0.94))
-                .child(icon(Icon::OpenFiles.glyph(), 28.0).color(kit.c.icon_muted))
-                .child(
-                    text("Drop a schematic or .zip texture pack")
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base),
-                ),
-        );
+        layers.push(drop_overlay(
+            &kit,
+            "Drop a schematic or .zip texture pack",
+            None,
+        ));
     }
-    rune_kit::root(viewer, layers)
+    rune_kit::root(io::drop_target(viewer), layers)
 }
 
-fn pick(s: &mut App) {
-    if let Err(error) = io::pick() {
-        s.notice = Some(error);
+fn pick(pack_only: bool) -> impl Fn(&mut App) {
+    move |s| {
+        if let Err(error) = io::pick(pack_only) {
+            s.show_error(error, false);
+        }
     }
 }
 
 fn open_demo(s: &mut App, demo: Demo) {
     io::cancel_open();
     let info = demo.info();
-    s.open_file(format!("{}.litematic", info.name), info.bytes.to_vec());
+    match io::blob(info.bytes) {
+        Ok(blob) => s.open_file(format!("{}.litematic", info.name), blob),
+        Err(error) => s.show_error(error, false),
+    }
 }
 
 fn clear_pack(s: &mut App) {
@@ -114,7 +107,7 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                         .help(info.url)
                         .on_press(move |s: &mut App, tx: &mut Tx| {
                             if let Err(error) = tx.open_url(info.url) {
-                                s.notice = Some(error.to_string());
+                                s.show_error(error.to_string(), false);
                             }
                         })
                         .build(kit)
@@ -161,7 +154,7 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                 .icon(Icon::OpenFiles.glyph())
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Large)
-                .on_press(pick)
+                .on_press(pick(false))
                 .build(kit)
                 .key("open-file"),
         )
@@ -171,7 +164,7 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
                 .color(kit.c.text_muted)
                 .wrap(),
         )
-        .children(s.pack_name.as_ref().map(|name| {
+        .children(s.pack_name().map(|name| {
             row()
                 .center_y()
                 .gap(6.0)
@@ -218,11 +211,16 @@ fn welcome(s: &App, kit: &Kit, height: f32) -> El {
     }
 }
 
-fn stage(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
+fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let shortcut = |action: Action| s.preferences.binding(action).label();
-    let preview = viewport::stage();
+    let preview = viewport::stage(s.spectator);
     if s.spectator {
-        return preview.child(viewport::flight_controls(kit, &s.camera, shortcut));
+        return preview.child(viewport::flight_controls(
+            kit,
+            &s.camera,
+            shortcut,
+            cx.pointer_locked(),
+        ));
     }
     let camera = viewport::camera_controls(kit, false, shortcut)
         .child(control_divider(kit))
@@ -245,8 +243,8 @@ fn stage(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
         .child(viewport::grid_toggle(kit, s.camera.grid_visible()))
         .child(options(s, kit, layers));
     preview
-        .child(header(s, kit, width, layers))
-        .children(section_rail(s, kit))
+        .child(header(s, kit, cx.window_width(), layers))
+        .children(stage_rail(s, cx, kit))
         .child(
             viewport::footer()
                 .child(camera)
@@ -298,7 +296,7 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .control_size(ControlSize::Small)
                 .label("Open File…")
                 .help("Open a schematic or .zip texture pack")
-                .on_press(pick)
+                .on_press(pick(false))
                 .build(kit)
                 .key("open-file"),
         )
@@ -357,13 +355,14 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
 
 fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let hidden = s.camera.hidden_liquids();
+    let pack_name = s.pack_name();
     let trigger = IconButton::new(Icon::Eye.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .label("View options")
         .help("Choose textures, liquids and theme")
         .expanded(s.options_menu.is_open())
-        .pressed(hidden.any() || s.pack_name.is_some())
+        .pressed(hidden.any() || pack_name.is_some())
         .build(kit);
     let mut menu = Menu::new("view-options")
         .label("View options")
@@ -375,9 +374,9 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             MenuItem::new("Open texture pack…")
                 .key("import-pack")
                 .icon(Icon::OpenFiles.glyph())
-                .on_select(pick),
+                .on_select(pick(true)),
         );
-        if let Some(name) = &s.pack_name {
+        if let Some(name) = pack_name {
             menu = menu.item(
                 MenuItem::new("Remove texture pack")
                     .key("remove-pack")
@@ -385,20 +384,11 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                     .on_select(clear_pack),
             );
         }
-        menu = menu.separator();
-        for (label, liquid) in [("Hide Water", Liquid::Water), ("Hide Lava", Liquid::Lava)] {
-            menu = menu.item(
-                MenuItem::new(label)
-                    .key(label)
-                    .checked(hidden.hides(liquid))
-                    .close_on_select(false)
-                    .on_select(move |s: &mut App| {
-                        let mut hidden = s.camera.hidden_liquids();
-                        hidden.toggle(liquid);
-                        s.camera.set_hidden_liquids(hidden);
-                    }),
-            );
-        }
+        menu = liquid_items(menu.separator(), hidden, |s, liquid| {
+            let mut hidden = s.camera.hidden_liquids();
+            hidden.toggle(liquid);
+            s.camera.set_hidden_liquids(hidden);
+        });
         menu = menu.separator().group_label("Theme");
         for (label, theme) in [
             ("System", Theme::System),
@@ -428,11 +418,12 @@ fn toasts(s: &App, kit: &Kit, width: f32) -> El {
     let width = (width - right - 16.0).min(320.0);
     let bottom = if s.info.is_some() { 56.0 } else { 16.0 };
     let mut region = ToastRegion::new().pin(None, None, Some(right), Some(bottom));
-    let entry = |toast: Toast| {
-        toast
-            .build(kit)
-            .transition(Transition::opacity())
-            .animated_changes()
+    let entry = |toast: Toast| toast_entry(toast.build(kit));
+    let alert = |key: &str, message: &str| {
+        Toast::new(key, message)
+            .role("alert")
+            .width(width)
+            .wrap_title(true)
     };
     let spinner = || Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit);
     if let Some((received, total)) = s.download {
@@ -449,10 +440,18 @@ fn toasts(s: &App, kit: &Kit, width: f32) -> El {
             None => toast,
         };
         region = region.toast(entry(toast));
+    } else if let Some(message) = &s.download_error {
+        region = region.toast(entry(
+            alert("pack-download-error", message)
+                .on_close(App::dismiss_download_error)
+                .action(kit, "Retry", true, |s: &mut App, _| s.retry_download()),
+        ));
     }
     if s.loading || s.capturing {
         let status = if s.capturing {
             "Preparing PNG…"
+        } else if s.applying_textures() {
+            "Applying textures…"
         } else {
             "Building preview…"
         };
@@ -461,11 +460,7 @@ fn toasts(s: &App, kit: &Kit, width: f32) -> El {
         ));
     }
     if let Some(message) = &s.notice {
-        let mut toast = Toast::new("notice", message.as_str())
-            .role("alert")
-            .width(width)
-            .wrap_title(true)
-            .on_close(App::dismiss);
+        let mut toast = alert("notice", message).on_close(App::dismiss);
         if s.can_retry {
             toast = toast.action(kit, "Retry", true, |s: &mut App, _| s.retry());
         }

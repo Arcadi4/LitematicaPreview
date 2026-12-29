@@ -28,6 +28,13 @@ pub struct CaptureJob {
     format: wgpu::TextureFormat,
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for CaptureJob {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
 impl CaptureJob {
     pub(crate) fn new(
         #[cfg(not(target_arch = "wasm32"))] device: wgpu::Device,
@@ -92,9 +99,13 @@ impl CaptureJob {
         self.read_image()
     }
 
-    /// The browser drives WebGPU callbacks. Yield to its event loop until the copy completes.
+    /// Let the browser handle both the WebGPU readback and asynchronous PNG encoding.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) async fn png(self) -> Result<Vec<u8>, String> {
+    pub(crate) async fn png(self) -> Result<web_sys::Blob, String> {
+        use wasm_bindgen::{Clamped, JsCast};
+        use wasm_bindgen_futures::JsFuture;
+        use web_sys::{ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
+
         let (sender, mapped) = futures_channel::oneshot::channel();
         self.buffer
             .slice(..)
@@ -105,9 +116,34 @@ impl CaptureJob {
             .await
             .map_err(|_| String::from("The preview image readback was cancelled."))?
             .map_err(|error| format!("The preview image could not be mapped: {error}"))?;
-        self.read_image()
-            .map_err(|error| error.to_string())?
-            .png_bytes()
+
+        let encoding = {
+            let image = self.read_image().map_err(|error| error.to_string())?;
+            let canvas = OffscreenCanvas::new(image.width(), image.height())
+                .map_err(|_| "Could not create a canvas for the preview image.")?;
+            let context: OffscreenCanvasRenderingContext2d = canvas
+                .get_context("2d")
+                .ok()
+                .flatten()
+                .ok_or("Could not open the preview image canvas.")?
+                .unchecked_into();
+            let pixels = ImageData::new_with_u8_clamped_array_and_sh(
+                Clamped(image.rgba()),
+                image.width(),
+                image.height(),
+            )
+            .map_err(|_| "Could not prepare the preview pixels.")?;
+            context
+                .put_image_data(&pixels, 0.0, 0.0)
+                .map_err(|_| "Could not draw the preview pixels.")?;
+            canvas
+                .convert_to_blob()
+                .map_err(|_| "Could not start encoding the preview as PNG.")?
+        };
+        let png = JsFuture::from(encoding)
+            .await
+            .map_err(|_| "Could not encode the preview as PNG.")?;
+        Ok(png.unchecked_into())
     }
 
     fn read_image(self) -> Result<PreviewImage, RenderError> {

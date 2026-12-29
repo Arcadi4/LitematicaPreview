@@ -25,18 +25,19 @@ use crate::render::pack::renderer::{PackRenderer, ScenePack};
 use crate::render::pipelines::{CAMERA_UNIFORM_BYTES, Pipelines};
 use crate::render::scene::{ColumnTransition, Scene};
 use crate::render::sun::ShadowView;
-use crate::render::upload::UploadPermit;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render::upload::{DeviceStatus, UploadWindow};
+use crate::render::upload::{OwnedView, UploadPermit};
 use crate::section::{HiddenLiquids, LayerRange};
-use crate::world::terrain::TerrainUpdate;
+use crate::terrain::TerrainUpdate;
 use litematica_preview_core::{MaterialMaps, MeshBatch, PreviewInfo, Texture};
 #[cfg(not(target_arch = "wasm32"))]
-use litematica_shaderpack::pack::Pack;
-use litematica_shaderpack::source::World;
+use litematica_shaderpack::{pack::Pack, source::World};
 use nucleation::meshing::ResourcePackSource;
 use parking_lot::Mutex;
 use rune::wgpu;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -115,6 +116,7 @@ pub struct LiveScene {
     model_bounds: Option<([f32; 3], [f32; 3])>,
     has_visible_batch: bool,
     fog: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     world: World,
     /// Minute of the day that places the sun over a streamed world.
     sun: Option<f32>,
@@ -158,6 +160,7 @@ struct EncodedFrame {
 
 /// Seconds between shadow redraws while columns move.
 const SHADOW_INTERVAL: f32 = 0.1;
+const OVERWORLD: i32 = 0;
 
 /// What the shared shadow map currently holds.
 #[derive(Clone, Copy)]
@@ -171,20 +174,30 @@ struct ShadowContent {
     drawn: f32,
 }
 
-/// A size-stable sRGB texture the Rune compositor samples.
+/// One extent's resolved image and lazy depth/MSAA attachments.
 struct PresentationTarget {
-    view: wgpu::TextureView,
+    view: OwnedView,
     size: (u32, u32),
+    attachments: OnceLock<(OwnedView, Option<OwnedView>)>,
+}
+
+impl PresentationTarget {
+    fn new(texture: wgpu::Texture, size: (u32, u32)) -> Self {
+        Self {
+            view: OwnedView(texture.create_view(&Default::default())),
+            size,
+            attachments: OnceLock::new(),
+        }
+    }
 }
 
 /// Presentation targets and the last encoded frame, shared by forked scenes.
 #[derive(Default)]
 struct Targets {
-    /// Reused presentation target, replaced only when the effect size changes.
+    #[cfg(target_arch = "wasm32")]
+    presentation: Option<Rc<PresentationTarget>>,
+    #[cfg(not(target_arch = "wasm32"))]
     presentation: Option<PresentationTarget>,
-    depth_view: Option<wgpu::TextureView>,
-    /// MSAA attachment view (`samples` > 1 only).
-    color_view: Option<wgpu::TextureView>,
     /// Scene identity and snapshot of the frame currently in the presentation.
     content: Option<(u64, EncodedFrame)>,
     shadow: Option<ShadowContent>,
@@ -223,6 +236,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            #[cfg(not(target_arch = "wasm32"))]
             world: World::Overworld,
             sun: None,
             highlight_cut: false,
@@ -262,6 +276,7 @@ impl LiveScene {
             model_bounds: None,
             has_visible_batch: false,
             fog: false,
+            #[cfg(not(target_arch = "wasm32"))]
             world: World::Overworld,
             sun: None,
             highlight_cut: false,
@@ -286,6 +301,32 @@ impl LiveScene {
             targets: Arc::default(),
             ..self.fork()
         }
+    }
+
+    /// Release the browser's cached viewport once the last preview fork has closed.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn release_targets(&mut self) {
+        if let Some(targets) = Arc::get_mut(&mut self.targets) {
+            *targets.get_mut() = Targets::default();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn retain_frame(
+        &self,
+        encoder: &wgpu::CommandEncoder,
+        target: Rc<PresentationTarget>,
+        redraw: bool,
+    ) {
+        // Even a cached frame samples the presentation; Rune retains buffers but not textures.
+        let draw = redraw.then(|| {
+            let textures = self
+                .scene
+                .as_ref()
+                .map(|scene| Rc::clone(&scene.texture_owners));
+            (Arc::clone(&self.pipelines), textures)
+        });
+        encoder.on_submitted_work_done(move || drop((target, draw)));
     }
 
     /// Monotonic content revision, bumped by every call that can change the
@@ -460,10 +501,23 @@ impl LiveScene {
         }
     }
 
+    fn dimension(&self) -> i32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.world {
+            World::Overworld => OVERWORLD,
+            World::Nether => -1,
+            World::End => 1,
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            OVERWORLD
+        }
+    }
+
     pub(crate) fn set_world_sun(&mut self, minute: Option<f32>) {
         if self.sun != minute {
             self.sun = minute;
-            if self.world == World::Overworld {
+            if self.dimension() == OVERWORLD {
                 self.revision = self.revision.wrapping_add(1);
             }
         }
@@ -494,7 +548,7 @@ impl LiveScene {
     }
 
     fn sky_settings(&self) -> Option<(f32, bool)> {
-        self.sky.filter(|_| self.world == World::Overworld)
+        self.sky.filter(|_| self.dimension() == OVERWORLD)
     }
 
     fn world_sky(&self, camera: &Camera) -> Option<DaylightFrame> {
@@ -642,34 +696,25 @@ impl LiveScene {
             self.world_sky(camera)
         });
         let mut targets = self.targets.lock();
-        let unchanged = targets
-            .presentation
-            .as_ref()
-            .is_some_and(|target| target.size == size)
-            && targets.content.is_some_and(|(id, last)| {
-                id == self.id
-                    && last.size == size
-                    && last.revision == self.revision
-                    && last.grid == grid
-                    && last.scene == scene_frame
-                    && last.grid_visible == grid_visible
-                    && last.hidden_liquids == hidden_liquids
-                    && last.daylight == daylight
-            });
+        targets.ensure_presentation(&self.device, self.format, size);
+        let unchanged = targets.content.is_some_and(|(id, last)| {
+            id == self.id
+                && last.size == size
+                && last.revision == self.revision
+                && last.grid == grid
+                && last.scene == scene_frame
+                && last.grid_visible == grid_visible
+                && last.hidden_liquids == hidden_liquids
+                && last.daylight == daylight
+        });
         #[cfg(not(target_arch = "wasm32"))]
         let unchanged = !self.pack.wants_frame(pack.is_some(), !unchanged);
+        let target = targets.presentation.as_ref().expect("presentation ensured");
+        #[cfg(target_arch = "wasm32")]
+        self.retain_frame(encoder, Rc::clone(target), !unchanged);
         if unchanged {
-            return Ok((
-                targets
-                    .presentation
-                    .as_ref()
-                    .expect("an unchanged frame has a presentation target")
-                    .view
-                    .clone(),
-                false,
-            ));
+            return Ok((target.view.clone(), false));
         }
-        targets.ensure_presentation(&self.device, self.format, size);
         let content = EncodedFrame {
             size,
             grid,
@@ -715,12 +760,6 @@ impl LiveScene {
                 }
             }
         }
-        let visible = self.has_visible_batch
-            || content.daylight.is_some()
-            || self.scene.as_ref().is_some_and(Scene::animating);
-        if visible && targets.depth_view.is_none() {
-            targets.rebuild_attachments(&self.device, size, self.format, self.samples);
-        }
         self.pipelines.write_cameras(&self.queue, grid, scene_frame);
         self.write_ground(&mut targets.ground, camera);
         if let Some(frame) = &content.daylight {
@@ -729,7 +768,7 @@ impl LiveScene {
         let sun = self.encode_shadow(encoder, &mut targets.shadow, camera, true);
         self.pipelines.write_environment(
             &self.queue,
-            self.world,
+            self.dimension(),
             self.fog.then_some(camera),
             self.transition,
             sun.as_ref().map(|(view, frame)| (view, frame)),
@@ -738,14 +777,7 @@ impl LiveScene {
             .presentation
             .as_ref()
             .expect("the presentation target was just ensured");
-        self.encode_pass(
-            encoder,
-            &target.view,
-            targets.depth_view.as_ref(),
-            targets.color_view.as_ref(),
-            camera,
-            true,
-        )?;
+        self.encode_pass(encoder, target, camera, true)?;
         let view = target.view.clone();
         targets.content = Some((self.id, content));
         Ok((view, true))
@@ -776,6 +808,14 @@ impl LiveScene {
             height,
             depth_or_array_layers: 1,
         };
+        let stride = padded_stride(width)
+            .ok_or_else(|| RenderError::Capture(t!("capture.row_too_wide").into()))?;
+        let bytes = u64::from(stride)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| RenderError::Capture(t!("capture.too_large").into()))?;
+        if bytes > self.device.limits().max_buffer_size {
+            return Err(RenderError::Capture(t!("capture.device_limit").into()));
+        }
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview capture"),
             size: extent,
@@ -786,22 +826,7 @@ impl LiveScene {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let stride = padded_stride(width)
-            .ok_or_else(|| RenderError::Capture(t!("capture.row_too_wide").into()))?;
-        let bytes = u64::from(stride)
-            .checked_mul(u64::from(height))
-            .ok_or_else(|| RenderError::Capture(t!("capture.too_large").into()))?;
-        if bytes > self.device.limits().max_buffer_size {
-            return Err(RenderError::Capture(t!("capture.device_limit").into()));
-        }
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("preview capture readback"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+        let target = PresentationTarget::new(target, (width, height));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -811,10 +836,17 @@ impl LiveScene {
         if let Some(scene) = &mut self.scene {
             scene.expose(camera.drawn_layers());
         }
-        self.encode_capture(&mut encoder, &view, (width, height), camera)?;
+        self.encode_capture(&mut encoder, &target, camera)?;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview capture readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target,
+                texture: target.view.texture(),
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -829,6 +861,8 @@ impl LiveScene {
             },
             extent,
         );
+        #[cfg(target_arch = "wasm32")]
+        self.retain_frame(&encoder, Rc::new(target), true);
         self.queue.submit(Some(encoder.finish()));
         Ok(CaptureJob::new(
             #[cfg(not(target_arch = "wasm32"))]
@@ -845,10 +879,10 @@ impl LiveScene {
     fn encode_capture(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        size: (u32, u32),
+        target: &PresentationTarget,
         camera: &Camera,
     ) -> Result<(), RenderError> {
+        let size = target.size;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pack) = self.pack.drawing(self.world, camera, self.scene.as_ref())
             && let Some(scene) = &mut self.scene
@@ -863,10 +897,9 @@ impl LiveScene {
                 &self.queue,
                 &pack,
             )
-            .and_then(|renderer| renderer.capture(view, size, camera, scene, &frame))
+            .and_then(|renderer| renderer.capture(&target.view, size, camera, scene, &frame))
             .map_err(RenderError::Capture);
         }
-        let (depth, color) = attachments(&self.device, size, self.format, self.samples);
         self.pipelines.write_cameras(
             &self.queue,
             camera.frame_camera(true),
@@ -879,12 +912,12 @@ impl LiveScene {
         let sun = self.encode_shadow(encoder, &mut self.targets.lock().shadow, camera, false);
         self.pipelines.write_environment(
             &self.queue,
-            self.world,
+            self.dimension(),
             None,
             ColumnTransition::default(),
             sun.as_ref().map(|(view, frame)| (view, frame)),
         );
-        self.encode_pass(encoder, view, Some(&depth), color.as_ref(), camera, false)
+        self.encode_pass(encoder, target, camera, false)
     }
 
     /// Redraws the shared shadow map when `content` is out of date, and returns the sun's
@@ -896,7 +929,7 @@ impl LiveScene {
         camera: &Camera,
         animate: bool,
     ) -> Option<(ShadowView, FrameCamera)> {
-        if self.world != World::Overworld {
+        if self.dimension() != OVERWORLD {
             return None;
         }
         let scene = self.scene.as_ref()?;
@@ -952,12 +985,25 @@ impl LiveScene {
     fn encode_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        depth: Option<&wgpu::TextureView>,
-        color: Option<&wgpu::TextureView>,
+        target: &PresentationTarget,
         camera: &Camera,
         animate: bool,
     ) -> Result<(), RenderError> {
+        let diorama = self.diorama.as_ref().filter(|_| animate);
+        let daylight =
+            (diorama.is_some() || self.sky_settings().is_some()).then(|| self.daylight());
+        let scene = self
+            .scene
+            .as_ref()
+            .filter(|scene| self.has_visible_batch || (animate && scene.animating()));
+        let attachments = (scene.is_some() || daylight.is_some()).then(|| {
+            target
+                .attachments
+                .get_or_init(|| attachments(&self.device, target.size, self.format, self.samples))
+        });
+        let depth = attachments.map(|(depth, _)| &depth.0);
+        let color = attachments.and_then(|(_, color)| color.as_deref());
+        let target = &target.view.0;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("schematic render"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -985,15 +1031,10 @@ impl LiveScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let diorama = self.diorama.as_ref().filter(|_| animate);
-        let daylight =
-            (diorama.is_some() || self.sky_settings().is_some()).then(|| self.daylight());
         if let Some(daylight) = daylight {
             daylight.draw_behind(&mut pass);
         }
-        if let Some(scene) = &self.scene
-            && (self.has_visible_batch || (animate && scene.animating()))
-        {
+        if let Some(scene) = scene {
             scene.draw_frame(&self.pipelines, &mut pass, camera, animate, self.transition)?;
         }
         if let (Some(daylight), Some(frame)) = (daylight, diorama) {
@@ -1019,8 +1060,7 @@ impl Targets {
         {
             return;
         }
-        self.depth_view = None;
-        self.color_view = None;
+        self.presentation = None;
         self.content = None;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview presentation"),
@@ -1038,22 +1078,10 @@ impl Targets {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        self.presentation = Some(PresentationTarget {
-            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
-            size,
-        });
-    }
-
-    fn rebuild_attachments(
-        &mut self,
-        device: &wgpu::Device,
-        size: (u32, u32),
-        format: wgpu::TextureFormat,
-        samples: u32,
-    ) {
-        let (depth, color) = attachments(device, size, format, samples);
-        self.depth_view = Some(depth);
-        self.color_view = color;
+        let target = PresentationTarget::new(texture, size);
+        #[cfg(target_arch = "wasm32")]
+        let target = Rc::new(target);
+        self.presentation = Some(target);
     }
 }
 
@@ -1063,7 +1091,7 @@ fn attachments(
     (width, height): (u32, u32),
     format: wgpu::TextureFormat,
     samples: u32,
-) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+) -> (OwnedView, Option<OwnedView>) {
     let (width, height) = (width.max(1), height.max(1));
     let depth = device
         .create_texture(&wgpu::TextureDescriptor {
@@ -1099,7 +1127,7 @@ fn attachments(
             })
             .create_view(&wgpu::TextureViewDescriptor::default())
     });
-    (depth, color)
+    (OwnedView(depth), color.map(OwnedView))
 }
 
 /// Use 4x MSAA only when both attachments support it.
@@ -1180,7 +1208,7 @@ fn capture_scene_thumbnail(
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("thumbnail render"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: multisample.as_ref().unwrap_or(&view),
+                view: multisample.as_deref().unwrap_or(&view),
                 depth_slice: None,
                 resolve_target: multisample.as_ref().map(|_| &view),
                 ops: wgpu::Operations {
@@ -1467,8 +1495,7 @@ pub(crate) mod tests {
     use crate::preferences::WorldBackground;
     use crate::render::camera::{Camera, Preset};
     use crate::section::{HiddenLiquids, LayerRange};
-    use crate::world::surface::Cells;
-    use crate::world::terrain::{Caps, TerrainUpdate};
+    use crate::terrain::{Caps, Cells, TerrainUpdate};
     use litematica_preview_core::{
         CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
     };

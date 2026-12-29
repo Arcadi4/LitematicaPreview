@@ -1,8 +1,9 @@
 use std::hash::Hash;
 
-use litematica_preview_core::Liquid;
 use litematica_shaderpack::source::World as ShaderWorld;
-use rune::{Cx, Effect, El, Spring, SpringPair, Stagger, Transition, Tx, col, el, icon, row, text};
+use rune::{
+    Cursor, Cx, Effect, El, Spring, SpringPair, Stagger, Transition, Tx, col, el, icon, row, text,
+};
 use rune_kit::shell::{
     Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation,
     TabOverflow, TabStrip, Toolbar, toolbar_height,
@@ -15,7 +16,7 @@ use rune_kit::{
 use crate::app::{App, Page, Preview};
 use crate::formats;
 use crate::icons::Icon;
-use crate::layer_rail::{RAIL_INSET, section_rail};
+use crate::layer_rail::RAIL_INSET;
 use crate::materials::number;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
@@ -23,6 +24,7 @@ use crate::resources::{DIMENSIONS, dimension_name};
 use crate::section;
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
+use crate::viewer_ui::{drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry};
 use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
@@ -33,7 +35,6 @@ const FRAME_INSET: f32 = 8.0;
 const MIN_MAIN_WIDTH: f32 = 464.0;
 const TOGGLE_GAP: f32 = 8.0;
 const PAGE_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0));
-const OVERLAY_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.14, 0.0), Spring::new(0.10, 0.0));
 
 fn reveal() -> Transition {
     Transition::offset(0.0, 10.0).combined(Transition::opacity())
@@ -167,26 +168,6 @@ fn crashed(kit: &Kit, key: &'static str, message: &str) -> El {
         )
 }
 
-pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: &str) -> El {
-    col()
-        .key("drop-overlay")
-        .transition(Transition::opacity().springs(OVERLAY_SPRINGS))
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .gap(10.0)
-        .inert()
-        .fill(kit.alpha(kit.c.bg_base, 0.94))
-        .child(
-            icon(Icon::OpenFiles.glyph(), 28.0)
-                .color(kit.c.icon_muted)
-                .a11y_hidden(),
-        )
-        .child(text(title).font(kit.ty.body_medium).color(kit.c.text_base))
-        .child(text(detail).font(kit.ty.small).color(kit.c.text_muted))
-}
-
 /// `range` remembers the requested width across narrower layouts. Keep the original
 /// upper bound per window so the live pane can use the same range as the grip.
 fn window_sidebar(s: &App, cx: &Cx<App>) -> PaneState {
@@ -256,7 +237,7 @@ fn window_split(s: &App, cx: &Cx<App>, kit: &Kit, main: El, sidebar: El, toolbar
 
 fn split(s: &App, cx: &mut Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let main = contained(kit, "viewer-body", s.active, layers, |layers| {
-        viewer(s, kit, layers)
+        viewer(s, cx, kit, layers)
     });
     let mut toolbar = Toolbar::new();
     if !s.tabs.is_empty() {
@@ -334,11 +315,11 @@ fn home_button(kit: &Kit) -> El {
         )
 }
 
-fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+fn viewer(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let content = if s.active.is_none() {
         welcome(s, kit)
     } else {
-        stage(s, kit, layers)
+        stage(s, cx, kit, layers)
     };
     let mut viewer = col()
         .key("viewer")
@@ -350,7 +331,7 @@ fn viewer(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         viewer = viewer.child(drop_overlay(
             kit,
             t!("view.drop.title"),
-            t!("view.drop.detail"),
+            Some(t!("view.drop.detail")),
         ));
     }
     viewer
@@ -588,14 +569,14 @@ fn welcome(s: &App, kit: &Kit) -> El {
         )
 }
 
-fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let mut scene = viewport::stage().key("preview-scene");
+fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let mut scene = viewport::stage(s.spectator).key("preview-scene");
     if let Some(image) = s.placeholder() {
         scene = scene.child(load_placeholder(image));
     }
     let mut space = col().w_full().h(0.0).grow(1.0).items_start();
     if matches!(s.preview, Preview::Ready(_))
-        && let Some(rail) = section_rail(s, kit)
+        && let Some(rail) = stage_rail(s, cx, kit)
     {
         scene = scene.child(rail);
         space = space.pr(section::RAIL_WIDTH + RAIL_INSET);
@@ -614,7 +595,7 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 stage_caption(s, kit)
                     .shrink()
                     .min_w(0.0)
-                    .transition(instant_exit(Transition::opacity().springs(OVERLAY_SPRINGS)))
+                    .transition(instant_exit(overlay_fade()))
                     .instant_changes(),
             )
             .child(el().grow(1.0).inert())
@@ -641,7 +622,7 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
 fn load_placeholder(image: &rune::Image) -> El {
     col()
         .key("load-placeholder")
-        .transition(Transition::opacity().springs(OVERLAY_SPRINGS))
+        .transition(overlay_fade())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -799,8 +780,6 @@ fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
 /// Keep appearance options open for multiple changes. Switching preview mode reloads the tab.
 fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let hidden = s.hidden_liquids();
-    let highlights =
-        s.active_tab().is_some_and(|tab| tab.camera.is_world()) && !s.pack_lights_view();
     let trigger = IconButton::new(Icon::Eye.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -809,28 +788,17 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .expanded(s.view_menu.is_open())
         .pressed(hidden.any())
         .build(kit);
-    let item = |key: &str, label: &str, liquid| {
-        MenuItem::new(label)
-            .key(key)
-            .checked(hidden.hides(liquid))
-            .close_on_select(false)
-            .on_select(move |s: &mut App| s.toggle_liquid(liquid))
-    };
-    let mut menu = Menu::new("view-options")
+    let menu = Menu::new("view-options")
         .label(t!("view.options.title"))
         .placement(Placement::TopEnd)
         .trigger(trigger)
-        .open_state(&s.view_menu, |s: &mut App| &mut s.view_menu)
-        .item(item(
-            "hide-water",
-            t!("view.options.hide_water"),
-            Liquid::Water,
-        ))
-        .item(item(
-            "hide-lava",
-            t!("view.options.hide_lava"),
-            Liquid::Lava,
-        ));
+        .open_state(&s.view_menu, |s: &mut App| &mut s.view_menu);
+    if !s.view_menu.is_open() {
+        return menu.build(kit, layers);
+    }
+    let mut menu = liquid_items(menu, hidden, App::toggle_liquid);
+    let highlights =
+        s.active_tab().is_some_and(|tab| tab.camera.is_world()) && !s.pack_lights_view();
     if highlights {
         menu = menu.separator().item(
             MenuItem::new(t!("view.options.highlight_cut"))
@@ -1019,12 +987,6 @@ fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("save-image"),
         )
-}
-
-fn toast_entry(toast: El) -> El {
-    toast
-        .transition(Transition::opacity().springs(OVERLAY_SPRINGS))
-        .animated_changes()
 }
 
 fn dismiss_update(s: &mut App) {

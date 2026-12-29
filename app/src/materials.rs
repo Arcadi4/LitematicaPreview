@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use rune::{Image, TextEdit, Tx};
 
-use crate::app::{App, Preview, VIEWPORT, source_version};
+use crate::app::{App, Preview, source_version};
+use crate::viewport::VIEWPORT;
 use crate::{material_assets, material_counts};
 
 pub(crate) struct Material {

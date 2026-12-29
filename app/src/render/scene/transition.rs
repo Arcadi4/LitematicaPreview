@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::{Coord, Frustum, GeometryBatch, Pipelines, TerrainPatch, tile, wgpu};
-use crate::world::terrain::{MOTION_BYTES, SPAN};
+use crate::terrain::{MOTION_BYTES, SPAN};
 
 const ENTER_SECONDS: f32 = 0.42;
 const EXIT_SECONDS: f32 = 0.32;

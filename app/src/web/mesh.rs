@@ -4,93 +4,119 @@ use std::cell::RefCell;
 
 use js_sys::Function;
 use litematica_preview_core::{
-    PreviewOptions, decode_with_options, load_chunks, resource_pack_overlay,
+    DecodedSchematic, PreviewOptions, decode_with_options, load_decoded_chunks,
+    resource_pack_overlay,
 };
 use nucleation::meshing::ResourcePackSource;
 use wasm_bindgen::prelude::*;
 
 use super::colors;
 use super::wire::{self, Event};
+use crate::formats::{OccupiedBounds, decode_limits, occupied_bounds};
 
-pub(crate) const MAX_SCHEMATIC_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_PACK_BYTES: usize = 128 * 1024 * 1024;
 // Include first-use pixels and draw metadata. The browser can queue every
 // transferred batch while the previous scene is still on the GPU.
 const MAX_SCENE_BYTES: usize = 256 * 1024 * 1024;
 
-struct Packs {
-    base: ResourcePackSource,
+struct Document {
+    source: DecodedSchematic,
+    bounds: OccupiedBounds,
+}
+
+struct Cache {
+    document: Option<Document>,
+    base: Option<ResourcePackSource>,
     merged: Option<ResourcePackSource>,
 }
 
 thread_local! {
-    static PACKS: RefCell<Option<Packs>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Cache> = const { RefCell::new(Cache {
+        document: None,
+        base: None,
+        merged: None,
+    }) };
 }
 
-/// Only changed ZIPs cross the worker boundary. A new base invalidates its
-/// overlay. An omitted overlay reuses the current one; an empty one clears it.
-/// Terminating the worker cancels a synchronous job and discards this cache.
+/// Omit data to remesh the last completed document. A new base resets its
+/// overlay. Omit the overlay to reuse it or send an empty one to clear it.
 #[wasm_bindgen]
 pub fn mesh(
-    data: &[u8],
+    data: Option<Vec<u8>>,
     vanilla: Option<Vec<u8>>,
     overlay: Option<Vec<u8>>,
     max_side: u32,
     need_bounds: bool,
     emit: &Function,
 ) -> Result<(), JsValue> {
-    if data.len() > MAX_SCHEMATIC_BYTES {
-        return Err("Choose a schematic no larger than 64 MiB.".into());
-    }
-    PACKS.with_borrow_mut(|cache| {
-        if vanilla.is_some() || cache.is_none() {
-            *cache = None;
-            let base = match vanilla {
-                Some(bytes) => {
-                    // worker.js distinguishes a bad download (retryable) from
-                    // errors in the user's schematic or texture pack.
-                    let pack = ResourcePackSource::from_bytes(&bytes).map_err(|error| {
-                        js_sys::Error::new(&format!("Could not read pack.zip: {error}"))
-                    })?;
-                    if pack.pack().texture_count() == 0 {
-                        return Err(js_sys::Error::new("No block textures in pack.zip.").into());
-                    }
-                    pack
-                }
-                None => colors::pack()?,
-            };
-            *cache = Some(Packs { base, merged: None });
+    let options = PreviewOptions {
+        chunk_size: Some(16),
+        ..PreviewOptions::default()
+    };
+    let pending = data
+        .map(|bytes| {
+            let source = decode_with_options(&bytes, &decode_limits(), options, || Ok(()))
+                .map_err(|error| wire::failure("model", &error.to_string()))?;
+            let bounds =
+                occupied_bounds(&source).map_err(|error| wire::failure("model", &error))?;
+            Ok::<_, JsValue>(Document { source, bounds })
+        })
+        .transpose()?;
+    CACHE.with_borrow_mut(|cache| {
+        let document = pending
+            .as_ref()
+            .or(cache.document.as_ref())
+            .ok_or_else(|| wire::failure("model", "No schematic is open."))?;
+        if let Some(bytes) = vanilla {
+            cache.merged = None;
+            cache.base =
+                Some(vanilla_pack(&bytes).map_err(|error| wire::failure("vanilla", &error))?);
+        } else if cache.base.is_none() {
+            cache.base = Some(colors::pack().map_err(|error| wire::failure("model", &error))?);
         }
-        let packs = cache.as_mut().expect("base pack initialized");
+        let base = cache.base.as_ref().expect("base pack initialized");
         if let Some(bytes) = overlay {
-            packs.merged = None;
+            cache.merged = None;
             if bytes.len() > MAX_PACK_BYTES {
-                return Err("Choose a texture pack no larger than 128 MiB.".into());
+                return Err(wire::failure(
+                    "overlay",
+                    "Choose a texture pack no larger than 128 MiB.",
+                ));
             }
             if !bytes.is_empty() {
-                packs.merged = Some(resource_pack_overlay(&packs.base, &bytes)?);
+                cache.merged = Some(
+                    resource_pack_overlay(base, &bytes)
+                        .map_err(|error| wire::failure("overlay", &error))?,
+                );
             }
         }
-        let pack = packs.merged.as_ref().unwrap_or(&packs.base);
-        stream(data, pack, max_side, need_bounds, emit).map_err(JsValue::from)
+        let pack = cache.merged.as_ref().unwrap_or(base);
+        stream(document, pack, options, max_side, need_bounds, emit)
+            .map_err(|error| wire::failure("model", &error))?;
+        if pending.is_some() {
+            cache.document = pending;
+        }
+        Ok(())
     })
 }
 
+fn vanilla_pack(bytes: &[u8]) -> Result<ResourcePackSource, String> {
+    let pack = ResourcePackSource::from_bytes(bytes)
+        .map_err(|error| format!("Could not read pack.zip: {error}"))?;
+    if pack.pack().texture_count() == 0 {
+        return Err("No block textures in pack.zip.".into());
+    }
+    Ok(pack)
+}
+
 fn stream(
-    data: &[u8],
+    document: &Document,
     pack: &ResourcePackSource,
+    options: PreviewOptions,
     max_side: u32,
     need_bounds: bool,
     emit: &Function,
 ) -> Result<(), String> {
-    // Core's pull stream starts a native thread even for a one-job window.
-    // The push API with thread_count=None meshes inline, one compact chunk at
-    // a time. Core includes the atlas in the first nonempty batch.
-    let options = PreviewOptions {
-        chunk_size: Some(16),
-        thread_count: None,
-        ..PreviewOptions::default()
-    };
     let mut remaining = MAX_SCENE_BYTES;
     let mut send = |event| {
         let bytes = wire::encode(&event, remaining)?;
@@ -99,20 +125,15 @@ fn stream(
             .map(|_| ())
             .map_err(|_| "Could not transfer preview data to the viewer.".to_owned())
     };
+    let bounds = &document.bounds;
     if need_bounds {
-        // Core's inline stream only returns bounds at completion. Drop the compact
-        // source before meshing so the first chunk can use the full model's frame.
-        let source =
-            decode_with_options(data, &crate::formats::decode_limits(), options, || Ok(()))
-                .map_err(|error| error.to_string())?;
-        let (x, y, z) = source.content_origin();
-        let (w, h, d) = source.content_dimensions();
-        let min = [x, y, z].map(|v| v as f32 - 0.5);
-        let max = [min[0] + w as f32, min[1] + h as f32, min[2] + d as f32];
-        send(Event::Bounds { min, max })?;
+        send(Event::Bounds {
+            min: bounds.min,
+            max: bounds.max,
+        })?;
     }
-    let info = load_chunks(
-        data,
+    let info = load_decoded_chunks(
+        &document.source,
         pack,
         options,
         |batch| {
@@ -130,13 +151,9 @@ fn stream(
         |_, _| Ok(()),
         || Ok(()),
     )?;
-    // Coordinates are block centers. The outer half-block faces belong to
-    // the adjacent occupied layer, not the next (empty) one.
-    let min_layer = (info.min[1] + 0.5).floor() as i32;
-    let max_layer = ((info.max[1] - 0.5).ceil() as i32).max(min_layer);
     send(Event::Done {
         info,
-        min_layer,
-        max_layer,
+        min_layer: bounds.min_layer,
+        max_layer: bounds.max_layer,
     })
 }

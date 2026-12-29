@@ -399,22 +399,8 @@ fn decode_stream<const LIVE: bool, T>(
         progress("decode", 0, 0);
         let mut source = decode_source(source, &limits, options, &current)?;
         let pack = packs.resolve(layers, &current)?;
-        if source.block_count() == 0 {
-            return Err(t!("preview.schematic.no_blocks").into());
-        }
-        let origin = source.content_origin();
-        let dimensions = source.content_dimensions();
-        let min = [
-            origin.0 as f32 - 0.5,
-            origin.1 as f32 - 0.5,
-            origin.2 as f32 - 0.5,
-        ];
-        let max = [
-            min[0] + dimensions.0 as f32,
-            min[1] + dimensions.1 as f32,
-            min[2] + dimensions.2 as f32,
-        ];
-        prepared(min, max)?;
+        let bounds = crate::formats::occupied_bounds(&source)?;
+        prepared(bounds.min, bounds.max)?;
         if LIVE && options.chunk_size == Some(32) {
             source.adapt_for_preview(&current)?;
         }
@@ -449,8 +435,8 @@ fn decode_stream<const LIVE: bool, T>(
             triangle_count: 0,
             min: [f32::INFINITY; 3],
             max: [f32::NEG_INFINITY; 3],
-            min_layer: origin.1,
-            max_layer: origin.1 + dimensions.1.max(1) - 1,
+            min_layer: bounds.min_layer,
+            max_layer: bounds.max_layer,
             geometry_byte_length: 0,
             byte_length: 0,
             texture_count: 0,

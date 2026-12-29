@@ -53,18 +53,20 @@ mod preferences_ui;
 mod section;
 #[cfg(not(target_arch = "wasm32"))]
 mod shader_packs_ui;
+mod terrain;
 #[cfg(not(target_arch = "wasm32"))]
 mod texture_packs_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod thumbnails;
 #[cfg_attr(target_arch = "wasm32", path = "web/view.rs")]
 mod view;
+mod viewer_ui;
 pub(crate) mod viewport;
 #[cfg(not(target_arch = "wasm32"))]
 mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
-#[cfg_attr(target_arch = "wasm32", path = "world/common.rs")]
+#[cfg(not(target_arch = "wasm32"))]
 mod world;
 
 #[cfg(target_arch = "wasm32")]

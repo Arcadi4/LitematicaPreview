@@ -969,32 +969,14 @@ impl Viewport for App {
         }
     }
 
-    fn fit_camera(&mut self, tx: &mut Tx) {
-        self.stop_flying();
-        self.resolve_home(false);
-        let reduced = self.reduced_motion.get();
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if reduced {
-            camera.fit();
-        } else {
-            camera.animate_fit(tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
+    fn reduced_motion(&self) -> bool {
+        self.reduced_motion.get()
     }
 
-    fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
+    fn prepare_orbit(&mut self, fitting: bool) {
         self.stop_flying();
-        let reduced = self.reduced_motion.get();
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if reduced {
-            camera.zoom(factor);
-        } else {
-            camera.animate_zoom(factor, tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
+        if fitting {
+            self.resolve_home(false);
         }
     }
 }

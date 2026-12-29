@@ -473,9 +473,6 @@ impl App {
     }
 
     fn fail(&mut self, kind: Failure, message: String) {
-        if kind == Failure::Model && self.loader.uses_overlay() {
-            self.pending_overlay = None;
-        }
         self.loader.cancel();
         self.discard_build();
         self.loading = false;

@@ -589,7 +589,7 @@ mod tests {
     fn zip_uses_the_shallowest_shaders_folder() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("My Pack.zip");
-        let mut writer = ZipWriter::new(File::create(&path).unwrap());
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default();
         for (name, text) in [
             ("Pack/extra/shaders/final.fsh", "deep"),
@@ -604,15 +604,35 @@ mod tests {
         writer
             .add_symlink("Pack/shaders/link.glsl", "/etc/hosts", options)
             .unwrap();
-        writer.finish().unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        fs::write(&path, &bytes).unwrap();
 
-        let source = PackSource::open(&path).unwrap();
-        assert_eq!(source.name(), "My Pack");
-        assert_eq!(
-            source.paths().collect::<Vec<_>>(),
-            ["final.fsh", "lib/shaders/a.glsl"]
-        );
-        assert_eq!(source.bytes("final.fsh"), Some(b"right".as_slice()));
+        for source in [
+            PackSource::open(&path).unwrap(),
+            PackSource::from_zip("My Pack", &bytes).unwrap(),
+        ] {
+            assert_eq!(source.name(), "My Pack");
+            assert_eq!(
+                source.paths().collect::<Vec<_>>(),
+                ["final.fsh", "lib/shaders/a.glsl"]
+            );
+            assert_eq!(source.bytes("final.fsh"), Some(b"right".as_slice()));
+        }
+    }
+
+    #[test]
+    fn in_memory_zip_rejects_invalid_archives_and_missing_shaders() {
+        let error = PackSource::from_zip("Broken", b"not a zip").unwrap_err();
+        assert_eq!(error.origin, "Broken");
+        assert!(error.message.contains("not a readable zip"), "{error}");
+
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer
+            .start_file("pack.mcmeta", SimpleFileOptions::default())
+            .unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let error = PackSource::from_zip("No Shaders", &bytes).unwrap_err();
+        assert!(error.message.contains("`shaders`"), "{error}");
     }
 
     #[test]

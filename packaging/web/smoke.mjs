@@ -374,23 +374,27 @@ async function smoke(page) {
   const partial = await frame(page, "Camera responds during meshing", colors);
   assert.equal(await building.count(), 1);
   // Rune's accessibility mirror can retain the previous layout until the next state change.
-  const progressY = async () => {
+  const progressPosition = async () => {
     const { data, width, height } = PNG.sync.read(await page.screenshot());
     for (let y = height - 1; y > height / 2; y--) {
       let blue = 0;
       for (let x = width / 2; x < width; x++) {
         const i = (y * width + x) * 4;
-        if (data[i + 2] - data[i] > 100 && ++blue > 100) return y;
+        blue = data[i + 2] - data[i] > 100 ? blue + 1 : 0;
+        if (blue === 100) return { x: x - blue + 1, y };
       }
     }
     assert.fail("Missing texture download progress bar");
   };
-  const stacked = await progressY();
+  const stacked = await progressPosition();
   await page.evaluate(() => window.releaseChunks());
   await scene(page, "colors");
   const rotated = await frame(page, "Remaining chunks fill the rotated view", partial);
   await building.waitFor({ state: "detached" });
-  assert.ok(await progressY() > stacked + 40,
+  const settled = await progressPosition();
+  assert.ok(Math.abs(settled.x - stacked.x) < 4,
+    "the layer rail shifted the download toast sideways despite room below it");
+  assert.ok(settled.y > stacked.y + 40,
     "texture download did not return to the bottom of the notification stack");
   const top = page.getByRole("slider", { name: "Top visible layer" });
   const bottom = page.getByRole("slider", { name: "Bottom visible layer" });

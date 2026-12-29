@@ -454,10 +454,7 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 MenuItem::new(label)
                     .key(key)
                     .radio(s.preferences.theme == theme)
-                    .on_select(move |s: &mut App| {
-                        s.preferences.set_theme(theme);
-                        s.save_preferences();
-                    }),
+                    .on_select(move |s: &mut App| s.set_theme(theme)),
             );
         }
     }

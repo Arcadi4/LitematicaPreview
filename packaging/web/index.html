@@ -26,12 +26,15 @@
         return "en";
       }
 
+      function applyStartupTheme(theme) {
+        document.documentElement.style.colorScheme = theme === "light" || theme === "dark" ? theme : "";
+      }
+
       let savedLanguage;
       try {
         const preferences = JSON.parse(localStorage.getItem("litematica-preview.preferences"));
         savedLanguage = preferences?.language;
-        const theme = preferences?.theme;
-        if (theme === "light" || theme === "dark") document.documentElement.style.colorScheme = theme;
+        applyStartupTheme(preferences?.theme);
       } catch (error) {
         // Use system settings if storage is blocked or the JSON is invalid.
         if (error.name !== "SecurityError" && !(error instanceof SyntaxError)) throw error;
@@ -214,8 +217,10 @@
           retry: "Retry",
           desktop: "Download the desktop app",
           gpu: "This viewer needs WebGPU. Use HTTPS or localhost, update your browser and enable hardware acceleration.",
+          deviceLost: "The viewer lost access to the GPU. Reload the page to try again.",
+          graphicsFailed: "A graphics error stopped the viewer. Reload the page to try again.",
           stopped: "The viewer stopped unexpectedly. Reload the page to try again.",
-          failed: "The viewer could not start. Check your connection and reload the page. ",
+          failed: "The viewer could not start. Check your connection and reload the page.",
         },
         "zh-Hans": {
           download: "查看器下载进度",
@@ -226,6 +231,8 @@
           retry: "重试",
           desktop: "下载桌面版",
           gpu: "查看器需要 WebGPU。请通过 HTTPS 或 localhost 访问，更新浏览器并启用硬件加速。",
+          deviceLost: "查看器与 GPU 的连接已中断。请刷新页面重试。",
+          graphicsFailed: "图形渲染出错，查看器已停止。请刷新页面重试。",
           stopped: "查看器意外停止。请刷新页面重试。",
           failed: "无法启动查看器。请检查网络连接并刷新页面。",
         },
@@ -263,9 +270,10 @@
         status.classList.remove("busy");
         retry.hidden = false;
         percentage.textContent = "";
-        // The user may have changed languages since the viewer started.
-        const current = localizeStartup();
-        phase.textContent = reason === "failed" ? current.failed + current.gpu : current[reason];
+        // Use the current session preferences, even when storage is blocked.
+        const { theme } = document.documentElement.dataset;
+        if (theme) applyStartupTheme(theme);
+        phase.textContent = localizeStartup()[reason];
         document.body.append(startup);
       }
 
@@ -277,7 +285,10 @@
       window.addEventListener("runepresent", present, { once: true });
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
-        fail("gpu", event.detail.reason);
+        const { stage, reason } = event.detail;
+        if (stage === "init") fail("gpu", reason);
+        else if (stage === "device_lost") fail("deviceLost", reason);
+        else fail("graphicsFailed", reason);
       });
       window.addEventListener("runepanic", event => {
         event.preventDefault();

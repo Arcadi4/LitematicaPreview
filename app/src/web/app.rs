@@ -17,7 +17,7 @@ use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
 use crate::layer_rail::SectionEntry;
 use crate::materials::Materials;
-use crate::preferences::{Action, Preferences};
+use crate::preferences::{Action, Preferences, Theme};
 use crate::render::camera::Camera;
 use crate::render::context::{LiveScene, RenderError};
 use crate::resources::Demo;
@@ -98,6 +98,17 @@ fn apply_language(language: Language) {
     if let Some(root) = document_root() {
         let locale = if i18n::is_chinese() { "zh-Hans" } else { "en" };
         let _ = root.set_attribute("lang", locale);
+    }
+}
+
+fn apply_theme(theme: Theme) {
+    if let Some(root) = document_root() {
+        let value = match theme {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        };
+        let _ = root.set_attribute("data-theme", value);
     }
 }
 
@@ -211,6 +222,7 @@ impl App {
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
         apply_language(preferences.language);
+        apply_theme(preferences.theme);
         Self {
             preferences,
             reduced_motion: Cell::new(false),
@@ -263,6 +275,12 @@ impl App {
         {
             let _ = store.set_item(PREFERENCES, &json);
         }
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme) {
+        self.preferences.set_theme(theme);
+        apply_theme(theme);
+        self.save_preferences();
     }
 
     pub(crate) fn set_language(&mut self, language: Language) {

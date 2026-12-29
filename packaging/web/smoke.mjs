@@ -547,11 +547,24 @@ async function language(page) {
     await menu.getByRole("menuitemradio", { name: next, exact: true }).click({ force: true });
   };
 
+  await page.addInitScript(() => {
+    const key = "litematica-preview.preferences";
+    if (!localStorage.getItem(key)) {
+      localStorage.setItem(key, JSON.stringify({ theme: "dark", bindings: { toggleSpectator: "" } }));
+    }
+  });
   await startViewer(page, "正在下载查看器… 50%");
   await home("打开文件…", "中世纪小屋");
   await select("语言", "跟随系统", "English");
   await home("Open File…", "Medieval Cottage");
   await button(viewer, "Language").waitFor();
+  const settings = await page.evaluate(() => JSON.parse(localStorage.getItem("litematica-preview.preferences")));
+  assert.equal(settings.theme, "dark");
+  assert.ok(!("bindings" in settings), "web saved uneditable keyboard bindings");
+  await page.locator("#viewer-file").setInputFiles(`fixtures/formats/${classic}`);
+  await scene(page, "textures");
+  await page.keyboard.press("v");
+  await button(viewer, "Leave spectator").waitFor();
 
   await page.reload();
   await page.locator("#startup").waitFor({ state: "detached" });

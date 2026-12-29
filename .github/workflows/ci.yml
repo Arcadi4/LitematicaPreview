@@ -64,9 +64,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+
+      - name: Lint the web viewer
+        run: cargo clippy --locked -p litematica-preview --target wasm32-unknown-unknown --bin LitematicaPreview -- -D warnings
 
       - name: Package the web viewer
         run: bash packaging/web/build.sh

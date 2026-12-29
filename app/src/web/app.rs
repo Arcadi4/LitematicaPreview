@@ -201,7 +201,7 @@ pub(crate) struct App {
     presentation: Presentation,
     bounds: Option<Bounds>,
     drag_previous: [f32; 2],
-    grid: bool,
+    pub(crate) grid: bool,
 }
 
 impl App {

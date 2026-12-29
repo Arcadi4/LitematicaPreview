@@ -69,8 +69,8 @@ pub enum Mode {
 impl Mode {
     pub fn title(self) -> &'static str {
         match self {
-            Mode::Preview => "Preview",
-            Mode::Spectator => "Spectator",
+            Mode::Preview => t!("settings.mode.preview"),
+            Mode::Spectator => t!("settings.mode.spectator"),
         }
     }
 }
@@ -211,25 +211,25 @@ impl Action {
 
     pub fn title(self) -> &'static str {
         match self {
-            Action::Fit => "Fit model",
-            Action::ToggleSpectator => "Spectator mode",
-            Action::ZoomIn => "Zoom in",
-            Action::ZoomOut => "Zoom out",
-            Action::OrbitLeft => "Orbit left",
-            Action::OrbitRight => "Orbit right",
-            Action::OrbitUp => "Orbit up",
-            Action::OrbitDown => "Orbit down",
-            Action::LayerUp => "Raise layer cut",
-            Action::LayerDown => "Lower layer cut",
-            Action::PreviousFile => "Previous file",
-            Action::NextFile => "Next file",
-            Action::FlyExit => "Leave spectator",
-            Action::FlyForward => "Fly forward",
-            Action::FlyBackward => "Fly back",
-            Action::FlyLeft => "Fly left",
-            Action::FlyRight => "Fly right",
-            Action::FlyUp => "Rise",
-            Action::FlyDown => "Descend",
+            Action::Fit => t!("settings.action.fit"),
+            Action::ToggleSpectator => t!("settings.action.toggle_spectator"),
+            Action::ZoomIn => t!("settings.action.zoom_in"),
+            Action::ZoomOut => t!("settings.action.zoom_out"),
+            Action::OrbitLeft => t!("settings.action.orbit_left"),
+            Action::OrbitRight => t!("settings.action.orbit_right"),
+            Action::OrbitUp => t!("settings.action.orbit_up"),
+            Action::OrbitDown => t!("settings.action.orbit_down"),
+            Action::LayerUp => t!("settings.action.layer_up"),
+            Action::LayerDown => t!("settings.action.layer_down"),
+            Action::PreviousFile => t!("settings.action.previous_file"),
+            Action::NextFile => t!("settings.action.next_file"),
+            Action::FlyExit => t!("settings.action.fly_exit"),
+            Action::FlyForward => t!("settings.action.fly_forward"),
+            Action::FlyBackward => t!("settings.action.fly_backward"),
+            Action::FlyLeft => t!("settings.action.fly_left"),
+            Action::FlyRight => t!("settings.action.fly_right"),
+            Action::FlyUp => t!("settings.action.fly_up"),
+            Action::FlyDown => t!("settings.action.fly_down"),
         }
     }
 }
@@ -619,7 +619,7 @@ pub struct Conflict {
 
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "That key is already used by {}.", self.used_by)
+        f.write_str(&t!("settings.binding.conflict", used_by = self.used_by))
     }
 }
 
@@ -630,6 +630,7 @@ impl std::error::Error for Conflict {}
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
     pub theme: Theme,
+    pub language: crate::i18n::Language,
     /// Spectator look multiplier applied on top of Rune's camera base speed.
     pub sensitivity: f32,
     /// Vertical field of view in spectator mode, in degrees.
@@ -661,6 +662,7 @@ impl Default for Preferences {
             .collect();
         Self {
             theme: Theme::System,
+            language: crate::i18n::Language::System,
             sensitivity: DEFAULT_SENSITIVITY,
             fov: DEFAULT_FOV_DEGREES,
             schematic_orthographic: false,
@@ -687,7 +689,7 @@ impl Preferences {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
-            Err(error) => return Err(format!("Could not read preferences: {error}")),
+            Err(error) => return Err(t!("settings.error.read", error = error)),
         };
         match serde_json::from_slice::<Preferences>(&bytes) {
             Ok(preferences) => Ok(preferences.normalized()),
@@ -698,9 +700,7 @@ impl Preferences {
                 if std::fs::rename(path, &bad).is_err() {
                     let _ = std::fs::write(&bad, &bytes);
                 }
-                Err(format!(
-                    "Preferences were reset because the file could not be read: {error}"
-                ))
+                Err(t!("settings.error.reset", error = error))
             }
         }
     }
@@ -709,10 +709,10 @@ impl Preferences {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)
-                .map_err(|error| format!("Could not create the preferences folder: {error}"))?;
+                .map_err(|error| t!("settings.error.create_folder", error = error))?;
         }
         let json = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("Could not encode preferences: {error}"))?;
+            .map_err(|error| t!("settings.error.encode", error = error))?;
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(format!(".{}.tmp", std::process::id()));
         let temporary = PathBuf::from(temporary);
@@ -726,7 +726,7 @@ impl Preferences {
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        result.map_err(|error| format!("Could not save preferences: {error}"))
+        result.map_err(|error| t!("settings.error.save", error = error))
     }
 
     fn stored_keys(&self, action: Action) -> &[KeyChord] {
@@ -849,7 +849,9 @@ impl Preferences {
             })
             .is_some()
             {
-                return Err(Conflict { used_by: "tabs" });
+                return Err(Conflict {
+                    used_by: t!("settings.binding.tabs"),
+                });
             }
         }
         for other in Action::all(action.mode()) {
@@ -1346,7 +1348,9 @@ mod tests {
                 "background": "sky"
             }
         }"#;
-        let loaded: Preferences = serde_json::from_str(json).unwrap();
+        let mut loaded: Preferences = serde_json::from_str(json).unwrap();
+        assert_eq!(loaded.language, crate::i18n::Language::System);
+        loaded.language = crate::i18n::Language::SimplifiedChinese;
         let saved = serde_json::to_value(loaded.normalized()).unwrap();
         assert!(saved.get("preview").is_none());
         assert!(saved["world"].get("memoryMb").is_none());
@@ -1357,6 +1361,7 @@ mod tests {
         assert!(!reloaded.world.fog);
         assert_eq!(reloaded.world.background, WorldBackground::Sky);
         assert_eq!(reloaded.theme, Theme::Dark);
+        assert_eq!(reloaded.language, crate::i18n::Language::SimplifiedChinese);
         assert!(reloaded.invert_scroll);
     }
 

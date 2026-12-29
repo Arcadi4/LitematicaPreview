@@ -612,9 +612,9 @@ impl Scene {
             || texture.height > limits.max_texture_dimension_2d
             || texture.pixels.len() as u64 != texture.width as u64 * texture.height as u64 * 4
         {
-            return Err(RenderError::malformed_batch(
-                "the batch contained an unexpected texture size",
-            ));
+            return Err(RenderError::malformed_batch(t!(
+                "graphics.batch.texture_size"
+            )));
         }
         Ok(())
     }
@@ -722,15 +722,15 @@ impl Scene {
         if MeshLayout::of_stride(batch.vertex_stride).is_none()
             || !batch.geometry.len().is_multiple_of(4)
         {
-            return Err(RenderError::malformed_batch(
-                "the batch geometry layout is invalid",
-            ));
+            return Err(RenderError::malformed_batch(t!(
+                "graphics.batch.geometry_layout"
+            )));
         }
         let limits = self.device.limits();
         if batch.geometry.len() as u64 > limits.max_buffer_size {
-            return Err(RenderError::malformed_batch(
-                "the batch geometry exceeds the graphics device limit",
-            ));
+            return Err(RenderError::malformed_batch(t!(
+                "graphics.batch.geometry_limit"
+            )));
         }
         let mut caps = batch.caps.iter().peekable();
         let mut in_caps = false;
@@ -748,14 +748,14 @@ impl Scene {
                 || vertex_end.is_none_or(|end| end > part.index_offset as u64)
                 || index_end.is_none_or(|end| end > batch.geometry.len() as u64)
             {
-                return Err(RenderError::malformed_batch(
-                    "the batch geometry does not contain its parts",
-                ));
+                return Err(RenderError::malformed_batch(t!(
+                    "graphics.batch.missing_parts"
+                )));
             }
             if !self.has_texture(part.texture_index, Some(batch)) {
-                return Err(RenderError::malformed_batch(
-                    "the part references a texture slot no batch uploaded",
-                ));
+                return Err(RenderError::malformed_batch(t!(
+                    "graphics.batch.missing_texture"
+                )));
             }
             if part.cap {
                 in_caps = true;
@@ -768,20 +768,26 @@ impl Scene {
                         || !range.index_count.is_multiple_of(6)
                         || range.index_count > part.index_count - end
                     {
-                        return Err(RenderError::malformed_batch("invalid cap index range"));
+                        return Err(RenderError::malformed_batch(t!(
+                            "graphics.batch.cap_indices"
+                        )));
                     }
                     previous = Some(range.layer);
                     end += range.index_count;
                 }
                 if end != part.index_count || part.vertex_count != end / 6 * 4 {
-                    return Err(RenderError::malformed_batch("incomplete cap geometry"));
+                    return Err(RenderError::malformed_batch(t!(
+                        "graphics.batch.incomplete_cap"
+                    )));
                 }
             } else if in_caps {
-                return Err(RenderError::malformed_batch("unordered cap parts"));
+                return Err(RenderError::malformed_batch(t!("graphics.batch.cap_order")));
             }
         }
         if caps.next().is_some() {
-            return Err(RenderError::malformed_batch("unknown cap part"));
+            return Err(RenderError::malformed_batch(t!(
+                "graphics.batch.unknown_cap"
+            )));
         }
         Ok(())
     }
@@ -804,25 +810,25 @@ impl Scene {
             return Ok(());
         }
         if !instances.len().is_multiple_of(TERRAIN_INSTANCE_STRIDE) {
-            return Err(RenderError::malformed_batch(
-                "the terrain patch instance layout is invalid",
-            ));
+            return Err(RenderError::malformed_batch(t!(
+                "graphics.terrain.instance_layout"
+            )));
         }
         if instances.len() as u64 > self.device.limits().max_buffer_size {
-            return Err(RenderError::malformed_batch(
-                "the terrain patch exceeds the graphics device limit",
-            ));
+            return Err(RenderError::malformed_batch(t!(
+                "graphics.terrain.device_limit"
+            )));
         }
         let count = u32::try_from(instances.len() / TERRAIN_INSTANCE_STRIDE)
-            .map_err(|_| RenderError::malformed_batch("the terrain patch is too large"))?;
+            .map_err(|_| RenderError::malformed_batch(t!("graphics.terrain.too_large")))?;
         for (texture_index, range) in draws {
             if range.start >= range.end
                 || range.end > count
                 || !self.has_texture(*texture_index, batch)
             {
-                return Err(RenderError::malformed_batch(
-                    "the terrain patch draws outside its instances",
-                ));
+                return Err(RenderError::malformed_batch(t!(
+                    "graphics.terrain.draw_range"
+                )));
             }
         }
         Ok(())

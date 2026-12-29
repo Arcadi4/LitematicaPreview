@@ -1,0 +1,11 @@
+{
+  "thumbnails.read": "Unable to read {{path}}: {{error}}",
+  "thumbnails.inspect": "Unable to inspect {{path}}: {{error}}",
+  "thumbnails.create": "Unable to create {{path}}: {{error}}",
+  "thumbnails.write": "Unable to write {{path}}: {{error}}",
+  "thumbnails.finish": "Unable to finish {{path}}: {{error}}",
+  "thumbnails.replace": "Unable to replace {{path}}: {{error}}",
+  "thumbnails.invalid_key": "The thumbnail key is invalid.",
+  "thumbnails.invalid_image": "The thumbnail image is not a valid {{side}} × {{side}} PNG.",
+  "thumbnails.build_too_large": "The build is too large for a thumbnail."
+}

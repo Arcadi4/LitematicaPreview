@@ -35,9 +35,7 @@ impl PreviewImage {
             .and_then(|(width, height)| width.checked_mul(height))
             .and_then(|pixels| pixels.checked_mul(4));
         if width == 0 || height == 0 || expected != Some(rgba.len()) {
-            return Err(String::from(
-                "The captured preview image has inconsistent dimensions.",
-            ));
+            return Err(t!("capture.invalid_dimensions").into());
         }
         Ok(Self {
             width,
@@ -72,7 +70,7 @@ impl PreviewImage {
                 self.height,
                 ExtendedColorType::Rgba8,
             )
-            .map_err(|error| format!("The preview image could not be encoded as PNG: {error}"))?;
+            .map_err(|error| t!("capture.clipboard_png", error = error))?;
         Ok(bytes)
     }
 }
@@ -91,18 +89,24 @@ pub fn save(image: &PreviewImage, path: PathBuf) -> Result<(), String> {
     let output = temp.as_ref().unwrap_or(&path);
     let file = File::create_new(output).map_err(|error| {
         if inferred && error.kind() == std::io::ErrorKind::AlreadyExists {
-            format!(
-                "{} already exists. Choose the full file name including .png to replace it.",
-                path.display()
-            )
+            t!("capture.export.exists", path = path.display())
         } else {
-            format!("Unable to create {}: {error}", output.display())
+            t!(
+                "capture.export.create",
+                path = output.display(),
+                error = error
+            )
         }
     })?;
     let result = write_file(image, file, output, format).and_then(|()| {
         if let Some(temp) = &temp {
-            std::fs::rename(temp, &path)
-                .map_err(|error| format!("Unable to replace {}: {error}", path.display()))?;
+            std::fs::rename(temp, &path).map_err(|error| {
+                t!(
+                    "capture.export.replace",
+                    path = path.display(),
+                    error = error
+                )
+            })?;
         }
         Ok(())
     });
@@ -127,7 +131,7 @@ fn write_file(
                 image.height,
                 ExtendedColorType::Rgba8,
             )
-            .map_err(|error| format!("Unable to encode the preview image as PNG: {error}"))?,
+            .map_err(|error| t!("capture.export.encode_png", error = error))?,
         ImageFormat::Jpeg => {
             let rgb: Vec<u8> = image
                 .rgba
@@ -146,12 +150,16 @@ fn write_file(
                 .collect();
             JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY)
                 .write_image(&rgb, image.width, image.height, ExtendedColorType::Rgb8)
-                .map_err(|error| format!("Unable to encode the preview image as JPEG: {error}"))?;
+                .map_err(|error| t!("capture.export.encode_jpeg", error = error))?;
         }
     }
-    writer
-        .flush()
-        .map_err(|error| format!("Unable to finish writing {}: {error}", path.display()))
+    writer.flush().map_err(|error| {
+        t!(
+            "capture.export.finish",
+            path = path.display(),
+            error = error
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -178,9 +186,7 @@ fn image_format(mut path: PathBuf) -> Result<(PathBuf, ImageFormat, bool), Strin
             ImageFormat::Jpeg
         }
         Some(extension) => {
-            return Err(format!(
-                "Choose a .png, .jpg, or .jpeg file name, not .{extension}."
-            ));
+            return Err(t!("capture.export.extension", extension = extension));
         }
     };
     Ok((path, format, inferred))

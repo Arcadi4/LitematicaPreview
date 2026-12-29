@@ -34,6 +34,23 @@ build:
 preview:
     cargo {{core_patch}} build --release -p {{app}} {{locked}} --bin LitematicaPreview
 
+# Refresh the bundled Chinese font after translation changes (curl, jq, hb-subset).
+chinese-font:
+    #!/usr/bin/env bash
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    upstream=https://cdn.jsdelivr.net/gh/google/fonts@a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc
+    curl -fsSL "$upstream/NotoSansSC%5Bwght%5D.ttf" -o "$tmp/source.ttf"
+    curl -fsSL "$upstream/OFL.txt" -o "$tmp/OFL.txt"
+    jq -sj '("简体中文", .[][]) | gsub("[^\\p{Han}\u3000-\u303f\uff01-\uff60\uffe0-\uffe6]"; "")' \
+        app/i18n/*/zh-Hans.json > "$tmp/text"
+    hb-subset "$tmp/source.ttf" --variations=wght=400 --text-file="$tmp/text" \
+        --output-file="$tmp/NotoSansSC.ttf"
+    mkdir -p app/fonts
+    sed 's/[[:space:]]*$//' "$tmp/OFL.txt" > app/fonts/OFL.txt
+    mv "$tmp/NotoSansSC.ttf" app/fonts/
+
 fmt:
     cargo fmt --all
 

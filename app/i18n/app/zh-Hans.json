@@ -1,0 +1,20 @@
+{
+  "app.source.inspect_failed": "无法检查 {{path}}：{{error}}",
+  "app.source.not_found": "找不到 {{path}}。",
+  "app.task.stopped": "后台任务意外终止。",
+  "app.task.start_failed": "无法启动后台任务：{{error}}",
+  "app.dialog.open_schematics": "打开 Minecraft 投影",
+  "app.dialog.schematics": "Minecraft 投影",
+  "app.dialog.open_folder": "打开投影文件夹",
+  "app.dialog.launch_folder": "选择启动时打开的文件夹",
+  "app.dialog.invalid_folder": "无法保存此文件夹的名称。",
+  "app.dialog.save_image": "保存预览图",
+  "app.dialog.image_formats": "PNG 或 JPEG",
+  "app.preview.closed": "预览已关闭。",
+  "app.preview.cache_too_small": "缓存空间不足，无法容纳此预览。",
+  "app.capture.default_name": "投影",
+  "app.capture.saved": "预览图已保存。",
+  "app.capture.copied": "预览图已复制。",
+  "app.capture.cannot_copy": "无法复制此预览图，请改为保存图片。",
+  "app.capture.copy_failed": "无法复制预览图：{{error}}"
+}

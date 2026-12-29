@@ -50,7 +50,10 @@ const CONSTANTS: [&str; 35] = [
     "noiseTextureResolution",
 ];
 
-const LANGUAGE_FILES: [&str; 2] = ["lang/en_us.lang", "lang/en_US.lang"];
+const LANGUAGE_FILES: [(&str, [&str; 2]); 2] = [
+    ("en_us", ["lang/en_us.lang", "lang/en_US.lang"]),
+    ("zh_cn", ["lang/zh_cn.lang", "lang/zh_CN.lang"]),
+];
 
 const MAX_PROFILE_DEPTH: usize = 64;
 
@@ -244,7 +247,7 @@ pub struct Options {
     profiles: Vec<Profile>,
     screens: BTreeMap<String, Screen>,
     sliders: Vec<String>,
-    labels: FxHashMap<String, String>,
+    labels: FxHashMap<&'static str, FxHashMap<String, String>>,
 }
 
 impl Options {
@@ -262,10 +265,12 @@ impl Options {
                 .collect(),
             entries,
             labels: LANGUAGE_FILES
-                .iter()
-                .find_map(|path| source.text(path))
-                .map(|text| properties::entries(&text).into_iter().collect())
-                .unwrap_or_default(),
+                .into_iter()
+                .filter_map(|(language, paths)| {
+                    let text = paths.iter().find_map(|path| source.text(path))?;
+                    Some((language, properties::entries(&text).into_iter().collect()))
+                })
+                .collect(),
             ..Self::default()
         };
         let properties = properties::entries(properties);
@@ -308,7 +313,17 @@ impl Options {
     /// `value.<name>.<value>`, `prefix.<name>`, `suffix.<name>`,
     /// `screen.<name>`, `profile.<name>`, or any of their `.comment` tooltips.
     pub fn label(&self, key: &str) -> Option<&str> {
-        self.labels.get(key).map(String::as_str)
+        self.labels.get("en_us")?.get(key).map(String::as_str)
+    }
+
+    /// Looks up a key by lowercase pack locale (e.g. `zh_cn`). Missing keys
+    /// and unavailable languages fall back to the pack's English text.
+    pub fn label_in(&self, language: &str, key: &str) -> Option<&str> {
+        self.labels
+            .get(language)
+            .and_then(|labels| labels.get(key))
+            .map(String::as_str)
+            .or_else(|| self.label(key))
     }
 
     /// The profile whose options all have the values it sets. The one setting
@@ -1272,6 +1287,32 @@ mod tests {
         let options = options(PROFILE_SOURCE, "");
         assert_eq!(options.screens()[""].items, [ScreenItem::Rest]);
         assert_eq!(options.rest().count(), 3);
+    }
+
+    #[test]
+    fn switching_languages_falls_back_to_english_per_key() {
+        for path in ["lang/zh_cn.lang", "lang/zh_CN.lang"] {
+            let options = discover(
+                &[
+                    (
+                        "lang/en_us.lang",
+                        "option.FOG=Fog\noption.FOG.comment=Distance fog",
+                    ),
+                    (path, "option.FOG=雾\nvalue.FOG.1=浓雾"),
+                ],
+                "",
+            )
+            .unwrap();
+            assert_eq!(options.label_in("zh_cn", "option.FOG"), Some("雾"));
+            assert_eq!(
+                options.label_in("zh_cn", "option.FOG.comment"),
+                Some("Distance fog")
+            );
+            assert_eq!(options.label_in("zh_cn", "value.FOG.1"), Some("浓雾"));
+            assert_eq!(options.label_in("en_us", "option.FOG"), Some("Fog"));
+            assert_eq!(options.label_in("en_us", "value.FOG.1"), None);
+            assert_eq!(options.label_in("fr_fr", "option.FOG"), Some("Fog"));
+        }
     }
 
     #[test]

@@ -139,7 +139,7 @@ impl FilePages {
                 }
             }
         }
-        Err("The visible geometry and textures exceed the preview memory budget.".into())
+        Err(t!("capture.pages.visible_memory_limit").into())
     }
 
     fn admit(
@@ -223,7 +223,7 @@ impl LiveScene {
         limit: usize,
     ) -> Result<(), String> {
         if bytes > limit {
-            return Err("The shader textures exceed the preview memory budget.".into());
+            return Err(t!("capture.pages.shader_memory_limit").into());
         }
         self.pages.used = bytes;
         self.pages.shaded = true;
@@ -240,7 +240,7 @@ impl LiveScene {
         let scene = self
             .scene
             .as_mut()
-            .ok_or("The preview load has not started.")?;
+            .ok_or_else(|| t!("capture.pages.load_not_started"))?;
         let textures = batch.textures.iter().fold(0usize, |bytes, texture| {
             bytes.saturating_add(texture.pixels.len())
         });
@@ -268,7 +268,10 @@ impl LiveScene {
     }
 
     pub(crate) fn missing_page(&mut self) -> Result<Option<usize>, String> {
-        let scene = self.scene.as_mut().ok_or("The preview was closed.")?;
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| t!("capture.pages.preview_closed"))?;
         self.pages.next(|slot| scene.evict_page(slot))
     }
 
@@ -281,7 +284,10 @@ impl LiveScene {
         let Some(slot) = self.pages.restore(index) else {
             return Ok(());
         };
-        let scene = self.scene.as_mut().ok_or("The preview was closed.")?;
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| t!("capture.pages.preview_closed"))?;
         if let Err(error) =
             scene.place_batch(&self.pipelines, batch, permit, Placement::Restore(slot))
         {
@@ -339,7 +345,7 @@ impl LiveScene {
             }
         }
         Err(RenderError::Capture(
-            "The preview is still loading this view. Try again when it is ready.".into(),
+            t!("capture.pages.view_loading").into(),
         ))
     }
 }

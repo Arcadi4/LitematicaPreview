@@ -247,16 +247,21 @@ impl Host<'_> {
         types.clear();
         for slot in &layout.images {
             let format = gpu_format(slot.format, self.device.features(), Usage::Storage).format;
-            let image = self
-                .targets
-                .image(&slot.name, Side::A)
-                .ok_or_else(|| format!("{program}: the image `{}` is not defined", slot.name))?;
+            let image = self.targets.image(&slot.name, Side::A).ok_or_else(|| {
+                t!(
+                    "graphics.pack.undefined_image",
+                    program = program,
+                    image = &slot.name
+                )
+            })?;
             let allocated = image.texture().format();
             if allocated != format {
-                return Err(format!(
-                    "{program}: the image `{}` holds {allocated:?}, but the program declares \
-                     {format:?}",
-                    slot.name
+                return Err(t!(
+                    "graphics.pack.image_format",
+                    program = program,
+                    image = &slot.name,
+                    allocated = format_args!("{allocated:?}"),
+                    declared = format_args!("{format:?}")
                 ));
             }
             let storage = wgpu::BindingType::StorageTexture {
@@ -514,8 +519,11 @@ fn upload(
     let [width, height, depth] = texture.size;
     let layers = device.limits().max_texture_array_layers;
     if dimension == Dimension::Slices && depth > layers {
-        return Err(format!(
-            "The texture `{name}` has {depth} slices, but this graphics device supports {layers}."
+        return Err(t!(
+            "graphics.pack.texture_layers",
+            name = name,
+            depth = depth,
+            layers = layers
         ));
     }
     let features = device.features();

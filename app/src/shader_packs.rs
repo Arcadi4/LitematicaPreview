@@ -38,7 +38,7 @@ impl ShaderPackState {
         if self.contains(id) {
             Ok(())
         } else {
-            Err("The shader pack is not in the library.".into())
+            Err(t!("imports.shader_not_found").into())
         }
     }
 }
@@ -83,13 +83,13 @@ impl ShaderPackLibrary {
         let archive = self.path(&id);
         // Writing the archive can take seconds, so keep the index lock free.
         fs::create_dir_all(&self.directory)
-            .map_err(|error| format!("Unable to create the shader pack folder: {error}"))?;
+            .map_err(|error| t!("imports.shader_create_folder", error = error))?;
         let temporary = self.directory.join(format!("{id}.zip.tmp"));
         if let Err(error) =
             fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, &archive))
         {
             let _ = fs::remove_file(&temporary);
-            return Err(format!("Unable to save the shader pack: {error}"));
+            return Err(t!("imports.shader_save_pack", error = error));
         }
         let _guard = self.lock.lock();
         let mut state = match self.load() {
@@ -197,7 +197,7 @@ impl ShaderPackLibrary {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(ShaderPackState::default());
             }
-            Err(error) => return Err(format!("Unable to read the shader pack library: {error}")),
+            Err(error) => return Err(t!("imports.shader_read_library", error = error)),
         };
         let Ok(mut state) = serde_json::from_slice::<ShaderPackState>(&bytes) else {
             let _ = fs::rename(&index, self.directory.join("library.invalid.json"));
@@ -218,15 +218,15 @@ impl ShaderPackLibrary {
 
     fn save(&self, state: &ShaderPackState) -> Result<(), String> {
         fs::create_dir_all(&self.directory)
-            .map_err(|error| format!("Unable to create the shader pack folder: {error}"))?;
+            .map_err(|error| t!("imports.shader_create_folder", error = error))?;
         let data = serde_json::to_vec_pretty(state)
-            .map_err(|error| format!("Unable to encode the shader pack library: {error}"))?;
+            .map_err(|error| t!("imports.shader_encode_library", error = error))?;
         let temporary = self.directory.join("library.json.tmp");
         fs::write(&temporary, data)
-            .map_err(|error| format!("Unable to write the shader pack library: {error}"))?;
+            .map_err(|error| t!("imports.shader_write_library", error = error))?;
         fs::rename(&temporary, self.index_path()).map_err(|error| {
             let _ = fs::remove_file(&temporary);
-            format!("Unable to save the shader pack library: {error}")
+            t!("imports.shader_save_library", error = error)
         })
     }
 }

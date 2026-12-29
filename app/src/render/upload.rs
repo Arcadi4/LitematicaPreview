@@ -33,7 +33,7 @@ impl DeviceStatus {
             .on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
                 fail(
                     &failure,
-                    format!("The graphics device could not complete preview work: {error}"),
+                    t!("graphics.device.preview_failed", error = error),
                 );
             }));
         let failure = Arc::clone(&status.failure);
@@ -42,7 +42,11 @@ impl DeviceStatus {
             .set_device_lost_callback(move |reason, message| {
                 fail(
                     &failure,
-                    format!("The graphics device was lost ({reason:?}): {message}"),
+                    t!(
+                        "graphics.device.lost",
+                        reason = format_args!("{reason:?}"),
+                        message = message
+                    ),
                 );
             });
         status
@@ -68,9 +72,7 @@ fn check(failure: &DeviceFailure) -> Result<(), String> {
         Ok(error) => error
             .as_ref()
             .map_or(Ok(()), |message| Err(message.clone())),
-        Err(_) => Err(String::from(
-            "The graphics device error state is unavailable.",
-        )),
+        Err(_) => Err(t!("graphics.device.state_unavailable").to_owned()),
     }
 }
 
@@ -149,7 +151,7 @@ impl UploadWindow {
     fn device(&self) -> Result<Arc<DeviceStatus>, String> {
         self.device
             .upgrade()
-            .ok_or_else(|| String::from("The graphics device was released."))
+            .ok_or_else(|| t!("graphics.device.released").to_owned())
     }
 
     /// Reserves staging capacity before taking the renderer lock or allocating GPU resources.
@@ -162,9 +164,7 @@ impl UploadWindow {
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<UploadPermit, String> {
         if self.capacity == 0 {
-            return Err(String::from(
-                "The GPU upload window must have at least one credit.",
-            ));
+            return Err(t!("graphics.upload.no_credits").to_owned());
         }
         loop {
             current()?;
@@ -174,7 +174,7 @@ impl UploadWindow {
                 .state
                 .progress
                 .lock()
-                .map_err(|_| String::from("The GPU upload window is unavailable."))?;
+                .map_err(|_| t!("graphics.upload.unavailable").to_owned())?;
             if admits(&progress, self.capacity, bytes) {
                 // An admitted reservation cannot overflow: either the budget
                 // check passed the exact sum, or the window was empty, where
@@ -201,7 +201,7 @@ impl UploadWindow {
                 .state
                 .progress
                 .lock()
-                .map_err(|_| String::from("The GPU upload window is unavailable."))?;
+                .map_err(|_| t!("graphics.upload.unavailable").to_owned())?;
             if progress.pending == 0 {
                 return Ok(());
             }
@@ -221,7 +221,7 @@ impl UploadWindow {
                 self.state
                     .changed
                     .wait_timeout(progress, POLL_SLICE)
-                    .map_err(|_| String::from("The GPU upload window is unavailable."))?,
+                    .map_err(|_| t!("graphics.upload.unavailable").to_owned())?,
             );
         } else {
             progress.waiting_since.get_or_insert_with(Instant::now);
@@ -236,23 +236,17 @@ impl UploadWindow {
                         .state
                         .progress
                         .lock()
-                        .map_err(|_| String::from("The GPU upload window is unavailable."))?;
+                        .map_err(|_| t!("graphics.upload.unavailable").to_owned())?;
                     let stalled = progress
                         .waiting_since
                         .is_some_and(|time| time.elapsed() >= STALL_TIMEOUT);
                     drop(progress);
                     if stalled {
-                        fail(
-                            &device.failure,
-                            String::from("The graphics device stopped completing preview uploads."),
-                        );
+                        fail(&device.failure, t!("graphics.upload.stalled").to_owned());
                     }
                 }
                 Err(error) => {
-                    fail(
-                        &device.failure,
-                        format!("The graphics device could not complete an upload: {error}"),
-                    );
+                    fail(&device.failure, t!("graphics.upload.failed", error = error));
                 }
             }
         }
@@ -272,9 +266,7 @@ pub struct UploadPermit {
 impl UploadPermit {
     pub(crate) fn check(&self, device: &wgpu::Device) -> Result<(), String> {
         if &self.device != device {
-            return Err(String::from(
-                "The upload credit belongs to another graphics device.",
-            ));
+            return Err(t!("graphics.upload.wrong_device").to_owned());
         }
         check(&self.state.as_ref().unwrap().failure)
     }
@@ -288,7 +280,7 @@ impl UploadPermit {
             let mut progress = state
                 .progress
                 .lock()
-                .map_err(|_| String::from("The GPU upload window is unavailable."))?;
+                .map_err(|_| t!("graphics.upload.unavailable").to_owned())?;
             progress.submitted += 1;
         }
         self.state.take();

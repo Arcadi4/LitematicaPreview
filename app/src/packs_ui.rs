@@ -10,7 +10,7 @@ use rune_kit::{
 
 use crate::app::{App, Page, VIEWPORT};
 use crate::icons::Icon;
-use crate::modrinth::{self, Loader, Project};
+use crate::modrinth::{self, DownloadError, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::view::{drop_overlay, replace};
@@ -18,13 +18,14 @@ use crate::{shader_packs_ui, texture_packs_ui};
 
 const MENU_WIDTH: f32 = 500.0;
 const PACK_ICON: f32 = 40.0;
-pub(crate) const OPTIMIZING_TEXTURES: &str = "Optimizing textures…";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackKind {
     Texture,
     Shader,
 }
+
+type Section = (Option<fn() -> &'static str>, &'static [Project]);
 
 impl PackKind {
     fn loader(self) -> Loader {
@@ -34,12 +35,12 @@ impl PackKind {
         }
     }
 
-    fn recommended(self) -> &'static [(&'static str, &'static [Project])] {
-        static TEXTURES: [(&str, &[Project]); 2] = [
-            ("Add-ons", &modrinth::ADD_ONS),
-            ("Full packs", &modrinth::FULL_PACKS),
+    fn recommended(self) -> &'static [Section] {
+        static TEXTURES: [Section; 2] = [
+            (Some(|| t!("packs.recommended.add_ons")), &modrinth::ADD_ONS),
+            (Some(|| t!("packs.recommended.full")), &modrinth::FULL_PACKS),
         ];
-        static SHADERS: [(&str, &[Project]); 1] = [("Shader packs", &modrinth::SHADER_PACKS)];
+        static SHADERS: [Section; 1] = [(None, &modrinth::SHADER_PACKS)];
         match self {
             Self::Texture => &TEXTURES,
             Self::Shader => &SHADERS,
@@ -61,7 +62,7 @@ pub(crate) struct PackUi {
     importing: usize,
     downloads: Vec<Download>,
     /// Download errors by project ID, kept until the next attempt.
-    failed: Vec<(&'static str, String)>,
+    failed: Vec<(&'static str, DownloadError)>,
     /// The icons of recommended projects, by ID.
     icons: Vec<(&'static str, rune::Image)>,
     /// Requests for icons under way.
@@ -167,8 +168,8 @@ impl App {
 
     fn show_pack_picker(&mut self, kind: PackKind, tx: &mut Tx) {
         let (title, filter) = match kind {
-            PackKind::Texture => ("Import Minecraft resource packs", "Resource pack ZIP"),
-            PackKind::Shader => ("Import Minecraft shader packs", "Shader pack ZIP"),
+            PackKind::Texture => (t!("packs.import.textures"), t!("packs.import.texture_zip")),
+            PackKind::Shader => (t!("packs.import.shaders"), t!("packs.import.shader_zip")),
         };
         tx.open_files(
             rune::FileDialogOptions {
@@ -217,9 +218,10 @@ impl App {
                     let name = path.file_stem().unwrap_or_default().to_string_lossy();
                     let bytes = match kind {
                         PackKind::Texture => crate::preview::read_resource_pack(&path, || Ok(()))
-                            .map_err(|error| format!("The texture pack “{name}”: {error}")),
-                        PackKind::Shader => std::fs::read(&path)
-                            .map_err(|error| format!("Could not read {}: {error}", path.display())),
+                            .map_err(|error| t!("packs.error.texture", name = name, error = error)),
+                        PackKind::Shader => std::fs::read(&path).map_err(|error| {
+                            t!("packs.error.read", path = path.display(), error = error)
+                        }),
                     };
                     let added = bytes.and_then(|bytes| libraries.add(kind, &name, &bytes, None));
                     match added {
@@ -266,31 +268,39 @@ impl App {
         self.background(
             move || {
                 let report = progress.clone();
-                let archive = project.download(kind.loader(), move |percent| {
+                let download = project.download(kind.loader(), move |percent| {
                     if percent < 100 {
                         report(percent);
                     }
-                })?;
-                // A download without a Content-Length never reports a percentage.
-                progress(100);
-                libraries.add(kind, &archive.name, &archive.bytes, Some(project))
+                });
+                // Keep the cause so a failed recommendation follows language changes.
+                Ok(download.and_then(|archive| {
+                    // A download without a Content-Length never reports a percentage.
+                    progress(100);
+                    libraries
+                        .add(kind, &archive.name, &archive.bytes, Some(project))
+                        .map_err(DownloadError::Install)
+                }))
             },
             move |s, result, _| {
                 s.pack_ui_mut(kind)
                     .downloads
                     .retain(|download| download.id != project.id);
-                match result {
+                match result.unwrap_or_else(|error| Err(DownloadError::Install(error))) {
                     Ok(()) => s.refresh_packs(kind),
                     Err(error) => {
-                        let message = format!("{} was not added. {error}", project.title);
                         let page = match kind {
                             PackKind::Texture => Page::TexturePacks,
                             PackKind::Shader => Page::ShaderPacks,
                         };
                         if s.page != page || !s.pack_ui(kind).menu_open {
-                            s.notice = Some(message.clone());
+                            s.notice = Some(t!(
+                                "packs.error.not_added",
+                                name = project.title,
+                                error = error
+                            ));
                         }
-                        s.pack_ui_mut(kind).failed.push((project.id, message));
+                        s.pack_ui_mut(kind).failed.push((project.id, error));
                     }
                 }
             },
@@ -381,13 +391,10 @@ pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce
         .h_full()
         .min_h(0.0)
         .child(kit.scroll_bar(wrap(scroll)))
-        .children(s.dropping.then(|| {
-            drop_overlay(
-                kit,
-                "Drop packs to import them",
-                "Each pack is one ZIP. Other files open in tabs.",
-            )
-        }))
+        .children(
+            s.dropping
+                .then(|| drop_overlay(kit, t!("packs.drop.title"), t!("packs.drop.help"))),
+        )
 }
 
 pub(crate) fn intro(kit: &Kit, copy: &str) -> El {
@@ -424,7 +431,7 @@ pub(crate) fn empty(kit: &Kit, key: &str, title: &str) -> El {
         .border(1.0, kit.c.border_base)
         .child(text(title).font(kit.ty.ui_medium).color(kit.c.text_base))
         .child(
-            text("Choose one under Recommended, or drop a ZIP here.")
+            text(t!("packs.empty.help"))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
         )
@@ -434,21 +441,21 @@ pub(crate) fn remove_button(name: &str) -> IconButton {
     IconButton::new(Icon::Delete.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label(format!("Remove {name}"))
+        .label(t!("packs.remove", name = name))
 }
 
 pub(crate) fn picker(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
     let (key, label, manage, page) = match kind {
         PackKind::Texture => (
             "texture-picker",
-            "Choose texture packs",
-            "Manage Texture Packs…",
+            t!("packs.choose.textures"),
+            t!("packs.manage.textures"),
             Page::TexturePacks,
         ),
         PackKind::Shader => (
             "shader-picker",
-            "Choose a shader pack",
-            "Manage Shader Packs…",
+            t!("packs.choose.shaders"),
+            t!("packs.manage.shaders"),
             Page::ShaderPacks,
         ),
     };
@@ -483,9 +490,9 @@ pub(crate) fn picker(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -
             .separator()
             .item(
                 MenuItem::new(match (kind, importing) {
-                    (_, false) => "Import ZIP…",
-                    (PackKind::Texture, true) => OPTIMIZING_TEXTURES,
-                    (PackKind::Shader, true) => "Importing…",
+                    (_, false) => t!("packs.import.zip"),
+                    (PackKind::Texture, true) => t!("packs.optimizing_textures"),
+                    (PackKind::Shader, true) => t!("packs.importing"),
                 })
                 .key(format!("{key}-import"))
                 .icon(Icon::OpenFiles.glyph())
@@ -507,9 +514,9 @@ pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) 
     let ui = s.pack_ui(kind);
     let status = match kind {
         PackKind::Texture if ui.importing > 0 || (!ui.menu_open && s.optimizing_textures()) => {
-            Some(OPTIMIZING_TEXTURES)
+            Some(t!("packs.optimizing_textures"))
         }
-        PackKind::Shader if ui.importing > 0 => Some("Importing…"),
+        PackKind::Shader if ui.importing > 0 => Some(t!("packs.importing")),
         _ => None,
     };
     row()
@@ -517,7 +524,7 @@ pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) 
         .gap(8.0)
         .center_y()
         .child(
-            Button::new("Import…")
+            Button::new(t!("packs.import.button"))
                 .icon(Icon::OpenFiles.glyph())
                 .on_press(move |s: &mut App, tx: &mut Tx| s.show_pack_picker(kind, tx))
                 .build(kit)
@@ -532,8 +539,12 @@ pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) 
         }))
         .children((!ui.menu_open && !ui.failed.is_empty()).then(|| {
             let count = ui.failed.len();
-            let noun = if count == 1 { "download" } else { "downloads" };
-            text(format!("{count} failed {noun}"))
+            let message = if count == 1 {
+                text(t!("packs.download.failed_one"))
+            } else {
+                text(t!("packs.download.failed_many", count = count))
+            };
+            message
                 .key("failed-downloads")
                 .role("status")
                 .font(kit.ty.small)
@@ -563,7 +574,7 @@ pub(crate) fn done(kit: &Kit, copy: &str) -> El {
 }
 
 fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
-    let trigger = Button::new("Recommended")
+    let trigger = Button::new(t!("packs.recommended.button"))
         .icon(Icon::ArrowDownload.glyph())
         .trailing(
             icon(kit.glyph.chevron_down, 12.0)
@@ -591,11 +602,10 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    let sections = kind.recommended();
-    for (title, projects) in sections {
-        if sections.len() > 1 {
+    for (title, projects) in kind.recommended() {
+        if let Some(title) = title {
             list = list.child(
-                text(*title)
+                text(title())
                     .role("heading")
                     .level(3)
                     .pt(8.0)
@@ -610,18 +620,19 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
         );
     }
     menu.open(true)
-        .label("Recommended packs")
+        .label(match kind {
+            PackKind::Texture => t!("packs.recommended.textures"),
+            PackKind::Shader => t!("packs.recommended.shaders"),
+        })
         .placement(Placement::BottomStart)
         .width(MENU_WIDTH)
         .child(kit.scroll_bar(list))
         .child(
-            text(
-                "Packs download from Modrinth. Neither Modrinth nor the authors endorse this app.",
-            )
-            .pt(10.0)
-            .font(kit.ty.caption())
-            .color(kit.c.text_muted)
-            .wrap(),
+            text(t!("packs.recommended.disclaimer"))
+                .pt(10.0)
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap(),
         )
         .on_close(|s: &mut App| {
             s.close_pack_menus();
@@ -650,12 +661,16 @@ fn pack_icon(s: &App, kit: &Kit, kind: PackKind, project: &Project) -> El {
 
 fn download_status(kit: &Kit, kind: PackKind, project: &Project, download: &Download) -> El {
     match download.percent {
-        None => busy(kit, "Starting…").key("busy").role("status"),
-        Some(100) if kind == PackKind::Texture => busy(kit, "Optimizing…")
+        None => busy(kit, t!("packs.download.starting"))
+            .key("busy")
+            .role("status"),
+        Some(100) if kind == PackKind::Texture => busy(kit, t!("packs.download.optimizing"))
             .key("optimizing")
             .role("status")
-            .label(format!("Optimizing {}", project.title)),
-        Some(100) => busy(kit, "Installing…").key("installing").role("status"),
+            .label(t!("packs.download.optimizing_name", name = project.title)),
+        Some(100) => busy(kit, t!("packs.download.installing"))
+            .key("installing")
+            .role("status"),
         Some(percent) => row()
             .key("progress")
             .gap(6.0)
@@ -664,7 +679,7 @@ fn download_status(kit: &Kit, kind: PackKind, project: &Project, download: &Down
                 ProgressCircle::new(f32::from(percent) / 100.0)
                     .size(16.0)
                     .color(kit.c.icon_base)
-                    .label(format!("Downloading {}", project.title))
+                    .label(t!("packs.download.downloading_name", name = project.title))
                     .build(kit),
             )
             .child(
@@ -688,19 +703,29 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
     let status = if let Some(download) = download {
         download_status(kit, kind, project, download)
     } else if s.has_project(kind, project.id) {
-        done(kit, "Installed")
+        done(kit, t!("packs.download.installed"))
             .key("installed")
             .role("status")
-            .label(format!("{} installed", project.title))
+            .label(t!("packs.download.installed_name", name = project.title))
     } else {
-        let action = if error.is_some() { "Retry" } else { "Download" };
+        let (action, label) = if error.is_some() {
+            (
+                t!("packs.download.retry"),
+                t!("packs.download.retry_name", name = project.title),
+            )
+        } else {
+            (
+                t!("packs.download.button"),
+                t!("packs.download.name", name = project.title),
+            )
+        };
         Button::new(action)
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut App| s.download_pack(kind, project))
             .build(kit)
             .key(format!("download-{}", project.id))
-            .label(format!("{action} {}", project.title))
+            .label(label)
     };
     row()
         .key(format!("recommended-{}", project.id))
@@ -720,7 +745,7 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
                         .color(kit.c.text_base),
                 )
                 .child(
-                    text(project.about)
+                    text((project.about)())
                         .font(kit.ty.small)
                         .color(kit.c.text_muted)
                         .wrap(),
@@ -732,20 +757,24 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
                         .wrap(),
                 )
                 .children(error.map(|(_, error)| {
-                    text(error)
-                        .key("error")
-                        .role("alert")
-                        .font(kit.ty.caption())
-                        .color(kit.c.danger.fg)
-                        .wrap_anywhere()
+                    text(t!(
+                        "packs.error.not_added",
+                        name = project.title,
+                        error = error
+                    ))
+                    .key("error")
+                    .role("alert")
+                    .font(kit.ty.caption())
+                    .color(kit.c.danger.fg)
+                    .wrap_anywhere()
                 })),
         )
         .child(
             IconButton::new(Icon::Globe.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label(format!("Open {} on Modrinth", project.title))
-                .help("Open on Modrinth")
+                .label(t!("packs.recommended.open_name", name = project.title))
+                .help(t!("packs.recommended.open"))
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     if let Err(error) = tx.open_url(&project.page()) {
                         s.notice = Some(error.to_string());

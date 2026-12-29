@@ -30,6 +30,15 @@ pub(crate) const DIMENSIONS: [ShaderWorld; 3] = [
 
 pub(crate) fn dimension_name(dimension: ShaderWorld) -> &'static str {
     match dimension {
+        ShaderWorld::Overworld => t!("library.dimension.overworld"),
+        ShaderWorld::Nether => t!("library.dimension.nether"),
+        ShaderWorld::End => t!("library.dimension.end"),
+    }
+}
+
+/// Original tree paths for the built-in world, independent of its display language.
+pub(crate) fn dimension_key(dimension: ShaderWorld) -> &'static str {
+    match dimension {
         ShaderWorld::Overworld => "Overworld",
         ShaderWorld::Nether => "Nether",
         ShaderWorld::End => "The End",
@@ -118,8 +127,13 @@ pub(crate) fn woodlands(dimension: ShaderWorld, (x, z): (i32, i32)) -> Result<Ve
         Ok(bytes)
     };
     unpack().map_err(|error| {
-        let name = dimension_name(dimension);
-        format!("Unable to unpack {name} region ({x}, {z}): {error}")
+        t!(
+            "library.error.unpack_region",
+            dimension = dimension_name(dimension),
+            x = x,
+            z = z,
+            error = error
+        )
     })
 }
 

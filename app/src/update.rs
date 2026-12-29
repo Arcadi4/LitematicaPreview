@@ -218,15 +218,8 @@ pub fn install(release: &Release) -> Result<(), String> {
                 install_self_update(release, version.as_str())
             }
         }
-        Mode::AppImage => Err(
-            "This AppImage updates through AppImageUpdate; use the AppImage update action."
-                .to_string(),
-        ),
-        Mode::Disabled => Err(
-            "In-app updates are disabled for this installation. If it was installed with apt, \
-             update it with apt."
-                .to_string(),
-        ),
+        Mode::AppImage => Err(t!("updates.use_appimage_update").to_string()),
+        Mode::Disabled => Err(t!("updates.in_app_disabled").to_string()),
     }
 }
 
@@ -239,14 +232,8 @@ pub fn install(release: &Release) -> Result<(), String> {
 pub fn appimage_update() -> Result<(), String> {
     match Mode::current() {
         Mode::AppImage => platform::appimage_update(),
-        Mode::SelfUpdate => {
-            Err("This installation updates itself; AppImageUpdate is not used.".to_string())
-        }
-        Mode::Disabled => Err(
-            "AppImageUpdate is only used by AppImage builds. Update this installation with the \
-             package manager or installer that provided it."
-                .to_string(),
-        ),
+        Mode::SelfUpdate => Err(t!("updates.appimage.self_updating").to_string()),
+        Mode::Disabled => Err(t!("updates.appimage.unsupported").to_string()),
     }
 }
 
@@ -262,12 +249,12 @@ fn check_github() -> Result<Option<Release>, String> {
         .no_confirm(true)
         .show_output(false)
         .build()
-        .map_err(|error| format!("Could not prepare the GitHub update check: {error}"))?;
+        .map_err(|error| t!("updates.github.prepare_check", error = error))?;
 
     let releases = match updater.get_latest_release() {
         Ok(releases) => releases,
         Err(self_update::Error::NoReleaseFound { .. }) => return Ok(None),
-        Err(error) => return Err(format!("Could not check GitHub for updates: {error}")),
+        Err(error) => return Err(t!("updates.github.check_failed", error = error)),
     };
     let Some(latest) = releases.latest() else {
         return Ok(None);
@@ -284,9 +271,10 @@ fn check_github() -> Result<Option<Release>, String> {
         .iter()
         .find(|asset| asset.name() == asset_name.as_str())
         .ok_or_else(|| {
-            format!(
-                "Litematica Preview {version} does not publish the {asset_name} update asset for \
-                 this platform."
+            t!(
+                "updates.github.missing_asset",
+                version = &version,
+                asset = &asset_name
             )
         })?;
     validate_github_asset_url(asset.download_url())?;
@@ -319,9 +307,15 @@ fn check_cloudflare() -> Result<Option<Release>, String> {
         CHECK_TIMEOUT,
         MAX_METADATA_BYTES,
     )
-    .map_err(|error| format!("Could not download {CLOUDFLARE_LATEST}: {error}"))?;
+    .map_err(|error| {
+        t!(
+            "updates.download_failed",
+            url = CLOUDFLARE_LATEST,
+            error = error
+        )
+    })?;
     let manifest: CloudflareManifest = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("The Cloudflare update manifest is invalid: {error}"))?;
+        .map_err(|error| t!("updates.cloudflare.invalid_manifest", error = error))?;
     let version = normalize_version(&manifest.version)?;
     if !is_stable(&version) || !is_newer(&version, current_version())? {
         return Ok(None);
@@ -329,11 +323,17 @@ fn check_cloudflare() -> Result<Option<Release>, String> {
     let asset_name = platform::asset_name(&version)?;
 
     let sha256 = manifest.assets.get(asset_name.as_str()).ok_or_else(|| {
-        format!("The Cloudflare update manifest for {version} does not list {asset_name}.")
+        t!(
+            "updates.cloudflare.missing_asset",
+            version = &version,
+            asset = &asset_name
+        )
     })?;
     if !is_sha256_hex(sha256) {
-        return Err(format!(
-            "The Cloudflare update manifest for {version} has an invalid SHA-256 for {asset_name}."
+        return Err(t!(
+            "updates.cloudflare.invalid_digest",
+            version = version,
+            asset = asset_name
         ));
     }
 
@@ -371,10 +371,10 @@ fn resolve_github_sha256(
         .iter()
         .find(|asset| matches!(asset.name(), "SHA256SUMS" | "SHA256SUMS.txt"))
         .ok_or_else(|| {
-            format!(
-                "Litematica Preview {} does not publish a SHA-256 digest or SHA256SUMS asset for \
-                 {asset_name}.",
-                release.version()
+            t!(
+                "updates.github.missing_checksums",
+                version = release.version(),
+                asset = asset_name
             )
         })?;
     validate_github_asset_url(sums.download_url())?;
@@ -384,22 +384,32 @@ fn resolve_github_sha256(
         SUMS_TIMEOUT,
         MAX_METADATA_BYTES,
     )
-    .map_err(|error| format!("Could not download {}: {error}", sums.download_url()))?;
+    .map_err(|error| {
+        t!(
+            "updates.download_failed",
+            url = sums.download_url(),
+            error = error
+        )
+    })?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
-        format!(
-            "The SHA256SUMS asset in Litematica Preview {} is not valid UTF-8.",
-            release.version()
+        t!(
+            "updates.github.checksums_encoding",
+            version = release.version()
         )
     })?;
     let checksum = Checksum::from_sums_file(text, asset_name).map_err(|error| {
-        format!("Could not read the SHA-256 for {asset_name} from SHA256SUMS: {error}")
+        t!(
+            "updates.github.read_checksum",
+            asset = asset_name,
+            error = error
+        )
     })?;
     match checksum {
         Checksum::Sha256(hex) if is_sha256_hex(&hex) => Ok(hex.to_ascii_lowercase()),
-        _ => Err(format!(
-            "The SHA256SUMS asset in Litematica Preview {} does not contain a SHA-256 digest for \
-             {asset_name}.",
-            release.version()
+        _ => Err(t!(
+            "updates.github.missing_digest",
+            version = release.version(),
+            asset = asset_name
         )),
     }
 }
@@ -439,14 +449,12 @@ fn install_self_update(release: &Release, version: &str) -> Result<(), String> {
 
     let updater = builder
         .build()
-        .map_err(|error| format!("Could not prepare the update: {error}"))?;
+        .map_err(|error| t!("updates.prepare_failed", error = error))?;
     let status = updater
         .update()
-        .map_err(|error| format!("The update could not be installed: {error}"))?;
+        .map_err(|error| t!("updates.install_failed", error = error))?;
     if !status.is_updated() {
-        return Err(format!(
-            "The updater did not install Litematica Preview {version}."
-        ));
+        return Err(t!("updates.not_installed", version = version));
     }
     Ok(())
 }
@@ -474,32 +482,32 @@ fn build_source_release(release: &Release, version: &str) -> Result<self_update:
         .date(release.date.clone())
         .asset(asset)
         .build()
-        .map_err(|error| format!("The update metadata is invalid: {error}"))
+        .map_err(|error| t!("updates.invalid_metadata", error = error))
 }
 
 fn validate_release(release: &Release) -> Result<String, String> {
     let version = normalize_version(&release.version)?;
     if !is_stable(version.as_str()) {
-        return Err(format!(
-            "Litematica Preview {version} is not a stable release."
-        ));
+        return Err(t!("updates.unstable_release", version = version));
     }
     if !is_newer(version.as_str(), current_version())? {
-        return Err(format!(
-            "Litematica Preview {version} is not newer than the installed {}.",
-            current_version()
+        return Err(t!(
+            "updates.not_newer",
+            version = version,
+            installed = current_version()
         ));
     }
 
     let asset_name = platform::asset_name(version.as_str())?;
     if release.asset != asset_name {
-        return Err(format!(
-            "The update is for {}, but this build expects {asset_name}.",
-            release.asset
+        return Err(t!(
+            "updates.asset_mismatch",
+            actual = &release.asset,
+            expected = asset_name
         ));
     }
     if !is_sha256_hex(&release.sha256) {
-        return Err("The update does not have a valid SHA-256 digest.".to_string());
+        return Err(t!("updates.invalid_digest").to_string());
     }
 
     match release.source {
@@ -507,10 +515,7 @@ fn validate_release(release: &Release) -> Result<String, String> {
         Source::Cloudflare => {
             let expected = cloudflare_asset_url(version.as_str(), asset_name.as_str())?;
             if release.url != expected {
-                return Err(
-                    "The update URL does not match the official Cloudflare release path."
-                        .to_string(),
-                );
+                return Err(t!("updates.cloudflare.url_mismatch").to_string());
             }
             Ok(())
         }
@@ -520,10 +525,10 @@ fn validate_release(release: &Release) -> Result<String, String> {
 }
 
 fn validate_github_asset_url(url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(url)
-        .map_err(|error| format!("The GitHub update URL is invalid: {error}"))?;
+    let parsed =
+        url::Url::parse(url).map_err(|error| t!("updates.github.invalid_url", error = error))?;
     if parsed.scheme() != "https" {
-        return Err("The GitHub update URL must use HTTPS.".to_string());
+        return Err(t!("updates.github.https_required").to_string());
     }
     let host = parsed.host_str().unwrap_or_default();
     let path = parsed.path();
@@ -532,8 +537,10 @@ fn validate_github_asset_url(url: &str) -> Result<(), String> {
     let official = (host == "api.github.com" && path.starts_with(api_prefix.as_str()))
         || (host == "github.com" && path.starts_with(web_prefix.as_str()));
     if !official {
-        return Err(format!(
-            "The update URL is not on the official GitHub host for {GITHUB_OWNER}/{GITHUB_REPO}."
+        return Err(t!(
+            "updates.github.unofficial_url",
+            owner = GITHUB_OWNER,
+            repo = GITHUB_REPO
         ));
     }
     Ok(())
@@ -542,13 +549,13 @@ fn validate_github_asset_url(url: &str) -> Result<(), String> {
 fn cloudflare_asset_url(version: &str, asset: &str) -> Result<String, String> {
     let url = format!("{CLOUDFLARE_RELEASES}/v{version}/{asset}");
     let parsed = url::Url::parse(&url)
-        .map_err(|error| format!("The Cloudflare update URL is invalid: {error}"))?;
+        .map_err(|error| t!("updates.cloudflare.invalid_url", error = error))?;
     let expected_path = format!("/litematica-preview/releases/v{version}/{asset}");
     if parsed.scheme() != "https"
         || parsed.host_str() != Some(CLOUDFLARE_HOST)
         || parsed.path() != expected_path.as_str()
     {
-        return Err("The Cloudflare update URL is not on the official release path.".to_string());
+        return Err(t!("updates.cloudflare.unofficial_url").to_string());
     }
     Ok(url)
 }
@@ -567,7 +574,7 @@ fn now_unix() -> u64 {
 fn parse_version(value: &str) -> Result<Version, String> {
     let value = value.trim();
     Version::parse(value.strip_prefix('v').unwrap_or(value))
-        .map_err(|error| format!("Invalid release version {value}: {error}"))
+        .map_err(|error| t!("updates.invalid_version", version = value, error = error))
 }
 
 fn normalize_version(value: &str) -> Result<String, String> {

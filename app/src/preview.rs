@@ -98,10 +98,7 @@ pub struct PackLayer {
 
 impl PackLayer {
     fn read_error(&self, error: String) -> String {
-        format!(
-            "The texture pack “{}” could not be read: {error}",
-            self.name
-        )
+        t!("preview.pack.read_failed", name = self.name, error = error)
     }
 
     fn version(&self) -> Option<FileVersion> {
@@ -172,9 +169,11 @@ pub fn vanilla_pack() -> Result<Arc<ResourcePackSource>, String> {
         pack_archive::decode(resources::VANILLA_ARCHIVE)
             .map(ResourcePackSource::from_resource_pack)
             .map(Arc::new)
-            .map_err(|error| format!("The bundled block resources are invalid: {error}"))
+            .map_err(|error| error.to_string())
     })
-    .clone()
+    .as_ref()
+    .map(Arc::clone)
+    .map_err(|error| t!("preview.pack.invalid_bundled", error = error))
 }
 
 /// Overlays `layers` from lowest to highest on one clone of the parsed base.
@@ -228,7 +227,7 @@ pub fn validate_texture_pack(name: &str, bytes: &[u8]) -> Result<(), String> {
 pub(crate) fn parse_texture_pack(name: &str, bytes: &[u8]) -> Result<ResourcePackSource, String> {
     let empty = ResourcePackSource::from_resource_pack(Default::default());
     litematica_preview_core::resource_pack_overlay(&empty, bytes)
-        .map_err(|error| format!("The texture pack “{name}” could not be used: {error}"))
+        .map_err(|error| t!("preview.pack.unusable", name = name, error = error))
 }
 
 /// Parsed packs shared by every loader and region stream; clones share one cache.
@@ -405,7 +404,7 @@ fn decode_stream<const LIVE: bool, T>(
                 .map_err(|error| error.to_string())?;
         drop(data);
         if source.block_count() == 0 {
-            return Err("The schematic must contain at least one block.".into());
+            return Err(t!("preview.schematic.no_blocks").into());
         }
         let origin = source.content_origin();
         let dimensions = source.content_dimensions();
@@ -437,7 +436,7 @@ fn decode_stream<const LIVE: bool, T>(
         }
         .map_err(|error| {
             if error.contains("Atlas building error: Failed to pack ") {
-                format!("{error}. The texture atlas limit is {atlas_side} × {atlas_side}; try a lower-resolution texture pack.")
+                t!("preview.atlas.limit", error = error, side = atlas_side)
             } else {
                 error
             }
@@ -498,7 +497,7 @@ fn decode_stream<const LIVE: bool, T>(
         }
         current()?;
         if metadata.part_count == 0 {
-            return Err("The schematic contains no visible geometry.".into());
+            return Err(t!("preview.schematic.no_geometry").into());
         }
         progress("upload", completed, total);
         finish(metadata, &mut stream)
@@ -538,22 +537,27 @@ pub(crate) fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
         .downcast_ref::<String>()
         .map(String::as_str)
         .or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("Unknown native panic");
-    format!("The preview worker encountered an internal error: {detail}")
+        .unwrap_or_else(|| t!("preview.worker.unknown_panic"));
+    t!("preview.worker.internal_error", detail = detail)
 }
 
 pub(crate) fn read_schematic(
     path: &Path,
     current: impl Fn() -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
-    read_file(path, "schematic", u64::MAX, current)
+    read_file(path, t!("preview.file.schematic"), u64::MAX, current)
 }
 
 pub(crate) fn read_resource_pack(
     path: &Path,
     current: impl Fn() -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
-    read_file(path, "resource pack", MAX_TEXTURE_PACK_BYTES, current)
+    read_file(
+        path,
+        t!("preview.file.resource_pack"),
+        MAX_TEXTURE_PACK_BYTES,
+        current,
+    )
 }
 
 fn read_file(
@@ -562,19 +566,32 @@ fn read_file(
     max_bytes: u64,
     current: impl Fn() -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("Unable to open {}: {e}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("Unable to inspect {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|error| {
+        t!(
+            "preview.file.open_failed",
+            path = path.display(),
+            error = error
+        )
+    })?;
+    let metadata = file.metadata().map_err(|error| {
+        t!(
+            "preview.file.inspect_failed",
+            path = path.display(),
+            error = error
+        )
+    })?;
     if !metadata.is_file() {
-        return Err(format!("Choose a {kind} file, not a folder or device."));
+        return Err(t!("preview.file.not_file", kind = kind));
     }
+    let too_large = || {
+        t!(
+            "preview.file.too_large",
+            kind = kind,
+            mb = max_bytes / (1024 * 1024)
+        )
+    };
     if metadata.len() > max_bytes {
-        return Err(format!(
-            "Choose a {kind} smaller than {} MB.",
-            max_bytes / (1024 * 1024)
-        ));
+        return Err(too_large());
     }
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -583,24 +600,21 @@ fn read_file(
         let count = match file.read(&mut chunk) {
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("Unable to read the file: {error}")),
+            Err(error) => return Err(t!("preview.file.read_failed", error = error)),
         };
         if count == 0 {
             break;
         }
         if (bytes.len() + count) as u64 > max_bytes {
-            return Err(format!(
-                "Choose a {kind} smaller than {} MB.",
-                max_bytes / (1024 * 1024)
-            ));
+            return Err(too_large());
         }
         bytes
             .try_reserve(count)
-            .map_err(|_| "There is not enough memory to read this file.".to_string())?;
+            .map_err(|_| t!("preview.file.not_enough_memory").to_string())?;
         bytes.extend_from_slice(&chunk[..count]);
     }
     if bytes.is_empty() {
-        return Err(format!("Choose a nonempty {kind}."));
+        return Err(t!("preview.file.empty", kind = kind));
     }
     Ok(bytes)
 }

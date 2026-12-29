@@ -2,6 +2,7 @@
 
 ## Features
 
+- Use Litematica Preview in Simplified Chinese. The app follows your system language by default. Choose English or 简体中文 in Preferences → Appearance to switch without restarting.
 - Light previews with Iris and OptiFine shader packs, tested with MakeUp Ultra Fast, Complementary Reimagined and Photon. Import a pack's ZIP on the new Shader Packs page, change its options and choose the time of day. Copied and saved images use the pack too. Packs need the perspective view, and some fade large builds into fog as they do in the game. Colored block light from packs works only on macOS.
 - Switch a schematic between the Overworld, the Nether and The End without moving the camera or changing the visible layers.
 - Download recommended texture and shader packs from Modrinth with the new Recommended menu on the Texture Packs and Shader Packs pages. It includes XK Redstone Display, which shows signal strength and the way machine blocks face. Each pack shows its icon, author and license and links to its page. The app connects to Modrinth only when you open the menu or download a pack.

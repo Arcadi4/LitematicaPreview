@@ -312,7 +312,7 @@ impl LiveScene {
         let scene = self
             .scene
             .as_mut()
-            .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
+            .ok_or_else(|| RenderError::malformed_batch(t!("capture.batch_before_load")))?;
         if let Err(error) = scene.attach_batch(&self.pipelines, batch, permit) {
             self.clear();
             return Err(error);
@@ -336,7 +336,7 @@ impl LiveScene {
         let scene = self
             .scene
             .as_mut()
-            .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
+            .ok_or_else(|| RenderError::malformed_batch(t!("capture.batch_before_load")))?;
         scene.update_terrain(&self.pipelines, batch, removed, update, permit)?;
         self.has_visible_batch = scene.has_visible_batch();
         self.revision = self.revision.wrapping_add(1);
@@ -361,7 +361,7 @@ impl LiveScene {
         let scene = self
             .scene
             .as_mut()
-            .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
+            .ok_or_else(|| RenderError::malformed_batch(t!("capture.batch_before_load")))?;
         scene.upload_texture(&self.pipelines, texture)?;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
@@ -372,7 +372,7 @@ impl LiveScene {
         let scene = self
             .scene
             .as_mut()
-            .ok_or_else(|| RenderError::malformed_batch("the preview load has not started"))?;
+            .ok_or_else(|| RenderError::malformed_batch(t!("capture.batch_before_load")))?;
         scene.upload_materials(maps)?;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
@@ -717,9 +717,7 @@ impl LiveScene {
     ) -> Result<CaptureJob, RenderError> {
         self.device_status.check().map_err(RenderError::Device)?;
         if !self.has_visible_batch || self.scene.is_none() {
-            return Err(RenderError::Capture(String::from(
-                "There is no preview image to capture yet.",
-            )));
+            return Err(RenderError::Capture(t!("capture.no_preview").into()));
         }
         self.require_capture_pages(camera)?;
         let (width, height) = backing_size(size, self.max_texture_side());
@@ -739,16 +737,13 @@ impl LiveScene {
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let stride = padded_stride(width).ok_or_else(|| {
-            RenderError::Capture(String::from("The preview image row is too wide."))
-        })?;
+        let stride = padded_stride(width)
+            .ok_or_else(|| RenderError::Capture(t!("capture.row_too_wide").into()))?;
         let bytes = u64::from(stride)
             .checked_mul(u64::from(height))
-            .ok_or_else(|| RenderError::Capture(String::from("The preview image is too large.")))?;
+            .ok_or_else(|| RenderError::Capture(t!("capture.too_large").into()))?;
         if bytes > self.device.limits().max_buffer_size {
-            return Err(RenderError::Capture(String::from(
-                "The preview area is too large to capture on this graphics device.",
-            )));
+            return Err(RenderError::Capture(t!("capture.device_limit").into()));
         }
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("preview capture readback"),
@@ -1108,14 +1103,14 @@ fn capture_scene_thumbnail(
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let (depth, multisample) = attachments(device, (side, side), format, samples);
     let stride = padded_stride(side)
-        .ok_or_else(|| RenderError::Capture(String::from("The thumbnail row is too wide.")))?;
+        .ok_or_else(|| RenderError::Capture(t!("capture.thumbnail.row_too_wide").into()))?;
     let bytes = u64::from(stride)
         .checked_mul(u64::from(side))
-        .ok_or_else(|| RenderError::Capture(String::from("The thumbnail is too large.")))?;
+        .ok_or_else(|| RenderError::Capture(t!("capture.thumbnail.too_large").into()))?;
     if bytes > device.limits().max_buffer_size {
-        return Err(RenderError::Capture(String::from(
-            "The thumbnail is too large to read back on this graphics device.",
-        )));
+        return Err(RenderError::Capture(
+            t!("capture.thumbnail.device_limit").into(),
+        ));
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("thumbnail readback"),
@@ -1285,11 +1280,7 @@ impl ThumbnailRenderer {
             .try_fold(batch.geometry.len(), |bytes, texture| {
                 bytes.checked_add(texture.pixels.len())
             })
-            .ok_or_else(|| {
-                RenderError::malformed_batch(
-                    "the thumbnail batch overflowed the upload size accounting",
-                )
-            })?;
+            .ok_or_else(|| RenderError::malformed_batch(t!("capture.thumbnail.upload_overflow")))?;
         let permit = self
             .uploads
             .acquire(bytes, &current)
@@ -1326,15 +1317,13 @@ impl ThumbnailRenderer {
     ) -> Result<CaptureJob, RenderError> {
         self.status.check().map_err(RenderError::Device)?;
         self.drain_checked(current)?;
-        let bounds = self.bounds.ok_or_else(|| {
-            RenderError::Capture(String::from(
-                "The thumbnail bounds are not ready to capture yet.",
-            ))
-        })?;
+        let bounds = self
+            .bounds
+            .ok_or_else(|| RenderError::Capture(t!("capture.thumbnail.bounds_pending").into()))?;
         if !self.has_geometry {
-            return Err(RenderError::Capture(String::from(
-                "The thumbnail has no visible geometry to capture.",
-            )));
+            return Err(RenderError::Capture(
+                t!("capture.thumbnail.no_geometry").into(),
+            ));
         }
         capture_scene_thumbnail(
             &self.device,
@@ -1364,10 +1353,7 @@ pub(crate) fn request_headless_device()
         apply_limit_buckets: false,
     }))
     .map_err(|_| {
-        RenderError::Initialization(format!(
-            "{} is unavailable. Update your graphics driver to preview schematics.",
-            backend_label
-        ))
+        RenderError::Initialization(t!("capture.backend_unavailable", backend = backend_label))
     })?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("schematic offscreen renderer"),
@@ -1376,9 +1362,7 @@ pub(crate) fn request_headless_device()
         memory_hints: wgpu::MemoryHints::Performance,
         ..Default::default()
     }))
-    .map_err(|error| {
-        RenderError::Initialization(format!("The graphics device could not initialize: {error}"))
-    })?;
+    .map_err(|error| RenderError::Initialization(t!("capture.device_init", error = error)))?;
     Ok((device, queue, adapter))
 }
 
@@ -1392,10 +1376,10 @@ fn headless_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 
 fn headless_backend() -> (wgpu::Backends, &'static str) {
     cfg_select! {
-        windows => { (wgpu::Backends::DX12, "Direct3D 12") }
-        target_os = "linux" => { (wgpu::Backends::VULKAN, "Vulkan") }
-        target_os = "macos" => { (wgpu::Backends::METAL, "Metal") }
-        _ => { (wgpu::Backends::PRIMARY, "The graphics backend") }
+        windows => (wgpu::Backends::DX12, "Direct3D 12"),
+        target_os = "linux" => (wgpu::Backends::VULKAN, "Vulkan"),
+        target_os = "macos" => (wgpu::Backends::METAL, "Metal"),
+        _ => (wgpu::Backends::PRIMARY, t!("capture.graphics_backend")),
     }
 }
 

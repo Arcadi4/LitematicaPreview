@@ -516,7 +516,7 @@ fn picture(
         |batch| {
             geometry += batch.geometry.len();
             if geometry > MAX_GEOMETRY_BYTES {
-                return Err("The build is too large for a thumbnail.".into());
+                return Err(t!("thumbnails.build_too_large").into());
             }
             (renderer.borrow_mut())
                 .attach_checked(&batch, check)

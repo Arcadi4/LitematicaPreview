@@ -62,16 +62,12 @@ impl CaptureJob {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(result) = mapped {
-                result.map_err(|error| {
-                    RenderError::Device(format!("The preview image could not be mapped: {error}"))
-                })?;
+                result.map_err(|error| RenderError::Device(t!("capture.map", error = error)))?;
                 break;
             }
             if Instant::now() >= deadline {
                 self.buffer.unmap();
-                return Err(RenderError::Capture(String::from(
-                    "The preview image could not be read back in time.",
-                )));
+                return Err(RenderError::Capture(t!("capture.readback_timeout").into()));
             }
             // Rune's Vulkan backend maps after the newest submission, which can be later than the
             // one that wrote this buffer.
@@ -82,9 +78,7 @@ impl CaptureJob {
                 Ok(_) | Err(wgpu::PollError::Timeout) => {}
                 Err(error) => {
                     self.buffer.unmap();
-                    return Err(RenderError::Device(format!(
-                        "The preview image could not be read back: {error}"
-                    )));
+                    return Err(RenderError::Device(t!("capture.readback", error = error)));
                 }
             }
         }
@@ -92,34 +86,27 @@ impl CaptureJob {
         let row_bytes = usize::try_from(self.width)
             .ok()
             .and_then(|width| width.checked_mul(4))
-            .ok_or_else(|| {
-                RenderError::Capture(String::from("The preview image dimensions overflowed."))
-            })?;
-        let stride = usize::try_from(self.stride).map_err(|_| {
-            RenderError::Capture(String::from("The preview image row is too wide."))
-        })?;
+            .ok_or_else(|| RenderError::Capture(t!("capture.dimensions_overflow").into()))?;
+        let stride = usize::try_from(self.stride)
+            .map_err(|_| RenderError::Capture(t!("capture.row_too_wide").into()))?;
         let height = usize::try_from(self.height)
-            .map_err(|_| RenderError::Capture(String::from("The preview image is too tall.")))?;
+            .map_err(|_| RenderError::Capture(t!("capture.too_tall").into()))?;
         let allocation = row_bytes
             .checked_mul(height)
-            .ok_or_else(|| RenderError::Capture(String::from("The preview image is too large.")))?;
+            .ok_or_else(|| RenderError::Capture(t!("capture.too_large").into()))?;
         let expected = stride
             .checked_mul(height)
-            .ok_or_else(|| RenderError::Capture(String::from("The preview image is too large.")))?;
+            .ok_or_else(|| RenderError::Capture(t!("capture.too_large").into()))?;
         let mut rgba = Vec::with_capacity(allocation);
         let mut unsupported = false;
         {
             let mapped = self.buffer.slice(..).get_mapped_range().map_err(|error| {
-                RenderError::Device(format!(
-                    "The preview image's mapped bytes are unavailable: {error}"
-                ))
+                RenderError::Device(t!("capture.mapped_data_unavailable", error = error))
             })?;
             if mapped.len() < expected {
                 drop(mapped);
                 self.buffer.unmap();
-                return Err(RenderError::Capture(String::from(
-                    "The preview image's mapped bytes were shorter than expected.",
-                )));
+                return Err(RenderError::Capture(t!("capture.mapped_data_short").into()));
             }
             for row in mapped.chunks(stride).take(height) {
                 let row = &row[..row_bytes];
@@ -139,9 +126,9 @@ impl CaptureJob {
         }
         self.buffer.unmap();
         if unsupported {
-            return Err(RenderError::Capture(String::from(
-                "The preview image uses an unsupported target format.",
-            )));
+            return Err(RenderError::Capture(
+                t!("capture.unsupported_target").into(),
+            ));
         }
         unpremultiply(&mut rgba);
         PreviewImage::new(self.width, self.height, rgba).map_err(RenderError::Capture)

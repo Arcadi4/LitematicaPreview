@@ -1,7 +1,6 @@
 //! What the sidebar lists: a folder with everything below it, or the files around the active
 //! tab when no folder is open.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
@@ -94,19 +93,30 @@ impl Count {
 
 impl fmt::Display for Count {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let plural = |n| if n == 1 { "" } else { "s" };
         let Self { schematics, worlds } = *self;
-        match (schematics, worlds) {
-            (0, 0) => f.write_str("No schematics"),
-            (0, _) => write!(f, "{worlds} world{}", plural(worlds)),
-            (_, 0) => write!(f, "{schematics} schematic{}", plural(schematics)),
-            _ => write!(
-                f,
-                "{schematics} schematic{}, {worlds} world{}",
-                plural(schematics),
-                plural(worlds)
-            ),
+        if schematics == 0 && worlds == 0 {
+            return f.write_str(t!("library.count.empty"));
         }
+        if schematics != 0 {
+            let noun = if schematics == 1 {
+                t!("library.count.schematic")
+            } else {
+                t!("library.count.schematics")
+            };
+            write!(f, "{schematics} {noun}")?;
+            if worlds != 0 {
+                f.write_str(t!("library.count.separator"))?;
+            }
+        }
+        if worlds != 0 {
+            let noun = if worlds == 1 {
+                t!("library.count.world")
+            } else {
+                t!("library.count.worlds")
+            };
+            write!(f, "{worlds} {noun}")?;
+        }
+        Ok(())
     }
 }
 
@@ -220,8 +230,8 @@ impl Library {
                 .unwrap_or(folder.as_os_str())
                 .to_string_lossy()
                 .into_owned(),
-            Some(Place::Files(None)) => "Selected files".into(),
-            Some(Place::Demos | Place::Woodlands) => "Examples".into(),
+            Some(Place::Files(None)) => t!("library.place.selected_files").into(),
+            Some(Place::Demos | Place::Woodlands) => t!("library.place.examples").into(),
             None => String::new(),
         }
     }
@@ -231,8 +241,8 @@ impl Library {
             Some(Place::Folder(folder) | Place::Files(Some(folder))) => {
                 folder.display().to_string()
             }
-            Some(Place::Files(None)) => "Files from different folders".into(),
-            Some(Place::Demos | Place::Woodlands) => "Built into the app".into(),
+            Some(Place::Files(None)) => t!("library.place.different_folders").into(),
+            Some(Place::Demos | Place::Woodlands) => t!("library.place.built_in").into(),
             None => String::new(),
         }
     }
@@ -316,6 +326,14 @@ impl Library {
 
     pub(crate) fn set_streaming(&mut self, streaming: bool) {
         if std::mem::replace(&mut self.streaming, streaming) != streaming {
+            self.rebuild();
+        }
+    }
+
+    /// Reuse the last scan, including the open folders, cursor and filter. Only worlds
+    /// and the built-in region files have translated row labels.
+    pub(crate) fn refresh_language(&mut self) {
+        if self.count.worlds != 0 || self.place == Some(Place::Woodlands) {
             self.rebuild();
         }
     }
@@ -655,7 +673,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
     let dimensions = || worlds.iter().filter_map(|(world, _)| world.dimension());
 
     let mut saves: HashMap<&Path, usize> = dimensions().map(|at| (at.save, 0)).collect();
-    let mut names: HashMap<(&Path, Cow<str>), usize> = HashMap::new();
+    let mut names = HashMap::new();
     let mut hold = |path: &Path| {
         for ancestor in path.ancestors() {
             if let Some(count) = saves.get_mut(ancestor) {
@@ -665,7 +683,9 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
     };
     for dimension in dimensions() {
         hold(dimension.save);
-        *names.entry((dimension.save, dimension.name)).or_default() += 1;
+        *names
+            .entry((dimension.save, dimension.name))
+            .or_insert(0_usize) += 1;
     }
     let mut stems: HashMap<(&Path, &OsStr), usize> = HashMap::new();
     for path in files.iter().filter(single) {
@@ -702,7 +722,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
         let save = id(base, dimension.save);
         let alone = saves.get(dimension.save) == Some(&1);
         let inside = id(None, dimension.region);
-        let twins = names.get(&(dimension.save, dimension.name.clone())) > Some(&1);
+        let twins = names.get(&(dimension.save, dimension.name)) > Some(&1);
         let label = if alone {
             world.title()
         } else if twins {
@@ -710,7 +730,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
             let folder = place.parent().filter(|at| !at.as_os_str().is_empty());
             id(None, folder.unwrap_or(place))
         } else {
-            dimension.name.into_owned()
+            dimension.name.display().into_owned()
         };
         rows.push(Row {
             id: if alone && !save.is_empty() {
@@ -790,12 +810,12 @@ fn demo_rows() -> Vec<Row> {
 fn woodlands_rows(streaming: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for dimension in resources::DIMENSIONS {
-        let name = resources::dimension_name(dimension);
+        let key = resources::dimension_key(dimension);
         let regions = resources::woodlands_regions(dimension);
         if streaming {
             rows.push(Row {
-                id: name.into(),
-                label: name.into(),
+                id: key.into(),
+                label: resources::dimension_name(dimension).into(),
                 item: Item::World {
                     world: World::Woodlands(dimension),
                     start: Source::Woodlands(dimension, resources::woodlands_start(dimension)),
@@ -806,7 +826,7 @@ fn woodlands_rows(streaming: bool) -> Vec<Row> {
             for &(x, z) in regions {
                 let source = Source::Woodlands(dimension, (x, z));
                 rows.push(Row {
-                    id: format!("{name}:r.{x}.{z}"),
+                    id: format!("{key}:r.{x}.{z}"),
                     label: source.title(),
                     item: Item::Schematic(source),
                 });
@@ -838,7 +858,7 @@ pub(crate) struct Scan {
 /// Lists the supported files at any depth below `root`. Links are followed, each folder is
 /// read once, and folders below `root` that cannot be read are skipped.
 pub(crate) fn scan(root: &Path, cancelled: &AtomicBool) -> Result<Scan, String> {
-    let unreadable = |error| format!("Unable to read {}: {error}", root.display());
+    let unreadable = |error| t!("library.error.read", path = root.display(), error = error);
     let mut scan = Scan::default();
     let mut read = 0_usize;
     let mut seen = HashSet::from([std::fs::canonicalize(root).map_err(unreadable)?]);
@@ -931,7 +951,7 @@ pub(crate) fn resolve(paths: Vec<PathBuf>) -> Result<Request, String> {
     open.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)).then_with(|| a.cmp(b)));
     match (open.as_slice(), folder) {
         ([], Some(folder)) => Ok(Request::Folder(folder)),
-        ([], None) => Err("Choose a supported schematic file.".into()),
+        ([], None) => Err(t!("library.error.unsupported").into()),
         ([path], _) => Ok(Request::Files {
             list: siblings(path),
             open,

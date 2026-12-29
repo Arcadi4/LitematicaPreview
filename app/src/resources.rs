@@ -24,10 +24,6 @@ pub(crate) const VANILLA_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR")
 /// [moon](https://minecraft.wiki/w/File:EnvSprite_full-moon.png) sprites.
 pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const APP_ICON: &[u8] = asset!("assets/icon.png");
-
-#[cfg(target_arch = "wasm32")]
 pub(crate) const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.png"));
 
 #[cfg(not(target_arch = "wasm32"))]

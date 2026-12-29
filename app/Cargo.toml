@@ -121,6 +121,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98
   "wgsl-compiler",
 ] }
 rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
+rune-light = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
 semver = "1"
 sha2 = "0.11"
 pollster = "1"

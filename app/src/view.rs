@@ -23,7 +23,9 @@ use crate::resources::{DIMENSIONS, dimension_name};
 use crate::section;
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
-use crate::viewer_ui::{drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry};
+use crate::viewer_ui::{
+    drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry, welcome_emblem,
+};
 use crate::viewport::{self, control_divider, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
@@ -462,13 +464,9 @@ fn welcome(s: &App, kit: &Kit) -> El {
         t!("view.welcome.drop")
     };
     let stagger = Stagger::new(0.05);
-    let logo = s.logo.as_ref().expect("logo is loaded in setup");
-    let mark = el()
-        .size(56.0, 56.0)
-        .pixels(logo.pixels())
-        .transition(reveal())
-        .enter_delay(stagger.delay(0, 5))
-        .a11y_hidden();
+    let mark = welcome_emblem(s)
+        .transition(replace())
+        .enter_delay(stagger.delay(0, 5));
     let actions = row()
         .gap(8.0)
         .center_y()
@@ -1082,7 +1080,6 @@ mod tests {
     use rune::Key;
     use rune::{Env, KeyEvent, Mods, Runtime};
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     #[test]
     fn keyboard_selection_and_close_keep_focus_in_the_tab_strip() {
@@ -1172,20 +1169,9 @@ mod tests {
         }
     }
 
-    fn welcome_app() -> App {
-        let mut app = App::new();
-        app.setup(Arc::new(|| {}));
-        app.logo
-            .as_ref()
-            .expect("logo loads")
-            .wait()
-            .expect("logo decodes");
-        app
-    }
-
     #[test]
     fn welcome_keeps_the_toolbar_inside_the_card_with_or_without_the_sidebar() {
-        let mut rt = Runtime::new(welcome_app(), view, (680.0, 480.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(App::new(), view, (680.0, 480.0), Env::new(true, 1.0));
         let lights = rune::Chrome::DEFAULT.titlebar_inset();
         rt.set_titlebar_inset(lights);
         rt.set_system_reduced_motion(true);
@@ -1219,7 +1205,7 @@ mod tests {
 
     #[test]
     fn drop_hover_anywhere_shows_the_overlay_only_in_the_main_panel() {
-        let mut rt = Runtime::new(welcome_app(), view, (1120.0, 740.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(App::new(), view, (1120.0, 740.0), Env::new(true, 1.0));
         rt.frame(0.0);
 
         let files = vec![PathBuf::from("/tmp/example.schem")];

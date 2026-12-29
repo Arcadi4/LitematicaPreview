@@ -333,6 +333,27 @@ impl Blit {
     }
 }
 
+fn clipped_viewport(
+    [left, top, width, height]: [f32; 4],
+    [right, bottom]: [f32; 2],
+    scene: bool,
+) -> Option<([f32; 4], u32)> {
+    let x = left.max(0.0);
+    let y = top.max(0.0);
+    let visible = (top + height).min(bottom) - y;
+    if visible <= 0.0 {
+        return None;
+    }
+    // The viewer samples in window pixels. Scrolling previews carry their crop in the instance index.
+    let (width, crop) = if scene {
+        ((left + width).min(right) - x, 0)
+    } else {
+        let crop = crop_margins(y - top, top + height - y - visible, height);
+        (width.min(right - x), crop)
+    };
+    (width > 0.0).then_some(([x, y, width, visible], crop))
+}
+
 /// The hidden share of a slot above and below its visible part, as unorm16s in the low and high
 /// half: the instance index `viewport.wgsl` reads.
 fn crop_margins(above: f32, below: f32, height: f32) -> u32 {
@@ -387,28 +408,14 @@ impl SlotPipeline {
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {
                 let [x, y, width, height] = site.instance.rect;
-                let left = x - site.origin[0];
-                let x = left.max(0.0);
-                let top = y - site.origin[1];
-                let y = top.max(0.0);
-                let visible = (top + height).min(site.size[1] as f32) - y;
-                if visible <= 0.0 {
+                let rect = [x - site.origin[0], y - site.origin[1], width, height];
+                let size = [site.size[0] as f32, site.size[1] as f32];
+                let Some(([x, y, width, height], crop)) =
+                    clipped_viewport(rect, size, site.mark == SCENE_EFFECT)
+                else {
                     return;
-                }
-                // The viewer samples in window pixels. Scrolling previews instead carry
-                // their vertical crop in the instance index.
-                let right = site.size[0] as f32;
-                let (width, crop) = if site.mark == SCENE_EFFECT {
-                    ((left + width).min(right) - x, 0)
-                } else {
-                    let crop = crop_margins(y - top, top + height - y - visible, height);
-                    (width.min(right - x), crop)
                 };
-                if width > 0.0 {
-                    let Some((binding, index)) = layer(site.mark, crop) else {
-                        return;
-                    };
-                    let height = visible;
+                if let Some((binding, index)) = layer(site.mark, crop) {
                     pass.set_viewport(x, y, width, height, 0.0, 1.0);
                     pass.set_pipeline(self.pipeline(frame.device, site.format));
                     pass.set_bind_group(0, binding, &[]);
@@ -491,18 +498,28 @@ mod tests {
     }
 
     #[test]
-    fn a_partly_hidden_viewport_shows_only_the_rows_in_view() {
-        let rows = [
-            [10, 0, 0, 255],
-            [20, 0, 0, 255],
-            [30, 0, 0, 255],
-            [40, 0, 0, 255],
-        ];
-        // One row is hidden above the window and one below it.
-        let crop = crop_margins(1.0, 1.0, 4.0);
-        blit_pixels([1, 4], &rows, [1, 2], crop, None, |pixels, stride| {
-            assert_eq!([pixels[0], pixels[stride]], [20, 30]);
-        });
+    fn scrolling_preview_crops_only_the_hidden_rows() {
+        let preview = |top, bottom| clipped_viewport([1.0, top, 2.0, 4.0], [4.0, bottom], false);
+        assert_eq!(preview(1.0, 6.0), Some(([1.0, 1.0, 2.0, 4.0], 0)));
+        assert_eq!(
+            preview(-1.0, 4.0),
+            Some(([1.0, 0.0, 2.0, 3.0], 0x0000_4000))
+        );
+        assert_eq!(preview(1.0, 4.0), Some(([1.0, 1.0, 2.0, 3.0], 0x4000_0000)));
+        assert_eq!(
+            preview(-1.0, 2.0),
+            Some(([1.0, 0.0, 2.0, 2.0], 0x4000_4000))
+        );
+        assert_eq!(preview(-4.0, 4.0), None);
+        assert_eq!(preview(4.0, 4.0), None);
+    }
+
+    #[test]
+    fn scene_clips_to_the_target_without_cropping_texture_coordinates() {
+        assert_eq!(
+            clipped_viewport([-1.0, -1.0, 4.0, 4.0], [4.0, 2.0], true),
+            Some(([0.0, 0.0, 3.0, 2.0], 0))
+        );
     }
 
     #[test]
@@ -522,37 +539,29 @@ mod tests {
         for row in scene.as_chunks_mut::<20>().0.iter_mut().skip(2).take(16) {
             row[2..18].fill([128, 0, 0, 128]);
         }
-        blit_pixels(
-            [20, 20],
-            &scene,
-            [16, 16],
-            0,
-            Some(inputs),
-            |pixels, stride| {
-                let pixel = |x: usize, y: usize| {
-                    let offset = y * stride + x * 4;
-                    &pixels[offset..offset + 4]
-                };
-                for x in [0, 15] {
-                    for y in [0, 15] {
-                        assert_eq!(pixel(x, y), [0; 4]);
-                    }
-                    let edge = pixel(x, 2);
-                    assert!((1..128).contains(&edge[3]));
-                    assert_eq!(edge[0], edge[3]);
-                    assert_eq!(pixel(x, 8), [128, 0, 0, 128]);
-                    assert_eq!(pixel(8, x), [128, 0, 0, 128]);
+        blit_pixels([20, 20], &scene, [16, 16], inputs, |pixels, stride| {
+            let pixel = |x: usize, y: usize| {
+                let offset = y * stride + x * 4;
+                &pixels[offset..offset + 4]
+            };
+            for x in [0, 15] {
+                for y in [0, 15] {
+                    assert_eq!(pixel(x, y), [0; 4]);
                 }
-            },
-        );
+                let edge = pixel(x, 2);
+                assert!((1..128).contains(&edge[3]));
+                assert_eq!(edge[0], edge[3]);
+                assert_eq!(pixel(x, 8), [128, 0, 0, 128]);
+                assert_eq!(pixel(8, x), [128, 0, 0, 128]);
+            }
+        });
     }
 
     fn blit_pixels(
         size: [u32; 2],
         pixels: &[[u8; 4]],
         output: [u32; 2],
-        crop: u32,
-        inputs: Option<SceneUniform>,
+        inputs: SceneUniform,
         inspect: impl FnOnce(&[u8], usize),
     ) {
         let Some(gpu) = rune::Gpu::test_headless() else {
@@ -593,9 +602,7 @@ mod tests {
         let mut blit = Blit::new(device);
         blit.bind(device, 0, &scene.create_view(&Default::default()));
 
-        if let Some(inputs) = inputs {
-            queue.write_buffer(&blit.scene, 0, inputs.as_flattened().as_flattened());
-        }
+        queue.write_buffer(&blit.scene, 0, inputs.as_flattened().as_flattened());
         let target = texture(
             output,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
@@ -624,7 +631,7 @@ mod tests {
             });
             pass.set_pipeline(blit.slot.pipeline(device, FORMAT));
             pass.set_bind_group(0, &blit.bindings[0].as_ref().expect("bound").1, &[]);
-            pass.draw(0..3, crop..crop + 1);
+            pass.draw(0..3, 0..1);
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),

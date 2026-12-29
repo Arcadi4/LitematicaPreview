@@ -13,3 +13,6 @@
 
 /assets/:version/viewer_bg.wasm
   Content-Type: application/wasm
+
+/assets/:version/glslang.wasm
+  Content-Type: application/wasm

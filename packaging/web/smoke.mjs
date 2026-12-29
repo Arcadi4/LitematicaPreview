@@ -163,8 +163,14 @@ async function failedReplacement(page) {
   await frame(page, "Texture pack applied to the surviving schematic");
   await textures.click({ force: true });
   const remove = viewer.getByRole("menuitem", { name: "Remove texture pack" });
+  await page.evaluate(() => window.holdChunks());
   await remove.click({ force: true });
+  await remove.waitFor({ state: "detached" });
+  await applying.waitFor({ state: "attached" });
+  await page.waitForFunction(() => window.chunkHeld());
+  await page.evaluate(() => window.releaseChunks());
   await applying.waitFor({ state: "detached" });
+  assert.equal(await alert(page).count(), 0, "removing the texture pack failed");
   await textures.click({ force: true });
   await viewer.getByRole("menuitem", { name: "Open texture pack…" }).waitFor();
   assert.equal(await remove.count(), 0, "removed pack still selected");

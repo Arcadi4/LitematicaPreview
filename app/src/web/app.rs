@@ -491,7 +491,7 @@ impl App {
         } else {
             let failed = self.pending.take();
             let replacing = failed.is_some() && self.active.is_some();
-            if kind == Failure::Worker && self.active.is_none() {
+            if kind == Failure::Worker {
                 self.retry_file = failed;
             }
             self.show_error(message, kind == Failure::Worker);

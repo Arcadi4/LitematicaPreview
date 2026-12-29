@@ -123,6 +123,7 @@ async function startViewer(page, halfway) {
   finishViewer = undefined;
   await page.goto(url(), { waitUntil: "commit" });
   await page.getByText(halfway).waitFor();
+  await page.locator("#startup canvas").waitFor();
   finishViewer();
   await page.locator("#startup").waitFor({ state: "detached" });
 }
@@ -496,11 +497,12 @@ const browser = await chromium.launch({
   args: [
     "--enable-unsafe-webgpu",
     ...(linux ? [
+      "--enable-unsafe-swiftshader",
       "--enable-features=Vulkan",
-      "--use-angle=vulkan",
+      "--use-angle=swiftshader",
       "--use-vulkan=swiftshader",
       "--use-webgpu-adapter=swiftshader",
-      "--disable-vulkan-surface",
+      "--ignore-gpu-blocklist",
     ] : []),
   ],
 });

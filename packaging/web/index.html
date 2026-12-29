@@ -12,64 +12,210 @@
         position: fixed;
         inset: 0;
         z-index: 1;
-        display: grid;
-        place-items: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
         overflow: auto;
-        padding: 1.5rem;
+        padding: max(0.75rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+          max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
         color-scheme: dark;
-        background: #191919;
-        color: #fafafa;
-        font: 1rem/1.5 system-ui, sans-serif;
+        background:
+          radial-gradient(ellipse 44% 47% at 50% 36%, #347eac66, transparent),
+          radial-gradient(ellipse 65% 64% at 0% 20%, #0d405488, transparent),
+          radial-gradient(ellipse 60% 65% at 100% 32%, #392e7288, transparent),
+          linear-gradient(#050c21, #102546 38%, #080f25 80%, #060b1b);
+        color: #f6fbff;
+        font: 0.9rem/1.55 system-ui, sans-serif;
+        text-align: center;
       }
-      #startup section { width: min(22rem, 100%); text-align: center; }
-      #startup img { display: block; margin: 0 auto 0.75rem; }
-      #startup progress { width: 100%; height: 0.65rem; accent-color: #8cd4ff; }
-      #startup button { margin-right: 1rem; font: inherit; cursor: pointer; }
-      #startup h1 { font-size: 1.5rem; margin: 0; }
-      #startup p { color: #d1d1d1; }
-      #startup a { color: #8cd4ff; }
+      #startup > * { flex: none; }
+      #startup .sky {
+        position: fixed;
+        inset: 0;
+        z-index: -1;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        mask-image: linear-gradient(black 35%, #0004);
+      }
+      #startup .aurora { filter: blur(14px); opacity: 0.5; }
+      #startup .scene {
+        width: min(100%, 60vh, 35rem);
+        margin-top: auto;
+      }
+      #startup .island { display: block; width: 100%; }
+      @media (pointer: fine) and (prefers-reduced-motion: no-preference) {
+        #startup:not(.failed) .scene {
+          translate: var(--offset, 0px 0px);
+          transition: translate 0.3s ease-out;
+        }
+      }
+      #startup section {
+        width: min(100%, 29rem);
+        margin: clamp(0.5rem, 2.5vh, 2rem) 0 auto;
+        text-wrap: balance;
+      }
+      #startup h1 {
+        margin: 0;
+        font: 650 clamp(1.6rem, min(7.8vw, 5.6vh), 2.75rem)/1.15 "Avenir Next", system-ui, sans-serif;
+        letter-spacing: -0.04em;
+        text-shadow: 0 2px 20px #79cbff38;
+      }
+      #startup h1 span { color: #b6edff; font-weight: 500; }
+      #startup p { margin: 0.8rem 0 0; color: #c3d4ec; }
+      #startup button {
+        margin-top: 1rem;
+        padding: 0.6rem 1.6rem;
+        border: 1px solid #85e7ff77;
+        border-radius: 0.6rem;
+        background: #407ea733;
+        color: #e1faff;
+        font: inherit;
+        cursor: pointer;
+      }
+      #startup button:hover { background: #407ea766; }
+      #startup a {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.55rem;
+        min-height: 2.75rem;
+        margin-top: 1rem;
+        color: #9eb3d0;
+        font-size: 0.85rem;
+        text-decoration: none;
+      }
+      #startup a:hover { color: #c1f7ff; }
+      #startup :focus-visible { outline: 2px solid #80efff; outline-offset: 4px; }
+      #download {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        clip-path: inset(50%);
+      }
+      #percent {
+        color: #fff;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+      #percent:empty { display: none; }
       /* Rune Kit's Soft Radar, visible before the WASM runtime is available. */
       @property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
       @keyframes radar { to { --sweep: 360deg; } }
-      #status { display: flex; align-items: center; justify-content: center; gap: 0.6rem; }
+      #status.busy {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.6rem;
+      }
       #status.busy::before {
         content: "";
         flex: none;
         width: 20px;
         height: 20px;
+        color: #87eaff;
         background: radial-gradient(circle, currentColor 1.5px, transparent 2px),
           conic-gradient(from var(--sweep), #fff3 50%, currentColor 96%, #fff3);
         mask: radial-gradient(circle, black 1px, transparent 1.6px) 0 0 / 4px 4px;
-        animation: radar 1.8s linear infinite;
       }
-      @media (prefers-reduced-motion: reduce) {
-        #status.busy::before { animation: none; }
+      @media (prefers-reduced-motion: no-preference) {
+        #status.busy::before { animation: radar 1.8s linear infinite; }
+      }
+      @media (max-height: 32rem) {
+        #startup .scene { width: min(100%, 44vh); }
+        #startup:has(#retry:not([hidden])) .scene { width: min(100%, 26vh); }
+        #startup a, #startup p, #startup button { margin-top: 0.4rem; }
       }
     </style>
+    <noscript><style>#status, #download { display: none; }</style></noscript>
   </head>
   <body>
     <main id="startup">
+      <svg class="sky" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="north" x1="0.35" y1="0" x2="0" y2="1">
+            <stop stop-color="#3298bc" stop-opacity="0"/>
+            <stop offset=".7" stop-color="#25d6c2" stop-opacity=".16"/>
+            <stop offset="1" stop-color="#57ffda" stop-opacity=".55"/>
+          </linearGradient>
+          <linearGradient id="east" x1=".6" y1="0" x2="1" y2="1">
+            <stop stop-color="#4262e4" stop-opacity="0"/>
+            <stop offset=".7" stop-color="#6172ff" stop-opacity=".19"/>
+            <stop offset="1" stop-color="#a59bff" stop-opacity=".48"/>
+          </linearGradient>
+          <pattern id="stardust" width="511" height="407" patternUnits="userSpaceOnUse">
+            <g stroke="#d2f2ff" stroke-linecap="round">
+              <path opacity=".53" d="M14 82h.1M43 32h.1M126 10h.1M177 53h.1M202 47h.1M248 116h.1
+                M337 25h.1M369 73h.1M438 102h.1M482 19h.1M99 130h.1M58 207h.1M135 188h.1
+                M166 148h.1M300 219h.1M398 187h.1M448 230h.1M480 165h.1M22 310h.1M105 287h.1
+                M214 239h.1M270 267h.1M318 298h.1M467 331h.1M397 370h.1M235 388h.1M76 395h.1"/>
+              <path opacity=".8" stroke-width="1.6" d="M116 73h.1M268 22h.1M390 132h.1
+                M28 159h.1M209 172h.1M84 249h.1M166 349h.1M363 280h.1M493 382h.1"/>
+            </g>
+          </pattern>
+        </defs>
+        <svg class="aurora" viewBox="0 0 1440 900" preserveAspectRatio="none">
+          <path fill="url(#north)" d="M-60-60H930L770 429C486 377 550 128 286 258S44 299-60 238Z"/>
+          <path fill="url(#north)" opacity=".6" d="M-60 0H640L551 276C377 88 185 530-60 361Z"/>
+          <path fill="url(#east)" d="M550-50H1500V225C1252 108 1219 344 984 299S863 410 725 433Z"/>
+          <path fill="url(#east)" opacity=".65" d="M862 0H1500V358C1345 106 1180 435 1000 323Z"/>
+        </svg>
+        <rect width="100%" height="100%" fill="url(#stardust)"/>
+        <g fill="#e0faff" opacity=".65">
+          <circle cx="9%" cy="18%" r="1.4"/>
+          <circle cx="31%" cy="9%" r="1.1"/>
+          <circle cx="76%" cy="24%" r="1.5"/>
+          <circle cx="19%" cy="54%" r="1.3"/>
+          <circle cx="89%" cy="48%" r="1.2"/>
+          <circle cx="65%" cy="69%" r="1"/>
+        </g>
+      </svg>
+      <div class="scene">__STARTUP_ISLAND__</div>
       <section>
-        <img src="./app.ico" alt="" width="56" height="56">
-        <h1>Litematica Preview</h1>
-        <p id="status" role="status">Connecting to the viewer…</p>
+        <h1>Litematica <span>Preview</span></h1>
         <progress id="download" aria-label="Viewer download"></progress>
+        <p id="status">
+          <span id="phase" role="status">Connecting to the viewer…</span>
+          <span id="percent" aria-hidden="true"></span>
+        </p>
         <p id="slow" hidden>Startup is taking longer than expected.</p>
         <noscript><p>Enable JavaScript to open the viewer.</p></noscript>
-        <p>
-          <button type="button" id="retry" hidden>Retry</button>
-          <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">Download the desktop app</a>
-        </p>
+        <button type="button" id="retry" hidden>Retry</button>
       </section>
+      <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
+          stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 1v9m-4-4 4 4 4-4M2 10v3q0 1 1 1h10q1 0 1-1v-3"/>
+        </svg>
+        Download the desktop app
+      </a>
     </main>
     <script type="module">
       const startup = document.getElementById("startup");
+      const scene = startup.querySelector(".scene");
+      const island = scene.querySelector(".island");
       const status = document.getElementById("status");
+      const phase = document.getElementById("phase");
+      const percentage = document.getElementById("percent");
       const download = document.getElementById("download");
       const retry = document.getElementById("retry");
       const slow = document.getElementById("slow");
       retry.onclick = () => location.reload();
       status.classList.add("busy");
+
+      const effects = new AbortController();
+      if (matchMedia("(pointer: fine) and (prefers-reduced-motion: no-preference)").matches) {
+        startup.addEventListener("pointermove", event => {
+          if (event.pointerType === "touch") return;
+          const scale = 12 / Math.hypot(innerWidth, innerHeight);
+          const x = (event.clientX - innerWidth / 2) * scale;
+          const y = (event.clientY - innerHeight / 2) * scale;
+          scene.style.setProperty("--offset", `${x}px ${y}px`);
+        }, { signal: effects.signal });
+        startup.addEventListener("pointerleave", () => {
+          scene.style.removeProperty("--offset");
+        }, { signal: effects.signal });
+      }
+
       let timer;
       function watchStartup() {
         clearTimeout(timer);
@@ -83,18 +229,22 @@
 
       function fail(message, error) {
         if (error) console.error(error);
+        effects.abort();
+        startup.classList.add("failed");
         clearTimeout(timer);
         download.hidden = slow.hidden = true;
         status.classList.remove("busy");
         retry.hidden = false;
-        status.textContent = message;
+        percentage.textContent = "";
+        phase.textContent = message;
         document.body.append(startup);
       }
 
       window.addEventListener("runepresent", () => {
+        effects.abort();
         clearTimeout(timer);
         startup.remove();
-      }, { once: true });
+      }, { signal: effects.signal });
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
         fail(gpuHelp, event.detail.reason);
@@ -104,41 +254,53 @@
         fail("The viewer stopped unexpectedly. Reload the page to try again.", event.detail.message);
       });
 
+      async function trackDownload(body) {
+        // Fetch streams decoded bytes, but a CDN's Content-Length can be compressed.
+        download.max = __WASM_BYTES__;
+        download.value = 0;
+        const reader = body.getReader();
+        let previous = -1;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (!startup.isConnected || download.hidden) return;
+          if (!done) download.value += value.byteLength;
+          const percent = done ? 100 : Math.floor(download.position * 100);
+          if (percent !== previous) {
+            if (previous === -1) {
+              status.classList.remove("busy");
+              phase.textContent = "Downloading viewer…";
+            }
+            percentage.textContent = `${percent}%`;
+            island.style.setProperty("--p", percent / 100);
+            previous = percent;
+          }
+          if (done) break;
+          watchStartup();
+        }
+        download.removeAttribute("value");
+        percentage.textContent = "";
+        phase.textContent = "Starting graphics…";
+        status.classList.add("busy");
+        watchStartup();
+      }
+
       if (!navigator.gpu) {
         fail(gpuHelp);
       } else {
+        const controller = new AbortController();
         try {
           watchStartup();
           const [{ default: init }, response] = await Promise.all([
             import("./viewer.js"),
-            fetch("./viewer_bg.wasm"),
+            fetch("./viewer_bg.wasm", { signal: controller.signal }),
           ]);
           if (!response.ok || !response.body) throw new Error(`Viewer download: HTTP ${response.status}`);
 
-          // Fetch streams decoded bytes, but a CDN's Content-Length can be compressed.
-          download.max = __WASM_BYTES__;
-          download.value = 0;
-          const stream = response.body.pipeThrough(new TransformStream({
-            transform(chunk, controller) {
-              const previous = Math.floor(download.position * 100);
-              download.value += chunk.byteLength;
-              const percent = Math.floor(download.position * 100);
-              if (percent !== previous || download.value === chunk.byteLength) {
-                status.textContent = `Downloading viewer… ${percent}%`;
-              }
-              watchStartup();
-              controller.enqueue(chunk);
-            },
-            flush() {
-              download.removeAttribute("value");
-              status.textContent = "Starting graphics…";
-              watchStartup();
-            },
-          }));
-          await init({ module_or_path: new Response(stream, {
-            headers: { "Content-Type": "application/wasm" },
-          }) });
+          // Keep the original response URL and headers for the browser's WASM code cache.
+          const progress = response.clone().body;
+          await Promise.all([init({ module_or_path: response }), trackDownload(progress)]);
         } catch (error) {
+          controller.abort();
           fail("The viewer could not start. Check your connection and reload the page. " + gpuHelp, error);
         }
       }

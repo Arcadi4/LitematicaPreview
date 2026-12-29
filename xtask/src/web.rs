@@ -194,11 +194,13 @@ fn build() -> Result<PathBuf> {
     let version = URL_SAFE_NO_PAD.encode(hash.finalize());
     fs::rename(&bundle, assets.join(&version))?;
     let index = fs::read_to_string(templates.join("index.html"))?;
+    let island = fs::read_to_string(templates.join("island.svg"))?;
     fs::write(
         staging.path().join("index.html"),
         index
             .replace("__ASSET_HASH__", &version)
-            .replace("__WASM_BYTES__", &wasm_bytes.to_string()),
+            .replace("__WASM_BYTES__", &wasm_bytes.to_string())
+            .replace("__STARTUP_ISLAND__", &island),
     )?;
     fs::copy(templates.join("_headers"), staging.path().join("_headers"))?;
 

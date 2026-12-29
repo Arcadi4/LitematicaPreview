@@ -1,0 +1,329 @@
+<svg class="island" viewBox="0 -64 480 404" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <style><![CDATA[
+    @property --p { syntax: "<number>"; inherits: true; initial-value: 0 }
+    .island { --p: 0; overflow: visible }
+    .island .moon { transform: translate(240px, 190px) rotate(calc(-70deg + 140deg * var(--p))) }
+    .island .trail {
+      stroke: #ffa833;
+      stroke-width: 2;
+      stroke-dasharray: 100;
+      stroke-dashoffset: calc(100px - 100px * var(--p));
+    }
+    .island .lit { opacity: calc(1 + (var(--p) - var(--at)) * 1000) }
+    .island .moonlight { opacity: calc(.35 + .65 * var(--p)) }
+    .island .moss { fill: #48cb89 }
+    .island .grass { fill: #89ed9a }
+    .island .needles { fill: #10505d }
+    .island .bough { fill: #198675 }
+    .island .frost { fill: #51ddb0 }
+    .island .wood { fill: #482636 }
+    .island .timber { fill: #96503b }
+    .island .cedar { fill: #ed9560 }
+    .island .pane { fill: url(#isle-fire) #ffbf51 }
+    .island .glow { fill: url(#isle-light) }
+    .island .rock { fill: #353367 }
+    .island .shale { fill: #23264e }
+    .island .rime { fill: #91fffc }
+    @media (prefers-reduced-motion: no-preference) {
+      .island { transition: --p .2s linear }
+      .island .dock { animation: isle-dock .62s cubic-bezier(.2,.9,.25,1) both }
+      .island .dock:nth-child(2) { animation-delay: .09s }
+      .island .dock:nth-child(3) { animation-delay: .18s }
+      .island .drift { animation: isle-drift 5s ease-in-out infinite alternate }
+      .island .drift:nth-child(even) { animation-delay: -4s }
+      .island .smoke { animation: isle-smoke 4.5s ease-in-out infinite }
+      .island .spray { animation: isle-fall 1.8s linear infinite }
+      .island .late { animation-delay: -1.1s }
+      .island .early { animation-delay: -2.6s }
+    }
+    #startup.failed .island { transition: none }
+    #startup.failed .island * { animation-play-state: paused }
+    @keyframes isle-dock { from { transform: translate(-12px, 6px) } }
+    @keyframes isle-drift { to { transform: translateY(-3px) } }
+    @keyframes isle-smoke {
+      0% { transform: translate(-4px, 5px); opacity: 0 }
+      30% { opacity: .54 }
+      100% { transform: translate(21px, -17px); opacity: 0 }
+    }
+    @keyframes isle-fall {
+      0% { transform: translateY(-10px); opacity: 0 }
+      25%, 65% { opacity: 1 }
+      100% { transform: translateY(17px); opacity: 0 }
+    }
+  ]]></style>
+  <defs>
+    <linearGradient id="isle-fire" x2="0" y2="1">
+      <stop stop-color="#ff8a30"/><stop offset=".52" stop-color="#ffda69"/><stop offset="1" stop-color="#fff8b1"/>
+    </linearGradient>
+    <radialGradient id="isle-light">
+      <stop stop-color="#fff18b" stop-opacity=".9"/><stop offset=".35" stop-color="#ffac3a" stop-opacity=".54"/>
+      <stop offset="1" stop-color="#ff6422" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="isle-meadow" cx="44%" cy="67%" r="55%">
+      <stop stop-color="#d7d867"/><stop offset=".4" stop-color="#69cf77"/>
+      <stop offset=".76" stop-color="#25ac80"/><stop offset="1" stop-color="#167977"/>
+    </radialGradient>
+    <linearGradient id="isle-cliff" x2="0" y2="1">
+      <stop stop-color="#665284"/><stop offset=".5" stop-color="#323366"/><stop offset="1" stop-color="#171938"/>
+    </linearGradient>
+    <linearGradient id="isle-stream" x2="0" y2="1">
+      <stop stop-color="#0c699e"/><stop offset=".6" stop-color="#00bcda"/><stop offset="1" stop-color="#60fff5"/>
+    </linearGradient>
+    <linearGradient id="isle-falls" x2="0" y2="1">
+      <stop stop-color="#82fff7"/><stop offset=".34" stop-color="#0dd6ff"/>
+      <stop offset=".75" stop-color="#2280ff" stop-opacity=".72"/><stop offset="1" stop-color="#5daaff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="isle-mist">
+      <stop stop-color="#1eeaff" stop-opacity=".65"/><stop offset="1" stop-color="#118bff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- A 140-degree orbit of radius 226, marked every 5% and every quarter. -->
+  <g fill="none">
+    <path class="trail" pathLength="100" d="M27.6 112.7A226 226 0 0 1 452.4 112.7"/>
+    <path stroke="#ebebeb" stroke-opacity=".55" stroke-width="5" stroke-dasharray="5 22.61" stroke-dashoffset="2.5" d="M27.6 112.7A226 226 0 0 1 452.4 112.7"/>
+    <path stroke="#ebebeb" stroke-width="9" stroke-linecap="square" stroke-dasharray=".1 137.95" d="M27.6 112.7A226 226 0 0 1 452.4 112.7"/>
+  </g>
+  <g class="moon">
+    <path fill="#9ac7ff" opacity=".1" d="M-26-252h52v52h-52z"/>
+    <path fill="#9ac7ff" opacity=".16" d="M-21-247h42v42h-42z"/>
+    <path fill="#c3dcff" d="M-15-241h30v30h-30z"/>
+    <path fill="#f3f9ff" d="M-12-238h24v24h-24z"/>
+    <path fill="#b9d3f5" d="M-8-234h6v6h-6zM3-226h5v5H3zM-6-221h4v4h-4z"/>
+  </g>
+
+  <!-- Satellites, lit from the upper left. -->
+  <g>
+    <g class="drift">
+      <path class="moss" d="M15 206l14-7 14 7-14 7z"/>
+      <path fill="#654463" d="M15 206l14 7v16l-14-7z"/>
+      <path class="shale" d="M29 213l14-7v16l-14 7z"/>
+      <path fill="#26976c" d="M15 206l14 7v5l-9-4.5v3l-5-2.5z"/>
+      <path fill="#126467" d="M29 213l14-7v5l-14 7z"/>
+      <path class="grass" d="M15 206l14-7 4 2-14 7z"/>
+    </g>
+    <g class="drift">
+      <path fill="#8076be" d="M83 256l10-5 10 5-10 5zM437 194l12-6 12 6-12 6zM152 304l6-3 6 3-6 3z"/>
+      <path fill="#504887" d="M83 256l10 5v12l-10-5zM437 194l12 6v14l-12-6zM152 304l6 3v7l-6-3z"/>
+      <path class="shale" d="M93 261l10-5v12l-10 5zM449 200l12-6v14l-12 6zM158 307l6-3v7l-6 3z"/>
+    </g>
+    <g class="drift">
+      <path fill="#71c3d8" d="M394 263l9-4.5 9 4.5-9 4.5zM53 115l5-2.5 5 2.5-5 2.5z"/>
+      <path fill="#4466a0" d="M394 263l9 4.5v11l-9-4.5zM53 115l5 2.5v6l-5-2.5z"/>
+      <path class="rock" d="M403 267.5l9-4.5v11l-9 4.5zM58 117.5l5-2.5v6l-5 2.5z"/>
+    </g>
+  </g>
+
+  <!-- The two ground axes project to (16,8) and (-16,8). -->
+  <path fill="url(#isle-cliff) #353367" d="M48 160l192-96 192 96v16l-16 8v16l-16 8v12l-32 16v32l-16 8-16-8v-32l-16 8v16l-16 8v16l-16 8-16-8v-16l-16 8v16l-16 8v16l-16 8-16-8v-16l-16-8v-32l-16 8v12l-16-8v-16l-16-8v12l-32-16v-16l-16-8v12l-32-16v-16l-16-8z"/>
+  <g transform="matrix(1 .5 0 1 48 160)">
+    <path fill="#564579" d="M0 0h80v32H48v12H16V32H0z"/>
+    <path fill="#825676" d="M0 0h80v16H64v6H48v-8H24v6H0z"/>
+    <path class="rock" d="M0 24h16v8H0zm32 4h16v16H32zm24-6h20v10H56z"/>
+    <path fill="#72619c" d="M16 24h12v12H16zM48 18h8v8h-8zM2 20h8v4H2z"/>
+    <path fill="#236269" d="M0 0h80v9H46v4H34V8H0z"/>
+  </g>
+  <g transform="matrix(1 .5 0 1 112 208)">
+    <path fill="#524576" d="M0 0h64v40H48V28H32v8H0z"/>
+    <path fill="#936078" d="M0 0h64v16H54v7H36v-9H16v5H0z"/>
+    <path fill="#685785" d="M16 19h16v16H16zm24 4h16v8H40z"/>
+    <path class="rock" d="M0 24h12v12H0zm32-3h8v7h-8zm16 10h16v9H48z"/>
+    <path fill="#259471" d="M0 0h64v7H52v4H32V7H8v4H0z"/>
+    <path fill="#1c6e65" d="M8 7h7v17h-4v6H8zm9 0h5v11h-5zm30 4h5v6h-5z"/>
+    <path class="moss" d="M0 0h64v3H0zM8 8h4v9H8z"/>
+  </g>
+  <path class="shale" d="M176 240l16-8v28l-16 8zM176 268l16-8v12l-16 8z"/>
+  <path fill="#17535c" d="M176 240l16-8v8l-16 8z"/>
+  <g transform="matrix(1 .5 0 1 192 232)">
+    <path fill="#4c3b68" d="M0 0h32v60H0z"/>
+    <path fill="#77506c" d="M0 0h32v23H16v-7H0z"/>
+    <path fill="#635383" d="M0 22h16v16H0zm16 16h16v16H16z"/>
+    <path class="rock" d="M0 38h16v14H0zm16 16h16v22H16z"/>
+    <path fill="#277f67" d="M0 0h32v9H20v5h-8V8H0z"/>
+    <path class="moss" d="M0 0h32v3H0z"/>
+    <path fill="#977cab" d="M3 22h8v5H3zm15 18h5v5h-5z"/>
+  </g>
+  <g transform="matrix(1 -.5 0 1 224 248)">
+    <path fill="#1e2146" d="M0 0h48v44H32v16H16v16H0z"/>
+    <path fill="#373463" d="M0 22h16v16H0zm16 16h16v14H16zM32 6h16v18H32z"/>
+    <path fill="#594366" d="M0 0h48v12H32v7H16v4H0z"/>
+    <path fill="#116164" d="M0 0h48v6H28v6h-8v11h-5V9H0z"/>
+    <path fill="#309e86" d="M0 0h48v3H0zm20 5h4v12h-4z"/>
+    <path fill="#67609a" d="M0 54h7v7H0zm28-30h7v7h-7zm-8 8h5v5h-5z"/>
+  </g>
+  <path fill="#395f8f" d="M272 224l16 8v60l-16-8zM336 208l16 8v60l-16-8z"/>
+  <path fill="#1f2b55" d="M288 232l48-24v28l-16 8v16l-16 8v16l-16 8zM352 216l48-24v28l-32 16v32l-16 8z"/>
+  <g transform="matrix(1 -.5 0 1 352 216)">
+    <path fill="#414678" d="M0 22h16v16H0zm16-8h16v14H16zm32-14h16v16H48z"/>
+    <path fill="#57446c" d="M0 0h48v16H24v-4H12v6H0z"/>
+    <path fill="#126163" d="M0 0h48v8H34v11h-6V7H12v4H0z"/>
+    <path fill="#36ae91" d="M0 0h48v3H0zm28 6h4v7h-4z"/>
+  </g>
+  <path fill="#315481" d="M384 184l48-24v16l-16 8v8l-16 8v-8z"/>
+  <path fill="#16746c" d="M384 184l48-24v8l-32 16v8zM336 208l16 8v11l-16-8zM272 224l16 8v8l-16-8z"/>
+  <!-- Luminous mineral seams in the cut faces. -->
+  <ellipse cx="234" cy="286" rx="27" ry="24" fill="url(#isle-mist)" opacity=".55"/>
+  <path fill="#26e0ff" d="M226 278l6-3v6l-6 3zM235 284l8-4v7l-8 4zM228 294l4-2v4l-4 2zM340 239l6 3v7l-6-3z"/>
+  <path class="rime" d="M226 278l6-3v2l-6 3zM235 284l8-4v3l-8 4zM340 239l6 3v2l-6-3z"/>
+
+  <!-- The rim columns slide in along the ground grid. -->
+  <g>
+    <g class="dock">
+      <path fill="#25ac80" d="M48 160l16 8-16 8-16-8z"/>
+      <path fill="#564579" d="M32 168l16 8v28l-16-8z"/>
+      <path class="shale" d="M48 176l16-8v28l-16 8z"/>
+    </g>
+    <g class="dock">
+      <path fill="#25ac80" d="M64 168l16 8-16 8-16-8z"/>
+      <path fill="#564579" d="M48 176l16 8v40l-16-8z"/>
+      <path class="shale" d="M64 184l16-8v40l-16 8z"/>
+    </g>
+    <g class="dock">
+      <path fill="#25ac80" d="M96 184l16 8-16 8-16-8z"/>
+      <path fill="#564579" d="M80 192l16 8v22l-16-8z"/>
+      <path class="shale" d="M96 200l16-8v22l-16 8z"/>
+    </g>
+  </g>
+
+  <!-- Meadow and two raised shelves. -->
+  <path fill="url(#isle-meadow) #37af78" d="M48 160l48-24-16-8 64-32 16 8 80-40 112 56 16-8 32 16-16 8 48 24-48 24 16 8-48 24-16-8-48 24-16-8-48 24-32-16-16 8-64-32 16-8z"/>
+  <path fill="#218462" d="M48 144l80 40v16l-80-40zM304 144l32 16v16l-32-16zM352 152l32 16v16l-32-16z"/>
+  <path fill="#125454" d="M128 184l48-24v16l-48 24zM160 152l64-32v16l-48 24zM336 160l16-8v16l-16 8zM384 168l48-24v16l-48 24z"/>
+  <path fill="#269c77" d="M48 144l48-24-16-8 64-32 80 40-64 32 16 8-48 24zM304 144l32-32 32-16 32 16-16 8 48 24-48 24-32-16-16 8z"/>
+  <path class="moss" d="M48 144l24-12 32 16 16-8 24 12-16 8 24 12-24 12zM384 120l48 24-48 24-16-8 24-12-24-12 24-12zM80 112l64-32 16 8-64 32z"/>
+  <path class="grass" d="M48 144l24-12 6 3-24 12zM96 168l16-8 12 6-16 8zM120 180l24-12 8 4-24 12zM400 152l24-12 8 4-24 12zM112 208l16-8 16 8-16 8zM160 232l16-8 8 4-16 8zM192 232l16-8 8 4-16 8zM216 244l16-8 8 4-16 8zM240 216l16-8 8 4-16 8zM352 208l16-8 8 4-16 8z"/>
+  <path fill="#094c53" opacity=".7" d="M60 146l36-18-8-4 36-18 52 26-44 22-16-8-24 12zM314 133l42-21 66 33-28 14-22-11-16 8zM136 168l114-57 78 39-94 47-30-15-16 8z"/>
+
+  <!-- A creek runs off the high shelf, bends around the house and spills over the lip. -->
+  <path fill="#164d60" d="M304 156l32 16 16-8 16 8-16 8 8 4-32 16 12 6-52 26-32-16 16-8-20-10 52-26-16-8z"/>
+  <path fill="url(#isle-stream) #18dce9" d="M304 160l32 16 16-8 12 6-16 8 8 4-32 16 12 6-48 24-28-14 16-8-20-10 52-26-16-8z"/>
+  <path fill="#70fff0" d="M260 198l32-16 6 3-32 16zM272 204l16-8 6 3-16 8zM302 189l24-12 4 2-24 12zM308 206l12-6 4 2-12 6zM276 218l12-6 8 4-12 6z"/>
+  <path fill="#1997c1" d="M280 202l24-12 8 4-24 12zM296 212l12-6 4 2-12 6zM324 192l16-8 6 3-16 8z"/>
+  <path fill="#1bd0d8" d="M304 144l16-8 16 8 16-8 16 8-32 16z"/>
+  <path fill="#009bd2" d="M304 144l32 16v16l-32-16z"/>
+  <path class="rime" d="M304 144l32 16v6l-6-3v6l-6-3v-6l-10-5v6l-6-3v-8l-4-2zM298 165l8-4 14 7-8 4zM320 174l8-4 12 6-8 4zM316 196l12-6 4 2-12 6zM288 232l-6-3 48-24 6 3z"/>
+  <ellipse cx="310" cy="257" rx="58" ry="80" fill="url(#isle-mist)" opacity=".35"/>
+  <g transform="matrix(1 -.5 0 1 288 232)">
+    <path fill="url(#isle-falls) #0dd6ff" d="M0 0h48v69h-5v19h-9V69h-6v34H16V80H9v9H4V63H0z"/>
+    <path fill="#1670da" opacity=".54" d="M0 4h4v51H0zm10 14h6v49h-6zm19-9h5v47h-5zm13-5h6v54h-6z"/>
+    <path fill="#4ffaff" opacity=".72" d="M4 0h6v60H4zm14 0h6v71h-6zm16 0h4v49h-4z"/>
+    <path fill="#c4fffb" d="M0 0h48v5h-7v6h-4v-5h-9v9h-6v-5h-5V5H8v14H4V6H0z"/>
+    <path class="spray rime" d="M4 24h3v15H4zm14 8h4v23h-4zm20-14h3v13h-3zm-7 46h4v6h-4z"/>
+    <path class="spray late rime" d="M7 56h3v8H7zm17-38h4v12h-4zm-5 54h3v6h-3zm17-36h4v18h-4z"/>
+  </g>
+  <path class="spray" fill="#3ce9ff" d="M282 262h4v8h-4zM292 300h5v5h-5zM318 309h4v5h-4zM338 278h4v5h-4zM303 318h3v3h-3z"/>
+  <path class="spray late rime" d="M299 287h4v6h-4zM326 293h4v7h-4zM280 287h3v3h-3zM343 257h3v4h-3zM311 303h3v3h-3z"/>
+
+  <!-- Spruce grove. The lit caps and shadowed skirts overlap in tiers. -->
+  <g transform="translate(120 136)">
+    <path class="wood" d="M-6-22H6v19L0 0l-6-3z"/><path class="timber" d="M-6-22l6 3V0l-6-3z"/>
+    <path class="needles" d="M-34-34L0-51l34 17v13L0-4l-34-17zM-27-53L0-66.5 27-53v14L0-25.5-27-39zM-19-70L0-79.5 19-70v15L0-45.5-19-55zM-10-88L0-93l10 5v17L0-66l-10-5z"/>
+    <path class="bough" d="M-34-34L0-17V-4l-34-17zM-27-53L0-39.5v14L-27-39zM-19-70L0-60.5v15L-19-55zM-10-88L0-83v17l-10-5z"/>
+    <path fill="#30b886" d="M-34-34l7-3.5L0-24l27-13.5 7 3.5L0-17zM-27-53l8-4L0-47.5 19-57l8 4L0-39.5zM-19-70l9-4.5 10 5 10-5 9 4.5L0-60.5zM-10-88L0-93l10 5L0-83z"/>
+    <path class="frost" d="M-34-34l7-3.5 11 5.5-7 3.5zM-27-53l8-4 12 6-8 4zM-19-70l9-4.5 10 5-9 4.5zM-10-88L0-93l10 5L0-83z"/>
+    <path fill="#0a3b50" d="M8-21l9-4.5v7L8-14zM0-39.5l8-4v8l-8 4zM-27-27l8 4v6l-8-4zM-9-57l9 4.5v7l-9-4.5z"/>
+  </g>
+  <g transform="translate(355 133) scale(.93)">
+    <path class="wood" d="M-6-22H6v19L0 0l-6-3z"/><path class="timber" d="M-6-22l6 3V0l-6-3z"/>
+    <path class="needles" d="M-34-34L0-51l34 17v13L0-4l-34-17zM-27-53L0-66.5 27-53v14L0-25.5-27-39zM-19-70L0-79.5 19-70v15L0-45.5-19-55zM-10-88L0-93l10 5v17L0-66l-10-5z"/>
+    <path class="bough" d="M-34-34L0-17V-4l-34-17zM-27-53L0-39.5v14L-27-39zM-19-70L0-60.5v15L-19-55zM-10-88L0-83v17l-10-5z"/>
+    <path fill="#2ca48a" d="M-34-34l7-3.5L0-24l27-13.5 7 3.5L0-17zM-27-53l8-4L0-47.5 19-57l8 4L0-39.5zM-19-70l9-4.5 10 5 10-5 9 4.5L0-60.5zM-10-88L0-93l10 5L0-83z"/>
+    <path class="frost" d="M34-34l-7-3.5-11 5.5 7 3.5zM27-53l-8-4-12 6 8 4zM19-70l-9-4.5-10 5 9 4.5zM-10-88L0-93l10 5L0-83z"/>
+    <path fill="#0a3b50" d="M8-21l9-4.5v7L8-14zM0-39.5l8-4v8l-8 4zM-27-27l8 4v6l-8-4zM-9-57l9 4.5v7l-9-4.5z"/>
+  </g>
+  <g transform="translate(81 149) scale(.82)">
+    <path class="wood" d="M-5-18H5v16L0 0l-5-2z"/>
+    <path class="needles" d="M-26-29L0-42l26 13v12L0-4l-26-13zM-18-45L0-54l18 9v13L0-23l-18-9zM-9-62L0-66.5 9-62v15l-9 4.5-9-4.5z"/>
+    <path fill="#1c9b71" d="M-26-29L0-16V-4l-26-13zM-18-45L0-36v13l-18-9zM-9-62l9 4.5v15L-9-47z"/>
+    <path class="frost" d="M-26-29l8-4 18 9 18-9 8 4L0-16zM-18-45l9-4.5 9 4.5 9-4.5 9 4.5-18 9zM-9-62L0-66.5 9-62l-9 4.5z"/>
+  </g>
+  <g transform="translate(397 149) scale(.95)">
+    <path class="wood" d="M-5-18H5v16L0 0l-5-2z"/>
+    <path class="needles" d="M-26-29L0-42l26 13v12L0-4l-26-13zM-18-45L0-54l18 9v13L0-23l-18-9zM-9-62L0-66.5 9-62v15l-9 4.5-9-4.5z"/>
+    <path fill="#1c9b71" d="M-26-29L0-16V-4l-26-13zM-18-45L0-36v13l-18-9zM-9-62l9 4.5v15L-9-47z"/>
+    <path class="frost" d="M-26-29l8-4 18 9 18-9 8 4L0-16zM-18-45l9-4.5 9 4.5 9-4.5 9 4.5-18 9zM-9-62L0-66.5 9-62l-9 4.5z"/>
+  </g>
+
+  <!-- Flagstones, stoop and timber walls. -->
+  <path fill="#759357" d="M176 194l20-10 32 16-12 6 16 8-16 8 12 6-12 6-32-16 8-4-24-12z"/>
+  <path fill="#eeb573" d="M180 196l12-6 24 12-12 6zM174 205l8-4 20 10-8 4zM200 217l12-6 16 8-12 6zM192 224l8-4 12 6-8 4zM210 231l8-4 8 4-8 4z"/>
+  <path class="wood" d="M166 151l80 40 64-32v-52l-80-40-64 32z"/>
+  <g transform="matrix(1 -.5 0 1 246 191)">
+    <path fill="#6c3941" d="M0 0v-56h64V0z"/>
+    <path fill="#a25544" d="M0-40h64v5H0zm0 9h64v5H0zm0 9h64v5H0zm0 9h64v5H0z"/>
+    <path class="wood" d="M0 0v-52h64V0h-6v-39H35v34h23v5H0v-5h29v-34H6V0z"/>
+    <path fill="#371f34" d="M7-36h21v26H7zm29 0h21v26H36z"/>
+    <path class="pane lit" style="--at:.25" d="M9-34h7v9H9zm10 0h7v9h-7zM9-23h7v11H9zm10 0h7v11h-7z"/>
+    <path class="pane lit" style="--at:.5" d="M38-34h7v9h-7zm10 0h7v9h-7zM38-23h7v11h-7zm10 0h7v11h-7z"/>
+    <path class="cedar" d="M5-11h24v3H5zm30 0h24v3H35z"/>
+    <path fill="#312236" d="M0-57h64v14H0z"/>
+  </g>
+  <g transform="matrix(1 .5 0 1 166 151)">
+    <path class="timber" d="M0 0v-59h4v-9h8v-9h8v-9h8v-9h8v-9h8v9h8v9h8v9h8v9h8v9h4V0z"/>
+    <path fill="#c76d40" d="M12-70h48v5H12zM4-61h66v5H4zM0-52h80v5H0zm0 9h80v5H0zm0 9h80v5H0zm0 9h80v5H0zm0 9h80v5H0zm0 9h80v5H0z"/>
+    <path class="wood" d="M0 0v-58h7v53h66v-56h7V0zM0-54h80v7H0zM10-39h29v27H10zm34-4h25V0H44zM26-79h21v23H26z"/>
+    <path fill="#7a3931" d="M47-40h19V0H47z"/>
+    <path class="pane" d="M13-36h10v9H13zm13 0h10v9H26zM13-25h10v10H13zm13 0h10v10H26zM50-37h13v15H50z"/>
+    <path class="pane lit" style="--at:.75" d="M29-76h6v17h-6zm9 0h6v17h-6z"/>
+    <path class="cedar" d="M8-13h33v4H8zM24-58h25v3H24zM42-45h29v3H42zM0-48h5v42H0zm73 4h3v39h-3zM50-19h5v14h-5zm8 0h5v14h-5z"/>
+    <path fill="#fff6a8" d="M61-18h3v3h-3z"/>
+  </g>
+  <path class="wood" d="M194 177l30 15v6l-30-15zM184 186l30 15v5l-30-15z"/>
+  <path class="cedar" d="M194 177l12-6 30 15-12 6zM184 186l10-5 30 15-10 5z"/>
+  <path fill="#753943" d="M224 192l12-6v5l-12 6zM214 201l10-5v5l-10 5z"/>
+
+  <!-- Six slate courses. Each tread advances eight units, each riser nine. -->
+  <path class="wood" d="M144 90l48-30 12 6 48 78 80-40v12l-80 40-12-6v-9l-8-4v-9l-8-4v-9l-8-4v-9l-8-4v-9l-8-4v-9l-4-2v9l-8-4v9l-8-4v9l-8-4v9l-8-4v9l-8-4v9l-12-6z"/>
+  <path fill="#123453" d="M144 90l8-4 8-5 8-5 8-5 8-5 8-6 80-40 12 6 48 78v9l-80 40-48-78-12-6-48 30z"/>
+  <path fill="#20607c" d="M204 66l80-40v9l-80 40zM212 79l80-40v9l-80 40zM220 92l80-40v9l-80 40zM228 105l80-40v9l-80 40zM236 118l80-40v9l-80 40zM244 131l80-40v9l-80 40zM252 144l80-40v9l-80 40z"/>
+  <path fill="#38afa8" d="M192 60l80-40 12 6-80 40zM204 75l80-40 8 4-80 40zM212 88l80-40 8 4-80 40zM220 101l80-40 8 4-80 40zM228 114l80-40 8 4-80 40zM236 127l80-40 8 4-80 40zM244 140l80-40 8 4-80 40z"/>
+  <path fill="#277e91" d="M216 69l16-8 8 4-16 8zM244 72l24-12 8 4-24 12zM228 97l16-8 8 4-16 8zM260 98l24-12 8 4-24 12zM244 123l16-8 8 4-16 8zM292 99l24-12 8 4-24 12zM268 128l16-8 8 4-16 8z"/>
+  <path fill="#143f60" d="M218 59l14-7v9l-14 7zM244 63l16-8v9l-16 8zM228 88l8-4v9l-8 4zM268 85l24-12v9l-24 12zM252 110l16-8v9l-16 8zM292 107l16-8v9l-16 8zM260 140l24-12v9l-24 12zM316 112l16-8v9l-16 8z"/>
+  <path class="moonlight" fill="#7ce6ce" d="M192 60l80-40 5 2.5-80 40zM204 75l12-6 8 4-12 6zM212 88l16-8 8 4-16 8zM220 101l8-4 8 4-8 4zM228 114l16-8 8 4-16 8zM236 127l8-4 8 4-8 4zM244 140l24-12 8 4-24 12zM308 108l16-8 8 4-16 8z"/>
+  <g transform="matrix(1 .5 0 1 192 60)">
+    <path fill="#102a49" d="M-48 54h8v-9h8v-9h8v-9h8v-9h8V9h8V0h12v9h8v9h8v9h8v9h8v9h8v9h8v9H48v-9h-8v-9h-8v-9h-8v-9h-8v-9H8V9H4v9h-8v9h-8v9h-8v9h-8v9h-8v9h-12z"/>
+    <path fill="#4cb9bc" d="M-48 54h8v-9h8v-9h8v-9h8v-9h8V9h8V0h12v9h8v9h8v9h8v9h8v9h8v9h8v3H49v-9h-8v-9h-8v-9h-8v-9h-8v-9H9V3H3v9h-8v9h-8v9h-8v9h-8v9h-8v9h-11z"/>
+    <path fill="#ec9052" d="M-48 63h12v-9h8v-9h8v-9h8v-9h8v-9h8V9h4v9h8v9h8v9h8v9h8v9h8v9h12v3H45v-9h-8v-9h-8v-9h-8v-9h-8v-9H-1v9h-8v9h-8v9h-8v9h-8v9h-15z"/>
+  </g>
+
+  <!-- Brick chimney and individual puffs. -->
+  <path fill="#173f5e" d="M268 77l18-9 22 11-18 9z"/>
+  <path fill="#915165" d="M274 37l13 6v39l-13-6z"/>
+  <path fill="#4e3957" d="M287 43l12-6v39l-12 6z"/>
+  <path fill="#d57a64" d="M274 46l7 3.5v6l-7-3.5zM279 58l8 4v6l-8-4zM274 67l6 3v6l-6-3z"/>
+  <path fill="#78516c" d="M287 53l7-3.5v6l-7 3.5zM292 65l7-3.5v6l-7 3.5z"/>
+  <path fill="#9c8391" d="M270 35l16-8 16 8-16 8z"/>
+  <path fill="#282644" d="M277 35l9-4.5 9 4.5-9 4.5zM286 43l16-8v7l-16 8z"/>
+  <path fill="#60445c" d="M270 35l16 8v7l-16-8z"/>
+  <g fill="#c5eeff" opacity=".7">
+    <path class="smoke" d="M282 32v-7h5v-4h6v8h-5v3z" opacity=".55"/>
+    <path class="smoke late" d="M286 24v-8h7v-3h6v7h-5v4z" opacity=".37"/>
+    <path class="smoke early" d="M295 17v-7h7v-4h6v7h-6v4z" opacity=".24"/>
+  </g>
+  <g class="glow">
+    <circle cx="189" cy="138" r="38"/><circle cx="222" cy="150" r="23"/>
+    <circle class="lit" style="--at:.25" cx="263" cy="160" r="31"/>
+    <circle class="lit" style="--at:.5" cx="292" cy="145" r="30"/>
+    <circle class="lit" style="--at:.75" cx="202" cy="102" r="24"/>
+    <ellipse cx="206" cy="186" rx="64" ry="21" opacity=".55"/>
+  </g>
+
+  <!-- Split-rail fence, lantern and meadow flowers. -->
+  <path class="wood" d="M135 184l41 20v5l-41-20zM135 193l41 20v5l-41-20z"/>
+  <path class="cedar" d="M135 184l4-2 41 20-4 2zM135 193l4-2 41 20-4 2z"/>
+  <path class="timber" d="M132 179l5 2.5v20l-5-2.5zM152 189l5 2.5v20l-5-2.5zM172 197l5 2.5v22l-5-2.5z"/>
+  <path class="wood" d="M137 181.5l5-2.5v20l-5 2.5zM157 191.5l5-2.5v20l-5 2.5zM177 199.5l5-2.5v22l-5 2.5z"/>
+  <path class="cedar" d="M132 179l5-2.5 5 2.5-5 2.5zM152 189l5-2.5 5 2.5-5 2.5z"/>
+  <path fill="#482637" d="M170 184l7-3.5 7 3.5v12l-7 3.5-7-3.5z"/>
+  <g class="lit" style="--at:1">
+    <path class="pane" d="M172 186l5 2.5 5-2.5v9l-5 2.5-5-2.5z"/>
+    <circle class="glow" cx="177" cy="191" r="25"/>
+  </g>
+  <path fill="#0b7754" d="M96 165v-8l4 2v-5l3 1.5v9zM116 176v-10l4 2v-6l4 2v6l4-2v7zM144 165v-11l4 2v6l4-2v6zM151 223v-8l4 2v-6l3 1.5v8zM242 226v-8l4 2v-6l3 1.5v8zM358 206v-10l4 2v-7l3 1.5v8zM379 195v-8l5-2.5v9z"/>
+  <path fill="#ff8761" d="M115 164h5v5h-5zM122 160h5v5h-5zM146 153h5v5h-5zM149 213h5v5h-5zM361 189h5v5h-5zM378 184h5v5h-5z"/>
+  <path fill="#fff482" d="M98 152h5v5h-5zM127 166h4v4h-4zM141 158h4v4h-4zM155 209h4v4h-4zM242 216h4v4h-4zM247 212h4v4h-4zM356 194h5v5h-5zM383 182h5v5h-5z"/>
+  <g class="glow">
+    <circle cx="61" cy="152" r="13"/><circle cx="138" cy="144" r="14"/><circle cx="373" cy="159" r="14"/>
+  </g>
+  <path fill="#fff7ac" d="M59 150h4v4h-4zM136 142h4v4h-4zM371 157h4v4h-4zM103 132h3v3h-3zM164 180h3v3h-3zM344 132h3v3h-3zM412 124h3v3h-3z"/>
+</svg>

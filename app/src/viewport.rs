@@ -407,6 +407,10 @@ pub(crate) fn stage(spectator: bool) -> El {
                     let [x, y] = *s.drag_previous();
                     if !s.spectator {
                         s.drag_camera(now[0] - x, now[1] - y, pan);
+                    } else if cfg!(target_arch = "wasm32") {
+                        // Rune suppresses absolute moves while locked. Touch and refused
+                        // lock requests keep sending drags instead of relative motion.
+                        s.look_camera(now[0] - x, now[1] - y);
                     }
                     *s.drag_previous() = now;
                 }

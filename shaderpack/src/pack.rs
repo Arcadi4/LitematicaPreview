@@ -1,11 +1,11 @@
 //! Turns the files of a pack into everything the renderer needs to run it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZero;
+use std::iter;
 use std::path::Path;
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::{iter, panic, thread};
 
 use crate::conditional::{self, Macros};
 use crate::directives::{self, Directives};
@@ -31,9 +31,6 @@ const MAX_SUFFIX: u8 = 99;
 const MAX_OUTPUTS: usize = 8;
 const COLOR_BUFFERS: u8 = 32;
 const SHADOW_BUFFERS: u8 = 8;
-/// Shader compilers recurse over nested code, so workers get as much stack as a
-/// main thread usually has.
-const STACK_BYTES: usize = 8 << 20;
 
 pub struct Request<'a> {
     pub path: &'a Path,
@@ -695,11 +692,17 @@ fn outputs(name: &str, fragment: &Shader, macros: &Macros) -> Result<Vec<u8>, Pa
 
 /// Calls `work` with every index below `count`, on as many threads as the
 /// machine runs at once. `None` when `cancelled` stopped it early.
+#[cfg(not(target_arch = "wasm32"))]
 fn run<T: Send>(
     count: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
     work: impl Fn(usize) -> T + Sync,
 ) -> Option<Vec<T>> {
+    use std::{num::NonZero, panic, thread};
+
+    // Shader compilers recurse over nested code, so workers get as much stack as a main thread.
+    const STACK_BYTES: usize = 8 << 20;
+
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut done = Vec::new();
@@ -1663,7 +1666,10 @@ void main() {
             started.fetch_add(1, Ordering::SeqCst);
         });
         assert!(result.is_none());
-        let threads = thread::available_parallelism().map_or(1, NonZero::get);
+        #[cfg(not(target_arch = "wasm32"))]
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(target_arch = "wasm32")]
+        let threads = 1;
         assert!(started.into_inner() <= threads);
     }
 

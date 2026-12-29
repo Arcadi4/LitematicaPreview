@@ -124,7 +124,7 @@ impl CacheKey {
     }
 }
 
-fn source_version(source: &Source) -> Result<FileVersion, String> {
+pub(crate) fn source_version(source: &Source) -> Result<FileVersion, String> {
     source
         .version()
         .map_err(|error| format!("Unable to inspect {}: {error}", source.location()))?
@@ -446,11 +446,12 @@ pub(crate) struct App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
+    pub(crate) materials: crate::materials::Materials,
     streamer: Option<world::Streamer>,
     /// Layers of the dimension `streamer` shows.
     world_layers: Option<(i32, i32)>,
     active_key: Option<CacheKey>,
-    source: Option<FileVersion>,
+    pub(crate) source: Option<FileVersion>,
     pub(crate) source_changed: bool,
     /// The change last reported for this preview, so a closed notice stays closed until the
     /// next one. A version of `None` means the file is gone.
@@ -586,6 +587,7 @@ impl App {
             tabs: Vec::new(),
             active: None,
             preview: Preview::None,
+            materials: Default::default(),
             streamer: None,
             world_layers: None,
             active_key: None,
@@ -1544,6 +1546,7 @@ impl App {
     pub(crate) fn fail_preview(&mut self, message: String) {
         self.stop_flying();
         self.reset_copy();
+        self.materials = Default::default();
         self.load_id = self.fresh_load();
         self.reap_loader();
         self.active_key = None;
@@ -1657,6 +1660,7 @@ impl App {
         self.scene_size = None;
         self.capture = None;
         self.reset_copy();
+        self.materials = Default::default();
         self.section_drag = None;
         self.section_hover = false;
         self.section_wheel_accum = 0.0;
@@ -1819,6 +1823,7 @@ impl App {
             && self.source != version
             && self.noticed.replace(version) != Some(version)
         {
+            self.materials = Default::default();
             self.source_changed = true;
         }
     }
@@ -2761,6 +2766,7 @@ impl App {
             };
             camera.set_sensitivity(sensitivity);
             camera.enter_flight(fov);
+            self.close_materials(tx);
             tx.set_pointer_mode(rune::PointerMode::locked());
             self.spectator = true;
             self.close_view_menus();
@@ -3145,7 +3151,8 @@ impl App {
             self.open_filter(tx);
             return true;
         }
-        if matches!(event.key, Key::Escape) && self.close_view_menus() {
+        if matches!(event.key, Key::Escape) && (self.close_view_menus() || self.close_materials(tx))
+        {
             return true;
         }
         if matches!(event.key, Key::Escape) && self.library_filter.is_some() {
@@ -3243,6 +3250,8 @@ mod tests {
     use super::*;
     use crate::texture_packs::test_pack;
     use rune::{Env, Mods, Runtime};
+
+    include!("app/materials_tests.rs");
 
     fn file(path: &str) -> Source {
         Source::File(path.into())

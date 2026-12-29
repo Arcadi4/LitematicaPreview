@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -6,10 +7,27 @@ use nucleation::meshing::ResourcePackSource;
 #[path = "src/pack_archive.rs"]
 pub mod pack_archive;
 
+fn block_names(pack: &Path) -> Vec<u8> {
+    let file = fs::File::open(pack).expect("open the vanilla pack");
+    let mut zip = zip::ZipArchive::new(file).expect("read the vanilla pack");
+    let lang = zip
+        .by_name("assets/minecraft/lang/en_us.json")
+        .expect("find English translations");
+    let translations: BTreeMap<String, String> =
+        serde_json::from_reader(lang).expect("parse English translations");
+    let names: Vec<_> = translations
+        .iter()
+        .filter_map(|(key, name)| Some((key.strip_prefix("block.minecraft.")?, name)))
+        .collect();
+    wincode::serialize(&names).expect("encode block names")
+}
+
 fn main() {
     let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
     println!("cargo:rerun-if-changed={}", pack.display());
     let out = std::env::var_os("OUT_DIR").unwrap();
+    fs::write(Path::new(&out).join("block_names.bin"), block_names(&pack))
+        .expect("write block names");
     let source = ResourcePackSource::from_file(pack).expect("load the vanilla pack");
     let bytes = pack_archive::encode(source.pack()).expect("encode the vanilla pack");
     fs::write(Path::new(&out).join("vanilla.bin"), bytes).expect("write the vanilla pack");

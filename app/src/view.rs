@@ -18,6 +18,7 @@ use rune_kit::{
 use crate::app::{App, Page, Preview, SECTION_ENTRY, SectionEntry, VIEWPORT, ZOOM_STEP};
 use crate::formats;
 use crate::icons::Icon;
+use crate::materials::number;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
 use crate::render::camera::Preset;
@@ -633,8 +634,7 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             s.zoom_at([event.x, event.y], (1.0 + event.delta).recip());
             true
         });
-    let mut preview = col()
-        .key("preview")
+    let mut scene = col()
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -645,44 +645,48 @@ fn stage(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         })
         .child(model);
     if let Some(image) = s.placeholder() {
-        preview = preview.child(load_placeholder(image));
+        scene = scene.child(load_placeholder(image));
     }
-    let mut preview = preview
-        .child(
-            row()
-                .key("preview-header")
-                .pin(
-                    Some(CAPTION_INSET),
-                    Some(CAPTION_INSET),
-                    Some(CAPTION_INSET),
-                    None,
-                )
-                .center_y()
-                .gap(4.0)
-                .child(
-                    stage_caption(s, kit)
-                        .shrink()
-                        .min_w(0.0)
-                        .transition(instant_exit(Transition::opacity().springs(OVERLAY_SPRINGS)))
-                        .instant_changes(),
-                )
-                .child(el().grow(1.0).inert())
-                .child(export_controls(s, kit, layers)),
-        )
-        .child(view_controls(s, kit, layers));
+    let mut space = col().w_full().h(0.0).grow(1.0).items_start();
+    if let Some(rail) = section_rail(s, kit) {
+        scene = scene.child(rail);
+        space = space.pr(section::RAIL_WIDTH + RAIL_INSET);
+    }
+    if s.materials.open && !s.streaming() && matches!(s.preview, Preview::Ready(_)) {
+        space = space.child(crate::materials_ui::panel(s, kit).max_h(352.0));
+    }
+    let inset = Some(CAPTION_INSET);
+    let mut controls = col().pin(inset, inset, inset, inset).gap(6.0).child(
+        row()
+            .key("preview-header")
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .child(
+                stage_caption(s, kit)
+                    .shrink()
+                    .min_w(0.0)
+                    .transition(instant_exit(Transition::opacity().springs(OVERLAY_SPRINGS)))
+                    .instant_changes(),
+            )
+            .child(el().grow(1.0).inert())
+            .child(export_controls(s, kit, layers)),
+    );
     if let Some(time) = shader_packs_ui::preview_time(s, kit, 144.0) {
-        let stats_height = kit.ty.small.line_height + 2.0 * OVERLAY_PADDING;
-        preview = preview.child(
+        controls = controls.child(
             viewport_overlay(kit)
                 .key("time-controls")
-                .absolute(CAPTION_INSET, CAPTION_INSET + stats_height + 6.0)
+                .self_start()
                 .child(time),
         );
     }
-    if let Some(rail) = section_rail(s, kit) {
-        preview = preview.child(rail);
-    }
-    preview
+    col()
+        .key("preview")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(scene)
+        .child(controls.child(space).child(view_controls(s, kit, layers)))
 }
 
 /// The cached thumbnail shown dimmed until the first geometry of a cold load draws.
@@ -1185,15 +1189,68 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
                             .key("retry-preview")
                     }),
             ),
-        Preview::Ready(data) => preview_metadata(
-            kit,
-            format!(
-                "{} blocks  ·  {} triangles",
-                data.block_count, data.triangle_count
-            ),
-        ),
-        Preview::None => preview_metadata(kit, "Preparing preview…".into()),
+        Preview::Ready(data) => {
+            let blocks = format!("{} blocks", number(data.block_count as u64));
+            let triangles = format!("{} triangles", number(data.triangle_count));
+            viewport_overlay(kit)
+                .key("preview-metadata")
+                .gap(8.0)
+                .child(block_count(s, kit, blocks))
+                .child(caption_detail(kit, triangles))
+        }
+        Preview::None => viewport_overlay(kit)
+            .key("preview-metadata")
+            .child(caption_detail(kit, "Preparing preview…".into())),
     }
+}
+
+fn caption_detail(kit: &Kit, label: String) -> El {
+    text(label)
+        .font(kit.ty.small)
+        .color(kit.c.text_muted)
+        .shrink()
+        .min_w(0.0)
+        .wrap()
+        .inert()
+}
+
+fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
+    let count = row()
+        .center_y()
+        .px(6.0)
+        .h(IconButtonMetrics::kit(kit).small.size);
+    let label = |blocks: String| text(blocks).font(kit.ty.small);
+    if s.streaming() {
+        return count.child(label(blocks).color(kit.c.text_base)).inert();
+    }
+    let open = s.materials.open;
+    let (chevron, ink) = if open {
+        (kit.glyph.chevron_up, kit.c.text_accent)
+    } else {
+        (kit.glyph.chevron_down, kit.c.text_base)
+    };
+    count
+        .key("toggle-materials")
+        .role("button")
+        .label("View materials")
+        .help("View materials")
+        .a11y_value(&blocks)
+        .expanded(open)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, kit.c.border_focus)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .gap(4.0)
+        .radius(4.0)
+        .fill(if open {
+            kit.alpha(kit.c.bg_accent, 0.14)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover(kit.c.hover)
+        .on_press(App::toggle_materials)
+        .child(label(blocks).color(ink).a11y_hidden())
+        .child(icon(chevron, 12.0).color(ink).a11y_hidden())
 }
 
 fn viewport_overlay(kit: &Kit) -> El {
@@ -1376,10 +1433,7 @@ fn shader_toggle(s: &App, kit: &Kit) -> El {
 fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
-    let footer = row()
-        .key("preview-footer")
-        .pin(Some(8.0), None, Some(8.0), Some(8.0))
-        .center_y();
+    let footer = row().key("preview-footer").w_full().center_y();
     if s.spectator
         && let Some(tab) = s.active_tab()
     {
@@ -1585,17 +1639,6 @@ fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("save-image"),
         )
-}
-
-fn preview_metadata(kit: &Kit, counts: String) -> El {
-    viewport_overlay(kit).key("preview-metadata").inert().child(
-        text(counts)
-            .font(kit.ty.small)
-            .color(kit.c.text_muted)
-            .shrink()
-            .min_w(0.0)
-            .wrap(),
-    )
 }
 
 fn toast_entry(toast: El) -> El {

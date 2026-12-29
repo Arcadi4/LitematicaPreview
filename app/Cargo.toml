@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 wincode = { version = "0.6", features = ["derive"] }
 winresource = { version = "0.1", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dependencies]
 # Until this is merged, for popovers that change while open: https://github.com/anomalyco/rune/pull/11981

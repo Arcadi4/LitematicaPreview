@@ -76,14 +76,14 @@ function different(a, b) {
   return count;
 }
 
-async function frame(page, description, previous) {
+async function frame(page, description, previous, region = clip) {
   const deadline = Date.now() + 20_000;
   do {
-    const { data } = PNG.sync.read(await page.screenshot({ clip }));
+    const { data } = PNG.sync.read(await page.screenshot({ clip: region }));
     // A blank canvas or a smooth sky has no sharp edges. After an orbit or
     // material change at least 2% of the center must also change visibly.
     if (different(data, data.subarray(4)) > 100 &&
-        (!previous || different(data, previous) > clip.width * clip.height * 0.02)) {
+        (!previous || different(data, previous) > region.width * region.height * 0.02)) {
       console.log(description);
       return data;
     }
@@ -128,6 +128,11 @@ async function startViewer(page, halfway) {
   await page.locator("#startup").waitFor({ state: "detached" });
 }
 
+async function chooseFile(page, trigger, file) {
+  const chooser = page.waitForEvent("filechooser");
+  await trigger.click({ force: true });
+  await (await chooser).setFiles(file);
+}
 
 async function failedReplacement(page) {
   const picker = page.locator("#viewer-file");
@@ -144,7 +149,10 @@ async function failedReplacement(page) {
   await alert(page).waitFor({ state: "detached" });
 
   await page.evaluate(() => window.holdChunks());
-  await picker.setInputFiles("assets/pack.zip");
+  const viewer = page.locator('[role="document"]');
+  const textures = button(viewer, "Textures");
+  await textures.click({ force: true });
+  await chooseFile(page, viewer.getByRole("menuitem", { name: "Open texture pack…" }), "assets/pack.zip");
   const applying = page.getByRole("status", { name: "Applying textures…", exact: true });
   await applying.waitFor({ state: "attached" });
   await page.waitForFunction(() => window.chunkHeld() || document.querySelector('[role="alert"][aria-label]'));
@@ -153,6 +161,15 @@ async function failedReplacement(page) {
   assert.equal(await alert(page).count(), 0, "changing packs retried the broken schematic");
   assert.equal(await caption.count(), 1, "changing packs restored the wrong document");
   await frame(page, "Texture pack applied to the surviving schematic");
+  await textures.click({ force: true });
+  const remove = viewer.getByRole("menuitem", { name: "Remove texture pack" });
+  await remove.click({ force: true });
+  await applying.waitFor({ state: "detached" });
+  await textures.click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Open texture pack…" }).waitFor();
+  assert.equal(await remove.count(), 0, "removed pack still selected");
+  await page.keyboard.press("Escape");
+  await viewer.getByRole("menu").waitFor({ state: "detached" });
 }
 
 async function failedStream(page, previous) {
@@ -164,8 +181,11 @@ async function failedStream(page, previous) {
   await page.waitForFunction(() => window.chunkHeld());
   const partial = await frame(page, "Candidate visible before mesh failure", previous);
   assert.ok(await save.isDisabled(), "partial geometry must not be exportable");
+  await button(page, "Textures").click({ force: true });
+  await page.getByRole("menu", { name: "Textures" }).waitFor();
   await page.evaluate(() => window.failChunks("model"));
   await alert(page).waitFor({ state: "attached" });
+  await page.getByRole("menu", { name: "Textures" }).waitFor({ state: "detached" });
   if (previous) {
     const restored = await frame(page, "Restored the rotated and cut schematic", partial);
     assert.ok(different(restored, previous) < 100, "the previous camera or cut changed");
@@ -183,7 +203,7 @@ async function failedStream(page, previous) {
 
 async function retryReplacement(page) {
   await page.evaluate(() => window.holdChunks());
-  await page.locator("#viewer-file").setInputFiles(`fixtures/demos/${cottage}`);
+  await chooseFile(page, button(page, "Open File…"), `fixtures/demos/${cottage}`);
   await page.waitForFunction(() => window.chunkHeld());
   await page.evaluate(() => window.failChunks("worker"));
   await button(page, "Retry").waitFor();
@@ -359,7 +379,8 @@ async function smoke(page) {
   await progressPast(0);
   await toast.waitFor({ state: "attached" });
   assert.equal(requests, 1, "expected textures to download on the home screen");
-  // Rune exposes the control's bounds but the canvas receives pointer input.
+  // Rune exposes bounds before the staggered entrance paints a tappable button.
+  await frame(page, "Example visible after startup", undefined, await demo.boundingBox());
   await demo.click({ force: true });
   const building = page.getByRole("status", { name: "Building preview…", exact: true });
   await building.waitFor({ state: "attached" });
@@ -445,6 +466,8 @@ async function smoke(page) {
   const unicode = page.getByText(cottage, { exact: true });
   await unicode.waitFor({ state: "attached" });
   await scene(page, "textures");
+  assert.equal(await page.getByRole("menu", { name: "Textures" }).count(), 0,
+    "texture menu reopened after the first document failed");
   await Promise.all(["Regular", "Medium", "SemiBold"].map(async weight => {
     const file = `Inter-${weight}.ttf`;
     const font = fonts.get(file) ?? await page.waitForResponse(`**/${file}`);
@@ -577,6 +600,23 @@ async function language(page) {
   await home("打开文件…", "中世纪小屋");
   await page.locator("#viewer-file").setInputFiles(`fixtures/formats/${classic}`);
   await scene(page, "textures");
+  const camera = button(viewer, "相机");
+  await camera.tap({ force: true });
+  const zoom = viewer.getByRole("menuitem", { name: "放大", exact: true });
+  await zoom.tap({ force: true });
+  await page.keyboard.press("Escape");
+  await zoom.waitFor({ state: "detached" });
+  const textures = button(viewer, "材质");
+  const trigger = await textures.boundingBox();
+  assert.ok(trigger.x >= 0 && trigger.x + trigger.width <= 320 && trigger.height >= 44,
+    "texture trigger must fit a phone at touch size");
+  await page.touchscreen.tap(trigger.x + trigger.width / 2, trigger.y + trigger.height / 2);
+  const open = viewer.getByRole("menuitem", { name: "打开材质包…" });
+  await open.waitFor();
+  const bounds = await open.boundingBox();
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 320, "texture menu overflows phone width");
+  await page.touchscreen.tap(160, 240);
+  await open.waitFor({ state: "detached" });
   await button(viewer, "查看方块清单").click({ force: true });
   const panel = viewer.getByRole("region", { name: "方块清单" });
   await panel.getByRole("listitem").first().waitFor({ state: "attached" });
@@ -614,7 +654,9 @@ try {
   });
   await recovery(short);
   await short.close();
-  await language(await browser.newPage({ locale: "zh-CN" }));
+  await language(await browser.newPage({
+    locale: "zh-CN", hasTouch: true, viewport: { width: 320, height: 568 },
+  }));
 } finally {
   server.close();
   server.closeAllConnections();

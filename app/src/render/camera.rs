@@ -872,15 +872,45 @@ mod tests {
     }
 
     #[test]
-    fn zoom_clamps_to_fitted_ratio() {
+    fn schematic_zoom_reaches_block_scale_independent_of_fit() {
+        for size in [2.0, 4096.0] {
+            for ortho in [false, true] {
+                let mut camera = Camera::new();
+                camera.set_model_bounds([-size; 3], [size; 3]);
+                camera.set_orthographic(ortho);
+                camera.set_fov(60.0);
+                let fit = camera.fitting_distance();
+                camera.zoom(1e6);
+                assert!((camera.distance / fit - 8.0).abs() < 1e-4);
+                camera.zoom(1e-9);
+                if ortho {
+                    assert!((camera.span() - 0.125).abs() < 1e-5);
+                } else {
+                    assert!((camera.distance - 0.25).abs() < 1e-5);
+                }
+                let close = camera.pose();
+                camera.zoom(f32::NAN);
+                assert!(camera.pose() == close);
+            }
+        }
+    }
+
+    #[test]
+    fn close_zoom_keeps_a_picked_face_visible_under_the_cursor() {
         let mut camera = model_camera();
-        let fit = camera.fitting_distance();
-        camera.zoom(1e6);
-        assert!((camera.distance - fit * 8.0).abs() < 1e-4);
-        camera.zoom(1e-9);
-        assert!((camera.distance - fit * 0.05).abs() < 1e-4);
-        camera.zoom(f32::NAN);
-        assert!((camera.distance - fit * 0.05).abs() < 1e-4);
+        camera.resize(800.0, 600.0);
+        let pixel = [510.0, 220.0];
+        let (eye, ray) = camera.ray(pixel);
+        let hit = offset(eye, ray, 1.0);
+        let point = hit.map(|v| v as f32);
+        let before = project(&camera, point);
+        camera.zoom_at(1e-6, pixel, Some(hit));
+        let after = project(&camera, point);
+        assert!((0.0..1.0).contains(&after[2]));
+        assert!(after[2] > before[2]);
+        for i in 0..2 {
+            assert!((before[i] - after[i]).abs() < 1e-4);
+        }
     }
 
     #[test]

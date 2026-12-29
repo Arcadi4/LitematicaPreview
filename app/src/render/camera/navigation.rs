@@ -3,6 +3,9 @@ use super::{
     Vec3, dot3, mul3, normalize3, offset, relative, sub3,
 };
 
+const MIN_SCHEMATIC_DISTANCE: f32 = 0.25;
+const MIN_SCHEMATIC_SPAN: f32 = 0.125;
+
 #[derive(Clone, Copy)]
 pub(super) struct World {
     pub home: Point,
@@ -250,7 +253,20 @@ impl Camera {
     }
 
     pub(crate) fn zoom_at(&mut self, factor: f32, pixel: [f32; 2], hit: Option<Point>) {
-        self.zoom_about(factor, hit.unwrap_or_else(|| self.plane_point(pixel)));
+        let Some(hit) = hit else {
+            return self.zoom_about(factor, self.plane_point(pixel));
+        };
+        let mut factor = factor;
+        if !self.is_world() && !self.is_orthographic() && factor > 0.0 && factor < 1.0 {
+            // The picked face can be much closer than the orbit pivot.
+            let eye = self.eye64();
+            let delta = std::array::from_fn(|i| (hit[i] - eye[i]) as f32);
+            let depth = dot3(delta, self.forward());
+            if depth > 0.0 {
+                factor = factor.max((MIN_SCHEMATIC_DISTANCE / depth).min(1.0));
+            }
+        }
+        self.zoom_about(factor, hit);
     }
 
     pub(super) fn zoom_about(&mut self, factor: f32, anchor: Point) {
@@ -269,8 +285,12 @@ impl Camera {
             let span_limit = 2.0 * world.radius * perspective / self.aspect.hypot(sin.recip());
             (0.5, span_limit / (2.0 * self.half_fov_tan()))
         } else {
-            let fit = self.fitting_distance();
-            (fit * 0.05, fit * 8.0)
+            let min = if self.is_orthographic() {
+                MIN_SCHEMATIC_SPAN / (2.0 * self.half_fov_tan())
+            } else {
+                MIN_SCHEMATIC_DISTANCE
+            };
+            (min, self.fitting_distance() * 8.0)
         };
         // Preserve an out-of-range view when final geometry or render distance shrinks.
         let distance =

@@ -48,6 +48,7 @@ pub struct Properties {
 
 /// Switches for what the game draws and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Flags {
     pub sun: bool,
     pub moon: bool,
@@ -117,6 +118,7 @@ impl Default for Flags {
 
 /// Render layers whose back faces are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct BackFaces {
     pub solid: bool,
     pub cutout: bool,
@@ -125,6 +127,7 @@ pub struct BackFaces {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Clouds {
     Fast,
     Fancy,
@@ -132,6 +135,7 @@ pub enum Clouds {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum ShadowCulling {
     On,
     Off,
@@ -141,6 +145,7 @@ pub enum ShadowCulling {
 
 /// When particles are drawn relative to the deferred programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum ParticleOrder {
     Before,
     /// Opaque particles before, translucent ones after.
@@ -150,6 +155,7 @@ pub enum ParticleOrder {
 
 /// The programs a `texture.<stage>.<name>` line applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Stage {
     Setup,
     Begin,
@@ -278,6 +284,7 @@ impl TextureSource {
 /// An `image.<name>` line: a texture programs write as an image and read
 /// through a sampler.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct CustomImage {
     pub name: String,
     pub sampler: String,
@@ -290,6 +297,7 @@ pub struct CustomImage {
 
 /// A `bufferObject.<index>` line.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum BufferObject {
     Fixed {
         bytes: u64,
@@ -309,6 +317,7 @@ pub enum BufferObject {
 
 /// A `uniform.<type>.<name>` or `variable.<type>.<name>` line, unevaluated.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct CustomDefinition {
     /// False for variables, which only other definitions can read.
     pub uniform: bool,
@@ -427,6 +436,15 @@ impl Properties {
     pub fn enabled(&self, program: &str, world: World, option: &dyn Fn(&str) -> bool) -> bool {
         lookup(&self.conditions, program, world_scope(world))
             .is_none_or(|condition| condition.holds(option))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn enabling_option(&self, program: &str, world: World) -> Option<&str> {
+        let condition = lookup(&self.conditions, program, world_scope(world))?;
+        match condition.0.as_slice() {
+            [Step::Option(name)] => Some(name),
+            _ => None,
+        }
     }
 
     /// What this file sets for a program. `outputs` and `mipmaps` stay empty:
@@ -1144,6 +1162,27 @@ mod tests {
         assert!(!enabled("deferred", &["B"]));
         assert!(enabled("final", &[]));
         assert!(!properties.enabled("deferred", World::End, &|_| false));
+    }
+
+    #[test]
+    fn only_a_direct_positive_option_can_disable_a_program() {
+        let properties = clean(
+            "program.prepare_a.enabled = (LIGHT)\n\
+             program.world0/prepare_a.enabled = SKY\n\
+             program.world1/prepare_a.enabled = SKY && LIGHT\n",
+        );
+        let gate = |world| properties.enabling_option("prepare_a", world);
+        assert_eq!(gate(World::Overworld), Some("SKY"));
+        assert_eq!(gate(World::Nether), Some("LIGHT"));
+        assert_eq!(gate(World::End), None);
+        assert_eq!(
+            properties.enabling_option("prepare", World::Overworld),
+            None
+        );
+        for expression in ["true", "!SKY", "SKY || LIGHT", "SKY && !LIGHT"] {
+            let properties = clean(&format!("program.final.enabled = {expression}"));
+            assert_eq!(properties.enabling_option("final", World::End), None);
+        }
     }
 
     #[test]

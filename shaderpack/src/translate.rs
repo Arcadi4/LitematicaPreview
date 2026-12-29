@@ -1,9 +1,8 @@
 //! Translates pack programs to WGSL.
 //!
 //! The GLSL is rewritten to version 450 around the host's resources, then goes
-//! through glslang, a pass that splits combined samplers, and naga. The result
-//! is compiled once with the renderer's own WGSL compiler, so a returned module
-//! is known to build.
+//! through glslang, a pass that splits combined samplers, and naga. Rune checks
+//! the WGSL on every platform and compiles it to native code on desktop.
 //!
 //! Host names in rewritten GLSL start with `lp_`: `lp_u_` uniforms, `lp_t_`
 //! samplers, `lp_i_` images, `lp_a_` vertex attributes, `lp_v` stage variables,
@@ -13,10 +12,12 @@
 //! GLSL 450 reserves.
 //!
 //! Every error names the stage and the step that failed: `preprocess`,
-//! `rewrite`, `glslang`, `split`, `naga-in`, `naga-validate`, `wgsl-out` or
-//! `rune`. Lines are those of the source text the caller passed.
+//! `rewrite`, `glslang`, `split`, `naga-in`, `naga-validate`, `webgpu`,
+//! `wgsl-out` or `rune`. Lines are those of the source text the caller passed.
 
-mod native;
+#[cfg_attr(target_arch = "wasm32", path = "translate/web.rs")]
+#[cfg_attr(not(target_arch = "wasm32"), path = "translate/native.rs")]
+mod compiler;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -38,9 +39,13 @@ use crate::types::{
     WorkGroups,
 };
 
-/// Vectors passed between stages. WebGPU guarantees 16, but Rune does not enforce that and
-/// desktop GPUs take more.
-const MAX_STAGE_VARIABLES: usize = 30;
+/// The browser device uses WebGPU's default limit; Rune's native backends allow more.
+const WEBGPU_STAGE_VARIABLES: usize = 16;
+const MAX_STAGE_VARIABLES: usize = if cfg!(target_arch = "wasm32") {
+    WEBGPU_STAGE_VARIABLES
+} else {
+    30
+};
 /// Draw buffers a fragment shader can write.
 const MAX_OUTPUTS: usize = 8;
 /// Bounds the vectors one stage variable may split into.
@@ -79,15 +84,23 @@ const HLSL_FUNCTIONS: [&str; 20] = [
 
 static COMPONENTS: [&str; 4] = ["x", "y", "z", "w"];
 
-/// The shading language the renderer's WGSL compiler emits.
+/// The renderer that consumes the translated WGSL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Msl,
     Hlsl,
     Spirv,
+    #[cfg(target_arch = "wasm32")]
+    WebGpu,
 }
 
 impl Backend {
+    #[cfg(target_arch = "wasm32")]
+    pub fn native() -> Self {
+        Self::WebGpu
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn native() -> Self {
         if cfg!(target_vendor = "apple") {
             Self::Msl
@@ -320,27 +333,17 @@ fn translate_draw(
 
     let layout = resources.layout();
     reject_volumes(name, &layout, backend)?;
-    let vertex = compile(
+    let compiler = ProgramCompiler {
         name,
-        Stage::Vertex,
-        &vertex,
-        &vertex_samplers,
         backend,
-        source.mipmapped,
-        &mut trace,
-    );
-    let fragment = compile(
-        name,
-        Stage::Fragment,
-        &fragment,
-        &fragment_samplers,
-        backend,
-        source.mipmapped,
-        &mut trace,
-    );
+        layout: &layout,
+        mipmapped: source.mipmapped,
+    };
+    let vertex = compiler.compile(Stage::Vertex, &vertex, &vertex_samplers, &mut trace);
+    let fragment = compiler.compile(Stage::Fragment, &fragment, &fragment_samplers, &mut trace);
     Ok(DrawModules {
-        vertex: vertex?,
-        fragment: fragment?,
+        vertex: vertex?.source,
+        fragment: fragment?.source,
         layout,
     })
 }
@@ -382,31 +385,32 @@ fn translate_compute(
     }
     let layout = resources.layout();
     reject_volumes(name, &layout, backend)?;
+    let compiled = ProgramCompiler {
+        name,
+        backend,
+        layout: &layout,
+        mipmapped: &|_| false,
+    }
+    .compile(stage, &text, &samplers, &mut trace)?;
     Ok(ComputeModule {
         name: name.to_owned(),
-        source: compile(
-            name,
-            stage,
-            &text,
-            &samplers,
-            backend,
-            &|_| false,
-            &mut trace,
-        )?,
+        source: compiled.source,
         layout,
         local_size,
+        #[cfg(any(target_arch = "wasm32", test))]
+        workgroup_bytes: compiled.workgroup_bytes,
         groups: source.groups,
     })
 }
 
-/// Rune writes to 3D textures only for Metal, and slices cannot stand in for them.
+/// Rune's native HLSL and SPIR-V backends cannot write to volumes through slices.
 fn reject_volumes(name: &str, layout: &Layout, backend: Backend) -> Result<(), PackError> {
     let mut images = layout.images.iter();
     match images.find(|image| image.dimension == Dimension::D3) {
-        Some(image) if backend != Backend::Msl => Err(PackError::new(
+        Some(image) if matches!(backend, Backend::Hlsl | Backend::Spirv) => Err(PackError::new(
             name,
             format!(
-                "rewrite: the 3D image `{}` is only supported on macOS",
+                "rewrite: the 3D image `{}` is only supported on macOS or WebGPU",
                 image.name
             ),
         )),
@@ -3768,40 +3772,55 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
     format!("panicked: {text}")
 }
 
-/// Turns rewritten GLSL into WGSL and checks that `backend` accepts it.
-/// `samplers` lists the names in binding order with their slots in the program.
-fn compile(
-    name: &str,
-    stage: Stage,
-    text: &Writer,
-    samplers: &[(String, u32)],
+struct CompiledStage {
+    source: String,
+    #[cfg(any(target_arch = "wasm32", test))]
+    workgroup_bytes: u32,
+}
+
+struct ProgramCompiler<'a> {
+    name: &'a str,
     backend: Backend,
-    mipmapped: &dyn Fn(&str) -> bool,
-    trace: &mut Option<Trace<'_>>,
-) -> Result<String, PackError> {
-    let fail = |(step, message): Failure| failure(name, stage, step, &message);
-    let words = guard("glslang", || {
-        let mut words =
-            native::compile(stage, &text.text).map_err(|log| glslang_message(&log, text))?;
-        truncate_remainders(&mut words);
-        limit_constants(&mut words);
-        Ok(words)
-    })
-    .map_err(fail)?;
-    let adapt = |module: &mut naga::Module| {
-        if backend == Backend::Hlsl {
-            suit_direct3d(module, mipmapped);
+    layout: &'a Layout,
+    mipmapped: &'a dyn Fn(&str) -> bool,
+}
+
+impl ProgramCompiler<'_> {
+    /// Turns rewritten GLSL into WGSL and checks that the backend accepts it.
+    /// `samplers` lists the names in binding order with their slots in the program.
+    fn compile(
+        &self,
+        stage: Stage,
+        text: &Writer,
+        samplers: &[(String, u32)],
+        trace: &mut Option<Trace<'_>>,
+    ) -> Result<CompiledStage, PackError> {
+        let fail = |(step, message): Failure| failure(self.name, stage, step, &message);
+        let words = guard("glslang", || {
+            let mut words =
+                compiler::compile(stage, &text.text).map_err(|log| glslang_message(&log, text))?;
+            truncate_remainders(&mut words);
+            limit_constants(&mut words);
+            Ok(words)
+        })
+        .map_err(fail)?;
+        let adapt = |module: &mut naga::Module| {
+            if self.backend == Backend::Hlsl {
+                suit_direct3d(module, self.mipmapped);
+            }
+        };
+        let webgpu = cfg!(target_arch = "wasm32").then_some(self.layout);
+        let compiled = wgsl(stage, &words, samplers, adapt, webgpu).map_err(fail)?;
+        if let Some(trace) = trace {
+            trace(stage, Artifact::Wgsl, &compiled.source);
         }
-    };
-    let wgsl = wgsl(&words, samplers, adapt).map_err(fail)?;
-    if let Some(trace) = trace {
-        trace(stage, Artifact::Wgsl, &wgsl);
+        guard("rune", || {
+            compiler::validate(self.backend, &compiled.source)
+                .map_err(|error| wgsl_message(error, &compiled.source))
+        })
+        .map_err(fail)?;
+        Ok(compiled)
     }
-    guard("rune", || {
-        native::validate(backend, &wgsl).map_err(|error| wgsl_message(error, &wgsl))
-    })
-    .map_err(fail)?;
-    Ok(wgsl)
 }
 
 /// Replaces every `OpSMod` with `OpSRem`. naga reads the former with casts to
@@ -3864,10 +3883,12 @@ fn glslang_message(log: &str, text: &Writer) -> String {
 }
 
 fn wgsl(
+    stage: Stage,
     words: &[u32],
     samplers: &[(String, u32)],
     adapt: impl FnOnce(&mut naga::Module),
-) -> Result<String, Failure> {
+    webgpu: Option<&Layout>,
+) -> Result<CompiledStage, Failure> {
     let words = guard("split", || {
         let mut corrections = spirv_webgpu_transform::CorrectionMap::default();
         spirv_webgpu_transform::combimgsampsplitter(words, &mut corrections)
@@ -3889,10 +3910,115 @@ fn wgsl(
     guard("naga-validate", || validate(&module))?;
     guard("wgsl-out", || {
         naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+        Ok(())
+    })?;
+    if let Some(layout) = webgpu {
+        guard("webgpu", || webgpu_limits(stage, &module, layout))?;
+    }
+    guard("wgsl-out", || {
         let info = validate(&module)?;
-        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|error| error.to_string())
+        // WebGPU otherwise rejects implicit derivatives in divergent branches.
+        let mut text = String::new();
+        if webgpu.is_some() && stage == Stage::Fragment {
+            text.push_str("diagnostic(off, derivative_uniformity);\n");
+        }
+        let mut writer =
+            naga::back::wgsl::Writer::new(text, naga::back::wgsl::WriterFlags::empty());
+        writer
+            .write(&module, &info)
+            .map_err(|error| error.to_string())?;
+        Ok(CompiledStage {
+            source: writer.finish(),
+            #[cfg(any(target_arch = "wasm32", test))]
+            workgroup_bytes: if stage == Stage::Compute {
+                workgroup_bytes(&module, &info)
+            } else {
+                0
+            },
+        })
     })
+}
+
+fn webgpu_limits(stage: Stage, module: &naga::Module, layout: &Layout) -> Result<(), String> {
+    use naga::{Binding, BuiltIn};
+
+    if stage == Stage::Vertex {
+        // Only bindings that survive compaction are visible to the vertex stage.
+        for (_, variable) in module.global_variables.iter() {
+            let Some(binding) = &variable.binding else {
+                continue;
+            };
+            if binding.group != 3 {
+                continue;
+            }
+            let slot = binding.binding;
+            if let Some(image) = layout.images.get(slot as usize) {
+                if image.access != Access::Read {
+                    return Err(format!("image `{}` must be read-only", image.name));
+                }
+            } else if let Some(buffer) = layout.buffers.iter().find(|b| b.binding == slot)
+                && !buffer.read_only
+            {
+                return Err(format!("storage buffer {} must be read-only", buffer.index));
+            }
+        }
+        return Ok(());
+    }
+
+    if stage == Stage::Fragment {
+        let mut vectors = 0;
+        let mut builtins = 0;
+        for input in &module.entry_points[0].function.arguments {
+            match input.binding {
+                Some(Binding::Location { .. }) => vectors += 1,
+                Some(Binding::BuiltIn(BuiltIn::Position { .. })) => {}
+                Some(Binding::BuiltIn(
+                    BuiltIn::FrontFacing | BuiltIn::SampleIndex | BuiltIn::SampleMask,
+                )) => builtins += 1,
+                Some(Binding::BuiltIn(other)) => {
+                    return Err(format!("unsupported fragment input `{other:?}`"));
+                }
+                None => {}
+            }
+        }
+        if vectors + builtins > WEBGPU_STAGE_VARIABLES {
+            return Err(format!(
+                "{vectors} varying vectors and {builtins} built-in inputs exceed \
+                 maxInterStageShaderVariables ({WEBGPU_STAGE_VARIABLES})"
+            ));
+        }
+    }
+
+    webgpu_images(&layout.images)
+}
+
+fn webgpu_images(images: &[ImageSlot]) -> Result<(), String> {
+    // The bind group includes every image, even if the shader no longer references it.
+    for image in images {
+        if image.access == Access::ReadWrite
+            && !matches!(image.format, Format::R32f | Format::R32i | Format::R32ui)
+        {
+            return Err(format!(
+                "image `{}` uses {} storage, but read-write access requires R32F, R32I or R32UI",
+                image.name,
+                image.format.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn workgroup_bytes(module: &naga::Module, info: &naga::valid::ModuleInfo) -> u32 {
+    let main = info.get_entry_point(0);
+    let mut bytes = 0_u32;
+    for (handle, var) in module.global_variables.iter() {
+        if var.space == naga::AddressSpace::WorkGroup && !main[handle].is_empty() {
+            let size = module.types[var.ty].inner.size(module.to_ctx());
+            bytes = bytes.saturating_add(size.next_multiple_of(16));
+        }
+    }
+    bytes
 }
 
 /// Packs sample inside branches all the time, so uniformity is not checked.
@@ -5003,6 +5129,125 @@ mod tests {
         };
         let metal = program.translate_for(Backend::Msl).unwrap().fragment;
         assert!(metal.contains("77") && !metal.contains("255"), "{metal}");
+    }
+
+    fn webgpu_stage(stage: Stage, glsl: &str, layout: &Layout) -> Result<(), Failure> {
+        let words = compiler::compile(stage, glsl).unwrap();
+        wgsl(stage, &words, &[], |_| {}, Some(layout)).map(drop)
+    }
+
+    #[test]
+    fn webgpu_counts_fragment_builtins_but_not_position_against_varyings() {
+        let fragment = |count, value: &str| {
+            let mut glsl = String::from("#version 450\nlayout(location=0) out vec4 color;\n");
+            for i in 0..count {
+                writeln!(glsl, "layout(location={i}) in vec4 v{i};").unwrap();
+            }
+            writeln!(glsl, "void main() {{ color = {value};").unwrap();
+            for i in 0..count {
+                writeln!(glsl, "color += v{i};").unwrap();
+            }
+            glsl.push('}');
+            webgpu_stage(Stage::Fragment, &glsl, &Layout::default())
+        };
+        fragment(16, "gl_FragCoord").unwrap();
+        let facing = "gl_FrontFacing ? gl_FragCoord : -gl_FragCoord";
+        fragment(15, facing).unwrap();
+        let (step, message) = fragment(16, facing).unwrap_err();
+        assert_eq!(step, "webgpu");
+        assert!(
+            message.contains("maxInterStageShaderVariables"),
+            "{message}"
+        );
+        let samples = "vec4(gl_FrontFacing ? float(gl_SampleID) : 0.0)";
+        fragment(14, samples).unwrap();
+        let (step, _) = fragment(15, samples).unwrap_err();
+        assert_eq!(step, "webgpu");
+    }
+
+    #[test]
+    fn webgpu_vertex_reads_require_read_only_bindings_in_the_shared_layout() {
+        let mut layout = Layout {
+            buffers: vec![BufferSlot {
+                index: 2,
+                binding: 0,
+                read_only: false,
+            }],
+            ..Layout::default()
+        };
+        let vertex = "#version 450
+            layout(std430, set=3, binding=0) readonly buffer Positions { vec4 position; };
+            void main() { gl_Position = position; }";
+        let (step, message) = webgpu_stage(Stage::Vertex, vertex, &layout).unwrap_err();
+        assert_eq!(step, "webgpu");
+        assert!(message.contains("buffer 2"), "{message}");
+        let unused = vertex.replace("gl_Position = position", "gl_Position = vec4(0.0)");
+        webgpu_stage(Stage::Vertex, &unused, &layout).unwrap();
+        layout.buffers[0].read_only = true;
+        webgpu_stage(Stage::Vertex, vertex, &layout).unwrap();
+    }
+
+    #[test]
+    fn webgpu_checks_read_write_access_after_storage_format_widening() {
+        let check = |source| {
+            let module = compute_for(source, &[], Backend::Spirv).unwrap();
+            webgpu_images(&module.layout.images)
+        };
+        let error = check(
+            "#version 430
+            layout(local_size_x = 1) in;
+            layout(rgba16f) uniform image2D history;
+            void main() {
+                ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+                imageStore(history, p, imageLoad(history, p) + vec4(1.0));
+            }",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("history") && error.contains("RGBA16F"),
+            "{error}"
+        );
+        check(
+            "#version 430
+            layout(local_size_x = 1) in;
+            layout(rgba16f) uniform image2D previous;
+            layout(rgba16f) uniform image2D target;
+            layout(r8ui) uniform uimage2D counter;
+            void main() {
+                ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+                imageStore(target, p, imageLoad(previous, p));
+                imageStore(counter, p, imageLoad(counter, p) + uvec4(1u));
+            }",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn workgroup_storage_counts_only_used_arrays_with_padded_vec3_stride() {
+        let module = compute_source(
+            "#version 430
+            layout(local_size_x = 256) in;
+            shared vec3 scratch[256][9];
+            shared vec4 unused[256];
+            void main() { scratch[gl_LocalInvocationIndex][0] = vec3(1.0); }",
+            &[],
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(module.workgroup_bytes, 36_864);
+    }
+
+    #[test]
+    fn workgroup_storage_rounds_each_variable_separately() {
+        let module = compute_source(
+            "#version 430
+            layout(local_size_x = 1) in;
+            shared float a;
+            shared float b;
+            void main() { a = 1.0; b = a; }",
+            &[],
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(module.workgroup_bytes, 32);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::fmt;
 
 /// A pack problem worth showing to the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct PackError {
     /// The program or file at fault, such as `composite3` or `shaders.properties`.
     pub origin: String,
@@ -30,6 +31,7 @@ impl std::error::Error for PackError {}
 
 /// A colour buffer a pack draws to and samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Target {
     /// `colortexN`, including its legacy names.
     Color(u8),
@@ -70,6 +72,7 @@ macro_rules! formats {
     ($($name:ident = $text:literal),* $(,)?) => {
         /// An OpenGL internal format a pack can request.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
         pub enum Format { $($name),* }
 
         impl Format {
@@ -158,6 +161,7 @@ impl Format {
 
 /// A buffer or image extent.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Extent {
     /// Pixels. Two-dimensional resources have a depth of 1.
     Fixed([u32; 3]),
@@ -166,6 +170,7 @@ pub enum Extent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Factor {
     Zero,
     One,
@@ -181,6 +186,7 @@ pub enum Factor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Blend {
     Off,
     On {
@@ -192,6 +198,7 @@ pub enum Blend {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Compare {
     Never,
     Less,
@@ -204,6 +211,7 @@ pub enum Compare {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct AlphaTest {
     pub compare: Compare,
     pub reference: f32,
@@ -211,6 +219,7 @@ pub struct AlphaTest {
 
 /// The part of its outputs a full-screen program draws to, as fractions.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Viewport {
     pub scale: f32,
     pub offset: [f32; 2],
@@ -218,6 +227,7 @@ pub struct Viewport {
 
 /// Settings of one colour buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct TargetSettings {
     pub format: Format,
     pub clear: bool,
@@ -241,6 +251,7 @@ impl Default for TargetSettings {
 
 /// How one program draws, from its own directives and `shaders.properties`.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProgramSettings {
     /// Buffer index written by each fragment output location.
     pub outputs: Vec<u8>,
@@ -255,6 +266,7 @@ pub struct ProgramSettings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum WorkGroups {
     Fixed([u32; 3]),
     /// Invocations relative to the view size, before dividing by the local size.
@@ -268,6 +280,7 @@ pub enum WorkGroups {
 
 /// Pack-wide shadow pass settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShadowSettings {
     pub resolution: u32,
     pub distance: f32,
@@ -304,6 +317,7 @@ impl Default for ShadowSettings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Scalar {
     Float,
     Int,
@@ -313,6 +327,7 @@ pub enum Scalar {
 
 /// A GLSL uniform type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum UniformType {
     /// One to four components.
     Vector(Scalar, u8),
@@ -322,6 +337,7 @@ pub enum UniformType {
 
 /// One member of a program's std140 uniform block. Booleans are stored as `uint`.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct UniformField {
     pub name: String,
     pub ty: UniformType,
@@ -333,6 +349,7 @@ pub struct UniformField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Dimension {
     D1,
     D2,
@@ -343,6 +360,7 @@ pub enum Dimension {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Sampling {
     /// A filterable float texture.
     Float,
@@ -354,6 +372,7 @@ pub enum Sampling {
 
 /// A sampler in group 2: the texture at `binding`, its sampler at `binding + 1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextureSlot {
     /// The name in the pack's source, such as `colortex4` or `gaux1`.
     pub name: String,
@@ -363,6 +382,7 @@ pub struct TextureSlot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Access {
     Read,
     Write,
@@ -371,6 +391,7 @@ pub enum Access {
 
 /// A storage image in group 3.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct ImageSlot {
     pub name: String,
     pub binding: u32,
@@ -381,6 +402,7 @@ pub struct ImageSlot {
 
 /// A storage buffer in group 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct BufferSlot {
     /// The `bufferObject` index.
     pub index: u8,
@@ -390,6 +412,7 @@ pub struct BufferSlot {
 
 /// The resources a module set binds. Group 0 binding 0 holds `uniforms`.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Layout {
     pub uniforms: Vec<UniformField>,
     /// Zero when the program reads no pack uniform; binding 0 is then absent.
@@ -401,6 +424,7 @@ pub struct Layout {
 
 /// A vertex and fragment module sharing one layout. Both entry points are `main`.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct DrawModules {
     pub vertex: String,
     pub fragment: String,
@@ -409,11 +433,15 @@ pub struct DrawModules {
 
 /// A compute module whose entry point is `main`.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct ComputeModule {
     pub name: String,
     pub source: String,
     pub layout: Layout,
     pub local_size: [u32; 3],
+    /// Shared storage used by `main`, including WebGPU's per-variable padding.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub workgroup_bytes: u32,
     pub groups: WorkGroups,
 }
 

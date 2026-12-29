@@ -159,6 +159,7 @@ pub fn standard_macros(host: &Host) -> Macros {
 pub type Values = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum OptionKind {
     Bool {
         default: bool,
@@ -171,6 +172,7 @@ pub enum OptionKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct OptionEntry {
     pub name: String,
     pub kind: OptionKind,
@@ -211,6 +213,7 @@ fn bool_text(value: bool) -> &'static str {
 
 /// Options switched together.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Profile {
     pub name: String,
     /// Every option the profile sets, inherited ones and defaults included.
@@ -220,6 +223,7 @@ pub struct Profile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScreenItem {
     Option(String),
     /// A link to another key of [`Options::screens`].
@@ -234,6 +238,7 @@ pub enum ScreenItem {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Screen {
     /// `None` leaves the choice to the UI: two, or more for long screens.
     pub columns: Option<u32>,
@@ -241,13 +246,14 @@ pub struct Screen {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Options {
     entries: Vec<OptionEntry>,
     index: FxHashMap<String, usize>,
     profiles: Vec<Profile>,
     screens: BTreeMap<String, Screen>,
     sliders: Vec<String>,
-    labels: FxHashMap<&'static str, FxHashMap<String, String>>,
+    labels: FxHashMap<Cow<'static, str>, FxHashMap<String, String>>,
 }
 
 impl Options {
@@ -268,7 +274,10 @@ impl Options {
                 .into_iter()
                 .filter_map(|(language, paths)| {
                     let text = paths.iter().find_map(|path| source.text(path))?;
-                    Some((language, properties::entries(&text).into_iter().collect()))
+                    Some((
+                        language.into(),
+                        properties::entries(&text).into_iter().collect(),
+                    ))
                 })
                 .collect(),
             ..Self::default()

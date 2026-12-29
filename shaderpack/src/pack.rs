@@ -41,6 +41,7 @@ pub struct Request<'a> {
 
 /// A loaded pack for one [`World`] and one set of option values.
 #[derive(Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Pack {
     pub name: String,
     /// The dimension whose programs these are.
@@ -52,6 +53,7 @@ pub struct Pack {
     pub flags: Flags,
     /// The program of each slot after fallback. Slots nothing can draw are
     /// absent, and so are all shadow slots when the pack needs no shadow pass.
+    #[cfg_attr(target_arch = "wasm32", serde(with = "shared::scene"))]
     pub scene: BTreeMap<SceneSlot, Arc<DrawProgram>>,
     /// Compute shaders only.
     pub setup: Vec<FullProgram>,
@@ -66,6 +68,7 @@ pub struct Pack {
     pub items: IdMap,
     pub entities: IdMap,
     /// What replaces the usual meaning of a sampler; see [`Self::texture`].
+    #[cfg_attr(target_arch = "wasm32", serde(with = "shared::textures"))]
     pub textures: Vec<BoundTexture>,
     /// The custom images some program uses, by image or by sampler name.
     pub images: Vec<CustomImage>,
@@ -99,6 +102,7 @@ impl Pack {
 /// Pack-wide constants outside [`ShadowSettings`], with the meaning that
 /// [`PackDirectives`](directives::PackDirectives) gives them.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct PackConstants {
     pub shadow_distance_render_mul: f32,
     pub entity_shadow_distance_mul: f32,
@@ -113,6 +117,7 @@ pub struct PackConstants {
 
 /// Geometry that packs can give a program of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum SceneSlot {
     SkyBasic,
     SkyTextured,
@@ -228,6 +233,7 @@ fn fallback(program: &str) -> Option<&'static str> {
 /// A program that draws geometry. Its `alpha_test` setting is always set, to
 /// the test its modules contain.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct DrawProgram {
     pub name: String,
     pub modules: DrawModules,
@@ -240,6 +246,7 @@ pub struct DrawProgram {
 /// others stay. With neither stage it is one of OptiFine's virtual programs,
 /// `deferred_pre` or `composite_pre`, and only its flips apply.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct FullProgram {
     pub name: String,
     pub compute: Vec<ComputeModule>,
@@ -248,6 +255,7 @@ pub struct FullProgram {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoundTexture {
     /// The programs it applies to.
     pub stage: Stage,
@@ -266,15 +274,126 @@ impl BoundTexture {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct StorageBuffer {
     pub object: BufferObject,
     /// The first bytes of the buffer. The rest starts as zero.
+    #[cfg_attr(target_arch = "wasm32", serde(with = "serde_bytes"))]
     pub contents: Vec<u8>,
+}
+
+// The renderer identifies shared GPU resources by Arc identity, which serde's
+// Arc implementation alone does not preserve across the worker boundary.
+#[cfg(target_arch = "wasm32")]
+mod shared {
+    use std::collections::hash_map::Entry;
+
+    use rustc_hash::FxHashMap;
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Arc, BTreeMap, BoundTexture, DrawProgram, SceneSlot};
+
+    #[derive(Serialize, Deserialize)]
+    enum Shared<T> {
+        First(T),
+        Again(usize),
+    }
+
+    fn encode<'a, K: Serialize, T: Serialize + 'a, S: Serializer>(
+        entries: impl ExactSizeIterator<Item = (K, &'a Arc<T>)>,
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut indices = FxHashMap::default();
+        out.collect_seq(entries.map(|(key, value)| {
+            let next = indices.len();
+            let shared = match indices.entry(Arc::as_ptr(value)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(next);
+                    Shared::First(value.as_ref())
+                }
+                Entry::Occupied(entry) => Shared::Again(*entry.get()),
+            };
+            (key, shared)
+        }))
+    }
+
+    fn decode<'de, D, K, T, B, C>(input: D, bind: impl Fn(K, Arc<T>) -> B) -> Result<C, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Deserialize<'de>,
+        T: Deserialize<'de>,
+        C: FromIterator<B>,
+    {
+        let entries = Vec::<(K, Shared<Arc<T>>)>::deserialize(input)?;
+        let mut values = Vec::new();
+        entries
+            .into_iter()
+            .map(|(key, shared)| {
+                let value = match shared {
+                    Shared::First(value) => {
+                        values.push(Arc::clone(&value));
+                        value
+                    }
+                    Shared::Again(index) => values
+                        .get(index)
+                        .cloned()
+                        .ok_or_else(|| D::Error::custom("invalid shared resource index"))?,
+                };
+                Ok(bind(key, value))
+            })
+            .collect()
+    }
+
+    pub(super) mod scene {
+        use super::*;
+
+        type Scene = BTreeMap<SceneSlot, Arc<DrawProgram>>;
+
+        pub fn serialize<S: Serializer>(scene: &Scene, out: S) -> Result<S::Ok, S::Error> {
+            encode(scene.iter(), out)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Scene, D::Error> {
+            decode(input, |slot, program| (slot, program))
+        }
+    }
+
+    pub(super) mod textures {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            textures: &[BoundTexture],
+            out: S,
+        ) -> Result<S::Ok, S::Error> {
+            let entries = textures.iter().map(|bound| {
+                let key = (&bound.stage, &bound.sampler, bound.dimension);
+                (key, &bound.texture)
+            });
+            encode(entries, out)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            input: D,
+        ) -> Result<Vec<BoundTexture>, D::Error> {
+            decode(input, |(stage, sampler, dimension), texture| BoundTexture {
+                stage,
+                sampler,
+                dimension,
+                texture,
+            })
+        }
+    }
 }
 
 /// Reads what the user can configure, without compiling anything.
 pub fn inspect(path: &Path, host: &Host) -> Result<Options, PackError> {
-    discover(&PackSource::open(path)?, &standard_macros(host))
+    inspect_source(&PackSource::open(path)?, host)
+}
+
+/// [`inspect`] for files that are already in memory.
+pub fn inspect_source(source: &PackSource, host: &Host) -> Result<Options, PackError> {
+    discover(source, &standard_macros(host))
 }
 
 /// Compiles everything the app can draw with a pack.
@@ -298,16 +417,159 @@ pub fn load_source(
     request: &Request<'_>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Pack, PackError> {
-    let stopped = || PackError::new(source.name(), "loading was cancelled");
-
     let standard = standard_macros(request.host);
     let options = discover(source, &standard)?;
+    compile(
+        source,
+        request,
+        cancelled,
+        &standard,
+        &options,
+        &disabled_programs(&options, request),
+        #[cfg(any(target_arch = "wasm32", test))]
+        None,
+    )
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct DevicePack {
+    pub pack: Pack,
+    pub options: Options,
+    /// Switches temporarily turned off to fit the device.
+    pub disabled: Vec<String>,
+}
+
+/// Compiles for the device without overriding explicit choices or changing
+/// which programs the requested profile excludes.
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn load_for_device(
+    source: &PackSource,
+    request: &Request<'_>,
+    max_workgroup_bytes: u32,
+) -> Result<DevicePack, PackError> {
+    let standard = standard_macros(request.host);
+    let options = discover(source, &standard)?;
+    let excluded = disabled_programs(&options, request);
+    let mut limit = WorkgroupLimit {
+        bytes: max_workgroup_bytes,
+        disabled: BTreeSet::new(),
+        oversized: Vec::new(),
+    };
+    let load = |request: &Request<'_>, limit: &mut WorkgroupLimit| {
+        compile(
+            source,
+            request,
+            &|| false,
+            &standard,
+            &options,
+            &excluded,
+            Some(limit),
+        )
+    };
+    let mut pack = load(request, &mut limit)?;
+    if !limit.disabled.is_empty() {
+        drop(pack);
+        let mut values = request.values.clone();
+        for name in &limit.disabled {
+            values.insert(name.clone(), "false".to_owned());
+        }
+        let retry = Request {
+            values: &values,
+            ..*request
+        };
+        pack = load(&retry, &mut limit)?;
+    }
+    Ok(DevicePack {
+        pack,
+        options,
+        disabled: limit.disabled.into_iter().collect(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct WorkgroupLimit {
+    bytes: u32,
+    disabled: BTreeSet<String>,
+    oversized: Vec<(String, u32)>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WorkgroupLimit {
+    fn error(&self, program: &str, bytes: u32, advice: &str) -> PackError {
+        PackError::new(
+            program,
+            format!(
+                "needs {bytes} bytes of workgroup storage, but the device allows {} bytes. {advice}",
+                self.bytes
+            ),
+        )
+    }
+
+    fn check(
+        &mut self,
+        context: &Context<'_>,
+        outcomes: &[(Job, Outcome)],
+    ) -> Result<(), PackError> {
+        let retry = !self.oversized.is_empty();
+        for (program, bytes) in &self.oversized {
+            if context.enabled(program) {
+                return Err(self.error(
+                    program,
+                    *bytes,
+                    "The pack still enables this program with its option off. Try another preset.",
+                ));
+            }
+        }
+        for (_, outcome) in outcomes {
+            let Ok(Module::Compute(module)) = outcome else {
+                continue;
+            };
+            let bytes = module.workgroup_bytes;
+            if bytes <= self.bytes {
+                continue;
+            }
+            let program = &module.name;
+            let gate = context
+                .properties
+                .enabling_option(program, context.request.world)
+                .and_then(|name| context.options.entry(name));
+            let Some(option) = gate.filter(|entry| matches!(entry.kind, OptionKind::Bool { .. }))
+            else {
+                return Err(self.error(
+                    program,
+                    bytes,
+                    "Try a lower shader preset or another pack.",
+                ));
+            };
+            if retry || context.request.values.contains_key(&option.name) {
+                let advice = format!("Turn off {} in the shader settings.", option.name);
+                return Err(self.error(program, bytes, &advice));
+            }
+            self.disabled.insert(option.name.clone());
+            self.oversized.push((program.clone(), bytes));
+        }
+        Ok(())
+    }
+}
+
+fn compile(
+    source: &PackSource,
+    request: &Request<'_>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    standard: &Macros,
+    options: &Options,
+    disabled: &BTreeSet<&str>,
+    #[cfg(any(target_arch = "wasm32", test))] limit: Option<&mut WorkgroupLimit>,
+) -> Result<Pack, PackError> {
+    let stopped = || PackError::new(source.name(), "loading was cancelled");
     let mut macros = standard.clone();
     macros.extend(options.macros(request.values));
     let text = properties_text(source, SHADERS_PROPERTIES, &macros)?;
     let (properties, mut errors) = Properties::parse_with(&text, &macros);
     require_features(source, &properties, request.host)?;
-    let numbers = numbers(&options, request.values);
+    let numbers = numbers(options, request.values);
     errors.extend(compile_uniforms(&properties.custom, &numbers).1);
 
     let mut ids = |path: &str| {
@@ -326,10 +588,10 @@ pub fn load_source(
     let context = Context {
         source,
         request,
-        options: &options,
+        options,
         properties: &properties,
-        standard: &standard,
-        disabled: disabled_programs(&options, request),
+        standard,
+        disabled,
     };
     let mut planner = Planner {
         context: &context,
@@ -403,6 +665,10 @@ pub fn load_source(
         shadow: &merged.shadow,
     };
     let outcomes = compiler.run(cancelled).ok_or_else(stopped)?;
+    #[cfg(any(target_arch = "wasm32", test))]
+    if let Some(limit) = limit {
+        limit.check(&context, &outcomes)?;
+    }
 
     let scene = compiler.scene(&outcomes, &mut errors);
     if !scene.contains_key(&SceneSlot::TerrainSolid)
@@ -780,7 +1046,7 @@ struct Context<'a> {
     properties: &'a Properties,
     /// What GLSL starts with besides `__VERSION__`: options are lines of its own text.
     standard: &'a Macros,
-    disabled: BTreeSet<&'a str>,
+    disabled: &'a BTreeSet<&'a str>,
 }
 
 impl Context<'_> {
@@ -1447,24 +1713,30 @@ void main() {
         values: &[(&str, &str)],
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Pack, PackError> {
-        let host = Host {
-            minecraft: 12104,
-            os: Os::Linux,
-            iris: true,
-            features: vec!["CUSTOM_IMAGES".to_owned()],
-        };
         let values: Values = values
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        let request = Request {
+        load_source(source, &request(&host(), &values), cancelled)
+    }
+
+    fn host() -> Host {
+        Host {
+            minecraft: 12104,
+            os: Os::Linux,
+            iris: true,
+            features: vec!["CUSTOM_IMAGES".to_owned()],
+        }
+    }
+
+    fn request<'a>(host: &'a Host, values: &'a Values) -> Request<'a> {
+        Request {
             path: Path::new(""),
-            values: &values,
-            host: &host,
+            values,
+            host,
             world: World::Overworld,
             backend: Backend::native(),
-        };
-        load_source(source, &request, cancelled)
+        }
     }
 
     fn names(programs: &[FullProgram]) -> Vec<&str> {
@@ -1594,6 +1866,132 @@ void main() {
         let low = load_with(&source, &[("FANCY_WATER", "false")]).unwrap();
         assert_eq!(water(&low), "gbuffers_terrain");
         assert_eq!(names(&low.composite), ["composite1"]);
+    }
+
+    const COMPUTE: &str = "#version 430
+#define GLOW
+#ifdef GLOW
+#endif
+#define BEAMS
+layout(local_size_x = 4) in;
+#ifdef BEAMS
+shared vec4 samples[4];
+writeonly uniform image2D colorimg0;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    samples[i] = vec4(gl_GlobalInvocationID, 1.0);
+    barrier();
+    imageStore(colorimg0, ivec2(gl_GlobalInvocationID.xy), samples[3u - i]);
+}
+#else
+void main() {}
+#endif
+";
+
+    fn compute_pack(properties: &str) -> PackSource {
+        pack(
+            &[("gbuffers_terrain", "texture"), ("prepare2", "colortex0")],
+            &[
+                ("prepare2_a.csh", COMPUTE),
+                ("final.csh", COMPUTE),
+                ("shaders.properties", properties),
+                ("block.properties", "#ifndef GLOW\nblock.7=stone\n#endif\n"),
+            ],
+        )
+    }
+
+    #[test]
+    fn workgroup_fallback_recompiles_the_pack_with_all_required_switches_off() {
+        let source =
+            compute_pack("program.world0/prepare2_a.enabled=GLOW\nprogram.final.enabled=BEAMS\n");
+        let host = host();
+        let values = Values::new();
+        let request = request(&host, &values);
+        let DevicePack {
+            pack: full,
+            disabled,
+            ..
+        } = load_for_device(&source, &request, 64).unwrap();
+        assert!(full.errors.is_empty(), "{:?}", full.errors);
+        assert!(disabled.is_empty());
+        assert_eq!(full.prepare[0].compute[0].name, "prepare2_a");
+        assert!(full.last.is_some());
+        assert_eq!(full.blocks.block("minecraft:stone", &[]), None);
+
+        let DevicePack {
+            pack: reduced,
+            options,
+            disabled,
+        } = load_for_device(&source, &request, 32).unwrap();
+        assert_eq!(disabled, ["BEAMS", "GLOW"]);
+        assert_eq!(options.entry("GLOW").unwrap().value(&values), "true");
+        assert!(reduced.prepare[0].compute.is_empty());
+        assert!(reduced.prepare[0].draw.is_some());
+        assert!(reduced.last.is_none());
+        assert_eq!(reduced.blocks.block("minecraft:stone", &[]), Some(7));
+    }
+
+    #[test]
+    fn workgroup_fallback_keeps_the_requested_profiles_program_exclusions() {
+        let source = pack(
+            &[
+                ("gbuffers_terrain", "texture"),
+                ("composite5", "colortex0"),
+                ("composite6", "colortex0"),
+            ],
+            &[
+                ("prepare2_a.csh", COMPUTE),
+                (
+                    "shaders.properties",
+                    "profile.HIGH=GLOW !program.composite5\n\
+                     profile.LOW=!GLOW !program.composite6\n\
+                     program.prepare2_a.enabled=GLOW\n",
+                ),
+            ],
+        );
+        let host = host();
+        let values = Values::new();
+        let request = request(&host, &values);
+        let reduced = load_for_device(&source, &request, 32).unwrap();
+        assert_eq!(reduced.disabled, ["GLOW"]);
+        assert_eq!(names(&reduced.pack.composite), ["composite6"]);
+    }
+
+    #[test]
+    fn workgroup_fallback_requires_a_safe_gate_for_every_oversized_module() {
+        let host = host();
+        let first = "program.prepare2_a.enabled=GLOW\n";
+        for second in ["", "program.final.enabled=BEAMS || GLOW"] {
+            let source = compute_pack(&format!("{first}{second}"));
+            let error = load_for_device(&source, &request(&host, &Values::new()), 32).unwrap_err();
+            assert_eq!(error.origin, "final");
+            assert!(error.message.contains("64") && error.message.contains("32"));
+        }
+        let source = compute_pack(&format!("{first}program.final.enabled=BEAMS"));
+        let values = Values::from([("BEAMS".to_owned(), "true".to_owned())]);
+        let error = load_for_device(&source, &request(&host, &values), 32).unwrap_err();
+        assert_eq!(error.origin, "final");
+        assert!(error.message.contains("BEAMS"));
+    }
+
+    #[test]
+    fn workgroup_retry_must_exclude_the_program_and_fit_without_another_retry() {
+        let host = host();
+        let values = Values::new();
+        let request = request(&host, &values);
+        let still_enabled = compute_pack(
+            "program.prepare2_a.enabled=false\n#ifdef BEAMS\nprogram.final.enabled=BEAMS\n#endif",
+        );
+        let error = load_for_device(&still_enabled, &request, 32).unwrap_err();
+        assert_eq!(error.origin, "final");
+
+        let newly_enabled = compute_pack(
+            "program.prepare2_a.enabled=GLOW\n#ifdef GLOW\nprogram.final.enabled=false\n\
+             #else\nprogram.final.enabled=BEAMS\n#endif",
+        );
+        let error = load_for_device(&newly_enabled, &request, 32).unwrap_err();
+        assert_eq!(error.origin, "final");
+        assert!(error.message.contains("BEAMS"));
     }
 
     #[test]

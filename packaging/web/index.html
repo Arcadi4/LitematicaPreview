@@ -50,7 +50,7 @@
       }
       :root {
         color-scheme: light dark;
-        --paper: light-dark(#fff, #191919);
+        --paper: light-dark(#fff, #1c1d20);
         --text: light-dark(#1a1b1d, #f2f2f3);
         --muted: light-dark(#60646c, #b2b5ba);
         --ink: #307dee;
@@ -63,7 +63,7 @@
         display: flex;
         flex-direction: column;
         align-items: center;
-        overflow: auto;
+        overflow: hidden auto;
         padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
           max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
         background: var(--paper);
@@ -72,14 +72,27 @@
         text-align: center;
         overflow-wrap: anywhere;
       }
-      /* Align the icon, title and status with Rune's welcome screen. */
+      #startup::before { content: ""; height: 44px; flex: none; }
       #startup section {
         flex: none;
         width: min(100%, 360px);
-        min-height: 392px;
         margin-block: auto;
       }
-      #startup img { display: block; margin: 0 auto 16px; }
+      #startup .mark {
+        position: relative;
+        height: clamp(88px, 24vh, 168px);
+        margin-bottom: clamp(14px, 4vh, 32px);
+      }
+      #startup .mark > * {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+      }
+      #startup canvas { height: 175%; width: auto; }
+      #startup canvas:not([hidden]) + img { visibility: hidden; }
+      #startup.failed .mark { height: 56px; margin-bottom: 16px; }
       #startup h1 {
         margin: 0;
         color: var(--text);
@@ -87,14 +100,7 @@
         line-height: 28px;
         font-weight: 600;
       }
-      #startup p { margin: 6px 0 0; }
-      #startup .scene {
-        width: min(100%, 300px);
-        aspect-ratio: 320 / 164;
-        margin: 16px auto;
-      }
-      #startup .island { --p: 0; display: block; width: 100%; height: 100%; }
-      #startup.failed .scene { display: none; }
+      #startup p { margin: 8px 0 0; }
       #startup button {
         margin: 12px auto 0;
         padding: 6px 20px;
@@ -154,17 +160,20 @@
       @media (prefers-reduced-motion: no-preference) {
         #status.busy::before { animation: radar 1.8s linear infinite; }
       }
-      @media (max-height: 559px) {
-        #startup section { min-height: 0; margin-block: 0; }
-        #startup .scene { width: min(100%, 300px, 55vh); margin-block: 12px 8px; }
+      @media (max-height: 420px) {
+        #startup::before { height: 0; }
+        #startup .mark { height: 72px; margin-bottom: 12px; }
       }
     </style>
-    <noscript><style>#status, #download, #startup .scene { display: none; }</style></noscript>
+    <noscript><style>#status, #download { display: none; }</style></noscript>
   </head>
   <body>
     <main id="startup">
       <section>
-        <img src="./app.ico" alt="" width="56" height="56">
+        <div class="mark" aria-hidden="true">
+          <canvas hidden></canvas>
+          <img src="./app.ico" alt="" width="56" height="56">
+        </div>
         <h1>Litematica Preview</h1>
         <progress id="download"></progress>
         <p id="status" class="busy">
@@ -177,19 +186,18 @@
           <p lang="zh-Hans">请启用 JavaScript 以打开查看器。</p>
         </noscript>
         <button type="button" id="retry" hidden></button>
-        <div class="scene" aria-hidden="true">__STARTUP_ISLAND__</div>
-        <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">
-          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
-            stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M8 1v9m-4-4 4 4 4-4M2 10v3q0 1 1 1h10q1 0 1-1v-3"/>
-          </svg>
-          <span id="desktop"><noscript>Download the desktop app / <span lang="zh-Hans">下载桌面版</span></noscript></span>
-        </a>
       </section>
+      <a href="https://github.com/Arcadi4/LitematicaPreview/releases/latest">
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+          stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 1v9m-4-4 4 4 4-4M2 10v3q0 1 1 1h10q1 0 1-1v-3"/>
+        </svg>
+        <span id="desktop"><noscript>Download the desktop app / <span lang="zh-Hans">下载桌面版</span></noscript></span>
+      </a>
     </main>
     <script type="module">
       const startup = document.getElementById("startup");
-      const island = startup.querySelector(".island");
+      const lighting = new AbortController();
       const status = document.getElementById("status");
       const phase = document.getElementById("phase");
       const percentage = document.getElementById("percent");
@@ -249,6 +257,7 @@
 
       function fail(reason, error) {
         if (error) console.error(error);
+        lighting.abort();
         window.removeEventListener("runepresent", present);
         startup.classList.add("failed");
         clearTimeout(timer);
@@ -263,6 +272,7 @@
       }
 
       function present() {
+        lighting.abort();
         clearTimeout(timer);
         startup.remove();
       }
@@ -293,13 +303,12 @@
               phase.textContent = text.downloading;
             }
             percentage.textContent = `${percent}%`;
-            island.style.setProperty("--p", percent / 100);
             previous = percent;
           }
           if (done) break;
           watchStartup();
         }
-        download.removeAttribute("value");
+        download.value = download.max;
         percentage.textContent = "";
         phase.textContent = text.graphics;
         status.classList.add("busy");
@@ -310,6 +319,11 @@
         fail("gpu");
       } else {
         const controller = new AbortController();
+        import("./emblem.js")
+          .then(({ lightEmblem }) => lightEmblem(startup.querySelector("canvas"), download, lighting.signal))
+          .catch(error => {
+            if (!lighting.signal.aborted) console.warn("Loading material unavailable:", error);
+          });
         try {
           watchStartup();
           const [{ default: init }, response] = await Promise.all([

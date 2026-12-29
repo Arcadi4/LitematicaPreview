@@ -109,7 +109,7 @@ fn compile(root: &Path) -> Result<PathBuf> {
         .join("release/LitematicaPreview.wasm"))
 }
 
-fn copy_inter_fonts(root: &Path, bundle: &Path) -> Result<()> {
+fn copy_rune_assets(root: &Path, bundle: &Path) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Metadata {
         packages: Vec<Package>,
@@ -152,6 +152,21 @@ fn copy_inter_fonts(root: &Path, bundle: &Path) -> Result<()> {
         fs::copy(&source, bundle.join(name))
             .with_context(|| format!("Copying {}", source.display()))?;
     }
+    // Use the same pinned Rune checkout for the pre-WASM material and the application.
+    let rune = assets
+        .ancestors()
+        .nth(3)
+        .context("Missing Rune workspace")?;
+    let shaders = rune.join("crates/rune-fx/src/shaders");
+    let mut material = File::create(bundle.join("emblem.wgsl"))?;
+    for part in ["clip.wgsl", "common.wgsl", "fill.wgsl"] {
+        std::io::copy(&mut File::open(shaders.join(part))?, &mut material)?;
+    }
+    std::io::copy(
+        &mut File::open(root.join("packaging/web/emblem.wgsl"))?,
+        &mut material,
+    )?;
+    fs::copy(rune.join("LICENSE"), bundle.join("Rune-LICENSE.txt"))?;
     Ok(())
 }
 
@@ -176,11 +191,12 @@ fn build() -> Result<PathBuf> {
         .arg(&bundle)
         .arg(wasm))
     .context("Install wasm-bindgen-cli matching the wasm-bindgen version in Cargo.lock")?;
-    copy_inter_fonts(&root, &bundle)?;
+    copy_rune_assets(&root, &bundle)?;
     fs::copy(root.join("assets/app.ico"), bundle.join("app.ico"))?;
     let wasm_bytes = fs::metadata(bundle.join("viewer_bg.wasm"))?.len();
 
     let templates = root.join("packaging/web");
+    fs::copy(templates.join("emblem.js"), bundle.join("emblem.js"))?;
     let bytes = fs::copy(root.join("assets/pack.zip"), bundle.join("pack.zip"))?;
     let worker = fs::read_to_string(templates.join("worker.js"))?;
     fs::write(
@@ -194,13 +210,11 @@ fn build() -> Result<PathBuf> {
     let version = URL_SAFE_NO_PAD.encode(hash.finalize());
     fs::rename(&bundle, assets.join(&version))?;
     let index = fs::read_to_string(templates.join("index.html"))?;
-    let island = fs::read_to_string(templates.join("island.svg"))?;
     fs::write(
         staging.path().join("index.html"),
         index
             .replace("__ASSET_HASH__", &version)
-            .replace("__WASM_BYTES__", &wasm_bytes.to_string())
-            .replace("__STARTUP_ISLAND__", &island),
+            .replace("__WASM_BYTES__", &wasm_bytes.to_string()),
     )?;
     fs::copy(templates.join("_headers"), staging.path().join("_headers"))?;
 

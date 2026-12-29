@@ -207,10 +207,6 @@ impl Loader {
         matches!(self.pack, Pack::Ready(_))
     }
 
-    pub(crate) fn uses_overlay(&self) -> bool {
-        self.mesher.as_ref().is_some_and(|m| m.overlay.is_some())
-    }
-
     pub(crate) fn download_pack(&mut self) -> Result<(), String> {
         let reload = match self.pack {
             Pack::NotStarted => false,

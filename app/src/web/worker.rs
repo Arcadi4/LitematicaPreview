@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use bincode::Options;
 use js_sys::{Array, Object, Reflect, Uint8Array};
+use litematica_shaderpack::pack::Pack as ShaderPack;
 use rune::Waker;
 use wasm_bindgen::prelude::*;
 use web_sys::{Blob, ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
@@ -40,6 +42,7 @@ enum Request<'a> {
         clear_overlay: bool,
         max_side: u32,
         need_bounds: bool,
+        shader: Option<&'a ShaderPack>,
     },
     Materials {
         model: Option<&'a Blob>,
@@ -52,6 +55,7 @@ impl Request<'_> {
         let request = Object::new();
         let set = |key: &str, value: &JsValue| Reflect::set(&request, &key.into(), value);
         let source = |model: Option<&Blob>, vanilla: Option<&Blob>| -> Result<(), JsValue> {
+            set("module", &wasm_bindgen::module())?;
             set("chinese", &crate::i18n::is_chinese().into())?;
             if let Some(file) = model {
                 set("model", file)?;
@@ -77,6 +81,7 @@ impl Request<'_> {
                 clear_overlay,
                 max_side,
                 need_bounds,
+                shader,
             } => {
                 set("kind", &"mesh".into())?;
                 set("maxSide", &max_side.into())?;
@@ -86,6 +91,20 @@ impl Request<'_> {
                     set("overlay", pack)?;
                 } else if clear_overlay {
                     set("clearOverlay", &JsValue::TRUE)?;
+                }
+                if let Some(pack) = shader {
+                    let rules = wire::Shader {
+                        blocks: &pack.blocks,
+                        entities: &pack.entities,
+                        resources: crate::render::pack::resource_paths(pack),
+                    };
+                    let bytes = bincode::DefaultOptions::new()
+                        .serialize(&rules)
+                        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+                    let rules = Uint8Array::from(bytes.as_slice());
+                    set("shader", &rules)?;
+                    return worker
+                        .post_message_with_transfer(&request, &Array::of1(&rules.buffer()));
                 }
             }
         }
@@ -261,6 +280,7 @@ impl Loader {
         opening: bool,
         overlay: Option<&Blob>,
         max_side: u32,
+        shader: Option<&ShaderPack>,
     ) -> Result<(), String> {
         let wake = self.wake.as_ref().expect("viewer installed");
         // A busy worker owns its queue. Drop both, even if a materials reply
@@ -278,6 +298,7 @@ impl Loader {
             clear_overlay: changed && overlay.is_none(),
             max_side,
             need_bounds,
+            shader,
         };
         let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
         self.mesher = Some(Mesher {

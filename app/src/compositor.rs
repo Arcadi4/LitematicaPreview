@@ -22,6 +22,24 @@ use crate::render::upload::OwnedBuffer;
 use crate::viewer_ui::WELCOME_EMBLEM;
 use crate::viewport::{SCENE_EFFECT, VIEWPORT};
 
+pub(crate) fn shader_limits(adapter: &wgpu::Limits, limits: &mut wgpu::Limits) {
+    // OptiFine gives packs 24 texture units, and some store large voxel volumes.
+    limits.max_sampled_textures_per_shader_stage = adapter.max_sampled_textures_per_shader_stage;
+    limits.max_samplers_per_shader_stage = adapter.max_samplers_per_shader_stage;
+    limits.max_storage_textures_per_shader_stage = adapter.max_storage_textures_per_shader_stage;
+    limits.max_storage_buffers_per_shader_stage = adapter.max_storage_buffers_per_shader_stage;
+    limits.max_color_attachment_bytes_per_sample = adapter.max_color_attachment_bytes_per_sample;
+    #[cfg(target_arch = "wasm32")]
+    {
+        limits.max_compute_workgroup_storage_size = adapter.max_compute_workgroup_storage_size;
+    }
+    // Rune caps both buffer limits on WebGPU for mobile adapters.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        limits.max_storage_buffer_binding_size = adapter.max_storage_buffer_binding_size;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ViewerCompositor {
     device: Option<DeviceKey>,
@@ -42,7 +60,6 @@ pub(crate) struct ViewerCompositor {
 }
 
 impl Compositor<App> for ViewerCompositor {
-    #[cfg(not(target_arch = "wasm32"))]
     fn features(&self) -> wgpu::Features {
         // Shader packs use these when the adapter has them and fall back otherwise.
         wgpu::Features::FLOAT32_FILTERABLE

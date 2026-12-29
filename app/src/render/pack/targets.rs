@@ -6,16 +6,40 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use litematica_shaderpack::properties::CustomImage;
+use litematica_shaderpack::pack::Pack;
+use litematica_shaderpack::properties::{BufferObject, CustomImage};
+#[cfg(target_arch = "wasm32")]
+use litematica_shaderpack::textures::TextureOrigin;
 use litematica_shaderpack::types::{
     Blend, Dimension, Extent, Format, ProgramSettings, Sampling, ShadowSettings, Target,
     TargetSettings,
 };
+#[cfg(target_arch = "wasm32")]
+use litematica_shaderpack::types::{ComputeModule, DrawModules, Layout, WorkGroups};
 use rune::wgpu;
 
+#[cfg(target_arch = "wasm32")]
+use super::{bindings, renderer};
 use crate::render::shader;
+use crate::render::upload::OwnedView;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+pub(super) fn storage_bytes(pack: &Pack, index: u8, view: [u32; 2]) -> u64 {
+    const UNDEFINED_BUFFER_BYTES: u64 = 1 << 16;
+    let bytes = match pack.buffers.get(&index).map(|buffer| &buffer.object) {
+        None => UNDEFINED_BUFFER_BYTES,
+        Some(BufferObject::Fixed { bytes } | BufferObject::File { bytes, .. }) => *bytes,
+        Some(BufferObject::Relative { stride, scale }) => {
+            let [width, height] = [0, 1].map(|axis| (view[axis] as f32 * scale[axis]) as u64);
+            stride.saturating_mul(width).saturating_mul(height)
+        }
+    };
+    bytes
+        .max(16)
+        .checked_next_multiple_of(4)
+        .unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Usage {
@@ -481,6 +505,24 @@ impl Demand {
     fn uses_image(&self, image: &CustomImage) -> bool {
         self.names.contains(&image.name) || self.names.contains(&image.sampler)
     }
+
+    fn color(&self, target: Target, settings: TargetSettings, features: wgpu::Features) -> Chosen {
+        let usage = if self.stored.contains(target) {
+            Usage::Storage
+        } else if self.blended.contains(target) {
+            Usage::Blend
+        } else {
+            Usage::Render
+        };
+        gpu_format(settings.format, features, usage)
+    }
+
+    fn color_mips(&self, target: Target, shadow: &ShadowSettings) -> bool {
+        match target {
+            Target::Color(_) => self.mipmapped.contains(target),
+            Target::Shadow(index) => shadow.color_mipmaps.get(usize::from(index)) == Some(&true),
+        }
+    }
 }
 
 /// What texture sizes derive from.
@@ -532,6 +574,502 @@ impl Sizes {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn check_limit<T: Ord + std::fmt::Display>(
+    name: impl std::fmt::Display,
+    limit: &str,
+    required: T,
+    supported: T,
+) -> Result<(), String> {
+    if required > supported {
+        return Err(t!(
+            "graphics.pack.limit",
+            name = name,
+            limit = limit,
+            required = required,
+            supported = supported
+        ));
+    }
+    Ok(())
+}
+
+// WebGPU reports resource limits but no available VRAM. Leave room for the old scene during swaps.
+#[cfg(target_arch = "wasm32")]
+fn web_budget_mib() -> u64 {
+    let memory = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
+        .and_then(|navigator| js_sys::Reflect::get(&navigator, &"deviceMemory".into()))
+        .ok()
+        .and_then(|gb| gb.as_f64());
+    match memory {
+        Some(gb) if gb <= 2.0 => 128,
+        Some(gb) if gb > 4.0 => 512,
+        _ => 256,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+pub(crate) enum WebError {
+    Pack(String),
+    /// A different view size can change the outcome without recompiling the pack.
+    Size(String),
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebError {
+    fn limit(relative: bool) -> fn(String) -> Self {
+        if relative { Self::Size } else { Self::Pack }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl From<String> for WebError {
+    fn from(error: String) -> Self {
+        Self::Pack(error)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+enum WebExtent {
+    Fixed(wgpu::Extent3d),
+    View(wgpu::Extent3d),
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebPlan<'a> {
+    pack: &'a Pack,
+    demand: Demand,
+    sizes: Sizes,
+    limits: wgpu::Limits,
+    features: wgpu::Features,
+    storage: BTreeSet<u8>,
+    feedback: Buffers,
+    depth_feedback: bool,
+    shadow_feedback: bool,
+    bytes: u64,
+    fixed_bytes: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebPlan<'_> {
+    fn texture(
+        &mut self,
+        name: impl std::fmt::Display,
+        extent: WebExtent,
+        dimension: Dimension,
+        format: wgpu::TextureFormat,
+        mipmapped: bool,
+        copies: u64,
+    ) -> Result<(), WebError> {
+        let (size, relative) = match extent {
+            WebExtent::Fixed(size) => (size, false),
+            WebExtent::View(size) => (size, true),
+        };
+        let mut side = size.width.max(size.height);
+        let layers = size.depth_or_array_layers;
+        if dimension == Dimension::D3 {
+            check_limit(
+                name,
+                "maxTextureDimension3D",
+                side.max(layers),
+                self.limits.max_texture_dimension_3d,
+            )
+            .map_err(WebError::limit(relative))?;
+        } else {
+            check_limit(
+                &name,
+                "maxTextureDimension2D",
+                side,
+                self.limits.max_texture_dimension_2d,
+            )
+            .map_err(WebError::limit(relative))?;
+            check_limit(
+                name,
+                "maxTextureArrayLayers",
+                layers,
+                self.limits.max_texture_array_layers,
+            )?;
+        }
+        let mut texels = 0u64;
+        let (mut width, mut height) = (size.width, size.height);
+        loop {
+            texels += u64::from(width) * u64::from(height);
+            if !mipmapped || side <= 1 {
+                break;
+            }
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+            side /= 2;
+        }
+        let bytes = format
+            .block_copy_size(None)
+            .expect("uncompressed pack texture");
+        let bytes = texels * u64::from(layers) * u64::from(bytes) * copies;
+        self.bytes += bytes;
+        if !relative {
+            self.fixed_bytes += bytes;
+        }
+        Ok(())
+    }
+
+    fn relative_storage(&self, index: u8) -> bool {
+        matches!(
+            self.pack.buffers.get(&index).map(|buffer| &buffer.object),
+            Some(BufferObject::Relative { .. })
+        )
+    }
+
+    fn layout(
+        &mut self,
+        name: &str,
+        layout: &Layout,
+        stages: bindings::Stages<'_>,
+    ) -> Result<(), WebError> {
+        bindings::validate_layout(name, layout, stages, &self.limits)?;
+        for slot in &layout.buffers {
+            let bytes = storage_bytes(self.pack, slot.index, self.sizes.view);
+            check_limit(
+                name,
+                "maxStorageBufferBindingSize",
+                bytes,
+                self.limits.max_storage_buffer_binding_size,
+            )
+            .map_err(WebError::limit(self.relative_storage(slot.index)))?;
+            self.storage.insert(slot.index);
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        name: &str,
+        role: Role,
+        settings: &ProgramSettings,
+        modules: &DrawModules,
+    ) -> Result<(), WebError> {
+        let stages = [
+            (wgpu::ShaderStages::VERTEX, modules.vertex.as_str()),
+            (wgpu::ShaderStages::FRAGMENT, modules.fragment.as_str()),
+        ];
+        self.layout(name, &modules.layout, &stages)?;
+        let outputs = settings.outputs.iter().take(renderer::MAX_OUTPUTS);
+        check_limit(
+            name,
+            "maxColorAttachments",
+            outputs.len() as u32,
+            self.limits.max_color_attachments,
+        )?;
+        let mut cost = 0u32;
+        for &index in outputs {
+            let format = if role == Role::Final {
+                renderer::SCREEN_FORMAT
+            } else {
+                let target = if matches!(role, Role::Shadow | Role::ShadowComposite) {
+                    Target::Shadow(index)
+                } else {
+                    Target::Color(index)
+                };
+                let settings = self.pack.targets.get(&target).copied().unwrap_or_default();
+                self.demand.color(target, settings, self.features).format
+            };
+            // WebGPU attachment cost differs from texel size, notably for rgba8unorm.
+            cost = cost
+                .next_multiple_of(format.target_component_alignment().expect("color format"))
+                + format.target_pixel_byte_cost().expect("color format");
+        }
+        check_limit(
+            name,
+            "maxColorAttachmentBytesPerSample",
+            cost,
+            self.limits.max_color_attachment_bytes_per_sample,
+        )?;
+        if matches!(role, Role::Scene | Role::Shadow) {
+            let written = role.written(settings);
+            for slot in &modules.layout.textures {
+                let source = bindings::Source::of(
+                    self.pack,
+                    name,
+                    slot,
+                    self.demand.water_shadow,
+                    Buffers::default(),
+                );
+                match source {
+                    bindings::Source::Buffer(Resource::Target(target))
+                        if written.contains(target) =>
+                    {
+                        self.feedback.set(target, true);
+                    }
+                    bindings::Source::Buffer(Resource::Depth(0)) if role == Role::Scene => {
+                        self.depth_feedback = true
+                    }
+                    bindings::Source::Buffer(Resource::ShadowDepth(0)) if role == Role::Shadow => {
+                        self.shadow_feedback = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compute(&mut self, module: &ComputeModule) -> Result<(), WebError> {
+        let name = &module.name;
+        let stages = [(wgpu::ShaderStages::COMPUTE, module.source.as_str())];
+        self.layout(name, &module.layout, &stages)?;
+        let [x, y, z] = module.local_size;
+        if module.local_size.contains(&0) {
+            return Err(WebError::Pack(t!(
+                "graphics.device.preview_failed",
+                error = format_args!("{name}: @workgroup_size({x}, {y}, {z})")
+            )));
+        }
+        let limits = &self.limits;
+        check_limit(
+            name,
+            "maxComputeWorkgroupSizeX",
+            x,
+            limits.max_compute_workgroup_size_x,
+        )?;
+        check_limit(
+            name,
+            "maxComputeWorkgroupSizeY",
+            y,
+            limits.max_compute_workgroup_size_y,
+        )?;
+        check_limit(
+            name,
+            "maxComputeWorkgroupSizeZ",
+            z,
+            limits.max_compute_workgroup_size_z,
+        )?;
+        check_limit(
+            name,
+            "maxComputeInvocationsPerWorkgroup",
+            x.saturating_mul(y).saturating_mul(z),
+            limits.max_compute_invocations_per_workgroup,
+        )?;
+        match renderer::dispatch(module.groups, module.local_size, self.sizes.view) {
+            renderer::Dispatch::Direct([x, y, z]) => check_limit(
+                name,
+                "maxComputeWorkgroupsPerDimension",
+                x.max(y).max(z),
+                limits.max_compute_workgroups_per_dimension,
+            )
+            .map_err(WebError::limit(matches!(
+                module.groups,
+                WorkGroups::Relative(_)
+            ))),
+            renderer::Dispatch::Indirect { buffer, offset } => {
+                self.storage.insert(buffer);
+                check_limit(
+                    name,
+                    &format!("bufferObject.{buffer}"),
+                    offset.saturating_add(12),
+                    storage_bytes(self.pack, buffer, self.sizes.view),
+                )
+                .map_err(WebError::limit(self.relative_storage(buffer)))
+            }
+        }
+    }
+
+    fn targets(&mut self) -> Result<(), WebError> {
+        let pack = self.pack;
+        let shadow = &pack.shadow;
+        let view = WebExtent::View(self.sizes.flat(self.sizes.view));
+        self.texture(
+            "presentation",
+            view,
+            Dimension::D2,
+            crate::render::context::TARGET_FORMAT,
+            false,
+            1,
+        )?;
+        let depth_count = 1 + self.demand.depth[1..].iter().filter(|&&used| used).count() as u64;
+        self.texture(
+            "depthtex",
+            view,
+            Dimension::D2,
+            DEPTH_FORMAT,
+            false,
+            depth_count + u64::from(self.depth_feedback),
+        )?;
+        if pack.last.as_ref().is_some_and(|last| last.draw.is_some()) {
+            self.texture(
+                "final",
+                view,
+                Dimension::D2,
+                renderer::SCREEN_FORMAT,
+                false,
+                1,
+            )?;
+        }
+        let map = WebExtent::Fixed(self.sizes.flat([shadow.resolution; 2]));
+        for (index, used) in self.demand.shadow_maps().into_iter().enumerate() {
+            if used {
+                self.texture(
+                    "shadowtex",
+                    map,
+                    Dimension::D2,
+                    DEPTH_FORMAT,
+                    shadow.depth_mipmaps[index],
+                    1,
+                )?;
+            }
+        }
+        if self.shadow_feedback {
+            self.texture("shadowtex0", map, Dimension::D2, DEPTH_FORMAT, false, 1)?;
+        }
+        for target in self.demand.used.iter() {
+            let settings = pack.targets.get(&target).copied().unwrap_or_default();
+            let size = self.sizes.target(target, settings.size);
+            let size = match (settings.size, target) {
+                (Some(Extent::Relative(_)), _) | (None, Target::Color(_)) => WebExtent::View(size),
+                _ => WebExtent::Fixed(size),
+            };
+            let format = self.demand.color(target, settings, self.features).format;
+            let mips = self.demand.color_mips(target, shadow);
+            let copies = 1 + u64::from(self.demand.paired.contains(target));
+            self.texture(
+                format_args!("{target:?}"),
+                size,
+                Dimension::D2,
+                format,
+                mips,
+                copies,
+            )?;
+            if self.feedback.contains(target) {
+                self.texture(
+                    format_args!("{target:?}"),
+                    size,
+                    Dimension::D2,
+                    format,
+                    false,
+                    1,
+                )?;
+            }
+        }
+        for image in &pack.images {
+            if self.demand.uses_image(image) {
+                self.texture(
+                    &image.name,
+                    match image.size {
+                        Extent::Relative(_) => WebExtent::View(self.sizes.image(image)),
+                        Extent::Fixed(_) => WebExtent::Fixed(self.sizes.image(image)),
+                    },
+                    image.dimension,
+                    gpu_format(image.format, self.features, Usage::Storage).format,
+                    false,
+                    1,
+                )?;
+            }
+        }
+        for (index, bound) in pack.textures.iter().enumerate() {
+            if let TextureOrigin::Pixels(texture) = &*bound.texture
+                && bindings::first_use(pack, index)
+            {
+                let [width, height, depth_or_array_layers] = texture.size;
+                self.texture(
+                    &bound.sampler,
+                    WebExtent::Fixed(wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers,
+                    }),
+                    bound.dimension,
+                    gpu_format(texture.format, self.features, Usage::Sample).format,
+                    false,
+                    1,
+                )?;
+            }
+        }
+        for &index in &self.storage {
+            let bytes = storage_bytes(pack, index, self.sizes.view);
+            let relative = self.relative_storage(index);
+            check_limit(
+                format_args!("bufferObject.{index}"),
+                "maxBufferSize",
+                bytes,
+                self.limits.max_buffer_size,
+            )
+            .map_err(WebError::limit(relative))?;
+            self.bytes += bytes;
+            if !relative {
+                self.fixed_bytes += bytes;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks the requested sizes before the allocator clamps dimensions or creates any resources.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn validate_web(
+    pack: &Pack,
+    device: &wgpu::Device,
+    view: [u32; 2],
+    scene_bytes: u64,
+) -> Result<(), WebError> {
+    let mut plan = WebPlan {
+        pack,
+        demand: renderer::web_demand(pack),
+        sizes: Sizes {
+            view,
+            shadow: pack.shadow.resolution,
+            max_2d: u32::MAX,
+            max_3d: u32::MAX,
+        },
+        limits: device.limits(),
+        features: device.features(),
+        storage: BTreeSet::new(),
+        feedback: Buffers::default(),
+        depth_feedback: false,
+        shadow_feedback: false,
+        bytes: scene_bytes,
+        fixed_bytes: scene_bytes,
+    };
+    for (slot, program) in &pack.scene {
+        let role = if slot.is_shadow() {
+            Role::Shadow
+        } else {
+            Role::Scene
+        };
+        plan.draw(&program.name, role, &program.settings, &program.modules)?;
+    }
+    for (role, programs) in [
+        (Role::Compute, pack.setup.as_slice()),
+        (Role::Composite, &pack.begin),
+        (Role::ShadowComposite, &pack.shadowcomp),
+        (Role::Composite, &pack.prepare),
+        (Role::Composite, &pack.deferred),
+        (Role::Composite, &pack.composite),
+        (Role::Final, pack.last.as_slice()),
+    ] {
+        for program in programs {
+            for module in &program.compute {
+                plan.compute(module)?;
+            }
+            if let Some(draw) = &program.draw
+                && !program.settings.outputs.is_empty()
+            {
+                plan.draw(&program.name, role, &program.settings, draw)?;
+            }
+        }
+    }
+    plan.targets()?;
+    let required = plan.bytes.div_ceil(1 << 20);
+    let budget = web_budget_mib();
+    if required > budget {
+        let error = WebError::limit(plan.fixed_bytes < budget << 20);
+        return Err(error(t!(
+            "graphics.pack.memory",
+            required = required,
+            budget = budget
+        )));
+    }
+    Ok(())
+}
+
 /// Bind group layout types for a texture and the sampler that reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -548,6 +1086,25 @@ pub(crate) fn binding(
 ) -> Binding {
     use wgpu::{SamplerBindingType as Sampler, TextureSampleType as Sample};
 
+    // WebGPU's texture-formats-tier1 permits normalized 16-bit textures but not linear filtering.
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wgpu::TextureFormat as T;
+        if matches!(
+            format,
+            T::R16Unorm
+                | T::Rg16Unorm
+                | T::Rgba16Unorm
+                | T::R16Snorm
+                | T::Rg16Snorm
+                | T::Rgba16Snorm
+        ) {
+            return Binding {
+                texture: Sample::Float { filterable: false },
+                sampler: Sampler::NonFiltering,
+            };
+        }
+    }
     let (texture, sampler) = match format.sample_type(None, Some(features)) {
         Some(Sample::Depth) if sampling == Sampling::Compare => {
             (Sample::Depth, Sampler::Comparison)
@@ -662,11 +1219,12 @@ fn begin<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     value: wgpu::Color,
+    depth_slice: Option<u32>,
 ) -> wgpu::RenderPass<'a> {
     let is_depth = view.texture().format() == DEPTH_FORMAT;
     let color = [Some(wgpu::RenderPassColorAttachment {
         view,
-        depth_slice: None,
+        depth_slice,
         resolve_target: None,
         ops: wgpu::Operations {
             load: wgpu::LoadOp::Clear(value),
@@ -799,7 +1357,7 @@ struct Mips {
 impl Mips {
     fn generate(&self, encoder: &mut wgpu::CommandEncoder) {
         for (source, level) in &self.levels {
-            let mut pass = begin(encoder, level, wgpu::Color::TRANSPARENT);
+            let mut pass = begin(encoder, level, wgpu::Color::TRANSPARENT, None);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, source, &[]);
             pass.draw(0..3, 0..1);
@@ -821,7 +1379,7 @@ struct Allocation {
     kind: Kind,
     texture: wgpu::Texture,
     /// Every level, for sampling.
-    view: wgpu::TextureView,
+    view: OwnedView,
     /// Level 0 alone, for attachments and storage images.
     base: wgpu::TextureView,
     mips: Option<Mips>,
@@ -885,7 +1443,7 @@ impl Allocation {
         });
         Self {
             kind,
-            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            view: OwnedView(texture.create_view(&wgpu::TextureViewDescriptor::default())),
             base,
             mips,
             texture,
@@ -914,15 +1472,23 @@ impl Allocation {
         if !(fresh || always) {
             return;
         }
-        if self
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self
             .kind
             .usage
             .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
         {
-            drop(begin(encoder, &self.base, value));
-        } else {
             encoder.clear_texture(&self.texture, &wgpu::ImageSubresourceRange::default());
+            return;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.kind.dimension == wgpu::TextureDimension::D3 {
+            for slice in 0..self.texture.size().depth_or_array_layers {
+                drop(begin(encoder, &self.base, value, Some(slice)));
+            }
+            return;
+        }
+        drop(begin(encoder, &self.base, value, None));
     }
 }
 
@@ -997,29 +1563,16 @@ impl Targets {
             .iter()
             .map(|target| {
                 let settings = settings.get(&target).copied().unwrap_or_default();
-                let stored = demand.stored.contains(target);
-                let usage = if stored {
-                    Usage::Storage
-                } else if demand.blended.contains(target) {
-                    Usage::Blend
-                } else {
-                    Usage::Render
-                };
-                let chosen = gpu_format(settings.format, features, usage);
+                let chosen = demand.color(target, settings, features);
                 let mut usage =
                     Usages::RENDER_ATTACHMENT | Usages::TEXTURE_BINDING | Usages::COPY_SRC;
-                usage.set(Usages::STORAGE_BINDING, stored);
+                usage.set(Usages::STORAGE_BINDING, demand.stored.contains(target));
                 let kind = Kind {
                     label: "pack color buffer",
                     format: chosen.format,
                     dimension: wgpu::TextureDimension::D2,
                     usage,
-                    mipmapped: match target {
-                        Target::Color(_) => demand.mipmapped.contains(target),
-                        Target::Shadow(index) => {
-                            shadow.color_mipmaps.get(usize::from(index)) == Some(&true)
-                        }
-                    },
+                    mipmapped: demand.color_mips(target, &shadow),
                 };
                 let size = sizes.target(target, settings.size);
                 let mut allocate = || Allocation::new(device, &mut pipelines, kind, size);
@@ -1072,7 +1625,14 @@ impl Targets {
                     } else {
                         wgpu::TextureDimension::D2
                     },
-                    usage: Usages::TEXTURE_BINDING | Usages::STORAGE_BINDING | Usages::COPY_DST,
+                    // Browser WebGPU clears storage images with a render pass per slice.
+                    usage: Usages::TEXTURE_BINDING
+                        | Usages::STORAGE_BINDING
+                        | if cfg!(target_arch = "wasm32") {
+                            Usages::RENDER_ATTACHMENT
+                        } else {
+                            Usages::COPY_DST
+                        },
                     mipmapped: false,
                 };
                 Image {

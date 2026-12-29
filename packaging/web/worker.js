@@ -74,7 +74,7 @@ self.onmessage = async ({ data }) => {
     }
     if (!viewer) {
       const module = await import("./viewer.js")
-      await module.default()
+      await module.default({ module_or_path: data.module })
       viewer = module
     }
     viewer.set_worker_language(data.chinese)
@@ -85,7 +85,7 @@ self.onmessage = async ({ data }) => {
       return
     }
     const overlay = data.clearOverlay ? new Uint8Array() : await readFile(data.overlay, "overlay")
-    viewer.mesh(model, vanilla, overlay, data.maxSide, data.needBounds, transfer)
+    viewer.mesh(model, vanilla, overlay, data.maxSide, data.needBounds, data.shader, transfer)
   } catch (error) {
     const kind = data.kind === "download" ? "download" : error?.kind ?? "worker"
     if (error instanceof WebAssembly.RuntimeError) {

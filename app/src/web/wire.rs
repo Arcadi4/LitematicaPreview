@@ -7,9 +7,10 @@ use std::sync::Arc;
 use bincode::Options;
 use js_sys::{Object, Reflect, Uint8Array};
 use litematica_preview_core::{
-    CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo, ShadedCaps,
-    Texture,
+    CapRange, CutGroup, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo,
+    ShadedCaps, Texture,
 };
+use nucleation::meshing::ResourcePackSource;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wasm_bindgen::JsValue;
 
@@ -17,18 +18,50 @@ use crate::formats::decode_limits;
 use crate::material_assets::THUMBNAIL_BYTES;
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct Shader<I> {
+    pub blocks: I,
+    pub entities: I,
+    pub resources: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) enum Event {
     Bounds {
         min: [f32; 3],
         max: [f32; 3],
     },
+    Resources(Resources),
     Batch(#[serde(with = "Batch")] MeshBatch),
+    Materials(#[serde(with = "maps")] Box<MaterialMaps>),
     Done {
         #[serde(with = "Info")]
         info: PreviewInfo,
         min_layer: i32,
         max_layer: i32,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Resources(Vec<Resource>);
+
+#[derive(Serialize, Deserialize)]
+struct Resource {
+    path: String,
+    width: u32,
+    height: u32,
+    #[serde(skip)]
+    pixels: Vec<u8>,
+}
+
+impl Resources {
+    pub(crate) fn into_pack(self) -> Result<Arc<ResourcePackSource>, String> {
+        let mut pack = ResourcePackSource::from_resource_pack(Default::default());
+        for file in self.0 {
+            pack.add_texture(&file.path, file.width, file.height, file.pixels)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(Arc::new(pack))
+    }
 }
 
 pub(crate) struct MaterialRow {
@@ -106,36 +139,83 @@ pub(super) fn failure(kind: &str, message: &str) -> JsValue {
     error.into()
 }
 
-/// [header end: u32 LE][metadata][RGBA planes in texture order][geometry]
+pub(super) fn encode_resources(
+    pack: &ResourcePackSource,
+    paths: Vec<String>,
+    max_side: u32,
+    budget: usize,
+) -> Result<Uint8Array, String> {
+    let mut files = Vec::new();
+    let mut pixels = Vec::new();
+    for path in paths {
+        if let Some(texture) = pack.pack().get_texture(&path) {
+            if texture.width.max(texture.height) > max_side {
+                return Err(t!("web_worker.pack.gpu_limit", limit = max_side));
+            }
+            files.push(Resource {
+                path,
+                width: texture.width,
+                height: texture.height,
+                pixels: Vec::new(),
+            });
+            pixels.push(texture.pixels.as_slice());
+        }
+    }
+    encode_payload(
+        &Event::Resources(Resources(files)),
+        pixels.iter().copied(),
+        budget,
+    )
+}
+
 pub(super) fn encode(event: &Event, budget: usize) -> Result<Uint8Array, String> {
+    fn pixels(texture: &Texture) -> &[u8] {
+        &texture.pixels
+    }
+    match event {
+        Event::Batch(batch) => encode_payload(
+            event,
+            batch
+                .textures
+                .iter()
+                .map(pixels)
+                .chain([batch.geometry.as_slice()]),
+            budget,
+        ),
+        Event::Materials(maps) => encode_payload(
+            event,
+            maps.normal.iter().chain(&maps.specular).map(pixels),
+            budget,
+        ),
+        _ => encode_payload(event, std::iter::empty(), budget),
+    }
+}
+
+/// [header end: u32 LE][metadata][RGBA planes in texture order][geometry]
+fn encode_payload<'a>(
+    event: &Event,
+    payload: impl Iterator<Item = &'a [u8]> + Clone,
+    budget: usize,
+) -> Result<Uint8Array, String> {
     let mut header = vec![0; 4];
     bincode::DefaultOptions::new()
         .serialize_into(&mut header, event)
         .map_err(|error| error.to_string())?;
     let end = header.len() as u32;
     header[..4].copy_from_slice(&end.to_le_bytes());
-    let mut size = header.len();
-    if let Event::Batch(batch) = event {
-        size = size.saturating_add(batch.geometry.len());
-        for texture in &batch.textures {
-            size = size.saturating_add(texture.pixels.len());
-        }
-    }
+    let size = payload
+        .clone()
+        .fold(header.len(), |size, data| size.saturating_add(data.len()));
     if size > budget {
         return Err(t!("web_io.wire.mesh_too_large").into());
     }
     let bytes = Uint8Array::new_with_length(size as u32);
     bytes.subarray(0, end).copy_from(&header);
-    if let Event::Batch(batch) = event {
-        let mut offset = end;
-        for texture in &batch.textures {
-            let next = offset + texture.pixels.len() as u32;
-            bytes.subarray(offset, next).copy_from(&texture.pixels);
-            offset = next;
-        }
-        bytes
-            .subarray(offset, bytes.length())
-            .copy_from(&batch.geometry);
+    let mut offset = end;
+    for data in payload {
+        let next = offset + data.len() as u32;
+        bytes.subarray(offset, next).copy_from(data);
+        offset = next;
     }
     Ok(bytes)
 }
@@ -160,16 +240,31 @@ pub(crate) fn decode(bytes: &Uint8Array) -> Result<Event, String> {
     let mut event: Event = bincode::DefaultOptions::new()
         .deserialize(&take(length)?.to_vec())
         .map_err(|error| error.to_string())?;
-    if let Event::Batch(batch) = &mut event {
-        for texture in &mut batch.textures {
-            let length = texture
-                .width
-                .checked_mul(texture.height)
-                .and_then(|pixels| pixels.checked_mul(4))
-                .ok_or_else(invalid)?;
-            texture.pixels = take(length)?.to_vec();
+    let mut pixels = |width: u32, height: u32| {
+        let length = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(invalid)?;
+        Ok::<_, String>(take(length)?.to_vec())
+    };
+    match &mut event {
+        Event::Batch(batch) => {
+            for texture in &mut batch.textures {
+                texture.pixels = pixels(texture.width, texture.height)?;
+            }
+            batch.geometry = bytes.subarray(offset, bytes.length()).to_vec();
         }
-        batch.geometry = bytes.subarray(offset, bytes.length()).to_vec();
+        Event::Materials(maps) => {
+            for texture in maps.normal.iter_mut().chain(&mut maps.specular) {
+                texture.pixels = pixels(texture.width, texture.height)?;
+            }
+        }
+        Event::Resources(files) => {
+            for file in &mut files.0 {
+                file.pixels = pixels(file.width, file.height)?;
+            }
+        }
+        _ => {}
     }
     Ok(event)
 }
@@ -198,8 +293,6 @@ struct Batch {
     parts: Vec<MeshPart>,
     #[serde(with = "caps")]
     caps: Vec<CapRange>,
-    // The browser only requests the classic (non-shader) mesh layout.
-    #[serde(skip)]
     shaded_caps: Option<Arc<ShadedCaps>>,
     #[serde(with = "textures")]
     textures: Vec<Texture>,
@@ -225,6 +318,33 @@ struct Image {
     repeat: bool,
 }
 
+mod maps {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct Borrowed<'a>(#[serde(with = "Image")] &'a Texture);
+    #[derive(Deserialize)]
+    struct Owned(#[serde(with = "Image")] Texture);
+
+    pub(super) fn serialize<S: Serializer>(maps: &MaterialMaps, out: S) -> Result<S::Ok, S::Error> {
+        (
+            maps.normal.as_ref().map(Borrowed),
+            maps.specular.as_ref().map(Borrowed),
+        )
+            .serialize(out)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<Box<MaterialMaps>, D::Error> {
+        let (normal, specular) = <(Option<Owned>, Option<Owned>)>::deserialize(input)?;
+        Ok(Box::new(MaterialMaps {
+            normal: normal.map(|image| image.0),
+            specular: specular.map(|image| image.0),
+        }))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "CapRange")]
 struct Cap {
@@ -244,8 +364,7 @@ struct Part {
     index_size: u32,
     alpha_mode: u32,
     texture_index: u32,
-    // Column seams and shader classes are only present in world and shader
-    // streams. Ordinary section caps and liquid visibility are independent.
+    // Column seams only occur in world streams.
     #[serde(skip)]
     cut_side: CutSide,
     #[serde(skip)]
@@ -253,10 +372,18 @@ struct Part {
     #[serde(with = "liquid")]
     liquid: Option<Liquid>,
     cap: bool,
-    #[serde(skip)]
+    #[serde(with = "Class")]
     class: PartClass,
     min: [f32; 3],
     max: [f32; 3],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PartClass")]
+enum Class {
+    Terrain,
+    BlockEntity,
+    Entity,
 }
 
 mod liquid {

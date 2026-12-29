@@ -2,15 +2,18 @@
 
 use std::sync::Arc;
 
-use litematica_shaderpack::pack::{Pack, sampler_name};
+use litematica_shaderpack::pack::{Pack, SceneSlot, sampler_name};
 use litematica_shaderpack::textures::{PackTexture, TextureOrigin};
 use litematica_shaderpack::types::{Access, Dimension, Format, Layout, Sampling, TextureSlot};
 use nucleation::meshing::ResourcePackSource;
 use rune::wgpu;
 
 use super::targets::{self, Buffers, Resource, Side, Targets, Usage, gpu_format, resolve};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::preview::vanilla_pack;
 use crate::render::math::Vec3;
+#[cfg(target_arch = "wasm32")]
+use crate::render::upload::OwnedView;
 
 /// The format of the game's textures. Packs decode sRGB themselves.
 const GAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -152,6 +155,83 @@ fn visibility(stages: Stages<'_>, group: u32, binding: u32) -> wgpu::ShaderStage
         .iter()
         .filter(|(_, wgsl)| wgsl.contains(&attributes))
         .fold(wgpu::ShaderStages::NONE, |all, (stage, _)| all | *stage)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn validate_layout(
+    name: &str,
+    layout: &Layout,
+    stages: Stages<'_>,
+    limits: &wgpu::Limits,
+) -> Result<(), String> {
+    use targets::check_limit;
+
+    check_limit(
+        name,
+        "maxUniformBufferBindingSize",
+        u64::from(layout.uniform_size),
+        limits.max_uniform_buffer_binding_size,
+    )?;
+    let highest = layout
+        .textures
+        .iter()
+        .map(|slot| slot.binding + 1)
+        .chain(layout.images.iter().map(|slot| slot.binding))
+        .chain(layout.buffers.iter().map(|slot| slot.binding))
+        .max();
+    if let Some(binding) = highest {
+        check_limit(
+            name,
+            "maxBindingsPerBindGroup",
+            binding + 1,
+            limits.max_bindings_per_bind_group,
+        )?;
+    }
+    // A shared layout can exceed the per-stage limit even when each stage fits.
+    let peak = |group, count: usize, slot: &dyn Fn(usize) -> u32, limit: u32| {
+        if count <= limit as usize {
+            return count as u32;
+        }
+        let mut used = [0u32; 2];
+        for index in 0..count {
+            let visible = visibility(stages, group, slot(index));
+            for (count, (stage, _)) in used.iter_mut().zip(stages) {
+                *count += u32::from(visible.contains(*stage));
+            }
+        }
+        used[0].max(used[1])
+    };
+    let textures = &layout.textures;
+    let images = &layout.images;
+    let buffers = &layout.buffers;
+    let limit = limits.max_sampled_textures_per_shader_stage;
+    check_limit(
+        name,
+        "maxSampledTexturesPerShaderStage",
+        peak(2, textures.len(), &|i| textures[i].binding, limit),
+        limit,
+    )?;
+    let limit = limits.max_samplers_per_shader_stage;
+    check_limit(
+        name,
+        "maxSamplersPerShaderStage",
+        peak(2, textures.len(), &|i| textures[i].binding + 1, limit),
+        limit,
+    )?;
+    let limit = limits.max_storage_textures_per_shader_stage;
+    check_limit(
+        name,
+        "maxStorageTexturesPerShaderStage",
+        peak(3, images.len(), &|i| images[i].binding, limit),
+        limit,
+    )?;
+    let limit = limits.max_storage_buffers_per_shader_stage;
+    check_limit(
+        name,
+        "maxStorageBuffersPerShaderStage",
+        peak(3, buffers.len(), &|i| buffers[i].binding, limit),
+        limit,
+    )
 }
 
 fn view_dimension(dimension: Dimension) -> wgpu::TextureViewDimension {
@@ -366,6 +446,27 @@ pub(super) struct Textures {
     pub repeating: wgpu::Sampler,
     pub linear: wgpu::Sampler,
     comparing: wgpu::Sampler,
+    #[cfg(target_arch = "wasm32")]
+    blanks: std::cell::RefCell<Vec<(Sampling, Dimension, OwnedView)>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Textures {
+    fn drop(&mut self) {
+        for (view, _) in self.custom.iter().flatten() {
+            view.texture().destroy();
+        }
+        for view in [&self.white, &self.normals, &self.specular] {
+            view.texture().destroy();
+        }
+    }
+}
+
+pub(super) fn first_use(pack: &Pack, index: usize) -> bool {
+    let origin = &pack.textures[index].texture;
+    !pack.textures[..index]
+        .iter()
+        .any(|earlier| Arc::ptr_eq(&earlier.texture, origin))
 }
 
 impl Textures {
@@ -378,16 +479,11 @@ impl Textures {
             .textures
             .iter()
             .enumerate()
-            .map(|(index, bound)| {
-                let is_known = pack.textures[..index]
-                    .iter()
-                    .any(|earlier| Arc::ptr_eq(&earlier.texture, &bound.texture));
-                match &*bound.texture {
-                    TextureOrigin::Pixels(texture) if !is_known => {
-                        upload(device, queue, &bound.sampler, bound.dimension, texture).map(Some)
-                    }
-                    _ => Ok(None),
+            .map(|(index, bound)| match &*bound.texture {
+                TextureOrigin::Pixels(texture) if first_use(pack, index) => {
+                    upload(device, queue, &bound.sampler, bound.dimension, texture).map(Some)
                 }
+                _ => Ok(None),
             })
             .collect::<Result<_, String>>()?;
         let texel = |label, color: [u8; 4]| image(device, queue, label, [1, 1], &color);
@@ -404,6 +500,8 @@ impl Textures {
                 compare: Some(wgpu::CompareFunction::LessEqual),
                 ..Default::default()
             }),
+            #[cfg(target_arch = "wasm32")]
+            blanks: Default::default(),
         })
     }
 
@@ -414,6 +512,22 @@ impl Textures {
         slot: &TextureSlot,
     ) -> (wgpu::TextureView, wgpu::Sampler) {
         let is_depth = slot.sampling == Sampling::Compare;
+        let sampler = if is_depth {
+            &self.comparing
+        } else {
+            &self.nearest
+        };
+        #[cfg(target_arch = "wasm32")]
+        if let Some((_, _, view)) = self
+            .blanks
+            .borrow()
+            .iter()
+            .find(|(sampling, dimension, _)| {
+                *sampling == slot.sampling && *dimension == slot.dimension
+            })
+        {
+            return (view.0.clone(), sampler.clone());
+        }
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING;
         usage.set(wgpu::TextureUsages::RENDER_ATTACHMENT, is_depth);
         let dimension = view_dimension(slot.dimension);
@@ -431,11 +545,10 @@ impl Textures {
             dimension: Some(dimension),
             ..Default::default()
         });
-        let sampler = if is_depth {
-            &self.comparing
-        } else {
-            &self.nearest
-        };
+        #[cfg(target_arch = "wasm32")]
+        self.blanks
+            .borrow_mut()
+            .push((slot.sampling, slot.dimension, OwnedView(view.clone())));
         (view, sampler.clone())
     }
 }
@@ -550,9 +663,9 @@ fn upload(
         dimension: Some(shape),
         ..Default::default()
     });
-    let is_filterable = format.sample_type(None, Some(features))
-        == Some(wgpu::TextureSampleType::Float { filterable: true });
-    let sampler = sampler(device, texture.linear && is_filterable, texture.clamp);
+    let binding = targets::binding(format, Sampling::Float, features);
+    let linear = texture.linear && binding.sampler == wgpu::SamplerBindingType::Filtering;
+    let sampler = sampler(device, linear, texture.clamp);
     Ok((view, sampler))
 }
 
@@ -577,6 +690,74 @@ fn half(value: f32) -> u16 {
     }
 }
 
+fn resource_path(origin: &TextureOrigin) -> Option<&str> {
+    let TextureOrigin::Resource { path } = origin else {
+        return None;
+    };
+    path.strip_prefix("textures/")?.strip_suffix(".png")
+}
+
+fn game_files(pack: &Pack) -> impl Iterator<Item = Option<&str>> + Clone {
+    pack.textures.iter().enumerate().map(move |(index, bound)| {
+        let path = resource_path(&bound.texture)?;
+        first_use(pack, index).then_some(path)
+    })
+}
+
+struct Body {
+    path: &'static str,
+    cells: [u32; 2],
+    color: [u8; 3],
+}
+
+impl Body {
+    fn size(&self) -> [u32; 2] {
+        self.cells.map(|cells| cells * DISC_SIDE)
+    }
+}
+
+fn bodies(pack: &Pack) -> &'static [Body] {
+    if !pack.scene.contains_key(&SceneSlot::SkyTextured) {
+        return &[];
+    }
+    &[
+        Body {
+            path: "environment/sun",
+            cells: [1, 1],
+            color: [255, 250, 220],
+        },
+        Body {
+            path: "environment/moon_phases",
+            cells: [4, 2],
+            color: [200, 205, 215],
+        },
+    ]
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn resource_paths(pack: &Pack) -> Vec<String> {
+    let mut paths = std::collections::BTreeSet::new();
+    paths.extend(game_files(pack).flatten());
+    paths.extend(bodies(pack).iter().map(|body| body.path));
+    paths.into_iter().map(str::to_owned).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn game_texture_bytes(pack: &Pack, source: Option<&Arc<ResourcePackSource>>) -> u64 {
+    let bytes = |path: &str| {
+        let texture = source?.pack().get_texture(path)?;
+        Some(texture.pixels.len() as u64)
+    };
+    let files = game_files(pack).flatten().filter_map(bytes).sum::<u64>();
+    let sky = bodies(pack).iter().map(|body| {
+        bytes(body.path).unwrap_or_else(|| {
+            let [width, height] = body.size();
+            u64::from(width * height * 4)
+        })
+    });
+    files + sky.sum::<u64>()
+}
+
 /// Textures from the resource pack that a scene was meshed with.
 pub(super) struct GameTextures {
     pack: Option<Arc<ResourcePackSource>>,
@@ -587,53 +768,49 @@ pub(super) struct GameTextures {
     pub bodies: Vec<wgpu::TextureView>,
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for GameTextures {
+    fn drop(&mut self) {
+        for view in self.files.iter().flatten().chain(&self.bodies) {
+            view.texture().destroy();
+        }
+    }
+}
+
 impl GameTextures {
-    /// Without a resource pack the bundled one is read.
+    /// On the web the mesh worker supplies just the files requested by the pack.
     pub(super) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shaders: &Pack,
-        with_bodies: bool,
         pack: Option<&Arc<ResourcePackSource>>,
     ) -> Self {
-        let path = |origin: &TextureOrigin| match origin {
-            TextureOrigin::Resource { path } => path
-                .strip_prefix("textures/")?
-                .strip_suffix(".png")
-                .map(str::to_owned),
-            _ => None,
-        };
-        let paths: Vec<Option<String>> = shaders
-            .textures
-            .iter()
-            .map(|bound| path(&bound.texture))
-            .collect();
-        let is_needed = with_bodies || paths.iter().any(Option::is_some);
-        let source = pack
-            .cloned()
-            .or_else(|| is_needed.then(vanilla_pack).and_then(Result::ok));
+        let paths = game_files(shaders);
+        let bodies = bodies(shaders);
+        #[cfg(not(target_arch = "wasm32"))]
+        let bundled = (pack.is_none()
+            && (!bodies.is_empty() || paths.clone().any(|path| path.is_some())))
+        .then(vanilla_pack)
+        .and_then(Result::ok);
+        #[cfg(not(target_arch = "wasm32"))]
+        let source = pack.or(bundled.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        let source = pack;
         let load = |path: &str| {
-            let texture = source.as_ref()?.pack().get_texture(path)?;
+            let texture = source?.pack().get_texture(path)?;
             let size = [texture.width, texture.height];
             Some(image(device, queue, path, size, &texture.pixels))
         };
-        let body = |path: &str, cells: [u32; 2], color: [u8; 3]| {
-            load(path).unwrap_or_else(|| {
-                let size = cells.map(|cells| cells * DISC_SIDE);
-                image(device, queue, path, size, &disc(cells, color))
+        let body = |body: &Body| {
+            load(body.path).unwrap_or_else(|| {
+                let pixels = disc(body.cells, body.color);
+                image(device, queue, body.path, body.size(), &pixels)
             })
         };
         Self {
             pack: pack.cloned(),
-            files: paths.iter().map(|path| load(path.as_deref()?)).collect(),
-            bodies: if with_bodies {
-                vec![
-                    body("environment/sun", [1, 1], [255, 250, 220]),
-                    body("environment/moon_phases", [4, 2], [200, 205, 215]),
-                ]
-            } else {
-                Vec::new()
-            },
+            files: paths.map(|path| load(path?)).collect(),
+            bodies: bodies.iter().map(body).collect(),
         }
     }
 

@@ -731,10 +731,12 @@ mod tests {
             &mat4(&uniforms, "gbufferModelView"),
         );
         let eye = vec3(&uniforms, "cameraPosition");
+        let frame = camera.frame_camera(false);
         for point in corners(LOW, HIGH) {
             let player = sub3(add3(point, [0.5; 3]), eye);
             let [x, y, depth] = project(&matrix, player);
-            assert_near(&[x, y], &camera.project(point), 1e-4);
+            let [u, v, _] = project(&frame.view_projection, add3(point, frame.offset));
+            assert_near(&[x, y], &[u, v], 1e-4);
             assert!((-1.0..=1.0).contains(&depth), "{point:?} at depth {depth}");
         }
     }

@@ -14,17 +14,15 @@ use rune_kit::{
 use crate::app::{App, Page, Preview};
 use crate::formats;
 use crate::icons::Icon;
-use crate::layer_rail::RAIL_INSET;
 use crate::materials::number;
 use crate::materials_ui;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
 use crate::resources::{DIMENSIONS, dimension_name};
-use crate::section;
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
 use crate::viewer_ui::{
-    drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry, welcome_emblem,
+    drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry, toast_right, welcome_emblem,
 };
 use crate::viewport::{self, control_divider, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
@@ -951,11 +949,7 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     let mut region = ToastRegion::new();
     let mut width: f32 = 320.0;
     if s.page == Page::Viewer && s.active.is_some() {
-        let right = if matches!(s.preview, Preview::Ready(_)) && s.rail().is_some() {
-            FRAME_INSET + RAIL_INSET + section::RAIL_WIDTH + 8.0
-        } else {
-            32.0
-        };
+        let right = toast_right(cx, 32.0);
         width = width.min(cx.window_width() - window_sidebar(s, cx).shown_width() - right - 8.0);
         region = region.pin(None, None, Some(right), Some(56.0));
     }

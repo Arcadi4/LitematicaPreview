@@ -51,6 +51,16 @@ pub(crate) fn overlay_fade() -> Transition {
     }
 }
 
+pub(crate) fn toast_right(cx: &Cx<App>, inset: f32) -> f32 {
+    if let Some((left, bottom)) = cx.layout_with("section-rail", |r| (r[0], r[1] + r[3]))
+        && let Some(top) = cx.layout_with("toast-region", |r| r[1])
+        && top < bottom + CAPTION_INSET
+    {
+        return cx.window_width() - left + CAPTION_INSET;
+    }
+    inset
+}
+
 pub(crate) fn toast_entry(toast: El) -> El {
     toast.transition(overlay_fade()).animated_changes()
 }

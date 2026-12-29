@@ -16,15 +16,16 @@ use crate::materials_ui;
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
 use crate::section;
-use crate::viewer_ui::{drop_overlay, liquid_items, stage_rail, toast_entry, welcome_emblem};
+use crate::viewer_ui::{
+    drop_overlay, liquid_items, stage_rail, toast_entry, toast_right, welcome_emblem,
+};
 use crate::viewport::{self, CAPTION_INSET, control_divider, viewport_overlay};
 use crate::web::io;
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
     let kit = Kit::neutral(s.preferences.theme.is_dark(cx.system_dark()));
-    let width = cx.window_width();
-    let mut layers = vec![toasts(s, &kit, width)];
+    let mut layers = vec![toasts(s, cx, &kit)];
     let content = if s.info.is_some() {
         stage(s, cx, &kit, &mut layers)
     } else {
@@ -461,13 +462,9 @@ fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     menu.build(kit, layers)
 }
 
-fn toasts(s: &App, kit: &Kit, width: f32) -> El {
-    let right = if show_rail(s, width) && s.rail().is_some() {
-        RAIL_INSET + section::RAIL_WIDTH + 8.0
-    } else {
-        16.0
-    };
-    let width = (width - right - 16.0).min(320.0);
+fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
+    let right = toast_right(cx, 16.0);
+    let width = (cx.window_width() - right - 16.0).min(320.0);
     let bottom = if s.info.is_some() { 56.0 } else { 16.0 };
     let mut region = ToastRegion::new().pin(None, None, Some(right), Some(bottom));
     let entry = |toast: Toast| toast_entry(toast.build(kit));

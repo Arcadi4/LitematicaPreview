@@ -1,5 +1,5 @@
 // The viewer cannot draw until its WASM has arrived. This device only owns the loading mark.
-export async function lightEmblem(canvas, download, signal) {
+export async function lightEmblem(canvas, signal) {
   const [adapter, source] = await Promise.all([
     navigator.gpu.requestAdapter({ powerPreference: "low-power" }),
     fetch("./emblem.wgsl", { signal }).then(response => {
@@ -28,7 +28,7 @@ export async function lightEmblem(canvas, download, signal) {
     if (signal.aborted) return;
     const ctx = canvas.getContext("webgpu");
     // Supersample the fine bevels even on a 1x display.
-    canvas.width = canvas.height = 576;
+    canvas.width = canvas.height = 320;
     ctx.configure({ device, format, alphaMode: "premultiplied" });
     const uniform = () => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const globals = uniform();
@@ -42,33 +42,31 @@ export async function lightEmblem(canvas, download, signal) {
       ],
     });
     const motion = matchMedia("(prefers-reduced-motion: reduce)");
-    const params = new Float32Array([-55, -45, 0, 0]);
+    const scheme = matchMedia("(prefers-color-scheme: dark)");
+    const theme = document.documentElement.style.colorScheme;
+    const params = new Float32Array([-60, -64, 0, 0]);
     const start = performance.now();
     let pointer;
     let last = -Infinity;
-    let previous = -1;
     window.addEventListener("pointermove", event => {
+      if (motion.matches) return;
       const rect = canvas.getBoundingClientRect();
       const x = (event.clientX - rect.left) / rect.width - 0.5;
       const y = (event.clientY - rect.top) / rect.height - 0.5;
-      pointer = Math.hypot(x, y) < 0.44 ? [x * 240, y * 240] : null;
+      pointer = Math.hypot(x, y) < 0.55 ? [x * 170, y * 120 - 35] : null;
     }, { signal });
     document.addEventListener("pointerleave", () => { pointer = null; }, { signal });
     function draw(now) {
       if (signal.aborted) return;
-      frame = requestAnimationFrame(draw);
+      if (!motion.matches) frame = requestAnimationFrame(draw);
       if (now - last < 30) return;
-      const filled = Math.max(0, download.position);
-      if (motion.matches && previous === filled && params[2] === 0) return;
-      const t = motion.matches ? 0 : (now - start) / 1000;
-      const approach = motion.matches ? 1 : 1 - Math.exp((last - now) / 110);
-      const x = motion.matches ? -55 : pointer?.[0] ?? 66 * Math.sin(t * 0.85 - 1);
-      const y = motion.matches ? -45 : pointer?.[1] ?? -64 * Math.cos(t * 0.85 - 1);
+      const t = (now - start) / 1000;
+      const approach = motion.matches ? 1 : 1 - Math.exp((last - now) / 240);
+      const x = motion.matches ? -60 : pointer?.[0] ?? 72 * Math.sin(t * 0.65 - 1);
+      const y = motion.matches ? -64 : pointer?.[1] ?? -64;
       params[0] += (x - params[0]) * approach;
       params[1] += (y - params[1]) * approach;
-      params[2] = t;
-      params[3] += (filled - params[3]) * approach;
-      previous = filled;
+      params[2] = Number(theme ? theme === "dark" : scheme.matches);
       last = now;
       device.queue.writeBuffer(light, 0, params);
       const encoder = device.createCommandEncoder();
@@ -82,6 +80,13 @@ export async function lightEmblem(canvas, download, signal) {
       device.queue.submit([encoder.finish()]);
       canvas.hidden = false;
     }
+    function refresh() {
+      cancelAnimationFrame(frame);
+      last = -Infinity;
+      draw(performance.now());
+    }
+    motion.addEventListener("change", refresh, { signal });
+    scheme.addEventListener("change", refresh, { signal });
     draw(start);
     device.lost.then(() => {
       cancelAnimationFrame(frame);

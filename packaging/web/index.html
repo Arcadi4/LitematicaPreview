@@ -80,8 +80,8 @@
       }
       #startup .mark {
         position: relative;
-        height: clamp(88px, 24vh, 168px);
-        margin-bottom: clamp(14px, 4vh, 32px);
+        height: clamp(72px, 14vh, 92px);
+        margin-bottom: 22px;
       }
       #startup .mark > * {
         position: absolute;
@@ -96,11 +96,11 @@
       #startup h1 {
         margin: 0;
         color: var(--text);
-        font-size: 22px;
-        line-height: 28px;
+        font-size: 20px;
+        line-height: 26px;
         font-weight: 600;
       }
-      #startup p { margin: 8px 0 0; }
+      #startup p { margin: 6px 0 0; }
       #startup button {
         margin: 12px auto 0;
         padding: 6px 20px;
@@ -139,22 +139,19 @@
         gap: 6px;
       }
       #percent {
-        color: color-mix(in srgb, var(--ink) 75%, var(--text));
-        font-weight: 600;
         font-variant-numeric: tabular-nums;
       }
       #percent:empty { display: none; }
       /* Rune Kit's Soft Radar, visible before the WASM runtime is available. */
       @property --sweep { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
       @keyframes radar { to { --sweep: 360deg; } }
-      #status.busy::before {
+      #startup:has(canvas[hidden]) #status.busy::before {
         content: "";
         flex: none;
         width: 20px;
         height: 20px;
-        color: var(--ink);
         background: radial-gradient(circle, currentColor 1.5px, transparent 2px),
-          conic-gradient(from var(--sweep), #307dee33 50%, currentColor 96%, #307dee33);
+          conic-gradient(from var(--sweep), transparent 20%, currentColor 96%, transparent);
         mask: radial-gradient(circle, black 1px, transparent 1.6px) 0 0 / 4px 4px;
       }
       @media (prefers-reduced-motion: no-preference) {
@@ -320,7 +317,7 @@
       } else {
         const controller = new AbortController();
         import("./emblem.js")
-          .then(({ lightEmblem }) => lightEmblem(startup.querySelector("canvas"), download, lighting.signal))
+          .then(({ lightEmblem }) => lightEmblem(startup.querySelector("canvas"), lighting.signal))
           .catch(error => {
             if (!lighting.signal.aborted) console.warn("Loading material unavailable:", error);
           });

@@ -7,6 +7,8 @@
     <base href="./assets/__ASSET_HASH__/">
     <title>Litematica Preview</title>
     <link rel="icon" href="./app.ico">
+    <link rel="modulepreload" href="./emblem.js">
+    <link rel="preload" href="./emblem.wgsl" as="fetch" crossorigin>
     <script>
       // Match Rune's first supported language and script before WASM is available.
       function startupLanguage(saved) {
@@ -83,16 +85,16 @@
         height: clamp(72px, 14vh, 92px);
         margin-bottom: 22px;
       }
-      #startup .mark > * {
+      #startup canvas {
         position: absolute;
+        height: 175%;
+        width: auto;
         top: 50%;
         left: 50%;
         transform: translate(-50%, -50%);
         pointer-events: none;
       }
-      #startup canvas { height: 175%; width: auto; }
-      #startup canvas:not([hidden]) + img { visibility: hidden; }
-      #startup.failed .mark { height: 56px; margin-bottom: 16px; }
+      #startup.failed .mark { display: none; }
       #startup h1 {
         margin: 0;
         color: var(--text);
@@ -169,7 +171,6 @@
       <section>
         <div class="mark" aria-hidden="true">
           <canvas hidden></canvas>
-          <img src="./app.ico" alt="" width="56" height="56">
         </div>
         <h1>Litematica Preview</h1>
         <progress id="download"></progress>

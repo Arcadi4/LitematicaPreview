@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
+import { shaderPack } from "./shader-fixture.mjs";
 
 const root = join(import.meta.dirname, "../../target/web");
 const types = {
@@ -24,10 +25,16 @@ let finishViewer;
 let pack;
 let packMode = "progress";
 let requests = 0;
+let viewerRequests = 0;
+const compilerRequests = [];
 const server = createServer((request, response) => {
   const path = new URL(request.url, "http://localhost").pathname;
   const file = path === "/" ? "index.html" : path;
   const isPack = file.endsWith("/pack.zip");
+  if (file.endsWith("/viewer_bg.wasm")) viewerRequests++;
+  if (/\/(?:shader-worker\.js|glslang\.(?:js|wasm))$/.test(file)) compilerRequests.push(file);
+  // Count real worker fetches even when Chromium would reuse the HTTP cache.
+  if (file.endsWith(".wasm")) response.setHeader("Cache-Control", "no-store");
   if (isPack) {
     requests++;
     if (packMode === "error") return response.writeHead(503).end();
@@ -79,14 +86,15 @@ function different(a, b) {
   return count;
 }
 
-async function frame(page, description, previous, region = clip) {
+async function frame(page, description, previous, { region = clip, matches } = {}) {
   const deadline = Date.now() + 20_000;
   do {
     const { data } = PNG.sync.read(await page.screenshot({ clip: region }));
     // A blank canvas or a smooth sky has no sharp edges. After an orbit or
     // material change at least 2% of the center must also change visibly.
     if (different(data, data.subarray(4)) > 100 &&
-        (!previous || different(data, previous) > region.width * region.height * 0.02)) {
+        (!previous || different(data, previous) > region.width * region.height * 0.02) &&
+        (!matches || matches(data))) {
       console.log(description);
       return data;
     }
@@ -131,10 +139,9 @@ async function startViewer(page, halfway) {
   await page.locator("#startup").waitFor({ state: "detached" });
 }
 
-async function chooseFile(page, trigger, file) {
-  const chooser = page.waitForEvent("filechooser");
-  await trigger.click({ force: true });
-  await (await chooser).setFiles(file);
+async function fileChooser(page, trigger) {
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), trigger.click({ force: true })]);
+  return chooser;
 }
 
 async function failedReplacement(page) {
@@ -155,7 +162,8 @@ async function failedReplacement(page) {
   const viewer = page.locator('[role="document"]');
   const textures = button(viewer, "Textures");
   await textures.click({ force: true });
-  await chooseFile(page, viewer.getByRole("menuitem", { name: "Open texture pack…" }), "assets/pack.zip");
+  const chooser = await fileChooser(page, viewer.getByRole("menuitem", { name: "Open texture pack…" }));
+  await chooser.setFiles("assets/pack.zip");
   const applying = page.getByRole("status", { name: "Applying textures…", exact: true });
   await applying.waitFor({ state: "attached" });
   await page.waitForFunction(() => window.chunkHeld() || document.querySelector('[role="alert"][aria-label]'));
@@ -212,7 +220,8 @@ async function failedStream(page, previous) {
 
 async function retryReplacement(page) {
   await page.evaluate(() => window.holdChunks());
-  await chooseFile(page, button(page, "Open File…"), `fixtures/demos/${cottage}`);
+  const chooser = await fileChooser(page, button(page, "Open File…"));
+  await chooser.setFiles(`fixtures/demos/${cottage}`);
   await page.waitForFunction(() => window.chunkHeld());
   await page.evaluate(() => window.failChunks("worker"));
   await button(page, "Retry").waitFor();
@@ -262,6 +271,52 @@ async function spectator(page) {
   }
   await button(page, "Leave spectator").click({ force: true });
   await button(page, "Home").waitFor();
+}
+
+async function shaders(page) {
+  const viewer = page.locator('[role="document"]');
+  const trigger = button(viewer, "Shaders");
+  const active = trigger.and(page.locator('[aria-pressed="true"]'));
+  const choose = async () => {
+    await trigger.click({ force: true });
+    return fileChooser(page, viewer.getByRole("menuitem", { name: "Open shader pack…" }));
+  };
+  const magenta = data => {
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] > 90 && data[i + 1] < 35 && data[i + 2] > 90) count++;
+    }
+    return count / (data.length / 4);
+  };
+  const tinted = { matches: data => magenta(data) > 0.05 };
+  const normal = { matches: data => magenta(data) < 0.005 };
+  await scene(page, "textures");
+  const before = await frame(page, "Textured cottage before shaders", undefined, normal);
+  const first = await choose();
+  assert.deepEqual(compilerRequests, [], "compiler fetched before selecting a shader pack");
+  await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)"));
+  await active.or(alert(page)).first().waitFor({ state: "attached" });
+  if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
+  const shaded = await frame(page, "Shader turned the cottage magenta", before, tinted);
+
+  const replacement = await choose();
+  await replacement.setFiles(shaderPack("broken.zip", "unknownPigment"));
+  await alert(page).waitFor({ state: "attached" });
+  assert.match(await alert(page).ariaSnapshot(), /gbuffers_terrain.*unknownPigment/i);
+  await button(page, "Close").click({ force: true });
+  await alert(page).waitFor({ state: "detached" });
+  await page.mouse.move(512, 352);
+  await page.mouse.down();
+  await page.mouse.move(656, 372, { steps: 8 });
+  await page.mouse.up();
+  const rotated = await frame(page, "Orbit retained the shader after a compile error", shaded, tinted);
+
+  await trigger.click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Remove shader pack" }).click({ force: true });
+  await active.waitFor({ state: "detached" });
+  await frame(page, "Removing the shader restored normal colors", rotated, normal);
+  assert.equal(compilerRequests.filter(file => file.endsWith(".wasm")).length, 1,
+    "expected one compiler download across shader selections");
 }
 
 async function materials(page) {
@@ -389,7 +444,7 @@ async function smoke(page) {
   await toast.waitFor({ state: "attached" });
   assert.equal(requests, 1, "expected textures to download on the home screen");
   // Rune exposes bounds before the staggered entrance paints a tappable button.
-  await frame(page, "Example visible after startup", undefined, await demo.boundingBox());
+  await frame(page, "Example visible after startup", undefined, { region: await demo.boundingBox() });
   await demo.click({ force: true });
   const building = page.getByRole("status", { name: "Building preview…", exact: true });
   await building.waitFor({ state: "attached" });
@@ -495,9 +550,11 @@ async function smoke(page) {
     await building.waitFor({ state: "detached" });
     await frame(page, `Reopened cottage at ${width}px`, blocks);
   }
+  await shaders(page);
   await materials(page);
   assert.equal(await alert(page).count(), 0);
   assert.equal(requests, 1, "expected a single texture download");
+  assert.equal(viewerRequests, 1, "workers should reuse the downloaded viewer module");
   assert.deepEqual(errors, []);
 }
 

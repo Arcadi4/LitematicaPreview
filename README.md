@@ -29,6 +29,8 @@ A free desktop app that works offline, with Minecraft's textures included. It op
 
 The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. Your file stays on your device. You can rotate the build while textures download. Blocks use Nucleation's colors until the textures are ready. For world previews and shader packs, use the desktop app.
 
+Choose **Textures** to open a local `.zip` texture pack for this session. In the viewer, choose **Textures → Remove texture pack** to switch back to Minecraft’s textures.
+
 Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
 ## Features

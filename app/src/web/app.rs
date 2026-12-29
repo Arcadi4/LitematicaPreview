@@ -156,6 +156,15 @@ enum Presentation {
     Textures,
 }
 
+// While a replacement streams, the committed file and GPU scene stay in
+// active and displayed. Only the interactive view needs to move aside.
+struct PreviousView {
+    camera: Camera,
+    info: Option<PreviewInfo>,
+    bounds: Option<Bounds>,
+    materials: Materials,
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
@@ -185,6 +194,7 @@ pub(crate) struct App {
     loader: Loader,
     active: Option<LocalFile>,
     pending: Option<LocalFile>,
+    previous_view: Option<PreviousView>,
     retry_file: Option<LocalFile>,
     overlay: Option<LocalFile>,
     pending_overlay: Option<LocalFile>,
@@ -230,6 +240,7 @@ impl App {
             loader: Loader::new(),
             active: None,
             pending: None,
+            previous_view: None,
             retry_file: None,
             overlay: None,
             pending_overlay: None,
@@ -282,7 +293,12 @@ impl App {
     }
 
     pub(crate) fn name(&self) -> Option<&str> {
-        self.active.as_ref().map(|file| file.name.as_str())
+        let file = if self.previous_view.is_some() {
+            &self.pending
+        } else {
+            &self.active
+        };
+        file.as_ref().map(|file| file.name.as_str())
     }
 
     pub(crate) fn open_demo(&mut self, demo: Demo) {
@@ -328,6 +344,7 @@ impl App {
         self.materials = Materials::default();
         self.active = None;
         self.pending = None;
+        self.previous_view = None;
         self.presentation = Presentation::Incomplete;
         self.loading = false;
         self.dismiss();
@@ -403,9 +420,6 @@ impl App {
 
     fn rebuild(&mut self) {
         self.discard_build();
-        if self.loading && self.active.is_some() && self.presentation == Presentation::Incomplete {
-            self.presentation = Presentation::Interrupted;
-        }
         let file = self.pending.as_ref().or(self.active.as_ref());
         let Some(file) = file else { return };
         self.materials.interrupt();
@@ -434,17 +448,16 @@ impl App {
 
     fn discard_build(&mut self) {
         if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
-            // A superseded stream may already be the document on screen.
-            if gpu.displayed.is_none()
-                && gpu
-                    .building
-                    .as_ref()
-                    .is_some_and(LiveScene::has_visible_batch)
-            {
-                gpu.displayed = gpu.building.take();
-            } else {
-                gpu.building = None;
-            }
+            gpu.building = None;
+        }
+        if let Some(view) = self.previous_view.take() {
+            self.stop_flying();
+            self.clear_section_input();
+            self.camera = view.camera;
+            self.camera.set_grid(self.grid);
+            self.info = view.info;
+            self.bounds = view.bounds;
+            self.materials = view.materials;
         }
     }
 
@@ -600,19 +613,18 @@ impl App {
         let mut slot = self.gpu.borrow_mut();
         let gpu = slot.as_mut().unwrap();
         gpu.attach(batch)?;
-        // Keep the complete color scene visible during a texture-only rebuild.
-        if !batch.parts.is_empty()
-            && let Some(file) = self.pending.take()
-        {
+        if self.pending.is_some() && !batch.parts.is_empty() && self.previous_view.is_none() {
             let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
-            gpu.displayed = None;
             drop(slot);
-            self.active = Some(file);
             self.language_menu.close();
-            self.materials = Materials::default();
-            self.presentation = Presentation::Incomplete;
             self.stop_flying();
-            self.reset_camera();
+            self.clear_section_input();
+            self.previous_view = Some(PreviousView {
+                camera: std::mem::replace(&mut self.camera, Camera::new()),
+                info: self.info.take(),
+                bounds: self.bounds.take(),
+                materials: std::mem::take(&mut self.materials),
+            });
             self.camera
                 .set_orthographic(self.preferences.schematic_orthographic);
             self.camera.set_grid(self.grid);
@@ -622,7 +634,7 @@ impl App {
                 max,
                 ..batch.info
             });
-        } else if gpu.displayed.is_none()
+        } else if self.previous_view.is_some()
             && let Some(info) = &mut self.info
         {
             info.triangle_count += batch.info.triangle_count;
@@ -641,6 +653,10 @@ impl App {
             };
             scene.finish(&info);
             gpu.displayed = Some(scene);
+        }
+        if let Some(file) = self.pending.take() {
+            self.active = Some(file);
+            self.previous_view = None;
         }
         if self
             .info
@@ -668,12 +684,21 @@ impl App {
     ) -> Option<(wgpu::TextureView, bool)> {
         let mut slot = self.gpu.borrow_mut();
         let gpu = slot.as_mut()?;
-        let scene = gpu.displayed.as_mut().or(gpu.building.as_mut())?;
+        let scene = if self.previous_view.is_some() {
+            gpu.building.as_mut()
+        } else {
+            gpu.displayed.as_mut().or(gpu.building.as_mut())
+        }?;
         self.camera.resize(width, height);
         gpu.size = Some(size);
         match scene.encode(encoder, size, &self.camera) {
             Ok(frame) => Some(frame),
             Err(error) => {
+                if self.previous_view.is_some() {
+                    drop(slot);
+                    self.fail(Failure::Model, error.to_string());
+                    return None;
+                }
                 gpu.displayed = None;
                 let message = error.to_string();
                 // The scene that failed may already be getting replaced. Its
@@ -694,6 +719,9 @@ impl App {
     }
 
     pub(crate) fn preview_drawn(&mut self) {
+        if self.previous_view.is_some() {
+            return;
+        }
         let Presentation::FirstFrame { textured } = self.presentation else {
             return;
         };
@@ -711,8 +739,19 @@ impl App {
         }
     }
 
+    pub(crate) fn can_capture(&self) -> bool {
+        !self.capturing
+            && !self.loading
+            && self.previous_view.is_none()
+            && self
+                .gpu
+                .borrow()
+                .as_ref()
+                .is_some_and(|gpu| gpu.displayed.is_some())
+    }
+
     pub(crate) fn capture(&mut self) {
-        if self.capturing {
+        if !self.can_capture() {
             return;
         }
         let job = {
@@ -750,6 +789,10 @@ impl App {
     fn reset_camera(&mut self) {
         self.camera = Camera::new();
         self.bounds = None;
+        self.clear_section_input();
+    }
+
+    fn clear_section_input(&mut self) {
         self.section_drag = None;
         self.section_hover = false;
         self.section_entry = None;

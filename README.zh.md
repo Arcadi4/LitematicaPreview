@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
 
-**[下载 Windows、macOS 和 Linux 版](https://github.com/Arcadi4/LitematicaPreview/releases)**
+**[下载 Windows、macOS 和 Linux 版](https://github.com/Arcadi4/LitematicaPreview/releases)** · **[在浏览器中打开](https://litematica.arcadia.moe/)**
 
 [功能](#功能) · [安装](#安装) · [操作](#操作) · [限制](#限制)
 
@@ -27,13 +27,21 @@
 
 免费的桌面应用，可以离线使用，自带 Minecraft 原版材质。支持 `.litematic`、`.schem`、`.schematic`、`.nbt`、`.snbt`、`.mcstructure`、`.nusn` 文件，以及 Java 版世界（`.mca`）。
 
+[网页版](https://litematica.arcadia.moe/)需要支持 WebGPU 的浏览器。可以先试试**中世纪小屋**，也可以打开自己的投影。预览一出现就能旋转、缩放，不用等 Minecraft 材质下载完。材质就绪前，方块先用 Nucleation 提供的颜色显示。文件仅在本机处理。要打开世界存档，请使用桌面版。
+
+选择 **材质**，即可在本次会话中使用本地 `.zip` 材质包。在预览界面选择 **材质 → 移除材质包**，即可恢复 Minecraft 原版材质。
+
+打开投影后，选择 **光影 → 打开光影包…**，即可在本次会话中使用本地 `.zip` 光影包（不超过 128 MiB）。浏览器只在选定光影包后才下载编译器，在本机编译光影包。网页版光影仅在主世界的透视视角下生效。受设备的 WebGPU 限制，部分选项可能会被禁用，光影包也可能无法加载。选择 **光影 → 移除光影包** 可恢复内置光照。
+
+点击方块数量可查看整个投影的方块清单，包括隐藏层。按名称或方块 ID 搜索后，选择 **复制清单**，即可将当前显示的行粘贴到电子表格。选择 **首页** 可返回示例列表。首页的语言菜单默认跟随浏览器，也可以手动选择 English 或简体中文。
+
 ## 功能
 
 ### 加载光影包
 
 用 Iris 或 OptiFine 光影包渲染你的建筑。上图使用的是 Photon。在主世界中，拖动预览区的时间滑块即可改变光照。流式加载的主世界即使不使用光影包，也能单独调整时间。
 
-可在应用内从 Modrinth 下载 Photon、Complementary、BSL 等推荐光影包，也可导入 ZIP 文件。选中光影包后，它会在透视视角下生效。
+在桌面版中，可从 Modrinth 下载 Photon、Complementary、BSL 等推荐光影包，也可导入 ZIP 文件。选中光影包后，它会在透视视角下生效。
 
 在预览区的维度菜单中切换主世界、下界或末地，查看同一投影在不同维度下的效果。每个标签页都会记住各自的维度。
 
@@ -127,7 +135,7 @@ brew install --cask Arcadi4/tap/litematica-preview
 
 - 不能编辑或转换投影。
 - 世界必须来自 Java 版。基岩版支持 `.mcstructure` 文件。
-- 推荐的光影包目前只在 macOS 上测试过。其他光影包的画面可能不正常。
+- 桌面版推荐的光影包目前只在 macOS 上测试过。其他光影包的画面可能不正常。
 - 使用光影包时，远处的方块可能隐入雾中，也没有天气效果。彩色方块光需要在 macOS 上使用 Photon。
 
 ## 从源代码构建
@@ -138,6 +146,56 @@ brew install --cask Arcadi4/tap/litematica-preview
 just dev      # run the app
 just preview  # optimized build
 just check    # formatting, lints and tests
+```
+
+### 网页版
+
+添加 WebAssembly 目标，并安装与 `Cargo.lock` 中版本一致的 `wasm-bindgen` 命令行工具。本地服务器需要 Python 3。
+
+```bash
+rustup target add wasm32-unknown-unknown
+version=$(awk -F '"' '/^name = "wasm-bindgen"$/ { getline; print $2; exit }' Cargo.lock)
+cargo install wasm-bindgen-cli --locked --version "=$version"
+just dev-web
+```
+
+打开 <http://127.0.0.1:8080/>。WebGPU 需要安全上下文，请使用 localhost 或 HTTPS，不要直接打开 `file:` 地址。`just package-web` 只在 `target/web` 中生成静态网站，不启动服务器。
+
+首次构建网页版时，`curl` 会从 GitHub 下载指定版本的 glslang，缓存到 `target/<release-tag>/`。每次构建都会按 [SHA256SUMS](packaging/glslang/SHA256SUMS) 校验 `glslang.js`、`glslang.wasm` 和 `LICENSE`，通过 `LP_GLSLANG_DIR` 指定的本地文件也不例外。
+
+如需从源码构建 glslang，先激活 emsdk 4.0.23，再运行：
+
+```bash
+bash packaging/glslang/build.sh "$PWD/target/glslang"
+LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
+```
+
+升级 `glslang-sys` 时，将 `Cargo.lock` 中的版本和校验值同步到[构建脚本](packaging/glslang/build.sh)。修改构建配方后，重新构建，在输出目录中运行 `shasum -a 256 glslang.js glslang.wasm LICENSE`，用结果更新 `packaging/glslang/SHA256SUMS`。在 GitHub 上用新标签发布这三个文件，并将 [compiler.rs](xtask/src/web/compiler.rs) 中的 `RELEASE` 设为该标签。
+
+如需在浏览器中做冒烟测试，先构建网站，再用 Node.js 24 运行：
+
+```bash
+npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
+npx playwright install --no-shell chromium
+node packaging/web/smoke.mjs
+```
+
+### 部署网页版
+
+[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) 监听 `Arcadi4/LitematicaPreview` 的 `main` 分支，将查看器和光影编译器一起部署为一个静态网站。服务器不编译光影包。桌面版独立发布。拉取请求不会触发部署，GitHub Actions 无需配置网站部署凭据。
+
+将 `litematica-preview` Worker 的工作目录设为仓库根目录，关闭预览构建，并使用以下设置：
+
+| 设置 | 命令 |
+| --- | --- |
+| 构建 | `bash packaging/web/build.sh` |
+| 部署 | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+
+[Worker 配置](packaging/web/cloudflare.config.ts) 指定的自定义域名为 `litematica.arcadia.moe`。如需在本地检查静态资源而不发布，运行：
+
+```bash
+just package-web
+(cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web --dry-run)
 ```
 
 ## 致谢

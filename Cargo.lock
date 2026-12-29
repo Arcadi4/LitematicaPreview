@@ -1383,9 +1383,9 @@ dependencies = [
 
 [[package]]
 name = "litematica-preview-core"
-version = "0.5.2"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9604aef7f77f694122c6eab3c68f4ee17498c33cb24c38edd82e7a2d337fcfbf"
+checksum = "f2fb3e627ef24bbf62fd92d61874b7a1dba6229fa3b298bee85fd9d2b8ed0a55"
 dependencies = [
  "flate2",
  "image",

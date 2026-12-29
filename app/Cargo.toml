@@ -70,7 +70,7 @@ image = { version = "0.25", default-features = false, features = [
 pollster = "1"
 parking_lot = "0.13"
 uuid = { version = "1", features = ["v4"] }
-litematica-preview-core = "0.5.1"
+litematica-preview-core = "0.5.7"
 litematica-shaderpack = { path = "../shaderpack" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 wincode = { version = "0.6", features = ["derive"] }

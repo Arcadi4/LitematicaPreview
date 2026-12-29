@@ -397,12 +397,8 @@ fn decode_stream<const LIVE: bool, T>(
     let result = catch_unwind(AssertUnwindSafe(|| {
         options.validate()?;
         progress("decode", 0, 0);
-        let data = source.read(&current)?;
+        let mut source = decode_source(source, &limits, options, &current)?;
         let pack = packs.resolve(layers, &current)?;
-        let mut source =
-            litematica_preview_core::decode_with_options(&data, &limits, options, &current)
-                .map_err(|error| error.to_string())?;
-        drop(data);
         if source.block_count() == 0 {
             return Err(t!("preview.schematic.no_blocks").into());
         }
@@ -505,6 +501,29 @@ fn decode_stream<const LIVE: bool, T>(
     result.unwrap_or_else(|panic| Err(panic_message(panic)))
 }
 
+fn decode_source(
+    source: &Source,
+    limits: &DecodeLimits,
+    options: PreviewOptions,
+    current: &impl Fn() -> Result<(), String>,
+) -> Result<litematica_preview_core::DecodedSchematic, String> {
+    if let Source::File(path) = source
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("litematic"))
+    {
+        let (file, _) = open_file(path, t!("preview.file.schematic"))?;
+        if let Some(decoded) =
+            litematica_preview_core::decode_litematic_reader(file, limits, options, current)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(decoded);
+        }
+    }
+    litematica_preview_core::decode_with_options(&source.read(current)?, limits, options, current)
+        .map_err(|error| error.to_string())
+}
+
 /// Foreground previews keep the historical representation limits.
 pub fn decode_limits() -> DecodeLimits {
     DecodeLimits {
@@ -560,13 +579,8 @@ pub(crate) fn read_resource_pack(
     )
 }
 
-fn read_file(
-    path: &Path,
-    kind: &str,
-    max_bytes: u64,
-    current: impl Fn() -> Result<(), String>,
-) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|error| {
+fn open_file(path: &Path, kind: &str) -> Result<(File, u64), String> {
+    let file = File::open(path).map_err(|error| {
         t!(
             "preview.file.open_failed",
             path = path.display(),
@@ -583,6 +597,16 @@ fn read_file(
     if !metadata.is_file() {
         return Err(t!("preview.file.not_file", kind = kind));
     }
+    Ok((file, metadata.len()))
+}
+
+fn read_file(
+    path: &Path,
+    kind: &str,
+    max_bytes: u64,
+    current: impl Fn() -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let (mut file, len) = open_file(path, kind)?;
     let too_large = || {
         t!(
             "preview.file.too_large",
@@ -590,7 +614,7 @@ fn read_file(
             mb = max_bytes / (1024 * 1024)
         )
     };
-    if metadata.len() > max_bytes {
+    if len > max_bytes {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
@@ -726,6 +750,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn litematic_file_previews_accept_misnamed_schematics() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = std::env::temp_dir().join(format!("{}.LITEMATIC", uuid::Uuid::new_v4()));
+        std::fs::copy(root.join("../fixtures/formats/Sponge.schem"), &file).unwrap();
+        let result = decode_source(
+            &Source::File(file.clone()),
+            &decode_limits(),
+            PreviewOptions::default(),
+            &|| Ok(()),
+        );
+        std::fs::remove_file(file).unwrap();
+        assert!(result.unwrap().block_count() > 0);
+    }
+
+    #[test]
     fn live_preview_can_restore_visible_geometry_after_the_initial_upload() {
         type Triangle<'a> = (u32, u32, bool, [&'a [u8]; 3]);
 
@@ -759,49 +798,54 @@ pub(crate) mod tests {
         }
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let schematic = Source::from(root.join("../fixtures/formats/Sponge.schem"));
-        let visible = std::cell::Cell::new(None);
-        let mut index = 0;
-        decode_live(
-            PreviewRequest {
-                source: &schematic,
-                layers: &[],
-                options: PreviewOptions {
-                    chunk_size: Some(32),
-                    ..PreviewOptions::default()
+        for path in [
+            "../fixtures/formats/Sponge.schem",
+            "../fixtures/demos/中世纪小屋 by Linvin_.litematic",
+        ] {
+            let schematic = Source::from(root.join(path));
+            let visible = std::cell::Cell::new(None);
+            let mut index = 0;
+            decode_live(
+                PreviewRequest {
+                    source: &schematic,
+                    layers: &[],
+                    options: PreviewOptions {
+                        chunk_size: Some(32),
+                        ..PreviewOptions::default()
+                    },
+                    limits: decode_limits(),
+                    max_texture_side: MAX_ATLAS_SIDE,
+                    solid: true,
+                    rules: None,
                 },
-                limits: decode_limits(),
-                max_texture_side: MAX_ATLAS_SIDE,
-                solid: true,
-                rules: None,
-            },
-            &PackCache::default(),
-            || Ok(()),
-            |_, _| Ok(()),
-            |_, _| Ok(()),
-            |mut batch| {
-                if !batch.parts.is_empty() {
-                    batch.textures.clear();
-                    visible.set(Some((index, batch)));
-                }
-                index += 1;
-                Ok(())
-            },
-            |_, _, _| {},
-            |metadata, stream| {
-                let (index, original) = visible.take().expect("a visible page");
-                let restored = stream.remesh(index, &|| Ok(()))?;
-                assert_eq!(restored.origin, original.origin);
-                assert_eq!(restored.extent, original.extent);
-                assert_eq!(restored.info.min, original.info.min);
-                assert_eq!(restored.info.max, original.info.max);
-                assert_eq!(triangles(&restored), triangles(&original));
-                assert!(restored.textures.is_empty());
-                assert!(metadata.geometry_byte_length >= original.geometry.len());
-                Ok(())
-            },
-        )
-        .expect("restore a live preview page");
+                &PackCache::default(),
+                || Ok(()),
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+                |mut batch| {
+                    if !batch.parts.is_empty() {
+                        batch.textures.clear();
+                        visible.set(Some((index, batch)));
+                    }
+                    index += 1;
+                    Ok(())
+                },
+                |_, _, _| {},
+                |metadata, stream| {
+                    let (index, original) = visible.take().expect("a visible page");
+                    let restored = stream.remesh(index, &|| Ok(()))?;
+                    assert_eq!(restored.origin, original.origin);
+                    assert_eq!(restored.extent, original.extent);
+                    assert_eq!(restored.info.min, original.info.min);
+                    assert_eq!(restored.info.max, original.info.max);
+                    assert_eq!(triangles(&restored), triangles(&original));
+                    assert!(restored.textures.is_empty());
+                    assert!(metadata.geometry_byte_length >= original.geometry.len());
+                    Ok(())
+                },
+            )
+            .expect("restore a live preview page");
+        }
     }
 
     #[test]

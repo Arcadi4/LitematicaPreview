@@ -653,6 +653,7 @@ pub struct Preferences {
     pub shader_time: u32,
     /// The folder that opens in the sidebar at launch.
     pub library_folder: Option<PathBuf>,
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     bindings: BTreeMap<String, Binding>,
 }
 

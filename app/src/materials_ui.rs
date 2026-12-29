@@ -34,10 +34,12 @@ fn column_widths(total: u64) -> Widths {
 }
 
 pub(crate) fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
-    let count = row()
-        .center_y()
-        .px(6.0)
-        .h(IconButtonMetrics::kit(kit).small.size);
+    let height = if kit.touch_controls() {
+        44.0
+    } else {
+        IconButtonMetrics::kit(kit).small.size
+    };
+    let count = row().center_y().px(6.0).h(height);
     let label = |blocks: String| text(blocks).font(kit.ty.small);
     if !s.materials_available() {
         return count.child(label(blocks).color(kit.c.text_base)).inert();

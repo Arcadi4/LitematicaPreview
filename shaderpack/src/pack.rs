@@ -690,6 +690,18 @@ fn outputs(name: &str, fragment: &Shader, macros: &Macros) -> Result<Vec<u8>, Pa
     Ok(outputs)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn run<T>(count: usize, cancelled: &dyn Fn() -> bool, work: impl Fn(usize) -> T) -> Option<Vec<T>> {
+    let mut done = Vec::with_capacity(count);
+    for index in 0..count {
+        if cancelled() {
+            return None;
+        }
+        done.push(work(index));
+    }
+    Some(done)
+}
+
 /// Calls `work` with every index below `count`, on as many threads as the
 /// machine runs at once. `None` when `cancelled` stopped it early.
 #[cfg(not(target_arch = "wasm32"))]

@@ -179,10 +179,12 @@ struct PreviousView {
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
+    pub(crate) presented: bool,
     pub(crate) demo_menu: MenuState,
     pub(crate) language_menu: MenuState,
     pub(crate) camera_menu: MenuState,
-    pub(crate) options_menu: MenuState,
+    pub(crate) view_menu: MenuState,
+    pub(crate) texture_menu: MenuState,
     pub(crate) dropping: bool,
     pub(crate) info: Option<PreviewInfo>,
     pub(crate) materials: Materials,
@@ -226,10 +228,12 @@ impl App {
         Self {
             preferences,
             reduced_motion: Cell::new(false),
+            presented: false,
             demo_menu: MenuState::new(),
             language_menu: MenuState::new(),
             camera_menu: MenuState::new(),
-            options_menu: MenuState::new(),
+            view_menu: MenuState::new(),
+            texture_menu: MenuState::new(),
             dropping: false,
             info: None,
             materials: Materials::default(),
@@ -354,10 +358,7 @@ impl App {
         self.loader.cancel();
         self.stop_flying();
         self.reset_camera();
-        self.demo_menu.close();
-        self.language_menu.close();
-        self.camera_menu.close();
-        self.options_menu.close();
+        self.close_menus();
         self.info = None;
         self.materials = Materials::default();
         self.active = None;
@@ -562,10 +563,13 @@ impl App {
                     data: wire::Event::Batch(batch),
                     ..
                 } => {
-                    let result = self.attach(&batch);
-                    if let Err(error) = result {
+                    let was_home = self.info.is_none();
+                    if let Err(error) = self.attach(&batch) {
                         self.fail(Failure::Model, error.to_string());
                         return true;
+                    }
+                    if was_home && self.info.is_some() {
+                        tx.animated();
                     }
                     changed = true;
                     uploaded += batch.geometry.len();
@@ -835,6 +839,14 @@ impl App {
         self.camera.set_grid(self.grid);
     }
 
+    fn close_menus(&mut self) {
+        self.camera_menu.close();
+        self.view_menu.close();
+        self.texture_menu.close();
+        self.demo_menu.close();
+        self.language_menu.close();
+    }
+
     pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
         if self.spectator {
             self.release_flight(tx);
@@ -843,10 +855,7 @@ impl App {
             self.camera.set_sensitivity(self.preferences.sensitivity);
             self.camera.enter_flight(self.preferences.fov);
             self.spectator = true;
-            self.camera_menu.close();
-            self.options_menu.close();
-            self.demo_menu.close();
-            self.language_menu.close();
+            self.close_menus();
             tx.focus(VIEWPORT, false);
         }
     }

@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
 use litematica_shaderpack::source::World as ShaderWorld;
-use rune::{Cx, Effect, El, Spring, SpringPair, Stagger, Transition, Tx, col, el, icon, row, text};
+use rune::{Cx, El, Tx, col, el, icon, row, text};
 use rune_kit::shell::{
     Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation,
     TabOverflow, TabStrip, Toolbar, toolbar_height,
@@ -12,7 +12,6 @@ use rune_kit::{
 };
 
 use crate::app::{App, Page, Preview};
-use crate::formats;
 use crate::icons::Icon;
 use crate::materials::number;
 use crate::materials_ui;
@@ -22,9 +21,10 @@ use crate::resources::{DIMENSIONS, dimension_name};
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
 use crate::viewer_ui::{
-    drop_overlay, liquid_items, overlay_fade, stage_rail, toast_entry, toast_right, welcome_emblem,
+    caption, drop_overlay, overlay_fade, page_transition, stage_rail, toast_entry, toast_right,
+    view_options, welcome_content,
 };
-use crate::viewport::{self, control_divider, viewport_overlay};
+use crate::viewport::{self, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -33,25 +33,6 @@ const FRAME_INSET: f32 = 8.0;
 /// Leave room for the preview toolbar and the controls beside preference labels.
 const MIN_MAIN_WIDTH: f32 = 464.0;
 const TOGGLE_GAP: f32 = 8.0;
-const PAGE_SPRINGS: SpringPair = SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0));
-
-fn reveal() -> Transition {
-    Transition::offset(0.0, 10.0).combined(Transition::opacity())
-}
-
-pub(crate) fn instant_exit(enter: Transition) -> Transition {
-    Transition {
-        insertion: enter.insertion,
-        removal: Effect::IDENTITY,
-        pop_layout: enter.pop_layout,
-        springs: SpringPair::new(enter.springs.enter, Spring::NONE),
-    }
-}
-
-pub(crate) fn replace() -> Transition {
-    instant_exit(reveal())
-}
-
 pub(crate) const OPEN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘O"
 } else {
@@ -95,7 +76,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
     }
     .key(page_key)
-    .transition(instant_exit(Transition::opacity().springs(PAGE_SPRINGS)))
+    .transition(page_transition())
     .on_key_up(App::key_up)
     .on_drop_hover(|s: &mut App, inside, _| s.dropping = inside)
     .on_drop_files(|s: &mut App, paths, _| {
@@ -455,16 +436,11 @@ fn focus_selected_tab(s: &App, tx: &mut Tx) {
 }
 
 fn welcome(s: &App, kit: &Kit) -> El {
-    let extensions = formats::EXTENSIONS.join("    ");
     let hint = if s.library.count().total() > 0 {
         t!("view.welcome.choose_or_drop")
     } else {
         t!("view.welcome.drop")
     };
-    let stagger = Stagger::new(0.05);
-    let mark = welcome_emblem(s)
-        .transition(replace())
-        .enter_delay(stagger.delay(0, 5));
     let actions = row()
         .gap(8.0)
         .center_y()
@@ -488,40 +464,6 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .on_press(App::open_folder)
                 .build(kit)
                 .key("welcome-open-folder"),
-        )
-        .transition(reveal())
-        .enter_delay(stagger.delay(2, 5));
-    let content = col()
-        .w_full()
-        .max_w(640.0)
-        .gap(20.0)
-        .items_center()
-        .child(mark)
-        .child(
-            col()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    text("Litematica Preview")
-                        .font(rune::TextStyle {
-                            size: 22.0,
-                            weight: 600.0,
-                            line_height: 28.0,
-                            ..kit.ty.ui_medium
-                        })
-                        .color(kit.c.text_base),
-                )
-                .child(text(hint).font(kit.ty.ui).color(kit.c.text_muted)),
-        )
-        .transition(reveal())
-        .enter_delay(stagger.delay(1, 5))
-        .child(actions)
-        .child(
-            text(extensions)
-                .font(kit.ty.small)
-                .color(kit.c.text_faint)
-                .transition(reveal())
-                .enter_delay(stagger.delay(3, 5)),
         );
     let examples = row()
         .gap(8.0)
@@ -541,9 +483,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
                 .on_press(App::open_world_demo)
                 .build(kit)
                 .key("welcome-world"),
-        )
-        .transition(reveal())
-        .enter_delay(stagger.delay(4, 5));
+        );
     col()
         .key("welcome")
         .w_full()
@@ -552,7 +492,7 @@ fn welcome(s: &App, kit: &Kit) -> El {
         .min_w(0.0)
         .padding(24.0)
         .center()
-        .child(content.child(examples))
+        .child(welcome_content(s, kit, hint, actions, examples, true).max_w(640.0))
         .child(
             text(t!(
                 "view.welcome.version",
@@ -580,13 +520,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
             .w_full()
             .center_y()
             .gap(4.0)
-            .child(
-                stage_caption(s, kit)
-                    .shrink()
-                    .min_w(0.0)
-                    .transition(instant_exit(overlay_fade()))
-                    .instant_changes(),
-            )
+            .child(caption(stage_caption(s, kit)))
             .child(el().grow(1.0).inert())
             .child(export_controls(s, kit, layers)),
     );
@@ -728,25 +662,7 @@ fn caption_detail(kit: &Kit, label: String) -> El {
 }
 
 /// Keep appearance options open for multiple changes. Switching preview mode reloads the tab.
-fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let hidden = s.hidden_liquids();
-    let trigger = IconButton::new(Icon::Eye.glyph())
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .label(t!("view.options.title"))
-        .help(t!("view.options.choose"))
-        .expanded(s.view_menu.is_open())
-        .pressed(hidden.any())
-        .build(kit);
-    let menu = Menu::new("view-options")
-        .label(t!("view.options.title"))
-        .placement(Placement::TopEnd)
-        .trigger(trigger)
-        .open_state(&s.view_menu, |s: &mut App| &mut s.view_menu);
-    if !s.view_menu.is_open() {
-        return menu.build(kit, layers);
-    }
-    let mut menu = liquid_items(menu, hidden, App::toggle_liquid);
+fn world_options(s: &App, mut menu: Menu) -> Menu {
     let highlights =
         s.active_tab().is_some_and(|tab| tab.camera.is_world()) && !s.pack_lights_view();
     if highlights {
@@ -768,7 +684,7 @@ fn view_options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .on_select(|s: &mut App| s.set_save_previews(!s.preferences.world.enabled)),
         );
     }
-    menu.build(kit, layers)
+    menu
 }
 
 fn texture_toggle(s: &App, kit: &Kit) -> El {
@@ -828,46 +744,39 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     {
         return viewport::flight_controls(kit, camera, shortcut);
     }
-    let world = active.is_some_and(|camera| camera.is_world());
-    let camera = viewport::camera_controls(kit, world, shortcut)
-        .child(control_divider(kit))
-        .child(viewport::camera_menu(
-            s,
-            kit,
-            layers,
-            active,
-            loaded,
-            s.shader_packs.active.is_some(),
-        ))
-        .child(viewport::spectator_button(
-            kit,
-            loaded,
-            shortcut(Action::ToggleSpectator),
-        ));
-    let appearance = viewport_overlay(kit)
-        .key("appearance-controls")
-        .role("group")
-        .label(t!("view.appearance"))
-        .gap(2.0)
-        .children((!s.streaming()).then(|| viewport::grid_toggle(kit, s.grid)))
-        .child(view_options(s, kit, layers))
-        .child(control_divider(kit))
-        .child(row().child(texture_toggle(s, kit)).child(packs_ui::picker(
-            s,
-            kit,
-            PackKind::Texture,
-            layers,
-        )))
-        .child(row().child(shader_toggle(s, kit)).child(packs_ui::picker(
-            s,
-            kit,
-            PackKind::Shader,
-            layers,
-        )));
-    viewport::footer()
-        .child(camera)
-        .child(el().grow(1.0).inert())
-        .child(appearance)
+    let options = view_options(
+        s,
+        kit,
+        layers,
+        s.hidden_liquids(),
+        App::toggle_liquid,
+        |menu| world_options(s, menu),
+    );
+    let textures = row().child(texture_toggle(s, kit)).child(packs_ui::picker(
+        s,
+        kit,
+        PackKind::Texture,
+        layers,
+    ));
+    let shaders = row().child(shader_toggle(s, kit)).child(packs_ui::picker(
+        s,
+        kit,
+        PackKind::Shader,
+        layers,
+    ));
+    viewport::Toolbar {
+        camera: active,
+        loaded,
+        compact: false,
+        grid: (!s.streaming()).then_some(s.grid),
+        options,
+        textures,
+        shaders: Some(viewport::ShaderControls {
+            control: shaders,
+            active: s.shader_packs.active.is_some(),
+        }),
+    }
+    .build(s, kit, layers)
 }
 
 fn dimension_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {

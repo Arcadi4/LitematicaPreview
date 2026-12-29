@@ -27,7 +27,7 @@ use crate::preferences_ui::{
 };
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
-use crate::view::replace;
+use crate::viewer_ui::replace;
 
 /// Seconds without another option change before the pack loads again.
 const OPTION_DELAY: f64 = 0.4;

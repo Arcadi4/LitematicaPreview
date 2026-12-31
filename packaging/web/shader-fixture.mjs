@@ -38,8 +38,9 @@ function zip(files) {
   return Buffer.concat([...contents, ...directory, end]);
 }
 
-export function shaderPack(name, pigment) {
+export function shaderPack(name, pigment, auxiliarySize) {
   const buffer = zip({
+    ...(auxiliarySize && { "shaders/shaders.properties": `size.buffer.colortex1 = ${auxiliarySize}\n` }),
     "shaders/gbuffers_terrain.vsh": `#version 120
 varying vec2 atlasUV;
 void main() {
@@ -49,11 +50,13 @@ void main() {
 `,
     "shaders/gbuffers_terrain.fsh": `#version 120
 uniform sampler2D texture;
+${auxiliarySize ? "uniform sampler2D colortex1;" : ""}
 varying vec2 atlasUV;
 void main() {
     vec4 block = texture2D(texture, atlasUV);
     float light = 0.45 + dot(block.rgb, vec3(0.15, 0.25, 0.15));
     vec3 ink = ${pigment};
+    ${auxiliarySize ? "ink += texture2D(colortex1, atlasUV).rgb * 0.001;" : ""}
     gl_FragData[0] = vec4(ink * light, block.a);
 }
 `,

@@ -208,6 +208,7 @@ fn build() -> Result<PathBuf> {
 
     let templates = root.join("packaging/web");
     fs::copy(templates.join("emblem.js"), bundle.join("emblem.js"))?;
+    fs::copy(templates.join("download.js"), bundle.join("download.js"))?;
     let bytes = fs::copy(root.join("assets/pack.zip"), bundle.join("pack.zip"))?;
     let worker = fs::read_to_string(templates.join("worker.js"))?;
     fs::write(
@@ -234,7 +235,9 @@ fn build() -> Result<PathBuf> {
     )?;
     fs::write(
         staging.path().join("_headers"),
-        fs::read_to_string(templates.join("_headers"))?.replace("__ASSET_HASH__", &version),
+        fs::read_to_string(templates.join("_headers"))?
+            .replace("__ASSET_HASH__", &version)
+            .replace("__COMPILER_HASH__", &compiler_hash),
     )?;
 
     let output = target.join("web");

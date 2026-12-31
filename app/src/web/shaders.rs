@@ -1,21 +1,21 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use bincode::Options as _;
-use js_sys::{Array, Reflect, Uint8Array};
+use js_sys::{Array, Uint8Array};
 use litematica_shaderpack::options::{Options, Values};
 use litematica_shaderpack::pack::{self, Pack, Request};
 use litematica_shaderpack::source::{PackSource, World};
-use litematica_shaderpack::translate::Backend;
+use litematica_shaderpack::translate::{Backend, install_worker_panic_hook};
 use rune::Waker;
 use wasm_bindgen::prelude::*;
-use web_sys::{ErrorEvent, File, MessageEvent, Window, Worker, WorkerOptions, WorkerType};
+use web_sys::{File, Window};
 
 use super::mesh::MAX_PACK_BYTES;
+use super::worker::{Task, field, progress};
 use crate::render::pack::shader_host;
 
 const MAX_VALUES_BYTES: usize = 1 << 20;
@@ -30,6 +30,7 @@ pub fn compile_shader_pack(
     values: &[u8],
     max_workgroup_bytes: u32,
 ) -> Result<Vec<u8>, JsValue> {
+    install_worker_panic_hook();
     if bytes.len() > MAX_PACK_BYTES || values.len() > MAX_VALUES_BYTES {
         return Err("Shader pack input exceeds the browser limit".into());
     }
@@ -155,162 +156,100 @@ impl Compiled {
     }
 }
 
-enum Reply {
-    Waiting(Option<(u64, u64)>),
-    Ready(Uint8Array),
-    Failed(String),
+#[derive(Default)]
+struct Reply {
+    progress: Option<(u64, u64)>,
+    result: Option<JsValue>,
 }
 
 impl Reply {
-    fn receive(event: web_sys::Event) -> Self {
-        if event.type_() == "error" {
-            event.prevent_default();
-            let detail = event.dyn_ref::<ErrorEvent>().map(ErrorEvent::message);
-            return Self::Failed(match detail.filter(|s| !s.is_empty()) {
-                Some(detail) => t!("web_worker.failed", detail = detail),
-                None => t!("web_worker.start_failed").into(),
-            });
+    fn receive(&mut self, data: JsValue) {
+        if self.result.is_some() {
+            return;
         }
-        if event.type_() != "message" {
-            return Self::Failed(t!("web_worker.response_failed").into());
+        if let Some((received, total)) = progress(&data) {
+            self.progress = (received < total).then_some((u64::from(received), u64::from(total)));
+        } else {
+            self.progress = None;
+            self.result = Some(data);
         }
-        let data = event.unchecked_into::<MessageEvent>().data();
-        if data.is_instance_of::<Uint8Array>() {
-            return Self::Ready(data.unchecked_into());
+    }
+}
+
+fn failure(data: JsValue, kind: Option<&str>) -> String {
+    if let Some(message) = data.as_string() {
+        return message;
+    }
+    let detail = || field(&data, "message").unwrap_or_default();
+    match kind {
+        Some("pack") => detail(),
+        Some("read") => t!("web.shaders.read_failed").into(),
+        Some("download") => {
+            let detail = match field(&data, "reason").as_deref() {
+                Some("http") => format!("HTTP {}", field(&data, "status").unwrap_or_default()),
+                Some("oversized") => t!("web_worker.compiler.oversized").into(),
+                Some("incomplete") => t!("web_worker.compiler.incomplete").into(),
+                Some("timeout") => t!("web_worker.compiler.timeout").into(),
+                _ => detail(),
+            };
+            t!("web.shaders.download_failed", detail = detail)
         }
-        if Array::is_array(&data) {
-            let progress = data.unchecked_into::<Array>();
-            if let (Some(received), Some(total)) =
-                (progress.get(0).as_f64(), progress.get(1).as_f64())
-                && received >= 0.0
-                && received <= total
-                && total > 0.0
-            {
-                return Self::Waiting(
-                    (received < total).then_some((received as u64, total as u64)),
-                );
+        Some("start") => t!("web_worker.compiler.start_failed", detail = detail()),
+        Some("compile") => t!("web_worker.failed", detail = detail()),
+        _ => t!("web_worker.response_failed").into(),
+    }
+}
+
+struct Timer {
+    window: Window,
+    handle: i32,
+    _callback: Closure<dyn Fn()>,
+}
+
+impl Timer {
+    fn start(task: &Task<Reply>, wake: Waker) -> Result<Self, JsValue> {
+        let window = web_sys::window().ok_or_else(|| t!("web_worker.start_failed"))?;
+        let reply = Rc::clone(&task.replies);
+        let worker = task.worker.clone();
+        let callback = Closure::<dyn Fn()>::new(move || {
+            // A completed worker may still be waiting for the next frame to poll it.
+            if reply.borrow().result.is_none() {
+                worker.terminate();
+                reply.borrow_mut().receive(t!("web.shaders.timeout").into());
+                wake();
             }
-            return Self::Failed(t!("web_worker.response_failed").into());
-        }
-        let field = |key: &str| Reflect::get(&data, &key.into()).ok()?.as_string();
-        let detail = field("message").unwrap_or_default();
-        match field("kind").as_deref() {
-            Some("pack") => Self::Failed(detail),
-            Some("read") => Self::Failed(t!("web.shaders.read_failed").into()),
-            Some("download") => Self::Failed(t!("web.shaders.download_failed", detail = detail)),
-            Some("compile") => Self::Failed(t!("web_worker.failed", detail = detail)),
-            _ => Self::Failed(t!("web_worker.response_failed").into()),
-        }
+        });
+        let handle = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            TIMEOUT_MS,
+        )?;
+        Ok(Self {
+            window,
+            handle,
+            _callback: callback,
+        })
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.handle);
     }
 }
 
 struct Pending {
     file: File,
     values: Values,
-    window: Window,
-    timer: i32,
-    reply: Rc<RefCell<Reply>>,
-    _receive: Closure<dyn Fn(web_sys::Event)>,
-    _timeout: Closure<dyn Fn()>,
-}
-
-struct CompilerWorker {
-    worker: Worker,
-    pending: Option<Pending>,
-}
-
-impl CompilerWorker {
-    fn new() -> Result<Self, JsValue> {
-        let options = WorkerOptions::new();
-        options.set_type(WorkerType::Module);
-        let worker = Worker::new_with_options("./shader-worker.js", &options)?;
-        Ok(Self {
-            worker,
-            pending: None,
-        })
-    }
-
-    fn submit(
-        &mut self,
-        wake: Waker,
-        file: File,
-        values: Values,
-        data: &[u8],
-        max_workgroup_bytes: u32,
-    ) -> Result<(), JsValue> {
-        let window = web_sys::window().ok_or_else(|| t!("web_worker.start_failed"))?;
-        let reply = Rc::new(RefCell::new(Reply::Waiting(None)));
-        let receive = {
-            let reply = Rc::clone(&reply);
-            let wake = wake.clone();
-            Closure::<dyn Fn(web_sys::Event)>::new(move |event| {
-                if matches!(*reply.borrow(), Reply::Waiting(_)) {
-                    *reply.borrow_mut() = Reply::receive(event);
-                    wake();
-                }
-            })
-        };
-        let timeout = {
-            let reply = Rc::clone(&reply);
-            let worker = self.worker.clone();
-            Closure::<dyn Fn()>::new(move || {
-                if matches!(*reply.borrow(), Reply::Waiting(_)) {
-                    worker.terminate();
-                    *reply.borrow_mut() = Reply::Failed(t!("web.shaders.timeout").into());
-                    wake();
-                }
-            })
-        };
-        let timer = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-            timeout.as_ref().unchecked_ref(),
-            TIMEOUT_MS,
-        )?;
-        let callback = Some(receive.as_ref().unchecked_ref());
-        self.worker.set_onmessage(callback);
-        self.worker.set_onerror(callback);
-        self.worker.set_onmessageerror(callback);
-        let data = Uint8Array::from(data);
-        let request = Array::of4(
-            &file,
-            &data,
-            &max_workgroup_bytes.into(),
-            &wasm_bindgen::module(),
-        );
-        self.pending = Some(Pending {
-            file,
-            values,
-            window,
-            timer,
-            reply,
-            _receive: receive,
-            _timeout: timeout,
-        });
-        self.worker
-            .post_message_with_transfer(&request, &Array::of1(&data.buffer()))
-    }
-
-    fn finish(&mut self) -> Option<Pending> {
-        let pending = self.pending.take()?;
-        pending.window.clear_timeout_with_handle(pending.timer);
-        self.worker.set_onmessage(None);
-        self.worker.set_onerror(None);
-        self.worker.set_onmessageerror(None);
-        Some(pending)
-    }
-}
-
-impl Drop for CompilerWorker {
-    fn drop(&mut self) {
-        drop(self.finish());
-        self.worker.terminate();
-    }
+    _timer: Timer,
 }
 
 #[derive(Default)]
 pub(crate) struct ShaderCompiler {
     wake: Option<Waker>,
     max_workgroup_bytes: u32,
-    worker: Option<CompilerWorker>,
+    task: Option<Task<Reply>>,
+    pending: Option<Pending>,
+    reload: bool,
 }
 
 impl ShaderCompiler {
@@ -324,7 +263,10 @@ impl ShaderCompiler {
 
     pub(crate) fn start(&mut self, file: File, values: Values) -> Result<(), String> {
         // Take ownership before validation so local rejections free the idle worker too.
-        let idle = self.worker.take().filter(|worker| worker.pending.is_none());
+        if self.busy() {
+            self.shutdown();
+        }
+        let idle = self.task.take();
         if file.size() > MAX_PACK_BYTES as f64 {
             return Err(t!("web.shaders.too_large", limit = MAX_PACK_BYTES >> 20));
         }
@@ -333,56 +275,68 @@ impl ShaderCompiler {
             .serialize(&values)
             .map_err(|error| error.to_string())?;
         let failed = |error: JsValue| t!("web_worker.failed", detail = format!("{error:?}"));
-        let mut worker = match idle {
-            Some(worker) => worker,
-            None => CompilerWorker::new().map_err(failed)?,
-        };
         let wake = self.wake.clone().expect("viewer installed");
-        worker
-            .submit(wake, file, values, &data, self.max_workgroup_bytes)
+        let task = match idle {
+            Some(task) => task,
+            None => {
+                Task::new("./shader-worker.js", wake.clone(), Reply::receive).map_err(failed)?
+            }
+        };
+        let timer = Timer::start(&task, wake).map_err(failed)?;
+        let data = Uint8Array::from(data.as_slice());
+        let request = Array::of5(
+            &file,
+            &data,
+            &self.max_workgroup_bytes.into(),
+            &wasm_bindgen::module(),
+            &self.reload.into(),
+        );
+        task.worker
+            .post_message_with_transfer(&request, &Array::of1(&data.buffer()))
             .map_err(failed)?;
-        self.worker = Some(worker);
+        self.task = Some(task);
+        self.pending = Some(Pending {
+            file,
+            values,
+            _timer: timer,
+        });
         Ok(())
     }
 
     pub(crate) fn cancel(&mut self) -> Option<(File, Values)> {
-        let pending = self.worker.as_mut()?.finish()?;
-        self.shutdown();
+        let pending = self.pending.take()?;
+        self.task = None;
         Some((pending.file, pending.values))
     }
 
     pub(crate) fn shutdown(&mut self) {
-        self.worker = None;
-    }
-
-    fn pending(&self) -> Option<&Pending> {
-        self.worker.as_ref()?.pending.as_ref()
+        self.pending = None;
+        self.task = None;
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.pending().is_some()
+        self.pending.is_some()
     }
 
     pub(crate) fn progress(&self) -> Option<(u64, u64)> {
-        match *self.pending()?.reply.borrow() {
-            Reply::Waiting(progress) => progress,
-            _ => None,
-        }
+        self.task.as_ref()?.replies.borrow().progress
     }
 
     pub(crate) fn poll(&mut self) -> Option<Result<Compiled, String>> {
-        if matches!(*self.pending()?.reply.borrow(), Reply::Waiting(_)) {
-            return None;
-        }
-        let mut worker = self.worker.take()?;
-        let pending = worker.finish()?;
-        let result = match pending.reply.replace(Reply::Waiting(None)) {
-            Reply::Ready(bytes) => Compiled::decode(bytes, pending.file, pending.values),
-            Reply::Failed(error) => Err(error),
-            Reply::Waiting(_) => unreachable!(),
+        let reply = self.task.as_ref()?.replies.borrow_mut().result.take()?;
+        let pending = self.pending.take()?;
+        let result = match reply.dyn_into::<Uint8Array>() {
+            Ok(bytes) => Compiled::decode(bytes, pending.file, pending.values),
+            Err(error) => {
+                let kind = field(&error, "kind");
+                self.reload = kind.as_deref() == Some("download");
+                Err(failure(error, kind.as_deref()))
+            }
         };
-        if result.is_ok() {
-            self.worker = Some(worker);
+        if result.is_err() {
+            self.task = None;
+        } else {
+            self.reload = false;
         }
         Some(result)
     }

@@ -131,7 +131,7 @@ On macOS, use <kbd>⌥</kbd> for <kbd>Alt</kbd> and <kbd>⌘</kbd> for <kbd>Ctrl
 
 ## Limits
 
-- The app does not edit or convert builds, and it has no material list.
+- The app does not edit or convert builds.
 - Worlds must be from Java Edition. From Bedrock Edition, `.mcstructure` files open.
 - The recommended shader packs were tested on macOS, not yet on Windows or Linux. Other packs may look wrong.
 - Under a shader pack, fog can hide distant blocks, and there is no weather. Colored block light needs Photon on macOS.

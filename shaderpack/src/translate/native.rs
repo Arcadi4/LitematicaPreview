@@ -5,7 +5,7 @@ use glslang::{
     SpirvVersion, Target, VulkanVersion,
 };
 
-use super::{Backend, Stage, excerpt};
+use super::{Backend, Stage};
 
 /// Held while glslang runs. Exiting the process destroys tables that glslang reads while other
 /// threads still run, so the exit waits for this lock and then keeps it.
@@ -46,17 +46,10 @@ pub(super) fn compile(stage: Stage, text: &str) -> Result<Vec<u32>, String> {
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn validate(backend: Backend, wgsl: &str) -> Result<(), String> {
+pub(super) fn validate(backend: Backend, wgsl: &str) -> Result<(), rune_wgsl::WgslError> {
     match backend {
         Backend::Msl => rune_wgsl::compile_to_msl(wgsl, &Default::default()).map(drop),
         Backend::Hlsl => rune_wgsl::compile_to_hlsl(wgsl, &Default::default()).map(drop),
         Backend::Spirv => rune_wgsl::compile_to_spv(wgsl, &Default::default()).map(drop),
     }
-    .map_err(|error| match error.span {
-        Some(span) if span.line > 0 => {
-            let code = excerpt(wgsl, span.line as usize - 1);
-            format!("{} [WGSL line {}: {code}]", error.message, span.line)
-        }
-        _ => error.message,
-    })
 }

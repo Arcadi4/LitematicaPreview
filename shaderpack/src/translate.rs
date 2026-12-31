@@ -509,6 +509,16 @@ fn excerpt(text: &str, line: usize) -> String {
     code.chars().take(160).collect()
 }
 
+fn wgsl_message(error: rune_wgsl::WgslError, wgsl: &str) -> String {
+    match error.span {
+        Some(span) if span.line > 0 => {
+            let code = excerpt(wgsl, span.line as usize - 1);
+            format!("{} [WGSL line {}: {code}]", error.message, span.line)
+        }
+        _ => error.message,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Uniform {
     name: String,
@@ -3787,7 +3797,10 @@ fn compile(
     if let Some(trace) = trace {
         trace(stage, Artifact::Wgsl, &wgsl);
     }
-    guard("rune", || native::validate(backend, &wgsl)).map_err(fail)?;
+    guard("rune", || {
+        native::validate(backend, &wgsl).map_err(|error| wgsl_message(error, &wgsl))
+    })
+    .map_err(fail)?;
     Ok(wgsl)
 }
 

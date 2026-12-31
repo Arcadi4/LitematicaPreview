@@ -70,6 +70,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lint the web viewer
         run: cargo clippy --locked -p litematica-preview --target wasm32-unknown-unknown --bin LitematicaPreview -- -D warnings

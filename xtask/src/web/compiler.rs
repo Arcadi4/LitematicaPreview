@@ -9,15 +9,13 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-const RELEASE: &str = "glslang-web-e1b562a-1";
-const DOWNLOAD: &str = "https://github.com/Arcadi4/LitematicaPreview/releases/download";
+const COMPILER_ROOT: &str = "https://download.tanh.moe/litematica-preview/glslang";
 const CHECKSUMS: &str = include_str!("../../../packaging/glslang/SHA256SUMS");
 
 pub(super) fn package(target: &Path, assets: &Path) -> Result<(String, u64)> {
     let local = env::var_os("LP_GLSLANG_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let cache = target.join(RELEASE);
     let bundle = assets.join("compiler");
     fs::create_dir(&bundle)?;
     for name in ["glslang.js", "glslang.wasm", "LICENSE"] {
@@ -26,6 +24,7 @@ pub(super) fn package(target: &Path, assets: &Path) -> Result<(String, u64)> {
             .filter_map(|line| line.split_once("  "))
             .find_map(|(digest, file)| (file == name).then_some(digest))
             .with_context(|| format!("Missing {name} in packaging/glslang/SHA256SUMS"))?;
+        let cache = target.join("glslang").join(expected);
         let source = local.as_ref().unwrap_or(&cache).join(name);
         let destination = bundle.join(name);
         if local.is_some() || source.try_exists()? {
@@ -53,7 +52,7 @@ pub(super) fn package(target: &Path, assets: &Path) -> Result<(String, u64)> {
 }
 
 fn download(name: &str, destination: &Path, expected: &str) -> Result<()> {
-    let url = format!("{DOWNLOAD}/{RELEASE}/{name}");
+    let url = format!("{COMPILER_ROOT}/{expected}/{name}");
     println!("Downloading {url}");
     super::run(
         Command::new("curl")

@@ -161,7 +161,7 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
-The first web build uses `curl` to download the pinned glslang release from GitHub and caches it in `target/<release-tag>/`. Each build checks `glslang.js`, `glslang.wasm` and `LICENSE` against [SHA256SUMS](packaging/glslang/SHA256SUMS), including local copies supplied through `LP_GLSLANG_DIR`.
+The web build uses [SHA256SUMS](packaging/glslang/SHA256SUMS) to fetch each compiler file from the project’s Cloudflare R2 bucket. `curl` downloads missing or corrupt files from `https://download.tanh.moe/litematica-preview/glslang/<sha256>/<name>` and caches them in `target/glslang/<sha256>/`. Every build checks the files, including local copies supplied through `LP_GLSLANG_DIR`.
 
 To build glslang from source, activate emsdk 4.0.23 and run:
 
@@ -170,7 +170,21 @@ bash packaging/glslang/build.sh "$PWD/target/glslang"
 LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
 ```
 
-When upgrading `glslang-sys`, copy its version and checksum from `Cargo.lock` into the [build script](packaging/glslang/build.sh). After any recipe change, rebuild, regenerate `packaging/glslang/SHA256SUMS` with `shasum -a 256 glslang.js glslang.wasm LICENSE` from the output directory, and publish those three files under a new GitHub release tag. Set `RELEASE` in [compiler.rs](xtask/src/web/compiler.rs) to that tag.
+When upgrading `glslang-sys`, copy its version and checksum from `Cargo.lock` into the [build script](packaging/glslang/build.sh). After a recipe change, rebuild the compiler and update the checksums **before** packaging. Upload each file under its own digest and keep old keys so earlier commits still build.
+
+```bash
+bash packaging/glslang/build.sh "$PWD/target/glslang"
+(cd target/glslang && shasum -a 256 glslang.js glslang.wasm LICENSE) > packaging/glslang/SHA256SUMS
+while read -r sha256 name; do
+  case "$name" in
+    glslang.js) type='text/javascript; charset=utf-8' ;;
+    glslang.wasm) type='application/wasm' ;;
+    LICENSE) type='text/plain; charset=utf-8' ;;
+  esac
+  cf r2 objects put "litematica-preview/glslang/$sha256/$name" \
+    --bucket-name apps-download --content-type "$type" --file "target/glslang/$name"
+done < packaging/glslang/SHA256SUMS
+```
 
 To run the browser smoke test, build the site first, then use Node.js 24:
 

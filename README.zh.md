@@ -161,7 +161,7 @@ just dev-web
 
 打开 <http://127.0.0.1:8080/>。WebGPU 需要安全上下文，请使用 localhost 或 HTTPS，不要直接打开 `file:` 地址。`just package-web` 只在 `target/web` 中生成静态网站，不启动服务器。
 
-首次构建网页版时，`curl` 会从 GitHub 下载指定版本的 glslang，缓存到 `target/<release-tag>/`。每次构建都会按 [SHA256SUMS](packaging/glslang/SHA256SUMS) 校验 `glslang.js`、`glslang.wasm` 和 `LICENSE`，通过 `LP_GLSLANG_DIR` 指定的本地文件也不例外。
+构建网页版时，构建工具会根据 [SHA256SUMS](packaging/glslang/SHA256SUMS) 从项目的 Cloudflare R2 存储桶获取编译器文件。文件缺失或损坏时，`curl` 会从 `https://download.tanh.moe/litematica-preview/glslang/<sha256>/<name>` 下载对应文件，缓存到 `target/glslang/<sha256>/`。每次构建都会校验文件，通过 `LP_GLSLANG_DIR` 指定的本地文件也不例外。
 
 如需从源码构建 glslang，先激活 emsdk 4.0.23，再运行：
 
@@ -170,7 +170,21 @@ bash packaging/glslang/build.sh "$PWD/target/glslang"
 LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
 ```
 
-升级 `glslang-sys` 时，将 `Cargo.lock` 中的版本和校验值同步到[构建脚本](packaging/glslang/build.sh)。修改构建配方后，重新构建，在输出目录中运行 `shasum -a 256 glslang.js glslang.wasm LICENSE`，用结果更新 `packaging/glslang/SHA256SUMS`。在 GitHub 上用新标签发布这三个文件，并将 [compiler.rs](xtask/src/web/compiler.rs) 中的 `RELEASE` 设为该标签。
+升级 `glslang-sys` 时，将 `Cargo.lock` 中的版本和校验值同步到[构建脚本](packaging/glslang/build.sh)。修改构建配方后，在**打包前**重新构建编译器并更新校验值。按各文件的哈希值分别上传，并保留旧文件，确保旧提交仍能构建。
+
+```bash
+bash packaging/glslang/build.sh "$PWD/target/glslang"
+(cd target/glslang && shasum -a 256 glslang.js glslang.wasm LICENSE) > packaging/glslang/SHA256SUMS
+while read -r sha256 name; do
+  case "$name" in
+    glslang.js) type='text/javascript; charset=utf-8' ;;
+    glslang.wasm) type='application/wasm' ;;
+    LICENSE) type='text/plain; charset=utf-8' ;;
+  esac
+  cf r2 objects put "litematica-preview/glslang/$sha256/$name" \
+    --bucket-name apps-download --content-type "$type" --file "target/glslang/$name"
+done < packaging/glslang/SHA256SUMS
+```
 
 如需在浏览器中做冒烟测试，先构建网站，再用 Node.js 24 运行：
 

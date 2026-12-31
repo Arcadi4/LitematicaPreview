@@ -32,7 +32,12 @@ pub(super) const GROUND_COLUMNS: u32 = 2 * (WorldSettings::MAX_DISTANCE + 2) + 1
 /// One texel per block row, arranged as a square to fit downlevel texture limits.
 pub(super) const GROUND_TILE: u32 = 4;
 const _: () = assert!(GROUND_TILE * GROUND_TILE == WorldSettings::COLUMN_BLOCKS);
-pub(super) const GROUND_SIDE: u32 = GROUND_COLUMNS * GROUND_TILE;
+// Web binds the same layout but never uploads or samples streamed ground.
+pub(super) const GROUND_SIDE: u32 = if cfg!(target_arch = "wasm32") {
+    1
+} else {
+    GROUND_COLUMNS * GROUND_TILE
+};
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
 /// UNORM8x4 color — the attribute offsets from core's `MeshPart` packing.
@@ -145,6 +150,20 @@ impl MeshLayout {
             FLOAT_STRIDE => Some(Self::Float),
             SHADER_VERTEX_STRIDE => Some(Self::Shaded),
             _ => None,
+        }
+    }
+
+    fn vertex(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        wgpu::VertexBufferLayout<'static>,
+    ) {
+        match self {
+            Self::Compact => ("compact", "vertex_compact", COMPACT_VERTEX_LAYOUT),
+            Self::Float => ("float", "vertex_float", FLOAT_VERTEX_LAYOUT),
+            Self::Shaded => ("shaded", "vertex_shaded", SHADED_VERTEX_LAYOUT),
         }
     }
 }
@@ -296,12 +315,11 @@ impl Views {
 }
 
 /// The pipelines that draw one [`MeshLayout`].
-#[derive(Clone)]
 struct MeshPipelines {
     /// By alpha mode.
     scene: [wgpu::RenderPipeline; 3],
-    /// Opaque and cutout casters.
-    shadow: [wgpu::RenderPipeline; 2],
+    /// Opaque and cutout casters, compiled on their first shadow draw.
+    shadow: [OnceLock<wgpu::RenderPipeline>; 2],
 }
 
 /// Compiles the pipelines that share `model.wgsl` and the scene layout.
@@ -316,11 +334,7 @@ struct SceneCompiler {
 
 impl SceneCompiler {
     fn mesh(&self, device: &wgpu::Device, layout: MeshLayout) -> MeshPipelines {
-        let (name, entry_point, vertices) = match layout {
-            MeshLayout::Compact => ("compact", "vertex_compact", COMPACT_VERTEX_LAYOUT),
-            MeshLayout::Float => ("float", "vertex_float", FLOAT_VERTEX_LAYOUT),
-            MeshLayout::Shaded => ("shaded", "vertex_shaded", SHADED_VERTEX_LAYOUT),
-        };
+        let (name, entry_point, vertices) = layout.vertex();
         let back = Some(wgpu::Face::Back);
         MeshPipelines {
             scene: [
@@ -339,10 +353,7 @@ impl SceneCompiler {
                     alpha_mode,
                 )
             }),
-            shadow: [0, 1].map(|alpha_mode| {
-                let label = format!("{name} mesh shadow");
-                self.shadow(device, &label, entry_point, vertices.clone(), alpha_mode)
-            }),
+            shadow: Default::default(),
         }
     }
 
@@ -555,8 +566,8 @@ pub struct Pipelines {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) terrain: TerrainPipelines,
     compiler: SceneCompiler,
-    compact: MeshPipelines,
-    float: MeshPipelines,
+    compact: Shared<MeshPipelines>,
+    float: Shared<MeshPipelines>,
     /// Compiled by [`Self::prepare`]; most sessions never use a shader pack.
     shaded: Shared<OnceLock<MeshPipelines>>,
 }
@@ -726,8 +737,8 @@ impl Pipelines {
             surface_format,
             depth_format,
         };
-        let compact = compiler.mesh(device, MeshLayout::Compact);
-        let float = compiler.mesh(device, MeshLayout::Float);
+        let compact = Shared::new(compiler.mesh(device, MeshLayout::Compact));
+        let float = Shared::new(compiler.mesh(device, MeshLayout::Float));
         let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("grid pipeline"),
             layout: Some(&grid_layout),
@@ -953,10 +964,17 @@ impl Pipelines {
     /// The shadow pipeline for a batch's layout and a part's opaque or cutout alpha mode.
     pub(crate) fn shadow_pipeline(
         &self,
+        device: &wgpu::Device,
         layout: MeshLayout,
         alpha_mode: u32,
     ) -> &wgpu::RenderPipeline {
-        &self.mesh(layout).shadow[usize::from(alpha_mode != 0)]
+        let mode = usize::from(alpha_mode != 0);
+        self.mesh(layout).shadow[mode].get_or_init(|| {
+            let (name, entry_point, vertices) = layout.vertex();
+            let label = format!("{name} mesh shadow");
+            self.compiler
+                .shadow(device, &label, entry_point, vertices, mode as u32)
+        })
     }
 
     pub(crate) fn bind_part(

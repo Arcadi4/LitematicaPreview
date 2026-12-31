@@ -223,7 +223,10 @@ fn build() -> Result<PathBuf> {
             .replace("__ASSET_HASH__", &version)
             .replace("__WASM_BYTES__", &wasm_bytes.to_string()),
     )?;
-    fs::copy(templates.join("_headers"), staging.path().join("_headers"))?;
+    fs::write(
+        staging.path().join("_headers"),
+        fs::read_to_string(templates.join("_headers"))?.replace("__ASSET_HASH__", &version),
+    )?;
 
     let output = target.join("web");
     if output.exists() {

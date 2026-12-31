@@ -25,7 +25,6 @@ use litematica_shaderpack::options::render_stage;
 use litematica_shaderpack::pack::{FullProgram, Pack, SceneSlot, sampler_name};
 use litematica_shaderpack::properties::{BackFaces, Stage};
 use litematica_shaderpack::source::World;
-use litematica_shaderpack::translate;
 use litematica_shaderpack::types::{
     Access, Blend, ComputeModule, DrawModules, Factor, Layout, ProgramSettings, Scalar, Target,
     TextureSlot, UniformType, Viewport, WorkGroups,
@@ -802,7 +801,7 @@ impl Compiler<'_> {
         settings: &ProgramSettings,
         modules: &DrawModules,
     ) -> Vec<Output> {
-        let written = translate::written_outputs(modules);
+        let written = modules.written_outputs;
         let output = |(location, &index): (usize, &u8)| {
             let target = match role {
                 Role::Final => None,

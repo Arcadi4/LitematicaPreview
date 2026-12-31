@@ -26,6 +26,8 @@ use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
+#[cfg(target_arch = "wasm32")]
+pub use compiler::install_worker_panic_hook;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::conditional::{self, Macros};
@@ -223,6 +225,8 @@ pub(crate) fn declared_outputs(
     fragment: &str,
     macros: &Macros,
 ) -> Result<Vec<u8>, PackError> {
+    #[cfg(target_arch = "wasm32")]
+    let _program = compiler::Program::enter(name);
     let stage = Stage::Fragment;
     let fail = |message: String| failure(name, stage, "rewrite", &message);
     let filtered = Filtered::new(name, stage, fragment, macros)?;
@@ -251,20 +255,6 @@ pub(crate) fn declared_outputs(
     Ok(locations)
 }
 
-/// The fragment output locations a translated program writes: bit `n` stands
-/// for location `n`. The pipeline must mask writes to its other attachments.
-pub fn written_outputs(modules: &DrawModules) -> u8 {
-    let module = rune_wgsl::parse_and_validate(&modules.fragment).ok();
-    let entry = module
-        .as_ref()
-        .and_then(|module| module.entry_point("main"));
-    entry.map_or(0, |entry| {
-        entry.output_locations.iter().fold(0, |bits, &location| {
-            bits | 1_u8.checked_shl(location).unwrap_or(0)
-        })
-    })
-}
-
 fn failure(name: &str, stage: Stage, step: &str, message: &str) -> PackError {
     PackError::new(name, format!("{} {step}: {message}", stage.name()))
 }
@@ -275,6 +265,8 @@ fn translate_draw(
     mut trace: Option<Trace<'_>>,
 ) -> Result<DrawModules, PackError> {
     let name = source.name;
+    #[cfg(target_arch = "wasm32")]
+    let _program = compiler::Program::enter(name);
     let fail = |stage: Stage| move |message: String| failure(name, stage, "rewrite", &message);
     let vertex_text = Filtered::new(name, Stage::Vertex, source.vertex, source.macros);
     let fragment_text = Filtered::new(name, Stage::Fragment, source.fragment, source.macros);
@@ -341,9 +333,11 @@ fn translate_draw(
     };
     let vertex = compiler.compile(Stage::Vertex, &vertex, &vertex_samplers, &mut trace);
     let fragment = compiler.compile(Stage::Fragment, &fragment, &fragment_samplers, &mut trace);
+    let (vertex, fragment) = (vertex?, fragment?);
     Ok(DrawModules {
-        vertex: vertex?.source,
-        fragment: fragment?.source,
+        vertex: vertex.source,
+        fragment: fragment.source,
+        written_outputs: fragment.written_outputs,
         layout,
     })
 }
@@ -354,6 +348,8 @@ fn translate_compute(
     mut trace: Option<Trace<'_>>,
 ) -> Result<ComputeModule, PackError> {
     let (name, stage) = (source.name, Stage::Compute);
+    #[cfg(target_arch = "wasm32")]
+    let _program = compiler::Program::enter(name);
     let fail = |message: String| failure(name, stage, "rewrite", &message);
     let filtered = Filtered::new(name, stage, source.source, source.macros)?;
     let unit = filtered.unit(name, stage, &mut trace)?;
@@ -3756,7 +3752,8 @@ impl Outputs {
 /// The step that failed and why.
 type Failure = (&'static str, String);
 
-/// Runs a third-party step, turning a panic into an error.
+/// Only unwinding builds can turn a third-party panic into a program error.
+/// On the web the panic hook reports the failure before the worker aborts.
 fn guard<T>(step: &'static str, run: impl FnOnce() -> Result<T, String>) -> Result<T, Failure> {
     catch_unwind(AssertUnwindSafe(run))
         .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())))
@@ -3774,6 +3771,7 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
 
 struct CompiledStage {
     source: String,
+    written_outputs: u8,
     #[cfg(any(target_arch = "wasm32", test))]
     workgroup_bytes: u32,
 }
@@ -3929,6 +3927,11 @@ fn wgsl(
             .map_err(|error| error.to_string())?;
         Ok(CompiledStage {
             source: writer.finish(),
+            written_outputs: if stage == Stage::Fragment {
+                written_outputs(&module)
+            } else {
+                0
+            },
             #[cfg(any(target_arch = "wasm32", test))]
             workgroup_bytes: if stage == Stage::Compute {
                 workgroup_bytes(&module, &info)
@@ -3937,6 +3940,24 @@ fn wgsl(
             },
         })
     })
+}
+
+/// Read the compacted entry point that the WGSL writer used. A single output
+/// can have its own binding, while multiple outputs are members of a struct.
+fn written_outputs(module: &naga::Module) -> u8 {
+    let Some(result) = &module.entry_points[0].function.result else {
+        return 0;
+    };
+    let bit = |binding: &Option<naga::Binding>| match binding {
+        Some(naga::Binding::Location { location, .. }) => 1_u8.checked_shl(*location).unwrap_or(0),
+        _ => 0,
+    };
+    match &module.types[result.ty].inner {
+        naga::TypeInner::Struct { members, .. } => members
+            .iter()
+            .fold(0, |bits, member| bits | bit(&member.binding)),
+        _ => bit(&result.binding),
+    }
 }
 
 fn webgpu_limits(stage: Stage, module: &naga::Module, layout: &Layout) -> Result<(), String> {
@@ -4393,6 +4414,7 @@ mod tests {
         // Position, UV, normal for the layer cut, colour, light and ID.
         assert_eq!(sorted(vertex.input_locations), [0, 1, 2, 3, 4, 8]);
         assert_eq!(entry(&modules.fragment).output_locations, [0]);
+        assert_eq!(modules.written_outputs, 1);
         assert_eq!(
             names(&modules.layout),
             ["gbufferModelView", "gbufferProjection"]
@@ -4442,6 +4464,7 @@ mod tests {
             ["shadowModelView", "shadowProjection"]
         );
         assert!(entry(&modules.fragment).output_locations.is_empty());
+        assert_eq!(modules.written_outputs, 0);
     }
 
     #[test]
@@ -4653,6 +4676,20 @@ mod tests {
         }
         .translate();
         assert_eq!(sorted(entry(&modules.fragment).output_locations), [0, 1]);
+        assert_eq!(modules.written_outputs, 0b11);
+    }
+
+    #[test]
+    fn output_mask_skips_depth_and_unwritten_locations() {
+        let modules = Program {
+            fragment: "#version 330
+                layout(location = 2) out vec4 tint;
+                void main() { gl_FragDepth = 0.5; tint = vec4(1.0); }",
+            outputs: &[5, 0, 3],
+            ..Program::default()
+        }
+        .translate();
+        assert_eq!(modules.written_outputs, 0b100);
     }
 
     #[test]

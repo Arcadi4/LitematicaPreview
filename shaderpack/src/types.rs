@@ -428,6 +428,8 @@ pub struct Layout {
 pub struct DrawModules {
     pub vertex: String,
     pub fragment: String,
+    /// Bit `n` enables color writes at fragment output location `n`.
+    pub written_outputs: u8,
     pub layout: Layout,
 }
 

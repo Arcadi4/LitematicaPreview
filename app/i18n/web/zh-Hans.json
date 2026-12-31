@@ -25,6 +25,7 @@
   "web.shaders.zip_only": "请选择 .zip 格式的光影包。",
   "web.shaders.too_large": "请选择不超过 {{limit}} MiB 的光影包。",
   "web.shaders.timeout": "着色器编译超时。",
+  "web.shaders.device_lost": "运行此光影包时，图形设备已重置两次。预览将使用内置光照。",
   "web.shaders.download_failed": "无法下载着色器编译器，请重试。{{detail}}",
   "web.shaders.read_failed": "无法读取光影包，请重新选择文件。",
   "web.download.title": "正在下载 Minecraft 材质",

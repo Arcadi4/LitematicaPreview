@@ -2558,6 +2558,18 @@ impl PackRenderer {
         })
     }
 
+    pub(crate) fn is_for(&self, pack: &Arc<Pack>) -> bool {
+        Arc::ptr_eq(&self.kit.pack, pack)
+    }
+
+    /// Discard scene bindings and frame targets, keeping the compiled pack for reuse.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn release_view(&mut self) {
+        if self.view.take().is_some() {
+            self.draws.clear();
+        }
+    }
+
     /// The renderer of `pack`, compiled now if `slot` holds none or another pack's.
     pub(crate) fn shared<'a>(
         slot: &'a mut Option<Self>,
@@ -2565,8 +2577,7 @@ impl PackRenderer {
         queue: &wgpu::Queue,
         pack: &Arc<Pack>,
     ) -> Result<&'a mut Self, String> {
-        let is_current = |renderer: &Self| Arc::ptr_eq(&renderer.kit.pack, pack);
-        if !slot.as_ref().is_some_and(is_current) {
+        if !slot.as_ref().is_some_and(|renderer| renderer.is_for(pack)) {
             // The old buffers go before new ones are allocated.
             *slot = None;
             *slot = Some(Self::new(device, queue, Arc::clone(pack))?);
@@ -2575,7 +2586,7 @@ impl PackRenderer {
     }
 
     /// Draws one frame in a submission of its own. `target` has [`TARGET_FORMAT`] and `size`, and
-    /// `camera` is in perspective. An error leaves the renderer unusable.
+    /// `camera` is in perspective. Discard the view after a failed draw.
     pub(crate) fn draw(
         &mut self,
         target: &wgpu::TextureView,
@@ -2739,12 +2750,16 @@ pub(crate) struct ScenePack {
 }
 
 impl ScenePack {
-    /// Returns whether the picture changes. Another pack gets a new chance after an error.
-    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, minute: f32) -> bool {
-        let is_same = match (&self.pack, &pack) {
+    pub(crate) fn matches(&self, pack: Option<&Arc<Pack>>) -> bool {
+        match (&self.pack, pack) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
-        };
+        }
+    }
+
+    /// Returns whether the picture changes. Another pack gets a new chance after an error.
+    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, minute: f32) -> bool {
+        let is_same = self.matches(pack.as_ref());
         if is_same && (pack.is_none() || self.minute == minute) {
             return false;
         }

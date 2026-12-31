@@ -45,8 +45,6 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
-#[cfg(target_arch = "wasm32")]
-use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Opaque backdrop for browser thumbnails, which never expose transparency.
@@ -152,10 +150,14 @@ pub struct LiveScene {
     revision: u64,
 }
 
+type RendererSlot = Option<PackRenderer>;
+
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 struct PackValidation {
-    pack: Weak<Pack>,
+    /// A different pack draws here until its first frame passes validation. An empty
+    /// slot means it has not yet fit the viewport; committing it still replaces the old pack.
+    replacement: Option<Box<RendererSlot>>,
     layers: Option<LayerRange>,
     layers_dirty: bool,
     checked_size: Option<(u32, u32)>,
@@ -174,13 +176,6 @@ struct PackChecks {
 
 #[cfg(target_arch = "wasm32")]
 impl PackValidation {
-    fn new(pack: &Arc<Pack>) -> Self {
-        Self {
-            pack: Arc::downgrade(pack),
-            ..Default::default()
-        }
-    }
-
     fn fits(
         &mut self,
         pack: &Pack,
@@ -296,7 +291,7 @@ struct Targets {
     #[cfg(not(target_arch = "wasm32"))]
     ground: Option<(u64, i32, u64)>,
     /// The compiled shader pack of the scene drawn last, kept for the next one that uses it.
-    pack: Option<PackRenderer>,
+    pack: RendererSlot,
 }
 
 impl LiveScene {
@@ -451,7 +446,7 @@ impl LiveScene {
         self.scene = Some(Scene::new(self.device.clone(), self.queue.clone()));
         #[cfg(target_arch = "wasm32")]
         {
-            self.validation = None;
+            self.validation = Some(PackValidation::default());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -460,13 +455,6 @@ impl LiveScene {
         self.model_bounds = Some((min, max));
         self.has_visible_batch = false;
         self.revision = self.revision.wrapping_add(1);
-    }
-
-    /// Associates the mesh uploads with their candidate before it is ready to draw.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn prepare_shader(&mut self, min: [f32; 3], max: [f32; 3], pack: &Arc<Pack>) {
-        self.prepare(min, max);
-        self.validation = Some(PackValidation::new(pack));
     }
 
     fn upload<T>(&mut self, write: impl FnOnce(&mut Scene, &Pipelines) -> T) -> Option<T> {
@@ -495,9 +483,7 @@ impl LiveScene {
             }
             state.layers = layers;
             state.layers_dirty = false;
-            if state.size_error.is_none() {
-                state.checked_size = None;
-            }
+            state.checked_size = None;
             let scopes = PackValidation::begin(&self.device);
             scene.expose(layers);
             state.finish(scopes);
@@ -717,14 +703,36 @@ impl LiveScene {
     /// perspective views once all geometry has the vertex layout packs read.
     pub(crate) fn set_shader_pack(&mut self, pack: Option<Arc<Pack>>, world: World, minute: f32) {
         #[cfg(target_arch = "wasm32")]
-        if self.validation.as_ref().map(|state| state.pack.as_ptr())
-            != pack.as_ref().map(Arc::as_ptr)
         {
-            self.validation = pack.as_ref().map(PackValidation::new);
+            let mut targets = self.targets.lock();
+            if pack.is_none() {
+                // Explicit removal also clears a renderer cached by an earlier fork.
+                targets.pack = None;
+            }
+            if !self.pack.matches(pack.as_ref())
+                && let Some(state) = &mut self.validation
+            {
+                if self.pack.is_set() {
+                    *state = PackValidation::default();
+                }
+                if let Some(pack) = &pack
+                    && !targets.pack.as_ref().is_some_and(|r| r.is_for(pack))
+                {
+                    state.replacement = Some(Box::default());
+                }
+            }
         }
         if self.pack.set(pack, minute) || self.world != world {
             self.world = world;
             self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Promote only the accepted candidate. Cancelling a build drops its private slot.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn commit_shader(&mut self) {
+        if let Some(slot) = self.validation.as_mut().and_then(|s| s.replacement.take()) {
+            self.targets.lock().pack = *slot;
         }
     }
 
@@ -743,7 +751,7 @@ impl LiveScene {
         self.pack.is_settling()
     }
 
-    /// Why the shader pack stopped drawing this scene. Cleared by setting another one.
+    /// The first WebGPU upload failure or the error that stopped the shader pack.
     pub(crate) fn pack_error(&self) -> Option<&str> {
         #[cfg(target_arch = "wasm32")]
         if let Some(error) = self.validation.as_ref().and_then(|s| s.checks.error.get()) {
@@ -885,12 +893,7 @@ impl LiveScene {
             return Ok((target.view.clone(), true));
         }
         #[cfg(target_arch = "wasm32")]
-        let needs_exposure = self.validation.is_none();
-        #[cfg(not(target_arch = "wasm32"))]
-        let needs_exposure = true;
-        if !needs_exposure {
-            self.expose_layers(camera.drawn_layers());
-        }
+        self.expose_layers(camera.drawn_layers());
         let pack = self.pack.drawing(self.world, camera, self.scene.as_ref());
         #[cfg(target_arch = "wasm32")]
         let pack = pack.filter(|pack| {
@@ -910,8 +913,23 @@ impl LiveScene {
         let mut content = self.encoded_frame(size, camera, scene_frame, pack.is_some());
         let mut targets = self.targets.lock();
         #[cfg(target_arch = "wasm32")]
-        if self.pack_size_error().is_some() {
-            targets.pack = None;
+        {
+            let replacement = self
+                .validation
+                .as_mut()
+                .and_then(|state| state.replacement.as_deref_mut());
+            // A suspended or superseded view need not keep its frame buffers and scene
+            // bindings alive. The compiled pipelines can draw again with a fresh view.
+            if (pack.is_none() || replacement.is_some())
+                && let Some(renderer) = &mut targets.pack
+            {
+                renderer.release_view();
+            }
+            if pack.is_none()
+                && let Some(renderer) = replacement.and_then(Option::as_mut)
+            {
+                renderer.release_view();
+            }
         }
         targets.ensure_presentation(&self.device, self.format, size);
         let unchanged = targets
@@ -933,11 +951,14 @@ impl LiveScene {
         if unchanged {
             return Ok((target.view.0.clone(), false));
         }
-        if !self.pack.is_set() || self.pack_error().is_some() {
-            targets.pack = None;
-        }
-        if needs_exposure && let Some(scene) = &mut self.scene {
-            scene.expose(camera.drawn_layers());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.pack.is_set() || self.pack_error().is_some() {
+                targets.pack = None;
+            }
+            if let Some(scene) = &mut self.scene {
+                scene.expose(camera.drawn_layers());
+            }
         }
         if let (Some(pack), Some(scene)) = (pack, &mut self.scene) {
             #[cfg(target_arch = "wasm32")]
@@ -951,10 +972,25 @@ impl LiveScene {
             let frame = self
                 .pack
                 .frame(self.id, self.model_bounds.unwrap_or_default());
-            let drawn = PackRenderer::shared(&mut targets.pack, &self.device, &self.queue, &pack)
+            #[cfg(target_arch = "wasm32")]
+            let slot = self
+                .validation
+                .as_mut()
+                .expect("selected shader")
+                .replacement
+                .as_deref_mut()
+                .unwrap_or(&mut targets.pack);
+            #[cfg(not(target_arch = "wasm32"))]
+            let slot = &mut targets.pack;
+            let drawn = PackRenderer::shared(slot, &self.device, &self.queue, &pack)
                 .and_then(|renderer| renderer.draw(&view, size, camera, scene, &frame));
             #[cfg(target_arch = "wasm32")]
             {
+                if drawn.is_err()
+                    && let Some(renderer) = slot
+                {
+                    renderer.release_view();
+                }
                 let state = self.validation.as_ref().expect("selected shader");
                 state.checks.submitted.set(drawn.is_ok());
                 state.finish(scopes);
@@ -965,7 +1001,10 @@ impl LiveScene {
                     return Ok((view, true));
                 }
                 Err(error) => {
-                    targets.pack = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        targets.pack = None;
+                    }
                     content.pack = false;
                     self.pack.fail(error);
                     content.daylight = self.diorama.or_else(|| self.world_sky(camera));
@@ -998,11 +1037,16 @@ impl LiveScene {
     }
 
     #[cfg(target_arch = "wasm32")]
+    fn capture_uses_pack(&self, camera: &Camera) -> bool {
+        self.pack.is_set() && !camera.is_orthographic() && self.pack_size_error().is_none()
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn can_capture(&self, size: (u32, u32), camera: &Camera) -> bool {
         if !self.has_visible_batch {
             return false;
         }
-        if !self.pack.is_set() || camera.is_orthographic() {
+        if !self.capture_uses_pack(camera) {
             return true;
         }
         if !self.pack_validated() || self.pack_pending() || self.pack_settling() {
@@ -1105,7 +1149,7 @@ impl LiveScene {
     ) -> Result<FrameTarget, RenderError> {
         let (width, height) = (extent.width, extent.height);
         #[cfg(target_arch = "wasm32")]
-        if self.pack.is_set() && !camera.is_orthographic() {
+        if self.capture_uses_pack(camera) {
             if !self.can_capture((width, height), camera) {
                 return Err(RenderError::Capture(t!("capture.no_preview").into()));
             }

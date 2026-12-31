@@ -25,6 +25,7 @@
   "web.shaders.zip_only": "Choose a .zip shader pack.",
   "web.shaders.too_large": "Choose a shader pack no larger than {{limit}} MiB.",
   "web.shaders.timeout": "Shader compilation timed out.",
+  "web.shaders.device_lost": "The graphics device reset twice while running this shader pack. The preview will use built-in lighting.",
   "web.shaders.download_failed": "Could not download the shader compiler. Try again. {{detail}}",
   "web.shaders.read_failed": "Could not read the shader pack. Choose the file again.",
   "web.download.title": "Downloading Minecraft textures",

@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::thread::LocalKey;
 
 use js_sys::{Array, Uint8Array};
 use rune::{El, FileDragId};
@@ -20,6 +21,7 @@ thread_local! {
     static NEXT_ID: Cell<u64> = const { Cell::new(0) };
     static SCHEMATIC: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
     static PACK: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
+    static SHADER: RefCell<Option<(u64, File)>> = const { RefCell::new(None) };
     static LAST_DROP: Cell<Option<(FileDragId, bool)>> = const { Cell::new(None) };
 }
 
@@ -29,19 +31,28 @@ pub(crate) fn is_pack(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
-pub(crate) fn stash_file(name: &str, file: Blob) -> u64 {
+type Slot<T> = LocalKey<RefCell<Option<(u64, T)>>>;
+
+fn stash<T: 'static>(slot: &'static Slot<T>, file: T) -> impl FnOnce() -> Option<T> + Send {
     let id = NEXT_ID.get() + 1;
     NEXT_ID.set(id);
-    let slot = if is_pack(name) { &PACK } else { &SCHEMATIC };
     slot.set(Some((id, file)));
-    id
+    move || {
+        slot.with_borrow_mut(|file| file.take_if(|(key, _)| *key == id))
+            .map(|(_, file)| file)
+    }
 }
 
-pub(crate) fn take_file(id: u64) -> Option<Blob> {
-    [&SCHEMATIC, &PACK].into_iter().find_map(|slot| {
-        slot.with_borrow_mut(|file| file.take_if(|(key, _)| *key == id))
-            .map(|(_, blob)| blob)
-    })
+pub(crate) fn stash_file(name: &str, file: Blob) -> impl FnOnce() -> Option<Blob> + Send + use<> {
+    stash(if is_pack(name) { &PACK } else { &SCHEMATIC }, file)
+}
+
+pub(crate) fn stash_shader(file: File) -> impl FnOnce() -> Option<File> + Send {
+    stash(&SHADER, file)
+}
+
+pub(crate) fn cancel_shader() {
+    SHADER.set(None);
 }
 
 pub(crate) fn cancel_open() {

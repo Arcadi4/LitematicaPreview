@@ -371,14 +371,10 @@ impl App {
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         // Device limits affect compilation. Retain only the latest ZIP and requested settings.
         let pending = self.shaders.cancel();
-        let validating = self
-            .gpu
-            .borrow()
-            .as_ref()
-            .is_some_and(|gpu| matches!(gpu.validating, Some(Validation::Frame(_))));
+        // Rune releases the GPU slot before restoring the device, even during validation.
         let exposed = pending.is_none()
             && self.queued_shader.is_none()
-            && (validating
+            && (self.staged_shader.is_some()
                 || self.active_shader.is_some()
                     && self.previous_view.is_none()
                     && !self.camera.is_orthographic()
@@ -615,6 +611,7 @@ impl App {
             self.loading = false;
         }
         if pending {
+            self.release_unused_shader();
             self.upgrade();
             self.request_materials();
         }
@@ -633,20 +630,21 @@ impl App {
         self.shaders.shutdown();
         self.replayed_shader = false;
         self.active_shader = None;
-        if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
+        self.release_unused_shader();
+        self.rebuild();
+    }
+
+    fn release_unused_shader(&mut self) {
+        if self.active_shader.is_none()
+            && self.queued_shader.is_none()
+            && self.staged_shader.is_none()
+            && let Some(gpu) = self.gpu.borrow_mut().as_mut()
+        {
             if let Some(scene) = &mut gpu.displayed {
                 scene.set_shader_pack(None, World::Overworld, 720.0);
             }
-            if let Some(scene) = &mut gpu.building {
-                scene.set_shader_pack(None, World::Overworld, 720.0);
-            }
             gpu.poll_pack = false;
-            if let Some(Validation::Frame(completion)) = gpu
-                .validating
-                .take_if(|v| matches!(v, Validation::Frame(_)))
-            {
-                gpu.validating = Some(Validation::Uploads(completion));
-            }
+            self.shader_size_warning = None;
         }
     }
 
@@ -800,14 +798,15 @@ impl App {
                 self.download_error = Some(message);
                 true
             }
-            Failure::Overlay => {
+            // A shaded remesh can overflow an atlas that fits the same overlay unshaded.
+            Failure::Overlay if self.pending_overlay.is_some() || self.staged_shader.is_none() => {
                 if self.pending_overlay.take().is_none() {
                     self.pending_overlay = Some(Change::Clear);
                 }
                 self.show_error(message, false);
                 true
             }
-            Failure::Model | Failure::Worker => {
+            Failure::Model | Failure::Worker | Failure::Overlay => {
                 let replacing = self.pending.is_some();
                 let shader_change = !replacing && self.staged_shader.take().is_some();
                 let overlay_change =
@@ -842,6 +841,7 @@ impl App {
         } else if self.presentation == Presentation::Interrupted {
             self.reset_shader_request();
         }
+        self.release_unused_shader();
         self.request_materials();
     }
 
@@ -1212,10 +1212,12 @@ impl App {
         }
         if let Some(file) = self.pending.take() {
             io::cancel_shader();
-            if let Some(shader) = self.active_shader.take()
-                && self.restoring_shader
-            {
-                self.queued_shader = Some(shader);
+            if let Some(shader) = self.active_shader.take() {
+                if self.restoring_shader {
+                    self.queued_shader = Some(shader);
+                } else {
+                    self.release_unused_shader();
+                }
             }
             self.active = Some(file);
             self.previous_view = None;

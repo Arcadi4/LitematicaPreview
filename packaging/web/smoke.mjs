@@ -59,7 +59,10 @@ const server = createServer((request, response) => {
     pack = {
       quarter,
       advance: () => send(2 * quarter),
-      finish: () => response.end(bytes.subarray(sent)),
+      finish: () => {
+        clearInterval(keepAlive);
+        response.end(bytes.subarray(sent));
+      },
     };
   });
 });
@@ -543,6 +546,14 @@ async function recovery(page) {
     }, { x, y });
     await top.and(page.locator(`[aria-valuenow="${layer}"]`)).waitFor({ timeout: 5000 });
   }
+  // Firefox reports a single wheel notch as three lines.
+  await page.evaluate(({ x, y }) => {
+    document.elementFromPoint(x, y).dispatchEvent(new WheelEvent("wheel", {
+      clientX: x, clientY: y, deltaMode: WheelEvent.DOM_DELTA_LINE, deltaY: -3,
+      bubbles: true, cancelable: true,
+    }));
+  }, { x, y });
+  await top.and(page.locator('[aria-valuenow="8"]')).waitFor({ timeout: 5000 });
   const cut = await layers();
   const grid = button(page.locator('[role="document"]'), "Block grid");
   await grid.click({ force: true });

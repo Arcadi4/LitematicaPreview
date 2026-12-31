@@ -333,10 +333,7 @@ impl App {
 
     fn open_file(&mut self, file: LocalFile) {
         self.dismiss();
-        if Path::new(&file.name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        {
+        if io::is_pack(&file.name) {
             self.pending_overlay = Some(file);
             if self.loader.has_textures() {
                 self.rebuild();
@@ -500,6 +497,7 @@ impl App {
         self.discard_build();
         self.loading = false;
         let recover = if kind == Failure::Vanilla {
+            self.materials.interrupt();
             self.download_error = Some(message);
             true
         } else if kind == Failure::Overlay {

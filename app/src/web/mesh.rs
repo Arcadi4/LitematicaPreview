@@ -148,9 +148,19 @@ pub fn mesh(
                 })?);
             }
         }
-        let pack = packs.merged.as_ref().unwrap_or(base);
-        stream(document, pack, options, max_side, need_bounds, emit)
-            .map_err(|error| wire::failure("model", &error))
+        let (pack, texture_kind) = match &packs.merged {
+            Some(pack) => (pack, "overlay"),
+            None => (base, "model"),
+        };
+        stream(
+            document,
+            pack,
+            texture_kind,
+            options,
+            max_side,
+            need_bounds,
+            emit,
+        )
     })
 }
 
@@ -166,11 +176,13 @@ fn vanilla_pack(bytes: &[u8]) -> Result<ResourcePackSource, String> {
 fn stream(
     document: &Document,
     pack: &ResourcePackSource,
+    texture_kind: &str,
     options: PreviewOptions,
     max_side: u32,
     need_bounds: bool,
     emit: &Function,
-) -> Result<(), String> {
+) -> Result<(), JsValue> {
+    let model_error = |error: String| wire::failure("model", &error);
     let mut remaining = MAX_SCENE_BYTES;
     let mut send = |event| {
         let bytes = wire::encode(&event, remaining)?;
@@ -184,8 +196,10 @@ fn stream(
         send(Event::Bounds {
             min: bounds.min,
             max: bounds.max,
-        })?;
+        })
+        .map_err(model_error)?;
     }
+    let mut failure_kind = "model";
     let info = load_decoded_chunks(
         &document.source,
         pack,
@@ -196,16 +210,30 @@ fn stream(
                 .iter()
                 .any(|texture| texture.width.max(texture.height) > max_side)
             {
+                failure_kind = texture_kind;
                 return Err(t!("web_worker.pack.gpu_limit", limit = max_side));
             }
             send(Event::Batch(batch))
         },
         |_, _| Ok(()),
         || Ok(()),
-    )?;
+    )
+    .map_err(|error| {
+        // The core builds the shared atlas before delivering any batches.
+        if error.contains("Atlas building error: Failed to pack ") {
+            let side = litematica_preview_core::mesh_config().atlas_max_size;
+            wire::failure(
+                texture_kind,
+                &t!("preview.atlas.limit", error = error, side = side),
+            )
+        } else {
+            wire::failure(failure_kind, &error)
+        }
+    })?;
     send(Event::Done {
         info,
         min_layer: bounds.min_layer,
         max_layer: bounds.max_layer,
     })
+    .map_err(model_error)
 }

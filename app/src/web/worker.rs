@@ -35,7 +35,7 @@ enum Request<'a> {
     },
     Mesh {
         model: Option<&'a Blob>,
-        vanilla: Option<&'a Uint8Array>,
+        vanilla: Option<&'a Blob>,
         overlay: Option<&'a Blob>,
         clear_overlay: bool,
         max_side: u32,
@@ -43,7 +43,7 @@ enum Request<'a> {
     },
     Materials {
         model: Option<&'a Blob>,
-        vanilla: Option<&'a Uint8Array>,
+        vanilla: Option<&'a Blob>,
     },
 }
 
@@ -51,7 +51,7 @@ impl Request<'_> {
     fn send(self, worker: &Worker) -> Result<(), JsValue> {
         let request = Object::new();
         let set = |key: &str, value: &JsValue| Reflect::set(&request, &key.into(), value);
-        let source = |model: Option<&Blob>, vanilla: Option<&Uint8Array>| -> Result<(), JsValue> {
+        let source = |model: Option<&Blob>, vanilla: Option<&Blob>| -> Result<(), JsValue> {
             set("chinese", &crate::i18n::is_chinese().into())?;
             if let Some(file) = model {
                 set("model", file)?;
@@ -179,7 +179,7 @@ enum Pack {
     #[default]
     NotStarted,
     Downloading(Task),
-    Ready(Uint8Array),
+    Ready(Blob),
     Failed,
 }
 
@@ -226,7 +226,7 @@ impl Loader {
         }
     }
 
-    fn vanilla(&self, cached: Option<&Mesher>) -> Option<&Uint8Array> {
+    fn vanilla(&self, cached: Option<&Mesher>) -> Option<&Blob> {
         match &self.pack {
             Pack::Ready(bytes) if !cached.is_some_and(|m| m.textured) => Some(bytes),
             _ => None,
@@ -300,7 +300,7 @@ impl Loader {
                     total: progress.get(1).as_f64()? as u32,
                 });
             }
-            return Some(match reply.dyn_into::<Uint8Array>() {
+            return Some(match reply.dyn_into::<Blob>() {
                 Ok(bytes) => {
                     self.pack = Pack::Ready(bytes);
                     Event::PackReady
@@ -312,22 +312,11 @@ impl Loader {
             });
         }
         let mesher = self.mesher.as_mut().filter(|m| m.job != Job::Idle)?;
-        let reply = mesher.task.next()?;
-        if mesher.job == Job::Materials {
-            let result = reply
-                .dyn_into::<Uint8Array>()
-                .map_err(message)
-                .and_then(|bytes| wire::decode_materials(&bytes));
-            if result.is_ok() {
-                mesher.job = Job::Idle;
-            } else {
-                self.mesher = None;
-            }
-            return Some(Event::Materials(result));
-        }
-        let result = match reply.dyn_into::<Uint8Array>() {
-            Ok(bytes) => wire::decode(&bytes).map_err(|error| (Failure::Worker, error)),
-            Err(error) => {
+        let reply = mesher
+            .task
+            .next()?
+            .dyn_into::<Uint8Array>()
+            .map_err(|error| {
                 let kind = match field(&error, "kind").as_deref() {
                     Some("model") => Failure::Model,
                     Some("overlay") => Failure::Overlay,
@@ -337,9 +326,22 @@ impl Loader {
                     }
                     _ => Failure::Worker,
                 };
-                Err((kind, message(error)))
+                (kind, message(error))
+            });
+        // A fresh materials worker can be the first to read the downloaded pack.
+        if mesher.job == Job::Materials && !matches!(reply, Err((Failure::Vanilla, _))) {
+            let result = reply
+                .map_err(|(_, message)| message)
+                .and_then(|bytes| wire::decode_materials(&bytes));
+            if result.is_ok() {
+                mesher.job = Job::Idle;
+            } else {
+                self.mesher = None;
             }
-        };
+            return Some(Event::Materials(result));
+        }
+        let result =
+            reply.and_then(|bytes| wire::decode(&bytes).map_err(|error| (Failure::Worker, error)));
         Some(match result {
             Ok(data) => {
                 if matches!(data, wire::Event::Done { .. }) {
@@ -373,8 +375,12 @@ fn message(value: JsValue) -> String {
         Some("incomplete") => t!("web_worker.download.incomplete").into(),
         Some("timeout") => t!("web_worker.download.timeout").into(),
         Some("network") => t!("web_worker.download.failed", error = detail()),
-        Some("readModel") => t!("web_worker.model.read_failed").into(),
-        Some("readOverlay") => t!("web_worker.pack.read_failed").into(),
+        Some("read") => match field(&value, "kind").as_deref() {
+            Some("model") => t!("web_worker.model.read_failed").into(),
+            Some("vanilla") => t!("web_worker.pack.vanilla_read_failed", error = detail()),
+            _ => t!("web_worker.pack.read_failed").into(),
+        },
+        Some("wasmTrap") => t!("web_worker.wasm_trap").into(),
         Some("unknownRequest") => t!("web_worker.unknown_request").into(),
         _ => detail(),
     }

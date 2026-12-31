@@ -43,7 +43,8 @@ async function downloadPack(reload) {
     }
     if (received !== packSize) throw { reason: "incomplete" }
     self.postMessage([received, packSize])
-    transfer(bytes)
+    // Reuse an immutable Blob without cloning the archive on the UI thread.
+    self.postMessage(new Blob([bytes]))
   } catch (error) {
     if (controller.signal.aborted) throw { reason: "timeout" }
     throw error
@@ -56,8 +57,8 @@ async function readFile(blob, kind) {
   if (!blob) return undefined
   try {
     return new Uint8Array(await blob.arrayBuffer())
-  } catch {
-    throw { kind, reason: kind === "model" ? "readModel" : "readOverlay" }
+  } catch (error) {
+    throw { kind, reason: "read", message: error.message }
   }
 }
 
@@ -78,15 +79,18 @@ self.onmessage = async ({ data }) => {
     }
     viewer.set_worker_language(data.chinese)
     const model = await readFile(data.model, "model")
+    const vanilla = await readFile(data.vanilla, "vanilla")
     if (data.kind === "materials") {
-      transfer(viewer.materials(model, data.vanilla))
+      transfer(viewer.materials(model, vanilla))
       return
     }
     const overlay = data.clearOverlay ? new Uint8Array() : await readFile(data.overlay, "overlay")
-    viewer.mesh(model, data.vanilla, overlay, data.maxSide, data.needBounds, transfer)
+    viewer.mesh(model, vanilla, overlay, data.maxSide, data.needBounds, transfer)
   } catch (error) {
     const kind = data.kind === "download" ? "download" : error?.kind ?? "worker"
-    if (error?.reason) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      self.postMessage({ kind, reason: "wasmTrap" })
+    } else if (error?.reason) {
       self.postMessage({ kind, ...error })
     } else {
       const reason = kind === "download" ? "network" : undefined

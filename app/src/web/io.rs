@@ -22,7 +22,7 @@ thread_local! {
     static LAST_DROP: Cell<Option<(FileDragId, bool)>> = const { Cell::new(None) };
 }
 
-fn is_pack(name: &str) -> bool {
+pub(crate) fn is_pack(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))

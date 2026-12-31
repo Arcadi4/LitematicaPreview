@@ -1,6 +1,7 @@
 {
   "web_worker.start_failed": "无法启动预览线程。",
   "web_worker.failed": "预览线程出错：{{detail}}",
+  "web_worker.wasm_trap": "预览线程意外停止。请尝试使用较小的投影或分辨率较低的材质包。",
   "web_worker.response_failed": "无法读取预览线程的响应。",
   "web_worker.busy": "预览线程正忙。",
   "web_worker.unknown_request": "预览线程收到未知请求。",

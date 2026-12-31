@@ -1,6 +1,7 @@
 {
   "web_worker.start_failed": "Unable to start the preview worker.",
   "web_worker.failed": "Preview worker failed: {{detail}}",
+  "web_worker.wasm_trap": "The preview worker stopped unexpectedly. Try a smaller schematic or a lower-resolution texture pack.",
   "web_worker.response_failed": "Unable to read the preview worker's response.",
   "web_worker.busy": "The preview worker is busy.",
   "web_worker.unknown_request": "Unknown preview worker request.",

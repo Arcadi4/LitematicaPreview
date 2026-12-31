@@ -482,8 +482,13 @@ fn recommendation<'a>(
     project: &'static Project,
 ) -> Entry<'a> {
     let ui = &s.recommendations;
-    let error = ui.error().filter(|(failed, _)| failed.id == project.id);
-    let status = if ui.download().is_some_and(|(p, _, _)| p.id == project.id) {
+    let error = ui
+        .error(loader)
+        .filter(|(failed, _)| failed.id == project.id);
+    let status = if ui
+        .download(loader)
+        .is_some_and(|(p, _, _)| p.id == project.id)
+    {
         Spinner::new()
             .size(16.0)
             .color(kit.c.icon_muted)
@@ -491,10 +496,15 @@ fn recommendation<'a>(
             .role("status")
             .label(t!("packs.download.downloading_name", name = project.title))
     } else if s.selected_project(project) {
-        text(t!("web.options.selected"))
-            .font(kit.ty.small_medium)
-            .color(kit.c.success.fg)
+        row()
             .role("status")
+            .label(t!("packs.download.selected_name", name = project.title))
+            .child(
+                text(t!("web.options.selected"))
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.success.fg)
+                    .a11y_hidden(),
+            )
     } else {
         recommendations::download_button(kit, project, error.is_some(), move |s| {
             s.download_project(loader, project)
@@ -605,6 +615,9 @@ fn shader_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> toolba
                     .key("cancel-shader")
                     .on_select(App::cancel_shader),
             );
+            if can_start {
+                menu = menu.item(recommended_item(Loader::Iris));
+            }
         } else {
             menu = menu
                 .item(
@@ -747,24 +760,40 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
                 }),
         ));
     }
-    if let Some((project, received, total)) = s.recommendations.download() {
-        let title = t!("packs.download.downloading_name", name = project.title);
-        let toast = download("project-download", &title, received, total);
-        region = region.toast(entry(toast.action(
-            kit,
-            t!("web.download.cancel"),
-            false,
-            |s: &mut App, _| s.cancel_project(),
-        )));
-    } else if let Some((project, error)) = s.recommendations.error() {
-        let message = recommendations::failure(project, error);
-        region = region.toast(entry(
-            alert("project-download-error", &message)
-                .on_close(App::dismiss_project_error)
-                .action(kit, t!("web.download.retry"), true, |s: &mut App, _| {
-                    s.retry_project()
-                }),
-        ));
+    for (loader, progress_key, error_key) in [
+        (
+            Loader::Minecraft,
+            "texture-project-download",
+            "texture-project-error",
+        ),
+        (
+            Loader::Iris,
+            "shader-project-download",
+            "shader-project-error",
+        ),
+    ] {
+        if let Some((project, received, total)) = s.recommendations.download(loader) {
+            let title = t!("packs.download.downloading_name", name = project.title);
+            let toast = download(progress_key, &title, received, total);
+            region = region.toast(entry(toast.action(
+                kit,
+                t!("web.download.cancel"),
+                false,
+                move |s: &mut App, _| s.cancel_project(loader),
+            )));
+        } else if let Some((project, error)) = s.recommendations.error(loader) {
+            let message = recommendations::failure(project, error);
+            region = region.toast(entry(
+                alert(error_key, &message)
+                    .on_close(move |s: &mut App| s.dismiss_project_error(loader))
+                    .action(
+                        kit,
+                        t!("web.download.retry"),
+                        true,
+                        move |s: &mut App, _| s.retry_project(loader),
+                    ),
+            ));
+        }
     }
     if s.shader_pending() {
         let toast = match s.shaders.progress() {

@@ -275,11 +275,7 @@ impl App {
                             PackKind::Shader => Page::ShaderPacks,
                         };
                         if s.page != page || !s.pack_ui(kind).menu_open {
-                            s.notice = Some(t!(
-                                "packs.error.not_added",
-                                name = project.title,
-                                error = error
-                            ));
+                            s.notice = Some(recommendations::failure(project, &error));
                         }
                         s.pack_ui_mut(kind).failed.push((project.id, error));
                     }

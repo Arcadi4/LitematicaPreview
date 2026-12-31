@@ -183,6 +183,24 @@ pub(crate) enum DownloadError {
     InvalidVersions(serde_json::Error),
     NoRelease,
     HashMismatch,
+    #[cfg(target_arch = "wasm32")]
+    Network,
+    #[cfg(target_arch = "wasm32")]
+    Timeout,
+    #[cfg(target_arch = "wasm32")]
+    DisallowedHost,
+    #[cfg(target_arch = "wasm32")]
+    Http {
+        status: u16,
+        reason: String,
+    },
+    #[cfg(target_arch = "wasm32")]
+    Empty(String),
+    #[cfg(target_arch = "wasm32")]
+    TooLarge {
+        name: String,
+        limit: u64,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Install(String),
 }
@@ -196,6 +214,29 @@ impl fmt::Display for DownloadError {
             }
             Self::NoRelease => f.write_str(t!("packs.error.no_release")),
             Self::HashMismatch => f.write_str(t!("packs.error.hash_mismatch")),
+            #[cfg(target_arch = "wasm32")]
+            Self::Network => f.write_str(t!("packs.error.network")),
+            #[cfg(target_arch = "wasm32")]
+            Self::Timeout => f.write_str(t!("packs.error.timeout")),
+            #[cfg(target_arch = "wasm32")]
+            Self::DisallowedHost => f.write_str(t!("packs.error.disallowed_host")),
+            #[cfg(target_arch = "wasm32")]
+            Self::Http { status, reason } => {
+                let reason = reason.trim();
+                let space = if reason.is_empty() { "" } else { " " };
+                f.write_str(&t!(
+                    "packs.error.modrinth",
+                    error = format_args!("HTTP {status}{space}{reason}")
+                ))
+            }
+            #[cfg(target_arch = "wasm32")]
+            Self::Empty(name) => f.write_str(&t!("web_io.file.empty", name = name)),
+            #[cfg(target_arch = "wasm32")]
+            Self::TooLarge { name, limit } => f.write_str(&t!(
+                "web_io.file.too_large",
+                name = name,
+                limit = limit >> 20
+            )),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Install(error) => f.write_str(error),
         }

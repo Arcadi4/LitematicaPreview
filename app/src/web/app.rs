@@ -92,8 +92,12 @@ pub(crate) fn open_file(name: String, bytes: Blob) {
 pub(crate) fn open_shader(file: File) {
     let take = io::stash_shader(file);
     update(move |s| {
-        if let Some(file) = take() {
-            s.start_shader(file, Values::default());
+        if let Some(file) = take()
+            && s.can_start_shader()
+        {
+            s.cancel_shader();
+            s.dismiss();
+            s.start_shader(file);
         }
     });
 }
@@ -454,22 +458,27 @@ impl App {
     fn open_file(&mut self, file: LocalFile) {
         self.dismiss();
         if io::is_pack(&file.name) {
-            self.recommendations.cancel_for(PackLoader::Minecraft);
-            self.pending_overlay = Some(Change::Apply(file));
-            if self.loader.has_textures() {
-                self.rebuild();
-            } else {
-                self.retry_download();
-            }
+            self.cancel_project(PackLoader::Minecraft);
+            self.apply_pack(file);
         } else {
             self.open_model(file);
+            self.defer_uploads = self.loading;
+        }
+    }
+
+    fn apply_pack(&mut self, file: LocalFile) {
+        self.pending_overlay = Some(Change::Apply(file));
+        if self.loader.has_textures() {
+            self.rebuild();
+        } else {
+            self.retry_download();
         }
         self.defer_uploads = self.loading;
     }
 
     fn open_model(&mut self, file: LocalFile) {
         self.close_recommendations();
-        self.recommendations.cancel_for(PackLoader::Iris);
+        self.cancel_project(PackLoader::Iris);
         if self.restoring_shader {
             // A second open can interrupt the remesh or a device-specific recompile.
             io::cancel_shader();
@@ -485,7 +494,8 @@ impl App {
         io::cancel_open();
         io::cancel_pack();
         self.close_recommendations();
-        self.cancel_project();
+        self.cancel_project(PackLoader::Minecraft);
+        self.cancel_project(PackLoader::Iris);
         self.reset_shader_request();
         self.shaders.shutdown();
         if self.active.is_some() {
@@ -542,15 +552,14 @@ impl App {
     }
 
     pub(crate) fn download_project(&mut self, loader: PackLoader, project: &'static Project) {
+        if loader == PackLoader::Iris && !self.can_start_shader() {
+            return;
+        }
         self.close_recommendations();
+        self.dismiss();
         match loader {
             PackLoader::Minecraft => io::cancel_pack(),
-            PackLoader::Iris => {
-                if !self.can_start_shader() || self.shader_pending() {
-                    return;
-                }
-                io::cancel_shader();
-            }
+            PackLoader::Iris => self.cancel_shader(),
         }
         self.recommendations.start(
             loader,
@@ -559,29 +568,33 @@ impl App {
         );
     }
 
-    pub(crate) fn cancel_project(&mut self) {
-        self.recommendations.cancel();
+    pub(crate) fn cancel_project(&mut self, loader: PackLoader) {
+        self.recommendations.cancel(loader);
     }
 
-    pub(crate) fn retry_project(&mut self) {
-        if let Some((loader, project, _)) = self.recommendations.take_error() {
+    pub(crate) fn retry_project(&mut self, loader: PackLoader) {
+        if let Some((project, _)) = self.recommendations.error(loader) {
             self.download_project(loader, project);
         }
     }
 
-    pub(crate) fn dismiss_project_error(&mut self) {
-        let _ = self.recommendations.take_error();
+    pub(crate) fn dismiss_project_error(&mut self, loader: PackLoader) {
+        if self.recommendations.error(loader).is_some() {
+            self.cancel_project(loader);
+        }
     }
 
     pub(crate) fn selected_project(&self, project: &Project) -> bool {
         let overlay = Change::candidate(self.pending_overlay.as_ref(), self.overlay.as_ref());
-        let shader = self
-            .queued_shader
-            .as_ref()
-            .or(self.staged_shader.as_ref())
-            .or(self.active_shader.as_ref());
+        let shader = self.shaders.pending_file().or_else(|| {
+            self.queued_shader
+                .as_ref()
+                .or(self.staged_shader.as_ref())
+                .or(self.active_shader.as_ref())
+                .map(|shader| &shader.file)
+        });
         overlay.is_some_and(|pack| self.recommendations.matches(&pack.bytes, project))
-            || shader.is_some_and(|shader| self.recommendations.matches(&shader.file, project))
+            || shader.is_some_and(|file| self.recommendations.matches(file, project))
     }
 
     pub(crate) fn pack_name(&self) -> Option<&str> {
@@ -590,7 +603,7 @@ impl App {
     }
 
     pub(crate) fn clear_pack(&mut self) {
-        self.recommendations.cancel_for(PackLoader::Minecraft);
+        self.cancel_project(PackLoader::Minecraft);
         self.dismiss();
         if self.active.is_none() && self.pending.is_none() {
             self.pending_overlay = None;
@@ -638,20 +651,15 @@ impl App {
             })
     }
 
-    pub(crate) fn start_shader(&mut self, file: File, values: Values) {
-        if !self.can_start_shader() {
-            return;
-        }
-        self.cancel_shader();
+    fn start_shader(&mut self, file: File) {
         self.replayed_shader = false;
-        self.dismiss();
         if !self.loader.has_textures() {
             self.retry_download();
             if self.download_error.is_some() {
                 return;
             }
         }
-        if let Err(message) = self.shaders.start(file, values) {
+        if let Err(message) = self.shaders.start(file, Values::default()) {
             self.show_error(message, false);
         }
     }
@@ -665,7 +673,11 @@ impl App {
     }
 
     pub(crate) fn cancel_shader(&mut self) {
-        self.recommendations.cancel_for(PackLoader::Iris);
+        self.cancel_project(PackLoader::Iris);
+        self.stop_shader_change();
+    }
+
+    fn stop_shader_change(&mut self) {
         let pending = self.shader_pending();
         let building = self.staged_shader.is_some();
         self.reset_shader_request();
@@ -723,6 +735,12 @@ impl App {
             || self.queued_shader.is_none()
             || !self.loader.has_textures()
         {
+            return;
+        }
+        // Both downloads can finish before vanilla textures arrive. Validate the
+        // overlay separately so a failure of either selection only rolls it back.
+        if self.pending_overlay.is_some() {
+            self.rebuild();
             return;
         }
         self.staged_shader = self.queued_shader.take();
@@ -947,19 +965,26 @@ impl App {
         if self.gpu.borrow().is_none() {
             return changed;
         }
-        // During device recovery, restore the previous shader before replacing it.
-        if (!self.recommendations.downloading_shader()
-            || self.can_start_shader() && !self.shader_pending() && !io::shader_pick_pending())
-            && let Some((loader, file)) = self.recommendations.poll_download(&mut changed)
+        if let Some(file) = self
+            .recommendations
+            .poll_download(PackLoader::Minecraft, &mut changed)
         {
-            match loader {
-                PackLoader::Minecraft => self.open_file(LocalFile {
-                    name: file.name(),
-                    bytes: file.into(),
-                    demo: None,
-                }),
-                PackLoader::Iris => self.start_shader(file, Values::default()),
-            }
+            self.apply_pack(LocalFile {
+                name: file.name(),
+                bytes: file.into(),
+                demo: None,
+            });
+        }
+        // During device recovery, restore the previous shader before replacing it.
+        if self.recommendations.download(PackLoader::Iris).is_some()
+            && self.can_start_shader()
+            && !self.shader_pending()
+            && !io::shader_pick_pending()
+            && let Some(file) = self
+                .recommendations
+                .poll_download(PackLoader::Iris, &mut changed)
+        {
+            self.start_shader(file);
         }
         // Give the loading indicator and camera one turn before draining worker replies.
         if std::mem::take(&mut self.defer_uploads) {
@@ -1140,7 +1165,7 @@ impl App {
                 }
                 Event::DownloadFailed(message) => {
                     self.set_download(None);
-                    self.cancel_shader();
+                    self.stop_shader_change();
                     self.download_error = Some(message);
                     changed = true;
                 }

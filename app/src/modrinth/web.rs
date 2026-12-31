@@ -23,12 +23,12 @@ const CDN: &str = "https://cdn.modrinth.com/";
 pub(crate) async fn icon_urls(
     projects: &[&'static Project],
     signal: &AbortSignal,
-) -> Result<Vec<(&'static str, String)>, String> {
+) -> Result<Vec<(&'static str, String)>, DownloadError> {
     let listings = fetch_bytes(&listings_url(projects), signal, MAX_METADATA_BYTES).await?;
-    parse_icon_urls(projects, &listings)
+    parse_icon_urls(projects, &listings).map_err(DownloadError::Unreachable)
 }
 
-pub(crate) async fn icon(url: &str, signal: &AbortSignal) -> Result<Vec<u8>, String> {
+pub(crate) async fn icon(url: &str, signal: &AbortSignal) -> Result<Vec<u8>, DownloadError> {
     fetch_bytes(url, signal, MAX_ICON_BYTES).await
 }
 
@@ -37,11 +37,9 @@ pub(crate) async fn download(
     loader: Loader,
     signal: &AbortSignal,
     progress: impl Fn(u64, Option<u64>),
-) -> Result<File, String> {
-    let versions = fetch_bytes(&project.versions_url(loader), signal, MAX_METADATA_BYTES)
-        .await
-        .map_err(unreachable)?;
-    let (name, file) = project.release(&versions).map_err(|e| e.to_string())?;
+) -> Result<File, DownloadError> {
+    let versions = fetch_bytes(&project.versions_url(loader), signal, MAX_METADATA_BYTES).await?;
+    let (name, file) = project.release(&versions)?;
     drop(versions);
     let mut body = Body::fetch(
         &file.url,
@@ -50,8 +48,7 @@ pub(crate) async fn download(
         MAX_PACK_BYTES as u64,
         &name,
     )
-    .await
-    .map_err(unreachable)?;
+    .await?;
     progress(0, body.total);
 
     // Keep immutable Blob parts in the browser. Hash bounded slices as they arrive, even if
@@ -60,9 +57,10 @@ pub(crate) async fn download(
     let batch = Array::new();
     let mut hash = Sha512::new();
     let mut buffer = vec![0; 128 * 1024];
-    let mut turn = Date::now();
+    let mut work_ms = 0.0;
     let mut received = 0;
-    while let Some(chunk) = body.next().await.map_err(unreachable)? {
+    while let Some(chunk) = body.next().await? {
+        let mut started = Date::now();
         let mut start = 0;
         while start < chunk.length() {
             let end = (start + buffer.len() as u32).min(chunk.length());
@@ -73,43 +71,50 @@ pub(crate) async fn download(
             batch.push(&part);
             received += u64::from(end - start);
             start = end;
-            if Date::now() - turn >= 8.0 {
+            let now = Date::now();
+            work_ms += now - started;
+            started = now;
+            if work_ms >= 8.0 {
                 flush_batch(&batch, &parts)?;
                 progress(received, body.total);
                 yield_to_browser().await?;
-                body.check_abort().map_err(unreachable)?;
-                turn = Date::now();
+                body.check_abort()?;
+                work_ms = 0.0;
+                started = Date::now();
             }
         }
     }
-    verify_sha512(hash.finalize(), &file.hashes.sha512).map_err(|e| e.to_string())?;
+    verify_sha512(hash.finalize(), &file.hashes.sha512)?;
     if batch.length() > 0 {
         flush_batch(&batch, &parts)?;
         progress(received, body.total);
     }
-    File::new_with_blob_sequence(&parts, &format!("{name}.zip")).map_err(js_error)
+    File::new_with_blob_sequence(&parts, &format!("{name}.zip")).map_err(DownloadError::from)
 }
 
-fn flush_batch(batch: &Array, parts: &Array) -> Result<(), String> {
-    let blob = Blob::new_with_u8_array_sequence(batch).map_err(js_error)?;
+fn flush_batch(batch: &Array, parts: &Array) -> Result<(), DownloadError> {
+    let blob = Blob::new_with_u8_array_sequence(batch)?;
     parts.push(&blob);
     batch.set_length(0);
     Ok(())
 }
 
-async fn yield_to_browser() -> Result<(), String> {
+async fn yield_to_browser() -> Result<(), DownloadError> {
     let window = web_sys::window().unwrap();
     JsFuture::from(Promise::new(&mut |resolve, reject| {
         if let Err(error) = window.set_timeout_with_callback(&resolve) {
             let _ = reject.call1(&JsValue::UNDEFINED, &error);
         }
     }))
-    .await
-    .map_err(js_error)?;
+    .await?;
     Ok(())
 }
 
-async fn fetch_bytes(url: &str, signal: &AbortSignal, limit: u64) -> Result<Vec<u8>, String> {
+async fn fetch_bytes(
+    url: &str,
+    signal: &AbortSignal,
+    limit: u64,
+) -> Result<Vec<u8>, DownloadError> {
     let mut body = Body::fetch(url, signal, METADATA_TIMEOUT, limit, "Modrinth").await?;
     let mut bytes = Vec::with_capacity(body.total.unwrap_or(0) as usize);
     while let Some(chunk) = body.next().await? {
@@ -136,9 +141,9 @@ impl<'a> Body<'a> {
         timeout: Duration,
         limit: u64,
         name: &'a str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, DownloadError> {
         if !url.starts_with(API) && !url.starts_with(CDN) {
-            return Err(t!("packs.error.invalid_versions", error = "URL"));
+            return Err(DownloadError::DisallowedHost);
         }
         let timeout = AbortSignal::timeout_with_u32(timeout.as_millis() as u32);
         let signal = AbortSignal::any(&Array::of2(signal, &timeout));
@@ -152,28 +157,26 @@ impl<'a> Body<'a> {
             .fetch_with_str_and_init(url, &init);
         let response: Response = JsFuture::from(request)
             .await
-            .map_err(js_error)?
+            .map_err(|_| request_error(&signal))?
             .unchecked_into();
         if !response.ok() {
             if let Some(stream) = response.body() {
                 let _ = JsFuture::from(stream.cancel()).await;
             }
-            return Err(format!(
-                "HTTP {} {}",
-                response.status(),
-                response.status_text()
-            ));
+            return Err(DownloadError::Http {
+                status: response.status(),
+                reason: response.status_text(),
+            });
         }
         let total = response
             .headers()
-            .get("Content-Length")
-            .map_err(js_error)?
+            .get("Content-Length")?
             .and_then(|s| s.parse().ok())
             .filter(|&n| n > 0);
         let stream = response
             .body()
-            .ok_or_else(|| t!("web_io.file.empty", name = name))?;
-        let reader = ReadableStreamDefaultReader::new(&stream).map_err(js_error)?;
+            .ok_or_else(|| DownloadError::Empty(name.to_owned()))?;
+        let reader = ReadableStreamDefaultReader::new(&stream)?;
         let body = Self {
             reader,
             signal,
@@ -188,10 +191,10 @@ impl<'a> Body<'a> {
         Ok(body)
     }
 
-    async fn next(&mut self) -> Result<Option<Uint8Array>, String> {
+    async fn next(&mut self) -> Result<Option<Uint8Array>, DownloadError> {
         let read: ReadableStreamReadResult = JsFuture::from(self.reader.read())
             .await
-            .map_err(js_error)?
+            .map_err(|_| request_error(&self.signal))?
             .unchecked_into();
         self.check_abort()?;
         if read.get_done() == Some(true) {
@@ -205,27 +208,38 @@ impl<'a> Body<'a> {
         Ok(Some(chunk))
     }
 
-    fn check_abort(&self) -> Result<(), String> {
+    fn check_abort(&self) -> Result<(), DownloadError> {
         if self.signal.aborted() {
-            return Err(js_error(self.signal.reason()));
+            return Err(request_error(&self.signal));
         }
         Ok(())
     }
 
-    async fn too_large(&self) -> String {
+    async fn too_large(&self) -> DownloadError {
         let _ = JsFuture::from(self.reader.cancel()).await;
-        t!(
-            "web_io.file.too_large",
-            name = self.name,
-            limit = self.limit >> 20
-        )
+        DownloadError::TooLarge {
+            name: self.name.to_owned(),
+            limit: self.limit,
+        }
     }
 }
 
-fn js_error(error: JsValue) -> String {
-    error.unchecked_into::<Object>().to_js_string().into()
+fn request_error(signal: &AbortSignal) -> DownloadError {
+    // A rejected stream read may omit the timeout reason carried by the signal.
+    if signal.aborted()
+        && signal
+            .reason()
+            .dyn_ref::<js_sys::Error>()
+            .is_some_and(|error| error.name() == "TimeoutError")
+    {
+        DownloadError::Timeout
+    } else {
+        DownloadError::Network
+    }
 }
 
-fn unreachable(error: String) -> String {
-    DownloadError::Unreachable(error).to_string()
+impl From<JsValue> for DownloadError {
+    fn from(error: JsValue) -> Self {
+        Self::Unreachable(error.unchecked_into::<Object>().to_js_string().into())
+    }
 }

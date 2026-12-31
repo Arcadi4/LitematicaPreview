@@ -9,7 +9,7 @@ use rune::{Image, ImageCache, ImageLimits, Waker};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{AbortController, Blob, File};
 
-use crate::modrinth::{Loader, Project, web};
+use crate::modrinth::{DownloadError, Loader, Project, web};
 use crate::viewer_ui::recommendations::PACK_ICON;
 
 // Each request owns its inbox. Dropping it also discards replies that arrived
@@ -36,14 +36,19 @@ impl<T> Drop for Request<T> {
 
 enum Reply {
     Progress(u64, Option<u64>),
-    Done(Result<File, String>),
+    Done(Result<File, DownloadError>),
 }
 
-struct Download {
-    loader: Loader,
-    project: &'static Project,
-    progress: (u64, Option<u64>),
-    request: Request<Option<Reply>>,
+#[derive(Default)]
+enum Download {
+    #[default]
+    Idle,
+    Pending {
+        project: &'static Project,
+        progress: (u64, Option<u64>),
+        request: Request<Option<Reply>>,
+    },
+    Failed(&'static Project, DownloadError),
 }
 
 type IconReplies = Vec<(&'static str, Vec<u8>)>;
@@ -54,8 +59,7 @@ pub(crate) struct Recommendations {
     icons: HashMap<&'static str, Image>,
     images: Option<ImageCache>,
     icon_request: Option<Request<IconReplies>>,
-    pending: Option<Download>,
-    failed: Option<(Loader, &'static Project, String)>,
+    downloads: [Download; 2],
     // A File keeps its identity through local selection, rollback and shader
     // recompilation. Don't retain its bytes or infer provenance from its name.
     sources: WeakMap,
@@ -135,54 +139,42 @@ impl Recommendations {
         true
     }
 
-    pub(crate) fn download(&self) -> Option<(&'static Project, u64, Option<u64>)> {
-        let pending = self.pending.as_ref()?;
-        Some((pending.project, pending.progress.0, pending.progress.1))
-    }
-
-    pub(crate) fn error(&self) -> Option<(&'static Project, &str)> {
-        let (_, project, message) = self.failed.as_ref()?;
-        Some((*project, message))
-    }
-
-    pub(crate) fn take_error(&mut self) -> Option<(Loader, &'static Project, String)> {
-        self.failed.take()
-    }
-
-    pub(crate) fn cancel(&mut self) {
-        self.pending = None;
-        self.failed = None;
-    }
-
-    pub(crate) fn cancel_for(&mut self, loader: Loader) {
-        if self.pending.as_ref().is_some_and(|p| p.loader == loader)
-            || self
-                .failed
-                .as_ref()
-                .is_some_and(|(kind, ..)| *kind == loader)
-        {
-            self.cancel();
+    pub(crate) fn download(&self, loader: Loader) -> Option<(&'static Project, u64, Option<u64>)> {
+        match self.downloads[loader as usize] {
+            Download::Pending {
+                project, progress, ..
+            } => Some((project, progress.0, progress.1)),
+            _ => None,
         }
     }
 
+    pub(crate) fn error(&self, loader: Loader) -> Option<(&'static Project, &DownloadError)> {
+        match &self.downloads[loader as usize] {
+            Download::Failed(project, error) => Some((*project, error)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel(&mut self, loader: Loader) {
+        self.downloads[loader as usize] = Download::Idle;
+    }
+
     pub(crate) fn start(&mut self, loader: Loader, project: &'static Project, wake: &Waker) {
-        self.cancel();
+        let slot = &mut self.downloads[loader as usize];
         let request = match Request::new() {
             Ok(request) => request,
             Err(error) => {
-                let message = t!("packs.error.modrinth", error = format!("{error:?}"));
-                self.failed = Some((loader, project, message));
+                *slot = Download::Failed(project, error.into());
                 return;
             }
         };
         let signal = request.controller.signal();
         let replies = Rc::clone(&request.replies);
-        self.pending = Some(Download {
-            loader,
+        *slot = Download::Pending {
             project,
             progress: (0, None),
             request,
-        });
+        };
         let wake = wake.clone();
         spawn_local(async move {
             // Only the latest byte count matters between frames.
@@ -203,35 +195,31 @@ impl Recommendations {
         self.sources.get(file) == project.id
     }
 
-    pub(crate) fn downloading_shader(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| p.loader == Loader::Iris)
-    }
-
-    pub(crate) fn poll_download(&mut self, changed: &mut bool) -> Option<(Loader, File)> {
-        let pending = self.pending.as_mut()?;
-        let reply = pending.request.replies.take()?;
+    pub(crate) fn poll_download(&mut self, loader: Loader, changed: &mut bool) -> Option<File> {
+        let slot = &mut self.downloads[loader as usize];
+        let Download::Pending {
+            project,
+            progress,
+            request,
+        } = slot
+        else {
+            return None;
+        };
+        let reply = request.replies.take()?;
         *changed = true;
         match reply {
             Reply::Progress(received, total) => {
-                pending.progress = (received, total);
+                *progress = (received, total);
                 None
             }
-            Reply::Done(result) => {
-                let Download {
-                    loader, project, ..
-                } = self.pending.take().unwrap();
-                match result {
-                    Ok(file) => {
-                        self.sources.set(&file, &project.id.into());
-                        Some((loader, file))
-                    }
-                    Err(message) => {
-                        self.failed = Some((loader, project, message));
-                        None
-                    }
-                }
+            Reply::Done(Ok(file)) => {
+                self.sources.set(&file, &project.id.into());
+                *slot = Download::Idle;
+                Some(file)
+            }
+            Reply::Done(Err(error)) => {
+                *slot = Download::Failed(project, error);
+                None
             }
         }
     }

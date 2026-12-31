@@ -453,6 +453,7 @@ pub(crate) fn section_rail(
     let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
 
     let input = &s.rail_input;
+    let touch = kit.touch_controls();
     let mut rail = row()
         .key("section-rail")
         .size(section::RAIL_WIDTH, rail_h)
@@ -465,7 +466,9 @@ pub(crate) fn section_rail(
             t!("view.layers.section")
         })
         .on_hover_change(|s: &mut App, hovered, _| s.rail_input.hovered = hovered)
-        .on_focus_within_change(|s: &mut App, focused, _| s.rail_input.focused = focused);
+        .on_focus_within_change(move |s: &mut App, focused, tx| {
+            s.rail_input.focused = focused && (touch || tx.focus_visible());
+        });
 
     let full = section.is_none();
     rail = rail

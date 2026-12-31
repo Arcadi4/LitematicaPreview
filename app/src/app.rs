@@ -4387,10 +4387,10 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_handle_offers_neighbours_and_exact_entry_without_hover() {
+    fn a_keyboard_focused_handle_offers_neighbours_and_exact_entry_without_hover() {
         let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
         draw(&mut rt);
-        rt.update(|_, tx| tx.focus("section-high", false));
+        rt.update(|_, tx| tx.focus("section-high", true));
         draw(&mut rt);
         assert!(rt.presented("section-pick-35").is_some());
         press(&mut rt, Key::Enter);

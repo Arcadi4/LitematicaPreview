@@ -74,7 +74,7 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
     let materials = &s.materials;
     let widths = column_widths(materials.total());
     let ready = !materials.loading() && materials.error().is_none();
-    let mut panel = col()
+    let panel = col()
         .key("materials-panel")
         .role("region")
         .label(t!("materials.title"))
@@ -91,18 +91,31 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
         .on_key_preview(|s: &mut App, event, tx| {
             matches!(event.key, Key::Escape) && s.close_materials(tx)
         })
-        .child(header(ready.then_some(materials.types()), kit))
-        .child(search(materials, kit));
-    if ready {
-        panel = panel
-            .child(headings(materials, widths, kit))
-            .child(divider(kit));
-    }
-    panel = panel.child(list(materials, widths, kit));
-    if ready {
-        panel = panel.child(divider(kit)).child(footer(materials, kit));
-    }
-    Some(panel)
+        .child(header(ready.then_some(materials.types()), kit));
+    let touch = kit.touch_controls();
+    let body = |body: El| {
+        let mut body = body.child(search(materials, kit));
+        if ready {
+            body = body
+                .child(headings(materials, widths, kit))
+                .child(divider(kit));
+        }
+        let rows = list(materials, widths, kit);
+        body = body.child(if touch {
+            rows
+        } else {
+            kit.scroll_bar(viewport().child(rows))
+        });
+        if ready {
+            body = body.child(divider(kit)).child(footer(materials, kit));
+        }
+        body
+    };
+    Some(if touch {
+        panel.child(kit.scroll_bar(body(viewport())))
+    } else {
+        body(panel)
+    })
 }
 
 fn divider(kit: &Kit) -> El {
@@ -236,75 +249,79 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
         ))
 }
 
-fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
-    let mut viewport = col()
+fn viewport() -> El {
+    col()
         .key(SCROLL)
+        // A plain hit region passes primary drags through to the camera.
+        .focusable(true)
+        .hit()
         .w_full()
         .shrink()
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+}
+
+fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
     let count = materials.rows().len();
     if count == 0 {
-        viewport = viewport.child(status(materials, kit));
-    } else {
-        let (ui, small, colors) = (kit.ty.ui, kit.ty.small, kit.c);
-        let rows = col()
-            .key("rows")
-            .role("list")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                ROW_HEIGHT,
-                |s: &App, i| material_at(s, i).id.as_str().into(),
-                move |s: &App, i| {
-                    let material = material_at(s, i);
-                    let thumbnail = match &material.icon {
-                        Some(image) => viewport::thumbnail(image, THUMBNAIL),
-                        None => icon(Icon::Cube.glyph(), THUMBNAIL).color(colors.icon_muted),
-                    };
-                    columns()
-                        .role("listitem")
-                        .h(ROW_HEIGHT)
-                        .hit()
-                        .hover(colors.hover)
-                        .help_when_descendant_truncated(
-                            "name",
-                            material.name.as_str(),
-                            Some(&material.id),
-                        )
-                        .child(thumbnail.a11y_hidden())
-                        .child(
-                            text(material.name.as_str())
-                                .key("name")
-                                .ml(4.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .font(ui)
-                                .color(colors.text_base),
-                        )
-                        .child(
-                            text(number(material.count))
-                                .w(widths.count)
-                                .align(Align::End)
-                                .font(ui.features("'tnum' 1"))
-                                .color(colors.text_base),
-                        )
-                        .child(
-                            text(stacks(material.count))
-                                .w(widths.stacks)
-                                .align(Align::End)
-                                .font(small.features("'tnum' 1"))
-                                .color(colors.text_muted),
-                        )
-                },
-            );
-        viewport = viewport.h(count as f32 * ROW_HEIGHT).child(rows);
+        return status(materials, kit);
     }
-    kit.scroll_bar(viewport)
+    let (ui, small, colors) = (kit.ty.ui, kit.ty.small, kit.c);
+    col()
+        .h(count as f32 * ROW_HEIGHT)
+        .key("rows")
+        .role("list")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            ROW_HEIGHT,
+            |s: &App, i| material_at(s, i).id.as_str().into(),
+            move |s: &App, i| {
+                let material = material_at(s, i);
+                let thumbnail = match &material.icon {
+                    Some(image) => viewport::thumbnail(image, THUMBNAIL),
+                    None => icon(Icon::Cube.glyph(), THUMBNAIL).color(colors.icon_muted),
+                };
+                columns()
+                    .role("listitem")
+                    .h(ROW_HEIGHT)
+                    .hit()
+                    .hover(colors.hover)
+                    .help_when_descendant_truncated(
+                        "name",
+                        material.name.as_str(),
+                        Some(&material.id),
+                    )
+                    .child(thumbnail.a11y_hidden())
+                    .child(
+                        text(material.name.as_str())
+                            .key("name")
+                            .ml(4.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(ui)
+                            .color(colors.text_base),
+                    )
+                    .child(
+                        text(number(material.count))
+                            .w(widths.count)
+                            .align(Align::End)
+                            .font(ui.features("'tnum' 1"))
+                            .color(colors.text_base),
+                    )
+                    .child(
+                        text(stacks(material.count))
+                            .w(widths.stacks)
+                            .align(Align::End)
+                            .font(small.features("'tnum' 1"))
+                            .color(colors.text_muted),
+                    )
+            },
+        )
 }
 
 fn material_at(s: &App, index: usize) -> &Material {

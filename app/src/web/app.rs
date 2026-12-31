@@ -8,20 +8,20 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use litematica_preview_core::{MeshBatch, PreviewInfo};
-use rune::{AppHandle, Key, KeyEvent, Live, Tx, Waker, wgpu};
+use rune::{AppHandle, Key, KeyEvent, Tx, Waker, wgpu};
 use rune_kit::MenuState;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::Blob;
 
 use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
-use crate::layer_rail::SectionEntry;
+use crate::layer_rail::RailInput;
 use crate::materials::Materials;
 use crate::preferences::{Action, Preferences, Theme};
 use crate::render::camera::Camera;
 use crate::render::context::{LiveScene, RenderError};
 use crate::resources::Demo;
-use crate::section::{self, Bounds, LayerRange, Mode, Rail};
+use crate::section::{Bounds, LayerRange, Mode, Rail};
 use crate::view;
 use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
 use crate::web::worker::{Event, Failure, Loader};
@@ -189,11 +189,7 @@ pub(crate) struct App {
     pub(crate) info: Option<PreviewInfo>,
     pub(crate) materials: Materials,
     pub(crate) camera: Camera,
-    pub(crate) section_drag: Option<section::Drag>,
-    pub(crate) section_hover: bool,
-    pub(crate) section_entry: Option<SectionEntry>,
-    pub(crate) section_rail: Live<[f32; 4]>,
-    pub(crate) section_wheel_accum: f32,
+    pub(crate) rail_input: RailInput,
     pub(crate) spectator: bool,
     pub(crate) movement: HashSet<(Action, FlightKey)>,
     pub(crate) last_poll: Option<f64>,
@@ -238,11 +234,7 @@ impl App {
             info: None,
             materials: Materials::default(),
             camera: Camera::new(),
-            section_drag: None,
-            section_hover: false,
-            section_entry: None,
-            section_rail: Live::new([0.0; 4]),
-            section_wheel_accum: 0.0,
+            rail_input: RailInput::new(),
             spectator: false,
             movement: HashSet::new(),
             last_poll: None,
@@ -472,7 +464,7 @@ impl App {
         if let Some(view) = self.previous_view.take() {
             self.close_menus();
             self.stop_flying();
-            self.clear_section_input();
+            self.rail_input.reset();
             self.camera = view.camera;
             self.camera.set_grid(self.grid);
             self.info = view.info;
@@ -638,7 +630,7 @@ impl App {
             drop(slot);
             self.close_menus();
             self.stop_flying();
-            self.clear_section_input();
+            self.rail_input.reset();
             self.previous_view = Some(PreviousView {
                 camera: std::mem::take(&mut self.camera),
                 info: self.info.take(),
@@ -809,14 +801,7 @@ impl App {
     fn reset_camera(&mut self) {
         self.camera = Camera::new();
         self.bounds = None;
-        self.clear_section_input();
-    }
-
-    fn clear_section_input(&mut self) {
-        self.section_drag = None;
-        self.section_hover = false;
-        self.section_entry = None;
-        self.section_wheel_accum = 0.0;
+        self.rail_input.reset();
     }
 
     pub(crate) fn rail(&self) -> Option<Rail> {

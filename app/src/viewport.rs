@@ -1,8 +1,8 @@
 //! Rune's interactive scene and camera controls, shared by both window hosts.
 
 use rune::{
-    El, Key, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode, PointerButton, Tx, WheelEvent, col,
-    icon, row, text,
+    El, GesturePhase, Key, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode, PointerButton, Tx,
+    WheelEvent, col, icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, Menu,
@@ -93,7 +93,12 @@ pub(crate) fn vertical_steps(wheel: &WheelEvent, points: impl FnOnce(f32) -> f32
         return None;
     }
     Some(if let Some(ticks) = wheel.ticks {
-        ticks
+        // Browsers can report several lines for a single notch (e.g. Firefox's ±3).
+        if cfg!(target_arch = "wasm32") && wheel.notch && !wheel.page && ticks.fract() == 0.0 {
+            ticks.signum()
+        } else {
+            ticks
+        }
     } else if wheel.notch {
         dy.signum()
     } else {
@@ -148,6 +153,16 @@ impl App {
                 && let Some(camera) = self.camera_mut()
             {
                 camera.adjust_speed(steps * sign);
+            }
+        } else if wheel.touch {
+            let point = [wheel.x, wheel.y];
+            match wheel.phase {
+                GesturePhase::Began => self.start_drag(point, true),
+                GesturePhase::Moved => {
+                    self.pan_camera(wheel.dx, wheel.dy);
+                    *self.drag_previous() = point;
+                }
+                GesturePhase::Ended => *self.drag_previous() = [0.0; 2],
             }
         } else {
             self.zoom_at([wheel.x, wheel.y], Camera::wheel_factor(-wheel.dy * sign));

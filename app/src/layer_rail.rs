@@ -1,4 +1,6 @@
-use rune::{Cursor, Drag, El, Key, Phase, TextEdit, TextStyle, Tx, WheelEvent, col, el, row, text};
+use rune::{
+    Cursor, Drag, El, Key, Live, Phase, TextEdit, TextStyle, Tx, WheelEvent, col, el, row, text,
+};
 use rune_kit::{Kit, TextInput};
 
 use crate::app::App;
@@ -7,6 +9,37 @@ use crate::viewport::{VIEWPORT, vertical_steps};
 
 pub(crate) const RAIL_INSET: f32 = 12.0;
 pub(crate) const SECTION_ENTRY: &str = "section-entry";
+
+pub(crate) struct RailInput {
+    pub(crate) drag: Option<section::Drag>,
+    pub(crate) entry: Option<SectionEntry>,
+    hovered: bool,
+    focused: bool,
+    wheel_accum: f32,
+    /// The drawn rect gives drag handlers a stable y mapping.
+    rect: Live<[f32; 4]>,
+}
+
+impl RailInput {
+    pub(crate) fn new() -> Self {
+        Self {
+            drag: None,
+            entry: None,
+            hovered: false,
+            focused: false,
+            wheel_accum: 0.0,
+            rect: Live::new([0.0; 4]),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.drag = None;
+        self.entry = None;
+        self.hovered = false;
+        self.focused = false;
+        self.wheel_accum = 0.0;
+    }
+}
 
 /// A layer being typed into the rail's readout.
 pub(crate) struct SectionEntry {
@@ -29,7 +62,7 @@ impl App {
 
     pub(crate) fn reset_section(&mut self) {
         self.apply_section(None);
-        self.section_drag = None;
+        self.rail_input.drag = None;
     }
 
     pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
@@ -66,7 +99,7 @@ impl App {
             return;
         };
         let range = self.section().unwrap_or_else(|| bounds.all());
-        self.section_entry = Some(SectionEntry {
+        self.rail_input.entry = Some(SectionEntry {
             edge,
             edit: TextEdit::new(range.edge(edge).to_string()),
             invalid: false,
@@ -75,7 +108,7 @@ impl App {
     }
 
     pub(crate) fn submit_section_entry(&mut self, tx: &mut Tx) {
-        let Some(entry) = &mut self.section_entry else {
+        let Some(entry) = &mut self.rail_input.entry else {
             return;
         };
         let Some(layer) = section::parse_layer(&entry.edit.text) else {
@@ -88,7 +121,7 @@ impl App {
     }
 
     pub(crate) fn close_section_entry(&mut self, tx: &mut Tx) {
-        self.section_entry = None;
+        self.rail_input.entry = None;
         tx.focus(VIEWPORT, false);
     }
 
@@ -106,7 +139,7 @@ impl App {
         let Some(rail) = self.rail() else {
             return;
         };
-        let [_, rail_y, _, rail_h] = self.section_rail.get();
+        let [_, rail_y, _, rail_h] = self.rail_input.rect.get();
         if rail_h <= 0.0 {
             return;
         }
@@ -130,19 +163,18 @@ impl App {
                         let precise = tx.mods().shift;
                         self.set_section(state.follow(y, precise, rail.bounds, rail_h));
                     }
-                    self.section_drag = Some(state);
+                    self.rail_input.drag = Some(state);
                 }
             }
             Phase::Move => {
-                if let Some(state) = &mut self.section_drag {
+                if let Some(state) = &mut self.rail_input.drag {
                     let range = state.follow(y, tx.mods().shift, rail.bounds, rail_h);
                     self.set_section(range);
                 }
             }
             Phase::Up => {
                 let cancelled = drag.cancelled();
-                let restored = self.section_drag.and_then(section::Drag::from);
-                self.section_drag = None;
+                let restored = self.rail_input.drag.take().and_then(section::Drag::from);
                 if cancelled {
                     self.apply_section(restored);
                 }
@@ -155,7 +187,7 @@ impl App {
         if self.section_bounds().is_none() {
             return false;
         }
-        let Some(steps) = wheel_steps(wheel, self.scroll_sign(), &mut self.section_wheel_accum)
+        let Some(steps) = wheel_steps(wheel, self.scroll_sign(), &mut self.rail_input.wheel_accum)
         else {
             return false;
         };
@@ -196,6 +228,13 @@ fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: L
         .a11y_value(format!("{value}"))
         .focusable(true)
         .focus_ring(3.0, 2.0, kit.c.border_focus)
+        .on_key(move |s: &mut App, event, tx| {
+            if event.key != Key::Enter {
+                return false;
+            }
+            s.edit_section_edge(edge, tx);
+            true
+        })
         .on_step(move |s: &mut App, steps, _| s.adjust_section_edge(edge, steps))
         .on_step_limit(move |s: &mut App, to_max, _| s.limit_section_edge(edge, to_max))
         .on_set_value(move |s: &mut App, value, _| s.set_section_edge(edge, value as i32))
@@ -253,7 +292,12 @@ fn section_picker(kit: &Kit, bounds: Bounds, ruler: section::Ruler) -> El {
                 .cursor(Cursor::Pointer)
                 .role("button")
                 .label(t!("view.layers.show", layer = layer))
-                .on_press(move |s: &mut App| s.set_section(LayerRange::new(layer, layer)));
+                .focusable(true)
+                .focus_on_press()
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.set_section(LayerRange::new(layer, layer));
+                    tx.focus(VIEWPORT, false);
+                });
         }
         picker = picker.child(item);
     }
@@ -280,6 +324,8 @@ fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
         .role("button")
         .label(help)
         .help(help)
+        .focusable(true)
+        .focus_on_press()
         .on_press(move |s: &mut App, tx: &mut Tx| s.edit_section_edge(edge, tx))
         .child(
             text(label)
@@ -305,9 +351,9 @@ fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
         .width(None)
         .invalid(entry.invalid)
         .select_all_on_focus(true)
-        .on_edit_opt(|s: &mut App| s.section_entry.as_mut().map(|entry| &mut entry.edit))
+        .on_edit_opt(|s: &mut App| s.rail_input.entry.as_mut().map(|entry| &mut entry.edit))
         .on_change(|s: &mut App, _| {
-            if let Some(entry) = &mut s.section_entry {
+            if let Some(entry) = &mut s.rail_input.entry {
                 entry.invalid = false;
             }
         })
@@ -321,7 +367,7 @@ fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
         })
         .on_focus_change(|s: &mut App, focused, _| {
             if !focused {
-                s.section_entry = None;
+                s.rail_input.entry = None;
             }
         })
         .build(kit)
@@ -334,7 +380,7 @@ fn wheel_layers(s: &mut App, wheel: WheelEvent, _: &mut Tx) -> bool {
 }
 
 fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) -> El {
-    let entry = s.section_entry.as_ref();
+    let entry = s.rail_input.entry.as_ref();
     let cell = |edge: section::Edge, label: String| match entry {
         Some(entry) if entry.edge == edge => section_entry(kit, entry),
         _ => section_number(kit, edge, label),
@@ -367,7 +413,7 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) 
             )
             .child(cell(section::Edge::High, range.high.to_string()))
     };
-    if s.section_drag.is_some() {
+    if s.rail_input.drag.is_some() {
         readout = readout.inert();
     }
     readout
@@ -406,10 +452,11 @@ pub(crate) fn section_rail(
     let band = model.band(range, rail_h);
     let band_x = section::TRACK_X - section::KNOB_WIDTH * 0.5;
 
+    let input = &s.rail_input;
     let mut rail = row()
         .key("section-rail")
         .size(section::RAIL_WIDTH, rail_h)
-        .drawn_rect_into(&s.section_rail)
+        .drawn_rect_into(&input.rect)
         .hover_group()
         .role("group")
         .label(if ceiling {
@@ -417,7 +464,8 @@ pub(crate) fn section_rail(
         } else {
             t!("view.layers.section")
         })
-        .on_hover_change(|s: &mut App, hovered, _| s.section_hover = hovered);
+        .on_hover_change(|s: &mut App, hovered, _| s.rail_input.hovered = hovered)
+        .on_focus_within_change(|s: &mut App, focused, _| s.rail_input.focused = focused);
 
     let full = section.is_none();
     rail = rail
@@ -541,8 +589,8 @@ pub(crate) fn section_rail(
             min,
         ));
 
-    let editing = s.section_entry.is_some();
-    match model.overlay(section, s.section_hover, s.section_drag, editing, rail_h) {
+    let active = input.hovered || input.focused;
+    match model.overlay(section, active, input.drag, input.entry.is_some(), rail_h) {
         Some(Overlay::Picker(ruler)) => {
             rail = rail.child(section_picker(kit, bounds, ruler));
             if let Some(top) = ruler.readout_top {
@@ -591,8 +639,9 @@ mod tests {
         wheel.unrouted_dy = Some(-100.0);
         wheel.mods.shift = true;
         assert_eq!(wheel_steps(&wheel, 1, &mut accumulated), Some(-8));
-        wheel.ticks = Some(-2.0);
-        assert_eq!(wheel_steps(&wheel, -1, &mut accumulated), Some(16));
+        wheel.ticks = Some(-3.0);
+        let steps = if cfg!(target_arch = "wasm32") { 8 } else { 24 };
+        assert_eq!(wheel_steps(&wheel, -1, &mut accumulated), Some(steps));
     }
 
     #[test]

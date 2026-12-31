@@ -10,11 +10,11 @@ use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World as ShaderWorld;
 use parking_lot::Mutex;
-use rune::{Key, KeyEvent, Live, PointerPress, TextEdit, Tx, Waker, wgpu};
+use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx, Waker, wgpu};
 
 use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
-use crate::layer_rail::SectionEntry;
+use crate::layer_rail::RailInput;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
 use crate::packs_ui::PackUi;
@@ -497,12 +497,7 @@ pub(crate) struct App {
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
     pub(crate) grid: bool,
-    pub(crate) section_drag: Option<section::Drag>,
-    pub(crate) section_hover: bool,
-    pub(crate) section_entry: Option<SectionEntry>,
-    /// The rail's drawn rect, read by drag handlers for a stable y mapping.
-    pub(crate) section_rail: Live<[f32; 4]>,
-    pub(crate) section_wheel_accum: f32,
+    pub(crate) rail_input: RailInput,
     drag_previous: [f32; 2],
     drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
@@ -643,11 +638,7 @@ impl App {
             dropping: false,
             spectator: false,
             grid: false,
-            section_drag: None,
-            section_hover: false,
-            section_entry: None,
-            section_rail: Live::new([0.0; 4]),
-            section_wheel_accum: 0.0,
+            rail_input: RailInput::new(),
             drag_previous: [0.0; 2],
             drag_height: 0.0,
             look_previous: None,
@@ -1622,10 +1613,7 @@ impl App {
         self.capture = None;
         self.reset_copy();
         self.materials = Default::default();
-        self.section_drag = None;
-        self.section_hover = false;
-        self.section_wheel_accum = 0.0;
-        self.section_entry = None;
+        self.rail_input.reset();
         self.close_view_menus();
     }
 
@@ -2533,7 +2521,10 @@ impl App {
         let (min, max) = tab.layers?;
         let mode = if tab.camera.is_world() {
             Mode::Ceiling {
-                marker: self.section_drag.map_or(tab.highest, section::Drag::marker),
+                marker: self
+                    .rail_input
+                    .drag
+                    .map_or(tab.highest, section::Drag::marker),
             }
         } else {
             Mode::Range
@@ -4396,6 +4387,20 @@ mod tests {
     }
 
     #[test]
+    fn a_focused_handle_offers_neighbours_and_exact_entry_without_hover() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
+        draw(&mut rt);
+        rt.update(|_, tx| tx.focus("section-high", false));
+        draw(&mut rt);
+        assert!(rt.presented("section-pick-35").is_some());
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Text("40".into()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(37, 40)));
+        assert!(rt.presented("section-readout").is_none());
+    }
+
+    #[test]
     fn a_single_layer_hover_picker_selects_another_layer() {
         let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
         rt.frame(0.0);
@@ -4681,17 +4686,17 @@ mod tests {
         let mut rt = typing(world_app(Some(150)));
         type_layer(&mut rt, "section-high-number", "40");
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
-        assert!(rt.state.section_entry.is_none());
+        assert!(rt.state.rail_input.entry.is_none());
 
         type_layer(&mut rt, "section-high-number", "fv");
         press(&mut rt, Key::PageDown);
-        let entry = rt.state.section_entry.as_ref().expect("still typing");
+        let entry = rt.state.rail_input.entry.as_ref().expect("still typing");
         assert!(entry.invalid);
         assert_eq!(entry.edit.text, "fv");
         assert!(!rt.state.spectator, "shortcuts stay off while typing");
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
         press(&mut rt, Key::Escape);
-        assert!(rt.state.section_entry.is_none());
+        assert!(rt.state.rail_input.entry.is_none());
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
 
         type_layer(&mut rt, "section-high-number", "-9999");
@@ -4743,7 +4748,7 @@ mod tests {
             );
             assert!(readout[1] >= rail[1] && readout[1] + readout[3] <= rail[1] + rail[3]);
             click(&mut rt, "section-high-number");
-            assert!(rt.state.section_entry.is_some());
+            assert!(rt.state.rail_input.entry.is_some());
             assert_eq!(shown(&rt), [rail, ruler, readout], "editing moves nothing");
         }
     }

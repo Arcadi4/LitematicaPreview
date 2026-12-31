@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-const COMPILER_ROOT: &str = "https://download.tanh.moe/litematica-preview/glslang";
+const COMPILER_ROOT: &str = "https://download.arcadia.moe/litematica-preview/glslang";
 const CHECKSUMS: &str = include_str!("../../../packaging/glslang/SHA256SUMS");
 
 pub(super) fn package(target: &Path, assets: &Path) -> Result<(String, u64)> {

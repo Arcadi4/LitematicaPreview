@@ -29,7 +29,7 @@ A free desktop app that works offline, with Minecraft's textures included. It op
 
 The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. You can rotate and zoom as soon as the preview appears, while Minecraft's textures download. Blocks use Nucleation's colors until the textures are ready. Your files stay on your device. To open a world, use the desktop app.
 
-Choose **Textures → Recommended** on the home screen or in the viewer. With a schematic open, you can also choose **Shaders → Recommended**. Select **Download** to fetch a pack directly from Modrinth. The viewer checks the file against Modrinth’s SHA-512 hash before applying it. You can also open a local `.zip` from either menu. Packs last for this session only.
+Choose **Textures → Recommended** on the home screen or in the viewer. With a schematic open, you can also choose **Shaders → Recommended**. Select **Download** to fetch a pack directly from Modrinth. The viewer checks the file against Modrinth’s SHA-512 hash, saves it in this browser and applies it. Next time, select **Use** beside an **Available** pack to apply it without downloading it again. Clearing site data removes saved packs. If browser storage is unavailable, downloads last only in the current tab. Local `.zip` files are never saved.
 
 The browser downloads the shader compiler only when you choose a shader pack (up to 128 MiB) and compiles it locally. Shaders run in perspective view in the Overworld. WebGPU limits can disable some options or prevent a pack from loading. Choose **Shaders → Remove shader pack** or **Textures → Remove texture pack** to restore the built-in lighting or textures.
 

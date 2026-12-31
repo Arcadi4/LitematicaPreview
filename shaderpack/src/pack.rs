@@ -419,7 +419,7 @@ pub fn load_source(
 ) -> Result<Pack, PackError> {
     let standard = standard_macros(request.host);
     let options = discover(source, &standard)?;
-    compile(
+    let pack = compile(
         source,
         request,
         cancelled,
@@ -428,7 +428,8 @@ pub fn load_source(
         &disabled_programs(&options, request),
         #[cfg(any(target_arch = "wasm32", test))]
         None,
-    )
+    )?;
+    Ok(pack.expect("without a device limit there is no retry"))
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -468,9 +469,9 @@ pub fn load_for_device(
             Some(limit),
         )
     };
-    let mut pack = load(request, &mut limit)?;
-    if !limit.disabled.is_empty() {
-        drop(pack);
+    let pack = if let Some(pack) = load(request, &mut limit)? {
+        pack
+    } else {
         let mut values = request.values.clone();
         for name in &limit.disabled {
             values.insert(name.clone(), "false".to_owned());
@@ -479,8 +480,8 @@ pub fn load_for_device(
             values: &values,
             ..*request
         };
-        pack = load(&retry, &mut limit)?;
-    }
+        load(&retry, &mut limit)?.expect("only the first attempt can request a retry")
+    };
     Ok(DevicePack {
         pack,
         options,
@@ -507,18 +508,19 @@ impl WorkgroupLimit {
         )
     }
 
+    /// Returns true if changing the options requires a new set of programs.
     fn check(
         &mut self,
         context: &Context<'_>,
         outcomes: &[(Job, Outcome)],
-    ) -> Result<(), PackError> {
+    ) -> Result<bool, PackError> {
         let retry = !self.oversized.is_empty();
         for (program, bytes) in &self.oversized {
             if context.enabled(program) {
                 return Err(self.error(
                     program,
                     *bytes,
-                    "The pack still enables this program with its option off. Try another preset.",
+                    "The pack still enables this program with its option off. Try another pack.",
                 ));
             }
         }
@@ -537,23 +539,20 @@ impl WorkgroupLimit {
                 .and_then(|name| context.options.entry(name));
             let Some(option) = gate.filter(|entry| matches!(entry.kind, OptionKind::Bool { .. }))
             else {
-                return Err(self.error(
-                    program,
-                    bytes,
-                    "Try a lower shader preset or another pack.",
-                ));
+                return Err(self.error(program, bytes, "Try another pack."));
             };
             if retry || context.request.values.contains_key(&option.name) {
-                let advice = format!("Turn off {} in the shader settings.", option.name);
+                let advice = format!("{} is enabled. Try another pack.", option.name);
                 return Err(self.error(program, bytes, &advice));
             }
             self.disabled.insert(option.name.clone());
             self.oversized.push((program.clone(), bytes));
         }
-        Ok(())
+        Ok(!retry && !self.disabled.is_empty())
     }
 }
 
+/// `None` requests a retry with the oversized programs disabled.
 fn compile(
     source: &PackSource,
     request: &Request<'_>,
@@ -562,28 +561,12 @@ fn compile(
     options: &Options,
     disabled: &BTreeSet<&str>,
     #[cfg(any(target_arch = "wasm32", test))] limit: Option<&mut WorkgroupLimit>,
-) -> Result<Pack, PackError> {
-    let stopped = || PackError::new(source.name(), "loading was cancelled");
+) -> Result<Option<Pack>, PackError> {
     let mut macros = standard.clone();
     macros.extend(options.macros(request.values));
     let text = properties_text(source, SHADERS_PROPERTIES, &macros)?;
     let (properties, mut errors) = Properties::parse_with(&text, &macros);
     require_features(source, &properties, request.host)?;
-    let numbers = numbers(options, request.values);
-    errors.extend(compile_uniforms(&properties.custom, &numbers).1);
-
-    let mut ids = |path: &str| {
-        let (map, problems) = match properties_text(source, path, &macros) {
-            Ok(text) => IdMap::parse(path, &text),
-            Err(error) => (IdMap::default(), vec![error]),
-        };
-        errors.extend(problems);
-        map
-    };
-    let blocks = ids("block.properties");
-    let items = ids("item.properties");
-    let entities = ids("entity.properties");
-
     let programs = source.programs(request.world);
     let context = Context {
         source,
@@ -618,10 +601,10 @@ fn compile(
         errors: unsupported,
         ..
     } = planner;
-    errors.extend(unsupported);
 
-    let units =
-        run(units.len(), cancelled, |index| context.read(&units[index])).ok_or_else(stopped)?;
+    // Even compute programs need the image formats declared in draw shaders.
+    let units = run(units.len(), cancelled, |index| context.read(&units[index]))
+        .ok_or_else(|| context.stopped())?;
     let found: Vec<&Directives> = units
         .iter()
         .filter_map(|unit| unit.code.as_ref().ok())
@@ -664,12 +647,31 @@ fn compile(
         clamps: &clamps,
         shadow: &merged.shadow,
     };
-    let outcomes = compiler.run(cancelled).ok_or_else(stopped)?;
-    #[cfg(any(target_arch = "wasm32", test))]
-    if let Some(limit) = limit {
-        limit.check(&context, &outcomes)?;
-    }
+    let Some(outcomes) = compiler.run(
+        cancelled,
+        #[cfg(any(target_arch = "wasm32", test))]
+        limit,
+    )?
+    else {
+        return Ok(None);
+    };
 
+    let numbers = numbers(options, request.values);
+    errors.extend(compile_uniforms(&properties.custom, &numbers).1);
+
+    let mut ids = |path: &str| {
+        let (map, problems) = match properties_text(source, path, &macros) {
+            Ok(text) => IdMap::parse(path, &text),
+            Err(error) => (IdMap::default(), vec![error]),
+        };
+        errors.extend(problems);
+        map
+    };
+    let blocks = ids("block.properties");
+    let items = ids("item.properties");
+    let entities = ids("entity.properties");
+
+    errors.extend(unsupported);
     let scene = compiler.scene(&outcomes, &mut errors);
     if !scene.contains_key(&SceneSlot::TerrainSolid)
         && !scene.contains_key(&SceneSlot::TerrainCutout)
@@ -683,17 +685,14 @@ fn compile(
         }));
     }
 
-    let mut modules: Vec<Option<Module>> = units.iter().map(|_| None).collect();
+    // Report failures in pass order even when compute programs ran first.
+    let mut modules: Vec<Option<Outcome>> = units.iter().map(|_| None).collect();
     for (job, outcome) in outcomes {
-        if is_scene(units[job.unit].name) {
-            continue;
-        }
-        match outcome {
-            Ok(module) => modules[job.unit] = Some(module),
-            Err(error) => errors.push(error),
+        if !is_scene(units[job.unit].name) {
+            modules[job.unit] = Some(outcome);
         }
     }
-    let mut assemble = |pass: Pass| pass.assemble(&context, &units, &mut modules);
+    let mut assemble = |pass: Pass| pass.assemble(&context, &units, &mut modules, &mut errors);
     let mut assemble_all = |passes: Vec<Pass>| -> Vec<FullProgram> {
         passes.into_iter().filter_map(&mut assemble).collect()
     };
@@ -748,7 +747,7 @@ fn compile(
     let images = uses.images(&properties.images);
     let buffers = uses.buffers(source, &properties.buffers, &mut errors);
 
-    Ok(Pack {
+    Ok(Some(Pack {
         name: source.name().to_owned(),
         world: request.world,
         targets,
@@ -782,7 +781,7 @@ fn compile(
         flags: properties.flags,
         custom: properties.custom,
         numbers,
-    })
+    }))
 }
 
 /// A `.properties` file without inactive branches, empty when the pack lacks it.
@@ -1050,6 +1049,10 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn stopped(&self) -> PackError {
+        PackError::new(self.source.name(), "loading was cancelled")
+    }
+
     /// Disabled programs count as undefined.
     fn enabled(&self, program: &str) -> bool {
         let is_on = |option: &str| {
@@ -1103,7 +1106,8 @@ impl Pass {
         self,
         context: &Context<'_>,
         units: &[Unit<'_, Shader>],
-        modules: &mut [Option<Module>],
+        modules: &mut [Option<Outcome>],
+        errors: &mut Vec<PackError>,
     ) -> Option<FullProgram> {
         let is_virtual = self.units.is_empty();
         let mut settings = context.settings(&self.name);
@@ -1112,17 +1116,18 @@ impl Pass {
         let mut mipmaps = Vec::new();
         for index in self.units {
             match modules[index].take() {
-                Some(Module::Compute(module)) => {
+                Some(Ok(Module::Compute(module))) => {
                     if let Ok(Code::Compute(shader)) = &units[index].code {
                         mipmaps.extend_from_slice(&shader.directives.mipmaps);
                     }
                     compute.push(module);
                 }
-                Some(Module::Screen(program)) => {
+                Some(Ok(Module::Screen(program))) => {
                     draw = Some(program.modules);
                     settings = program.settings;
                 }
-                Some(Module::Scene(_)) | None => {}
+                Some(Err(error)) => errors.push(error),
+                Some(Ok(Module::Scene(_))) | None => {}
             }
         }
         for target in mipmaps {
@@ -1288,8 +1293,18 @@ struct Compiler<'a> {
 
 impl Compiler<'_> {
     /// Translates all full-screen programs, and scene programs until every slot
-    /// has one that works or none left to try. `None` when cancelled.
-    fn run(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<(Job, Outcome)>> {
+    /// has one that works or none left to try. `None` requests a device retry.
+    fn run(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        #[cfg(any(target_arch = "wasm32", test))] limit: Option<&mut WorkgroupLimit>,
+    ) -> Result<Option<Vec<(Job, Outcome)>>, PackError> {
+        let batch = |jobs: &mut Vec<Job>, outcomes: &mut Vec<_>| -> Result<(), PackError> {
+            let results = run(jobs.len(), cancelled, |index| self.translate(jobs[index]))
+                .ok_or_else(|| self.context.stopped())?;
+            outcomes.extend(jobs.drain(..).zip(results));
+            Ok(())
+        };
         let mut outcomes: Vec<(Job, Outcome)> = Vec::new();
         let mut jobs: Vec<Job> = (0..self.units.len())
             .filter(|&unit| !is_scene(self.units[unit].name))
@@ -1298,6 +1313,19 @@ impl Compiler<'_> {
                 alpha_test: None,
             })
             .collect();
+        // Only a device limit can change the options. Otherwise keep one parallel batch.
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(limit) = limit {
+            let mut compute = jobs
+                .extract_if(.., |job| {
+                    matches!(self.units[job.unit].code, Ok(Code::Compute(_)))
+                })
+                .collect();
+            batch(&mut compute, &mut outcomes)?;
+            if limit.check(self.context, &outcomes)? {
+                return Ok(None);
+            }
+        }
         loop {
             for slot in SceneSlot::ALL {
                 if let Some(job) = self.next_job(slot, &outcomes)
@@ -1307,10 +1335,9 @@ impl Compiler<'_> {
                 }
             }
             if jobs.is_empty() {
-                return Some(outcomes);
+                return Ok(Some(outcomes));
             }
-            let results = run(jobs.len(), cancelled, |index| self.translate(jobs[index]))?;
-            outcomes.extend(jobs.drain(..).zip(results));
+            batch(&mut jobs, &mut outcomes)?;
         }
     }
 
@@ -1901,7 +1928,7 @@ void main() {}
     }
 
     #[test]
-    fn workgroup_fallback_recompiles_the_pack_with_all_required_switches_off() {
+    fn workgroup_fallback_applies_all_required_switches_before_drawing() {
         let source =
             compute_pack("program.world0/prepare2_a.enabled=GLOW\nprogram.final.enabled=BEAMS\n");
         let host = host();
@@ -1945,7 +1972,8 @@ void main() {}
                     "shaders.properties",
                     "profile.HIGH=GLOW !program.composite5\n\
                      profile.LOW=!GLOW !program.composite6\n\
-                     program.prepare2_a.enabled=GLOW\n",
+                     program.prepare2_a.enabled=GLOW\n\
+                     #ifdef GLOW\nprogram.gbuffers_terrain.enabled=false\n#endif\n",
                 ),
             ],
         );

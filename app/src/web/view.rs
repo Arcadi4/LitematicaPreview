@@ -485,7 +485,9 @@ fn recommendation<'a>(
     let error = ui
         .error(loader)
         .filter(|(failed, _)| failed.id == project.id);
-    let status = if ui
+    let status = if ui.restoring() {
+        Spinner::new().size(16.0).build(kit).a11y_hidden()
+    } else if ui
         .download(loader)
         .is_some_and(|(p, _, _)| p.id == project.id)
     {
@@ -505,9 +507,27 @@ fn recommendation<'a>(
                     .color(kit.c.success.fg)
                     .a11y_hidden(),
             )
+    } else if let Some(pack) = ui.saved(project) {
+        let state = if pack.persistent {
+            t!("web.options.available")
+        } else {
+            t!("web.options.in_tab")
+        };
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(text(state).font(kit.ty.caption()).color(kit.c.success.fg))
+            .child(
+                Button::new(t!("web.options.use"))
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut App| s.choose_project(loader, project))
+                    .build(kit)
+                    .key(format!("use-{}", project.id))
+                    .label(t!("packs.textures.use", name = project.title)),
+            )
     } else {
         recommendations::download_button(kit, project, error.is_some(), move |s| {
-            s.download_project(loader, project)
+            s.choose_project(loader, project)
         })
     };
     Entry {

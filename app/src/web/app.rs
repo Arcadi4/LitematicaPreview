@@ -551,7 +551,7 @@ impl App {
         self.recommendations.close();
     }
 
-    pub(crate) fn download_project(&mut self, loader: PackLoader, project: &'static Project) {
+    pub(crate) fn choose_project(&mut self, loader: PackLoader, project: &'static Project) {
         if loader == PackLoader::Iris && !self.can_start_shader() {
             return;
         }
@@ -561,11 +561,28 @@ impl App {
             PackLoader::Minecraft => io::cancel_pack(),
             PackLoader::Iris => self.cancel_shader(),
         }
+        if let Some(pack) = self.recommendations.saved(project) {
+            let file = pack.file.clone();
+            self.cancel_project(loader);
+            self.apply_project(loader, file);
+            return;
+        }
         self.recommendations.start(
             loader,
             project,
             self.wake.as_ref().expect("viewer installed"),
         );
+    }
+
+    fn apply_project(&mut self, loader: PackLoader, file: File) {
+        match loader {
+            PackLoader::Minecraft => self.apply_pack(LocalFile {
+                name: file.name(),
+                bytes: file.into(),
+                demo: None,
+            }),
+            PackLoader::Iris => self.start_shader(file),
+        }
     }
 
     pub(crate) fn cancel_project(&mut self, loader: PackLoader) {
@@ -574,7 +591,7 @@ impl App {
 
     pub(crate) fn retry_project(&mut self, loader: PackLoader) {
         if let Some((project, _)) = self.recommendations.error(loader) {
-            self.download_project(loader, project);
+            self.choose_project(loader, project);
         }
     }
 
@@ -958,6 +975,7 @@ impl App {
             }
         }
         changed |= self.camera.advance(now);
+        changed |= self.recommendations.poll_library();
         changed |= self.recommendations.poll_icons();
         if self.camera.is_animating() {
             tx.wake_after(FRAME);
@@ -969,11 +987,7 @@ impl App {
             .recommendations
             .poll_download(PackLoader::Minecraft, &mut changed)
         {
-            self.apply_pack(LocalFile {
-                name: file.name(),
-                bytes: file.into(),
-                demo: None,
-            });
+            self.apply_project(PackLoader::Minecraft, file);
         }
         // During device recovery, restore the previous shader before replacing it.
         if self.recommendations.download(PackLoader::Iris).is_some()
@@ -984,7 +998,7 @@ impl App {
                 .recommendations
                 .poll_download(PackLoader::Iris, &mut changed)
         {
-            self.start_shader(file);
+            self.apply_project(PackLoader::Iris, file);
         }
         // Give the loading indicator and camera one turn before draining worker replies.
         if std::mem::take(&mut self.defer_uploads) {

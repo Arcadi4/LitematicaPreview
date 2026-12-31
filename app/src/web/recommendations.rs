@@ -1,16 +1,39 @@
-//! Session-only Modrinth requests. Browser files stay on Rune's UI thread.
+//! Browser files stay on Rune's UI thread, including those restored from IndexedDB.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use js_sys::WeakMap;
+use js_sys::Map;
 use rune::{Image, ImageCache, ImageLimits, Waker};
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{AbortController, Blob, File};
+use web_sys::{AbortController, AbortSignal, Blob, File};
 
 use crate::modrinth::{DownloadError, Loader, Project, web};
 use crate::viewer_ui::recommendations::PACK_ICON;
+use crate::web::mesh::MAX_PACK_BYTES;
+
+#[wasm_bindgen(module = "/src/web/pack_store.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = loadPacks)]
+    async fn load_packs() -> Result<Map, JsValue>;
+    #[wasm_bindgen(catch, js_name = savePack)]
+    async fn save_pack(id: &str, file: &File, signal: &AbortSignal) -> Result<(), JsValue>;
+}
+
+pub(crate) struct SavedPack {
+    pub(crate) file: File,
+    pub(crate) persistent: bool,
+}
+
+#[derive(Default)]
+enum Library {
+    #[default]
+    Unopened,
+    Loading(Rc<RefCell<Option<Map>>>),
+    Ready(HashMap<&'static str, SavedPack>),
+}
 
 // Each request owns its inbox. Dropping it also discards replies that arrived
 // before cancellation but haven't been polled yet.
@@ -36,7 +59,7 @@ impl<T> Drop for Request<T> {
 
 enum Reply {
     Progress(u64, Option<u64>),
-    Done(Result<File, DownloadError>),
+    Done(Result<SavedPack, DownloadError>),
 }
 
 #[derive(Default)]
@@ -60,9 +83,7 @@ pub(crate) struct Recommendations {
     images: Option<ImageCache>,
     icon_request: Option<Request<IconReplies>>,
     downloads: [Download; 2],
-    // A File keeps its identity through local selection, rollback and shader
-    // recompilation. Don't retain its bytes or infer provenance from its name.
-    sources: WeakMap,
+    library: Library,
 }
 
 impl Recommendations {
@@ -76,6 +97,15 @@ impl Recommendations {
         }
         self.close();
         self.open = Some(loader);
+        if matches!(self.library, Library::Unopened) {
+            let reply = Rc::new(RefCell::new(None));
+            self.library = Library::Loading(Rc::clone(&reply));
+            let wake = wake.clone();
+            spawn_local(async move {
+                reply.replace(Some(load_packs().await.unwrap_or_default()));
+                wake();
+            });
+        }
         let mut missing = loader.projects();
         missing.retain(|project| !self.icons.contains_key(project.id));
         if missing.is_empty() {
@@ -117,6 +147,47 @@ impl Recommendations {
     pub(crate) fn close(&mut self) {
         self.open = None;
         self.icon_request = None;
+    }
+
+    pub(crate) fn restoring(&self) -> bool {
+        matches!(self.library, Library::Loading(_))
+    }
+
+    pub(crate) fn poll_library(&mut self) -> bool {
+        let Library::Loading(reply) = &self.library else {
+            return false;
+        };
+        let Some(files) = reply.take() else {
+            return false;
+        };
+        let mut packs = HashMap::new();
+        for loader in [Loader::Minecraft, Loader::Iris] {
+            for (_, projects) in loader.sections() {
+                for project in *projects {
+                    if let Ok(file) = files.get(&project.id.into()).dyn_into::<File>()
+                        && file.size() > 0.0
+                        && file.size() <= MAX_PACK_BYTES as f64
+                    {
+                        packs.insert(
+                            project.id,
+                            SavedPack {
+                                file,
+                                persistent: true,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        self.library = Library::Ready(packs);
+        true
+    }
+
+    pub(crate) fn saved(&self, project: &Project) -> Option<&SavedPack> {
+        match &self.library {
+            Library::Ready(packs) => packs.get(project.id),
+            _ => None,
+        }
     }
 
     pub(crate) fn poll_icons(&mut self) -> bool {
@@ -187,12 +258,20 @@ impl Recommendations {
                 send(Reply::Progress(received, total));
             })
             .await;
+            let result = match result {
+                Ok(file) => {
+                    let persistent = save_pack(project.id, &file, &signal).await.is_ok();
+                    Ok(SavedPack { file, persistent })
+                }
+                Err(error) => Err(error),
+            };
             send(Reply::Done(result));
         });
     }
 
     pub(crate) fn matches(&self, file: &Blob, project: &Project) -> bool {
-        self.sources.get(file) == project.id
+        // Local ZIPs with the same name must not appear selected.
+        self.saved(project).is_some_and(|pack| &*pack.file == file)
     }
 
     pub(crate) fn poll_download(&mut self, loader: Loader, changed: &mut bool) -> Option<File> {
@@ -212,8 +291,12 @@ impl Recommendations {
                 *progress = (received, total);
                 None
             }
-            Reply::Done(Ok(file)) => {
-                self.sources.set(&file, &project.id.into());
+            Reply::Done(Ok(pack)) => {
+                let Library::Ready(packs) = &mut self.library else {
+                    unreachable!("downloads start after the library opens");
+                };
+                let file = pack.file.clone();
+                packs.insert(project.id, pack);
                 *slot = Download::Idle;
                 Some(file)
             }

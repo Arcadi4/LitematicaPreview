@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use rune::{El, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    MenuState, Placement, Popover, ProgressCircle, Spinner,
+    Button, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, MenuState, Placement,
+    Popover, ProgressCircle, Spinner,
 };
 
 use crate::app::{App, Page};
@@ -13,12 +13,12 @@ use crate::icons::Icon;
 use crate::modrinth::{self, DownloadError, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
+use crate::viewer_ui::recommendations::{self, Entry, PACK_ICON};
 use crate::viewer_ui::{drop_overlay, replace};
 use crate::viewport::VIEWPORT;
 use crate::{shader_packs_ui, texture_packs_ui};
 
 const MENU_WIDTH: f32 = 500.0;
-const PACK_ICON: f32 = 40.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackKind {
@@ -26,32 +26,12 @@ pub(crate) enum PackKind {
     Shader,
 }
 
-type Section = (Option<fn() -> &'static str>, &'static [Project]);
-
 impl PackKind {
     fn loader(self) -> Loader {
         match self {
             Self::Texture => Loader::Minecraft,
             Self::Shader => Loader::Iris,
         }
-    }
-
-    fn recommended(self) -> &'static [Section] {
-        static TEXTURES: [Section; 2] = [
-            (Some(|| t!("packs.recommended.add_ons")), &modrinth::ADD_ONS),
-            (Some(|| t!("packs.recommended.full")), &modrinth::FULL_PACKS),
-        ];
-        static SHADERS: [Section; 1] = [(None, &modrinth::SHADER_PACKS)];
-        match self {
-            Self::Texture => &TEXTURES,
-            Self::Shader => &SHADERS,
-        }
-    }
-
-    fn projects(self) -> impl Iterator<Item = &'static Project> {
-        self.recommended()
-            .iter()
-            .flat_map(|(_, projects)| *projects)
     }
 }
 
@@ -328,10 +308,8 @@ impl App {
         if ui.icon_requests > 0 {
             return;
         }
-        let missing: Vec<_> = kind
-            .projects()
-            .filter(|project| !ui.icons.iter().any(|(id, _)| *id == project.id))
-            .collect();
+        let mut missing = kind.loader().projects();
+        missing.retain(|project| !ui.icons.iter().any(|(id, _)| *id == project.id));
         if missing.is_empty() {
             return;
         }
@@ -593,71 +571,24 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
     if !s.pack_ui(kind).menu_open {
         return menu.build_trigger(kit);
     }
-    let mut list = col()
-        .key("recommended-list")
-        .w_full()
-        .shrink()
-        .min_h(0.0)
-        // Keep the scroll bar clear of the buttons and their focus rings.
-        .pr(12.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-    for (title, projects) in kind.recommended() {
-        if let Some(title) = title {
-            list = list.child(
-                text(title())
-                    .role("heading")
-                    .level(3)
-                    .pt(8.0)
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.text_muted),
-            );
-        }
-        list = list.children(
-            projects
-                .iter()
-                .map(|project| recommendation(s, kit, kind, project)),
-        );
-    }
+    let loader = kind.loader();
+    let list = recommendations::list(
+        kit,
+        loader,
+        false,
+        |s, error| s.notice = Some(error),
+        |project| recommendation(s, kit, kind, project),
+    );
     menu.open(true)
-        .label(match kind {
-            PackKind::Texture => t!("packs.recommended.textures"),
-            PackKind::Shader => t!("packs.recommended.shaders"),
-        })
+        .label(recommendations::title(loader))
         .placement(Placement::BottomStart)
         .width(MENU_WIDTH)
         .child(kit.scroll_bar(list))
-        .child(
-            text(t!("packs.recommended.disclaimer"))
-                .pt(10.0)
-                .font(kit.ty.caption())
-                .color(kit.c.text_muted)
-                .wrap(),
-        )
+        .child(recommendations::disclaimer(kit).pt(10.0))
         .on_close(|s: &mut App| {
             s.close_pack_menus();
         })
         .build(kit, layers)
-}
-
-fn pack_icon(s: &App, kit: &Kit, kind: PackKind, project: &Project) -> El {
-    let icons = &s.pack_ui(kind).icons;
-    let image = icons
-        .iter()
-        .find(|(id, image)| *id == project.id && image.error().is_none());
-    let tile = row()
-        .key("icon")
-        .size(PACK_ICON, PACK_ICON)
-        .center()
-        .radius(kit.radius.md)
-        .a11y_hidden();
-    match image {
-        Some((_, image)) => tile.pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
-        None => tile
-            .fill(kit.c.layer_01)
-            .child(icon(Icon::BoxMultiple.glyph(), 20.0).color(kit.c.icon_muted)),
-    }
 }
 
 fn download_status(kit: &Kit, kind: PackKind, project: &Project, download: &Download) -> El {
@@ -694,7 +625,12 @@ fn download_status(kit: &Kit, kind: PackKind, project: &Project, download: &Down
     }
 }
 
-fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project) -> El {
+fn recommendation<'a>(
+    s: &'a App,
+    kit: &Kit,
+    kind: PackKind,
+    project: &'static Project,
+) -> Entry<'a> {
     let ui = s.pack_ui(kind);
     let error = ui.failed.iter().find(|(id, _)| *id == project.id);
     let download = ui
@@ -709,82 +645,19 @@ fn recommendation(s: &App, kit: &Kit, kind: PackKind, project: &'static Project)
             .role("status")
             .label(t!("packs.download.installed_name", name = project.title))
     } else {
-        let (action, label) = if error.is_some() {
-            (
-                t!("packs.download.retry"),
-                t!("packs.download.retry_name", name = project.title),
-            )
-        } else {
-            (
-                t!("packs.download.button"),
-                t!("packs.download.name", name = project.title),
-            )
-        };
-        Button::new(action)
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut App| s.download_pack(kind, project))
-            .build(kit)
-            .key(format!("download-{}", project.id))
-            .label(label)
+        recommendations::download_button(kit, project, error.is_some(), move |s| {
+            s.download_pack(kind, project)
+        })
     };
-    row()
-        .key(format!("recommended-{}", project.id))
-        .w_full()
-        .py(8.0)
-        .gap(12.0)
-        .center_y()
-        .child(pack_icon(s, kit, kind, project))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(project.title)
-                        .font(kit.ty.ui_medium)
-                        .color(kit.c.text_base),
-                )
-                .child(
-                    text((project.about)())
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    text(format!("{} · {}", project.author, project.license))
-                        .font(kit.ty.caption())
-                        .color(kit.c.text_faint)
-                        .wrap(),
-                )
-                .children(error.map(|(_, error)| {
-                    text(t!(
-                        "packs.error.not_added",
-                        name = project.title,
-                        error = error
-                    ))
-                    .key("error")
-                    .role("alert")
-                    .font(kit.ty.caption())
-                    .color(kit.c.danger.fg)
-                    .wrap_anywhere()
-                })),
-        )
-        .child(
-            IconButton::new(Icon::Globe.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label(t!("packs.recommended.open_name", name = project.title))
-                .help(t!("packs.recommended.open"))
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    if let Err(error) = tx.open_url(&project.page()) {
-                        s.notice = Some(error.to_string());
-                    }
-                })
-                .build(kit)
-                .key("page"),
-        )
-        .child(row().w(104.0).justify_end().child(status))
+    Entry {
+        image: ui
+            .icons
+            .iter()
+            .find(|(id, _)| *id == project.id)
+            .map(|(_, image)| image),
+        status,
+        error: error.map(|(_, error)| recommendations::failure(project, error)),
+    }
 }
 
 #[cfg(test)]

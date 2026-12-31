@@ -19,6 +19,7 @@ use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
 use crate::layer_rail::RailInput;
 use crate::materials::Materials;
+use crate::modrinth::{Loader as PackLoader, Project};
 use crate::preferences::{Action, Preferences, Theme};
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
@@ -27,6 +28,7 @@ use crate::section::{Bounds, LayerRange, Mode, Rail};
 use crate::view;
 use crate::viewport::flight::FlightKey;
 use crate::viewport::{self, Viewport};
+use crate::web::recommendations::Recommendations;
 use crate::web::shaders::{Compiled, ShaderCompiler};
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
@@ -241,6 +243,7 @@ pub(crate) struct App {
     pub(crate) view_menu: MenuState,
     pub(crate) texture_menu: MenuState,
     pub(crate) shader_menu: MenuState,
+    pub(crate) recommendations: Recommendations,
     pub(crate) shaders: ShaderCompiler,
     pub(crate) dropping: bool,
     pub(crate) info: Option<PreviewInfo>,
@@ -295,6 +298,7 @@ impl App {
             view_menu: MenuState::new(),
             texture_menu: MenuState::new(),
             shader_menu: MenuState::new(),
+            recommendations: Recommendations::default(),
             shaders: ShaderCompiler::default(),
             dropping: false,
             info: None,
@@ -450,6 +454,7 @@ impl App {
     fn open_file(&mut self, file: LocalFile) {
         self.dismiss();
         if io::is_pack(&file.name) {
+            self.recommendations.cancel_for(PackLoader::Minecraft);
             self.pending_overlay = Some(Change::Apply(file));
             if self.loader.has_textures() {
                 self.rebuild();
@@ -463,6 +468,8 @@ impl App {
     }
 
     fn open_model(&mut self, file: LocalFile) {
+        self.close_recommendations();
+        self.recommendations.cancel_for(PackLoader::Iris);
         if self.restoring_shader {
             // A second open can interrupt the remesh or a device-specific recompile.
             io::cancel_shader();
@@ -477,6 +484,8 @@ impl App {
     pub(crate) fn home(&mut self) {
         io::cancel_open();
         io::cancel_pack();
+        self.close_recommendations();
+        self.cancel_project();
         self.reset_shader_request();
         self.shaders.shutdown();
         if self.active.is_some() {
@@ -522,12 +531,66 @@ impl App {
         }
     }
 
+    pub(crate) fn open_recommendations(&mut self, loader: PackLoader) {
+        self.close_view_menus();
+        self.recommendations
+            .open(loader, self.wake.as_ref().expect("viewer installed"));
+    }
+
+    pub(crate) fn close_recommendations(&mut self) {
+        self.recommendations.close();
+    }
+
+    pub(crate) fn download_project(&mut self, loader: PackLoader, project: &'static Project) {
+        self.close_recommendations();
+        match loader {
+            PackLoader::Minecraft => io::cancel_pack(),
+            PackLoader::Iris => {
+                if !self.can_start_shader() || self.shader_pending() {
+                    return;
+                }
+                io::cancel_shader();
+            }
+        }
+        self.recommendations.start(
+            loader,
+            project,
+            self.wake.as_ref().expect("viewer installed"),
+        );
+    }
+
+    pub(crate) fn cancel_project(&mut self) {
+        self.recommendations.cancel();
+    }
+
+    pub(crate) fn retry_project(&mut self) {
+        if let Some((loader, project, _)) = self.recommendations.take_error() {
+            self.download_project(loader, project);
+        }
+    }
+
+    pub(crate) fn dismiss_project_error(&mut self) {
+        let _ = self.recommendations.take_error();
+    }
+
+    pub(crate) fn selected_project(&self, project: &Project) -> bool {
+        let overlay = Change::candidate(self.pending_overlay.as_ref(), self.overlay.as_ref());
+        let shader = self
+            .queued_shader
+            .as_ref()
+            .or(self.staged_shader.as_ref())
+            .or(self.active_shader.as_ref());
+        overlay.is_some_and(|pack| self.recommendations.matches(&pack.bytes, project))
+            || shader.is_some_and(|shader| self.recommendations.matches(&shader.file, project))
+    }
+
     pub(crate) fn pack_name(&self) -> Option<&str> {
         Change::candidate(self.pending_overlay.as_ref(), self.overlay.as_ref())
             .map(|pack| pack.name.as_str())
     }
 
     pub(crate) fn clear_pack(&mut self) {
+        self.recommendations.cancel_for(PackLoader::Minecraft);
         self.dismiss();
         if self.active.is_none() && self.pending.is_none() {
             self.pending_overlay = None;
@@ -602,6 +665,7 @@ impl App {
     }
 
     pub(crate) fn cancel_shader(&mut self) {
+        self.recommendations.cancel_for(PackLoader::Iris);
         let pending = self.shader_pending();
         let building = self.staged_shader.is_some();
         self.reset_shader_request();
@@ -876,11 +940,26 @@ impl App {
             }
         }
         changed |= self.camera.advance(now);
+        changed |= self.recommendations.poll_icons();
         if self.camera.is_animating() {
             tx.wake_after(FRAME);
         }
         if self.gpu.borrow().is_none() {
             return changed;
+        }
+        // During device recovery, restore the previous shader before replacing it.
+        if (!self.recommendations.downloading_shader()
+            || self.can_start_shader() && !self.shader_pending() && !io::shader_pick_pending())
+            && let Some((loader, file)) = self.recommendations.poll_download(&mut changed)
+        {
+            match loader {
+                PackLoader::Minecraft => self.open_file(LocalFile {
+                    name: file.name(),
+                    bytes: file.into(),
+                    demo: None,
+                }),
+                PackLoader::Iris => self.start_shader(file, Values::default()),
+            }
         }
         // Give the loading indicator and camera one turn before draining worker replies.
         if std::mem::take(&mut self.defer_uploads) {
@@ -1418,6 +1497,13 @@ impl App {
     }
 
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.recommendations.open.is_some() {
+            if matches!(event.key, Key::Escape) {
+                self.close_recommendations();
+                return true;
+            }
+            return false;
+        }
         if self.flight_key(event, tx) {
             return true;
         }

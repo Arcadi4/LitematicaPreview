@@ -1,3 +1,4 @@
+pub(crate) mod recommendations;
 pub(crate) mod shader;
 
 use litematica_preview_core::Liquid;

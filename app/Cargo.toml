@@ -61,6 +61,7 @@ litematica-preview-core = "0.5.7"
 litematica-shaderpack = { path = "../shaderpack" }
 nucleation = { version = "0.22", features = ["meshing"] }
 schematic-mesher = "0.2.2"
+sha2 = "0.11"
 wincode = { version = "0.6", features = ["derive"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
@@ -80,6 +81,8 @@ js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
+  "AbortController",
+  "AbortSignal",
   "Blob",
   "Document",
   "Element",
@@ -99,6 +102,11 @@ web-sys = { version = "0.3", features = [
   "OffscreenCanvasRenderingContext2d",
   "ReadableStream",
   "ReadableStreamDefaultReader",
+  "ReadableStreamReadResult",
+  "RequestCredentials",
+  "RequestInit",
+  "RequestMode",
+  "RequestRedirect",
   "Response",
   "Storage",
   "Url",
@@ -123,7 +131,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98
 rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
 rune-light = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
 semver = "1"
-sha2 = "0.11"
 pollster = "1"
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

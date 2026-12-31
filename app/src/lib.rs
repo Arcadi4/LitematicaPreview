@@ -41,7 +41,6 @@ mod materials;
 mod materials_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod memory;
-#[cfg(not(target_arch = "wasm32"))]
 mod modrinth;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs_ui;

@@ -40,7 +40,6 @@ fluent_icons! {
     Info => "info",
     #[cfg(not(target_arch = "wasm32"))]
     Checkmark => "checkmark",
-    #[cfg(not(target_arch = "wasm32"))]
     ArrowDownload => "arrow_download",
     BoxMultiple => "box_multiple",
     Globe => "globe",

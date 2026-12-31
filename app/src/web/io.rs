@@ -51,6 +51,10 @@ pub(crate) fn stash_shader(file: File) -> impl FnOnce() -> Option<File> + Send {
     stash(&SHADER, file)
 }
 
+pub(crate) fn shader_pick_pending() -> bool {
+    SHADER.with_borrow(Option::is_some)
+}
+
 pub(crate) fn cancel_shader() {
     SHADER.set(None);
 }

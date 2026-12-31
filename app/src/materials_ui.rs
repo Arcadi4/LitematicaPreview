@@ -1,4 +1,4 @@
-use rune::{Align, Cursor, El, GrowthSpec, Key, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Align, El, GrowthSpec, Key, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonMetrics, IconButtonVariant,
     Kit, Spinner, TextInput,
@@ -33,45 +33,38 @@ fn column_widths(total: u64) -> Widths {
     }
 }
 
+fn control_height(kit: &Kit, desktop: f32) -> f32 {
+    if kit.touch_controls() { 44.0 } else { desktop }
+}
+
 pub(crate) fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
-    let height = if kit.touch_controls() {
-        44.0
-    } else {
-        IconButtonMetrics::kit(kit).small.size
-    };
-    let count = row().center_y().px(6.0).h(height);
-    let label = |blocks: String| text(blocks).font(kit.ty.small);
     if !s.materials_available() {
-        return count.child(label(blocks).color(kit.c.text_base)).inert();
+        return row()
+            .center_y()
+            .px(6.0)
+            .h(control_height(kit, IconButtonMetrics::kit(kit).small.size))
+            .child(text(blocks).font(kit.ty.small).color(kit.c.text_base))
+            .inert();
     }
     let open = s.materials.open;
-    let (chevron, ink) = if open {
-        (kit.glyph.chevron_up, kit.c.text_accent)
+    let chevron = if open {
+        kit.glyph.chevron_up
     } else {
-        (kit.glyph.chevron_down, kit.c.text_base)
+        kit.glyph.chevron_down
     };
-    count
-        .key("toggle-materials")
-        .role("button")
-        .label(t!("view.materials"))
+    Button::new(blocks.as_str())
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .trailing_with(move |ink| icon(chevron, 12.0).color(ink))
         .help(t!("view.materials"))
-        .a11y_value(&blocks)
         .expanded(open)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, kit.c.border_focus)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .gap(4.0)
-        .radius(4.0)
-        .fill(if open {
-            kit.alpha(kit.c.bg_accent, 0.14)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover(kit.c.hover)
+        .press_on_return(true)
         .on_press(App::toggle_materials)
-        .child(label(blocks).color(ink).a11y_hidden())
-        .child(icon(chevron, 12.0).color(ink).a11y_hidden())
+        .build(kit)
+        .key("toggle-materials")
+        .label(t!("view.materials"))
+        .a11y_value(blocks)
+        .px(6.0)
 }
 
 pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
@@ -159,7 +152,7 @@ fn search(materials: &Materials, kit: &Kit) -> El {
     col().px(14.0).child(
         TextInput::new(&materials.search)
             .width(None)
-            .height(30.0)
+            .height(control_height(kit, 30.0))
             .label(t!("materials.search"))
             .placeholder(t!("materials.search_placeholder"))
             .leading_icon(Icon::Search.glyph())
@@ -211,7 +204,7 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
         }
         kit.interactive(cell.radius(kit.radius.md))
             .key(key)
-            .h(24.0)
+            .h(control_height(kit, 24.0))
             .center_y()
             .gap(2.0)
             .role("button")
@@ -225,7 +218,7 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
             })
     };
     columns()
-        .h(32.0)
+        .h(control_height(kit, 32.0))
         .child(heading(
             Column::Material,
             "materials-sort-name",
@@ -366,12 +359,15 @@ fn footer(materials: &Materials, kit: &Kit) -> El {
                 .disabled(materials.rows().len() == 0)
                 .on_press(|s: &mut App, tx: &mut Tx| {
                     tx.copy_then(s.materials.tsv(), |s: &mut App, result, _| {
+                        let error = result
+                            .err()
+                            .map(|error| t!("materials.copy_failed", error = error));
                         #[cfg(target_arch = "wasm32")]
-                        s.dismiss();
-                        s.notice = Some(match result {
-                            Ok(()) => t!("materials.copied").into(),
-                            Err(error) => t!("materials.copy_failed", error = error),
-                        });
+                        s.materials_copy_result(error);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            s.notice = Some(error.unwrap_or_else(|| t!("materials.copied").into()));
+                        }
                     });
                 })
                 .build(kit)

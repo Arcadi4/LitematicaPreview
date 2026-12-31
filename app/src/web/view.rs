@@ -6,7 +6,7 @@ use rune_kit::{
     Placement, Spinner, Toast, ToastRegion,
 };
 
-use crate::app::App;
+use crate::app::{App, Notice};
 use crate::i18n::Language;
 use crate::icons::Icon;
 use crate::layer_rail::RAIL_INSET;
@@ -24,14 +24,15 @@ use crate::web::io;
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
-    let kit = Kit::neutral(s.preferences.theme.is_dark(cx.system_dark()));
+    let mut kit = Kit::neutral(s.preferences.theme.is_dark(cx.system_dark()));
+    if cx.touch_controls() {
+        kit = kit.with_touch_controls(true);
+    }
     let mut layers = vec![toasts(s, cx, &kit)];
-    let touch_kit = cx.touch_controls().then(|| kit.with_touch_controls(true));
-    let controls = touch_kit.as_ref().unwrap_or(&kit);
     let content = if s.info.is_some() {
-        stage(s, cx, controls, &kit, &mut layers).transition(rune::Transition::none())
+        stage(s, cx, &kit, &mut layers).transition(rune::Transition::none())
     } else {
-        welcome(s, controls, cx).transition(page_transition())
+        welcome(s, &kit, cx).transition(page_transition())
     };
     let mut viewer = col()
         .key("viewer")
@@ -49,7 +50,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         });
     }
     if s.info.is_none() {
-        viewer = viewer.child(language_menu(s, controls, &mut layers).pin(
+        viewer = viewer.child(language_menu(s, &kit, &mut layers).pin(
             None,
             Some(12.0),
             Some(12.0),
@@ -268,7 +269,7 @@ fn show_rail(s: &App, width: f32) -> bool {
     !s.spectator && (!s.materials.open || width >= side_by_side)
 }
 
-fn stage(s: &App, cx: &Cx<App>, kit: &Kit, panel_kit: &Kit, layers: &mut Vec<El>) -> El {
+fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let shortcut = |action: Action| s.preferences.binding(action).label();
     let scene = viewport::stage(s.spectator).mount_whole();
     if s.spectator {
@@ -309,7 +310,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, panel_kit: &Kit, layers: &mut Vec<El>
             .transition(page_transition())
             .child(header(s, kit, width, layers)),
         rail,
-        materials_ui::panel(s, panel_kit),
+        materials_ui::panel(s, kit),
         footer,
     )
 }
@@ -537,14 +538,22 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
             Toast::new("busy", status).width(width).lead(spinner()),
         ));
     }
-    if let Some(message) = &s.notice {
-        let mut toast = alert("notice", message).on_close(App::dismiss);
-        if s.can_retry {
-            toast = toast.action(kit, t!("view.loading.retry"), true, |s: &mut App, _| {
-                s.retry()
-            });
-        }
-        region = region.toast(entry(toast));
+    if let Some(notice) = &s.notice {
+        let toast = match notice {
+            Notice::MaterialsCopied { .. } => Toast::new("notice", t!("materials.copied"))
+                .width(width)
+                .wrap_title(true),
+            Notice::Error { message, retry } => {
+                let mut toast = alert("notice", message);
+                if *retry {
+                    toast = toast.action(kit, t!("view.loading.retry"), true, |s: &mut App, _| {
+                        s.retry()
+                    });
+                }
+                toast
+            }
+        };
+        region = region.toast(entry(toast.on_close(App::dismiss)));
     }
     region.build(kit).instant_changes()
 }

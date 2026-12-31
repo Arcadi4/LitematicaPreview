@@ -1,6 +1,6 @@
 use litematica_preview_core::Liquid;
 use rune::{
-    Cx, Effect, El, Spring, SpringPair, Stagger, TextStyle, Transition, col, el, icon, text,
+    Align, Cx, Effect, El, Spring, SpringPair, Stagger, TextStyle, Transition, col, el, icon, text,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement};
 
@@ -74,10 +74,17 @@ pub(crate) fn welcome_content(
                 })
                 .color(kit.c.text_base),
         )
-        .child(text(hint).font(kit.ty.ui).color(kit.c.text_muted).wrap());
+        .child(
+            text(hint)
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .align(Align::Center)
+                .wrap(),
+        );
     let extensions = text(formats::EXTENSIONS.join("    "))
         .font(kit.ty.small)
         .color(kit.c.text_muted)
+        .align(Align::Center)
         .wrap();
     col()
         .w_full()

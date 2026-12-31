@@ -29,6 +29,7 @@ use crate::web::{io, wire};
 
 const PREFERENCES: &str = "litematica-preview.preferences";
 const FRAME: Duration = Duration::from_millis(16);
+const NOTICE_SECONDS: f64 = 5.0;
 
 thread_local! {
     static HANDLE: OnceCell<AppHandle<App>> = const { OnceCell::new() };
@@ -176,6 +177,11 @@ struct PreviousView {
     materials: Materials,
 }
 
+pub(crate) enum Notice {
+    MaterialsCopied { since: Option<f64> },
+    Error { message: String, retry: bool },
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
@@ -196,8 +202,7 @@ pub(crate) struct App {
     pub(crate) loading: bool,
     pub(crate) download: Option<(u64, Option<u64>)>,
     pub(crate) download_error: Option<String>,
-    pub(crate) notice: Option<String>,
-    pub(crate) can_retry: bool,
+    pub(crate) notice: Option<Notice>,
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
@@ -242,7 +247,6 @@ impl App {
             download: None,
             download_error: None,
             notice: None,
-            can_retry: false,
             capturing: false,
             gpu: GpuSlot::default(),
             loader: Loader::new(),
@@ -475,13 +479,20 @@ impl App {
 
     pub(crate) fn dismiss(&mut self) {
         self.notice = None;
-        self.can_retry = false;
         self.retry_file = None;
     }
 
     pub(crate) fn show_error(&mut self, message: String, retry: bool) {
-        self.notice = Some(message);
-        self.can_retry = retry;
+        self.notice = Some(Notice::Error { message, retry });
+    }
+
+    pub(crate) fn materials_copy_result(&mut self, error: Option<String>) {
+        self.dismiss();
+        if let Some(message) = error {
+            self.show_error(message, false);
+        } else {
+            self.notice = Some(Notice::MaterialsCopied { since: None });
+        }
     }
 
     fn fail(&mut self, kind: Failure, message: String) {
@@ -536,6 +547,16 @@ impl App {
             .replace(now)
             .map_or(0.0, |last| (now - last).clamp(0.0, 0.1));
         let mut changed = self.poll_flight(dt, tx);
+        if let Some(Notice::MaterialsCopied { since }) = &mut self.notice {
+            let left = *since.get_or_insert(now) + NOTICE_SECONDS - now;
+            if left > 0.0 {
+                tx.wake_after(Duration::from_secs_f64(left));
+            } else {
+                self.dismiss();
+                tx.animated();
+                changed = true;
+            }
+        }
         changed |= self.camera.advance(now);
         if self.camera.is_animating() {
             tx.wake_after(FRAME);

@@ -29,9 +29,9 @@ A free desktop app that works offline, with Minecraft's textures included. It op
 
 The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. You can rotate and zoom as soon as the preview appears, while Minecraft's textures download. Blocks use Nucleation's colors until the textures are ready. Your files stay on your device. To open a world, use the desktop app.
 
-Choose **Textures** to open a local `.zip` texture pack for this session. In the viewer, choose **Textures → Remove texture pack** to switch back to Minecraft’s textures.
+Choose **Textures → Recommended** on the home screen or in the viewer. With a schematic open, you can also choose **Shaders → Recommended**. Select **Download** to fetch a pack directly from Modrinth. The viewer checks the file against Modrinth’s SHA-512 hash before applying it. You can also open a local `.zip` from either menu. Packs last for this session only.
 
-With a schematic open, choose **Shaders → Open shader pack…** to use a local `.zip` (up to 128 MiB) for this session. The browser downloads the compiler only when you choose a pack and compiles it locally. Shaders run in perspective view in the Overworld. WebGPU limits can disable some options or prevent a pack from loading. Choose **Shaders → Remove shader pack** to restore the built-in lighting.
+The browser downloads the shader compiler only when you choose a shader pack (up to 128 MiB) and compiles it locally. Shaders run in perspective view in the Overworld. WebGPU limits can disable some options or prevent a pack from loading. Choose **Shaders → Remove shader pack** or **Textures → Remove texture pack** to restore the built-in lighting or textures.
 
 Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
@@ -41,7 +41,7 @@ Select the block count to see materials for the whole schematic, even when some 
 
 See your build in the light of an Iris or OptiFine shader pack. The picture above uses Photon. In the Overworld, drag the time slider in the preview to change the lighting. Streamed worlds have their own slider even without a shader pack.
 
-In the desktop app, download Photon, Complementary, BSL and other recommended packs from Modrinth, or import a ZIP. Select a pack to use it in perspective view.
+Download Photon, Complementary, BSL and other recommended packs from Modrinth, or import a ZIP. In the desktop app, select an installed pack to use it in perspective view.
 
 Use the dimension menu in the preview to see the same schematic in the Overworld, the Nether or The End. Each tab remembers its own dimension.
 

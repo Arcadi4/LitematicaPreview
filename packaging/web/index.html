@@ -262,6 +262,7 @@
 
       function fail(reason, error) {
         if (error) console.error(error);
+        if (startup.classList.contains("failed")) return;
         lighting.abort();
         window.removeEventListener("runepresent", present);
         startup.classList.add("failed");

@@ -58,8 +58,8 @@ pub(crate) async fn download(
     let mut hash = Sha512::new();
     let mut buffer = vec![0; 128 * 1024];
     let mut work_ms = 0.0;
-    let mut received = 0;
     while let Some(chunk) = body.next().await? {
+        progress(body.received, body.total);
         let mut started = Date::now();
         let mut start = 0;
         while start < chunk.length() {
@@ -69,14 +69,12 @@ pub(crate) async fn download(
             part.copy_to(bytes);
             hash.update(bytes);
             batch.push(&part);
-            received += u64::from(end - start);
             start = end;
             let now = Date::now();
             work_ms += now - started;
             started = now;
             if work_ms >= 8.0 {
                 flush_batch(&batch, &parts)?;
-                progress(received, body.total);
                 yield_to_browser().await?;
                 body.check_abort()?;
                 work_ms = 0.0;
@@ -87,7 +85,6 @@ pub(crate) async fn download(
     verify_sha512(hash.finalize(), &file.hashes.sha512)?;
     if batch.length() > 0 {
         flush_batch(&batch, &parts)?;
-        progress(received, body.total);
     }
     File::new_with_blob_sequence(&parts, &format!("{name}.zip")).map_err(DownloadError::from)
 }

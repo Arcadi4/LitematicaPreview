@@ -6,7 +6,13 @@ use crate::icons::Icon;
 use crate::modrinth::{Loader, Project};
 
 pub(crate) const PACK_ICON: f32 = 40.0;
-const ACTION_WIDTH: f32 = 114.0;
+const TOUCH: bool = cfg!(target_arch = "wasm32");
+const ACTION_WIDTH: f32 = if TOUCH { 114.0 } else { 104.0 };
+const CONTROL_SIZE: ControlSize = if TOUCH {
+    ControlSize::Large
+} else {
+    ControlSize::Small
+};
 
 pub(crate) struct Entry<'a> {
     pub(crate) image: Option<&'a rune::Image>,
@@ -101,14 +107,18 @@ pub(crate) fn download_button(
             t!("packs.download.name", name = project.title),
         )
     };
-    Button::new(action)
-        .icon(Icon::ArrowDownload.glyph())
-        .control_size(ControlSize::Large)
-        .on_press(download)
-        .build(kit)
-        .min_w(ACTION_WIDTH)
-        .key(format!("download-{}", project.id))
-        .label(label)
+    let button = Button::new(action)
+        .control_size(CONTROL_SIZE)
+        .on_press(download);
+    let button = if TOUCH {
+        button
+            .icon(Icon::ArrowDownload.glyph())
+            .build(kit)
+            .min_w(ACTION_WIDTH)
+    } else {
+        button.build(kit)
+    };
+    button.key(format!("download-{}", project.id)).label(label)
 }
 
 fn project_row(
@@ -150,7 +160,7 @@ fn project_row(
         }));
     let page = IconButton::new(Icon::Globe.glyph())
         .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Large)
+        .control_size(CONTROL_SIZE)
         .label(t!("packs.recommended.open_name", name = project.title))
         .help(t!("packs.recommended.open"))
         .on_press(move |s: &mut App, tx: &mut Tx| {

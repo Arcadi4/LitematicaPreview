@@ -274,6 +274,14 @@ async function spectator(page) {
   await button(page, "Home").waitFor();
 }
 
+function greenShader(data) {
+  let green = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] < 35 && data[i + 1] > 90 && data[i + 2] < 35) green++;
+  }
+  return green > data.length / 4 * 0.05;
+}
+
 async function recommendedShader(page, viewer, trigger) {
   const headers = { "Access-Control-Allow-Origin": "*" };
   const { buffer } = shaderPack("green.zip", "vec3(0.0, 1.0, 0.0)");
@@ -294,14 +302,32 @@ async function recommendedShader(page, viewer, trigger) {
   corrupt = false;
   await button(page, "Retry download").click({ force: true });
   await frame(page, "Retry verified the archive and applied the recommended shader", undefined, {
-    matches: data => {
-      let green = 0;
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i] < 35 && data[i + 1] > 90 && data[i + 2] < 35) green++;
-      }
-      return green > data.length / 4 * 0.05;
-    },
+    matches: greenShader,
   });
+}
+
+async function savedShader(page) {
+  const before = requests;
+  packMode = "complete";
+  const downloads = [];
+  await page.route("https://*.modrinth.com/**", route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/v2/projects") downloads.push(url.href);
+    return route.abort();
+  });
+  await page.goto(url());
+  await page.locator("#startup").waitFor({ state: "detached" });
+  await page.locator("#viewer-file").setInputFiles(`fixtures/demos/${cottage}`);
+  await scene(page, "textures");
+  const viewer = page.locator('[role="document"]');
+  await button(viewer, "Shaders").click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
+  await button(viewer, "Use Complementary Reimagined").click({ force: true });
+  await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
+    matches: greenShader,
+  });
+  assert.deepEqual(downloads, []);
+  assert.equal(requests - before, 1, "expected only the startup texture download");
 }
 
 async function shaders(page) {
@@ -603,6 +629,7 @@ async function smoke(page) {
 }
 
 async function recovery(page) {
+  const before = requests;
   const { errors } = monitor(page);
   packMode = "stall";
   await page.goto(url());
@@ -672,7 +699,7 @@ async function recovery(page) {
   await scene(page, "textures");
   await alert(page).waitFor({ state: "detached" });
   assert.deepEqual(await layers(), cut, "texture upgrade changed the layer bounds or cut");
-  assert.equal(requests, 4, "expected one download per startup and one per retry");
+  assert.equal(requests - before, 3, "expected one startup download and one per retry");
   assert.deepEqual(errors, []);
   console.log("Short HiDPI rail and cut survived a stalled pack, HTTP failure and retry");
 }
@@ -774,9 +801,12 @@ const browser = await chromium.launch({
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  const page = await context.newPage();
   await smoke(page);
   await page.close();
+  await savedShader(await context.newPage());
+  await context.close();
   const short = await browser.newPage({
     locale: "en-US",
     viewport: { width: 800, height: 320 },

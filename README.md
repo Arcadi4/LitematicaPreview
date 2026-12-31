@@ -161,7 +161,7 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
-The web build uses [SHA256SUMS](packaging/glslang/SHA256SUMS) to fetch each compiler file from the project’s Cloudflare R2 bucket. `curl` downloads missing or corrupt files from `https://download.tanh.moe/litematica-preview/glslang/<sha256>/<name>` and caches them in `target/glslang/<sha256>/`. Every build checks the files, including local copies supplied through `LP_GLSLANG_DIR`.
+The web build uses [SHA256SUMS](packaging/glslang/SHA256SUMS) to fetch each compiler file from the project’s Cloudflare R2 bucket. `curl` downloads missing or corrupt files from `https://download.arcadia.moe/litematica-preview/glslang/<sha256>/<name>` and caches them in `target/glslang/<sha256>/`. Every build checks the files, including local copies supplied through `LP_GLSLANG_DIR`.
 
 To build glslang from source, activate emsdk 4.0.23 and run:
 
@@ -172,6 +172,8 @@ LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
 
 When upgrading `glslang-sys`, copy its version and checksum from `Cargo.lock` into the [build script](packaging/glslang/build.sh). After a recipe change, rebuild the compiler and update the checksums **before** packaging. Upload each file under its own digest and keep old keys so earlier commits still build.
 
+Both Cloudflare accounts have an `apps-download` bucket, so upload to the account that owns `arcadia.moe`: build servers cannot complete the browser challenge on `download.tanh.moe`.
+
 ```bash
 bash packaging/glslang/build.sh "$PWD/target/glslang"
 (cd target/glslang && shasum -a 256 glslang.js glslang.wasm LICENSE) > packaging/glslang/SHA256SUMS
@@ -181,6 +183,7 @@ while read -r sha256 name; do
     glslang.wasm) type='application/wasm' ;;
     LICENSE) type='text/plain; charset=utf-8' ;;
   esac
+  CLOUDFLARE_ACCOUNT_ID=f4e323f273bab9cb104cbe7b945c58d3 \
   cf r2 objects put "litematica-preview/glslang/$sha256/$name" \
     --bucket-name apps-download --content-type "$type" --file "target/glslang/$name"
 done < packaging/glslang/SHA256SUMS

@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 use std::path::Path;
-#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -690,21 +689,7 @@ fn outputs(name: &str, fragment: &Shader, macros: &Macros) -> Result<Vec<u8>, Pa
     Ok(outputs)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn run<T>(count: usize, cancelled: &dyn Fn() -> bool, work: impl Fn(usize) -> T) -> Option<Vec<T>> {
-    let mut done = Vec::with_capacity(count);
-    for index in 0..count {
-        if cancelled() {
-            return None;
-        }
-        done.push(work(index));
-    }
-    Some(done)
-}
-
-/// Calls `work` with every index below `count`, on as many threads as the
-/// machine runs at once. `None` when `cancelled` stopped it early.
-#[cfg(not(target_arch = "wasm32"))]
+/// Returns results in input order, or `None` if cancelled. WASM runs on the calling worker.
 fn run<T: Send>(
     count: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -727,27 +712,31 @@ fn run<T: Send>(
         }
         done
     };
-    let threads = thread::available_parallelism()
-        .map_or(1, NonZero::get)
-        .min(count);
-    let mut done: Vec<(usize, T)> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                thread::Builder::new()
-                    .stack_size(STACK_BYTES)
-                    .spawn_scoped(scope, worker)
-                    .expect("the system can start a thread per core")
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
-            })
-            .collect()
-    });
+    let mut done: Vec<(usize, T)> = if cfg!(target_arch = "wasm32") {
+        worker()
+    } else {
+        let threads = thread::available_parallelism()
+            .map_or(1, NonZero::get)
+            .min(count);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    thread::Builder::new()
+                        .stack_size(STACK_BYTES)
+                        .spawn_scoped(scope, worker)
+                        .expect("the system can start a thread per core")
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|payload| panic::resume_unwind(payload))
+                })
+                .collect()
+        })
+    };
     if done.len() < count {
         return None;
     }
@@ -1678,10 +1667,7 @@ void main() {
             started.fetch_add(1, Ordering::SeqCst);
         });
         assert!(result.is_none());
-        #[cfg(not(target_arch = "wasm32"))]
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        #[cfg(target_arch = "wasm32")]
-        let threads = 1;
         assert!(started.into_inner() <= threads);
     }
 

@@ -6,10 +6,9 @@ use bincode::Options;
 use js_sys::{Function, Uint8Array};
 use litematica_preview_core::{
     BlockRule, DecodedSchematic, MaterialMaps, MeshBatch, MeshStream, PreviewInfo, PreviewOptions,
-    RenderLayer, ShaderRules, decode_with_options, load_decoded_chunks, mesh_config,
-    resource_pack_overlay,
+    ShaderRules, decode_with_options, load_decoded_chunks, mesh_config, resource_pack_overlay,
 };
-use litematica_shaderpack::ids::{IdMap, Layer};
+use litematica_shaderpack::ids::IdMap;
 use nucleation::meshing::ResourcePackSource;
 use wasm_bindgen::prelude::*;
 
@@ -29,17 +28,7 @@ const MAX_SHADER_ATLAS_SIDE: u32 = 4096;
 
 impl ShaderRules for wire::Shader<IdMap> {
     fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule {
-        BlockRule {
-            id: self.blocks.block(name, properties).unwrap_or(-1),
-            layer: self
-                .blocks
-                .layer(name, properties)
-                .map(|layer| match layer {
-                    Layer::Solid => RenderLayer::Solid,
-                    Layer::Cutout => RenderLayer::Cutout,
-                    Layer::Translucent => RenderLayer::Translucent,
-                }),
-        }
+        crate::render::pack::block_rule(&self.blocks, name, properties)
     }
 
     fn entity(&self, name: &str) -> i32 {

@@ -6,10 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use litematica_preview_core::{
-    BlockRule, MaterialMaps, MeshBatch, MeshStream, PreviewInfo, PreviewOptions, RenderLayer,
-    ShaderRules,
+    BlockRule, MaterialMaps, MeshBatch, MeshStream, PreviewInfo, PreviewOptions, ShaderRules,
 };
-use litematica_shaderpack::ids::Layer;
 use litematica_shaderpack::pack::Pack;
 use nucleation::formats::limits::DecodeLimits;
 use nucleation::meshing::ResourcePackSource;
@@ -144,15 +142,7 @@ pub struct PackRules(pub Arc<Pack>);
 
 impl ShaderRules for PackRules {
     fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule {
-        let blocks = &self.0.blocks;
-        BlockRule {
-            id: blocks.block(name, properties).unwrap_or(-1),
-            layer: blocks.layer(name, properties).map(|layer| match layer {
-                Layer::Solid => RenderLayer::Solid,
-                Layer::Cutout => RenderLayer::Cutout,
-                Layer::Translucent => RenderLayer::Translucent,
-            }),
-        }
+        crate::render::pack::block_rule(&self.0.blocks, name, properties)
     }
 
     fn entity(&self, name: &str) -> i32 {

@@ -7,10 +7,23 @@ pub(crate) mod sort;
 pub(crate) mod targets;
 pub(crate) mod uniforms;
 
+use litematica_preview_core::{BlockRule, RenderLayer};
+use litematica_shaderpack::ids::{IdMap, Layer};
 use litematica_shaderpack::options::{Host, Os};
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use bindings::resource_paths;
+
+pub(crate) fn block_rule(blocks: &IdMap, name: &str, properties: &[(&str, &str)]) -> BlockRule {
+    BlockRule {
+        id: blocks.block(name, properties).unwrap_or(-1),
+        layer: blocks.layer(name, properties).map(|layer| match layer {
+            Layer::Solid => RenderLayer::Solid,
+            Layer::Cutout => RenderLayer::Cutout,
+            Layer::Translucent => RenderLayer::Translucent,
+        }),
+    }
+}
 
 /// The Iris feature flags that the renderer implements everywhere.
 const FEATURES: [&str; 9] = [

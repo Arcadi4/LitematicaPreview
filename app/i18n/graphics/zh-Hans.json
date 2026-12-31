@@ -25,6 +25,6 @@
   "graphics.pack.image_format": "{{program}}：图像 `{{image}}` 的实际格式为 {{allocated}}，但程序声明的格式为 {{declared}}",
   "graphics.pack.texture_layers": "纹理 `{{name}}` 有 {{depth}} 层，但此图形设备最多支持 {{layers}} 层。",
   "graphics.pack.limit": "{{name}} 要求 {{limit}} 至少为 {{required}}，但此设备仅支持 {{supported}}。",
-  "graphics.pack.memory": "当前预览启用光影后需要 {{required}} MiB 显存，超过了预览器的 {{budget}} MiB 预算。请缩小窗口或降低光影设置。",
+  "graphics.pack.memory": "当前预览启用光影后需要 {{required}} MiB 显存，超过了预览器的 {{budget}} MiB 预算。请缩小预览窗口或更换光影包。",
   "graphics.pack.buffer_sizes": "{{name}}：绘制目标缓冲区的尺寸不一致"
 }

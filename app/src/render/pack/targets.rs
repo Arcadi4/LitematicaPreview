@@ -89,6 +89,10 @@ pub(crate) fn gpu_format(format: Format, features: wgpu::Features, usage: Usage)
     let sample = usage == Usage::Sample;
     // Packs split these into bit fields, which only 32-bit floats hold. Those cannot blend.
     let exact = usage == Usage::Render;
+    // WebGPU tier 1 cannot filter normalized 16-bit textures. Keep them only for packed
+    // render targets when switching to 32-bit floats would not enable filtering either.
+    #[cfg(target_arch = "wasm32")]
+    let norm16 = norm16 && exact && !features.contains(wgpu::Features::FLOAT32_FILTERABLE);
     let chosen = match stored {
         F::R8 => T::R8Unorm,
         F::Rg8 => T::Rg8Unorm,
@@ -596,13 +600,16 @@ pub(super) fn check_limit<T: Ord + std::fmt::Display>(
 // WebGPU reports resource limits but no available VRAM. Leave room for the old scene during swaps.
 #[cfg(target_arch = "wasm32")]
 fn web_budget_mib() -> u64 {
-    let memory = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
-        .and_then(|navigator| js_sys::Reflect::get(&navigator, &"deviceMemory".into()))
-        .ok()
-        .and_then(|gb| gb.as_f64());
-    match memory {
+    let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).ok();
+    let property = |name: &str| {
+        js_sys::Reflect::get(navigator.as_ref()?, &name.into())
+            .ok()?
+            .as_f64()
+    };
+    match property("deviceMemory") {
         Some(gb) if gb <= 2.0 => 128,
         Some(gb) if gb > 4.0 => 512,
+        None if property("maxTouchPoints") == Some(0.0) => 512,
         _ => 256,
     }
 }
@@ -611,7 +618,7 @@ fn web_budget_mib() -> u64 {
 #[derive(Debug)]
 pub(crate) enum WebError {
     Pack(String),
-    /// A different view size can change the outcome without recompiling the pack.
+    /// A different view size or layer cut can change the outcome without recompiling the pack.
     Size(String),
 }
 
@@ -1026,7 +1033,8 @@ pub(super) fn validate_web(
         depth_feedback: false,
         shadow_feedback: false,
         bytes: scene_bytes,
-        fixed_bytes: scene_bytes,
+        // A layer cut can change scene geometry. Only fixed pack resources rule out a retry.
+        fixed_bytes: 0,
     };
     for (slot, program) in &pack.scene {
         let role = if slot.is_shadow() {
@@ -2244,6 +2252,15 @@ mod tests {
         assert!(!filter(T::Rgba32Float, none, &[]).linear);
         assert!(filter(T::Rgba32Float, wgpu::Features::FLOAT32_FILTERABLE, &[]).linear);
         assert!(!filter(T::Rgba8Uint, wgpu::Features::all(), &[]).linear);
+
+        for (usage, features) in [
+            (Usage::Sample, NORM16),
+            (Usage::Blend, NORM16),
+            (Usage::Render, NORM16 | wgpu::Features::FLOAT32_FILTERABLE),
+        ] {
+            let chosen = gpu_format(Format::Rgba16, features, usage);
+            assert!(filter(chosen.format, features, &[]).linear, "{usage:?}");
+        }
     }
 
     #[test]

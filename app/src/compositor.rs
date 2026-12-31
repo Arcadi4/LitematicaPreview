@@ -32,6 +32,8 @@ pub(crate) fn shader_limits(adapter: &wgpu::Limits, limits: &mut wgpu::Limits) {
     #[cfg(target_arch = "wasm32")]
     {
         limits.max_compute_workgroup_storage_size = adapter.max_compute_workgroup_storage_size;
+        limits.max_compute_invocations_per_workgroup =
+            adapter.max_compute_invocations_per_workgroup;
     }
     // Rune caps both buffer limits on WebGPU for mobile adapters.
     #[cfg(not(target_arch = "wasm32"))]

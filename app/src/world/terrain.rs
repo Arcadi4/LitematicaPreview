@@ -11,9 +11,9 @@ use litematica_preview_core::{
 };
 
 use super::{Coord, WIDTH, WORLD_LAYERS};
+use crate::render::scene::SPAN;
 use crate::terrain::{
-    Caps, CutPartUpdate, CutUpdate, MOTION_BYTES, Patch, Role, SPAN, TerrainUpdate, TextureDraw,
-    tile,
+    Caps, CutPartUpdate, CutUpdate, MOTION_BYTES, Patch, Role, TerrainUpdate, TextureDraw, tile,
 };
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
@@ -854,5 +854,4 @@ impl Patch {
 }
 
 #[cfg(test)]
-#[path = "terrain/tests.rs"]
 pub(crate) mod tests;

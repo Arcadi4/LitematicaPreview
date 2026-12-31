@@ -1,37 +1,25 @@
 //! Column grid and terrain updates shared by the renderer and the region streamer.
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::ops::Range;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
 use litematica_preview_core::RegionSession;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::preferences::WorldSettings;
+use crate::render::scene::{SPAN, at_layer};
 
 /// One mesh chunk coordinate in the session's chunk grid.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type Coord = (i32, i32, i32);
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const WIDTH: i32 = WorldSettings::COLUMN_BLOCKS as i32;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const WORLD_LAYERS: (i32, i32) = RegionSession::COLUMN_LAYERS;
-#[cfg(not(target_arch = "wasm32"))]
 const SIDE: usize = WIDTH as usize;
-#[cfg(not(target_arch = "wasm32"))]
 const SECTION: usize = 16;
-#[cfg(not(target_arch = "wasm32"))]
 const SECTIONS: usize = (WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1) as usize / SECTION;
 
-pub(crate) const SPAN: i32 = 4;
 // Cap temporary column geometry even during mass eviction.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MOTION_BYTES: u64 = 8 << 20;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn tile((x, y, z): Coord) -> Coord {
     // Center patches on grid intersections, including the world origin.
     let base = |n: i32| (n + SPAN / 2).div_euclid(SPAN) * SPAN - SPAN / 2;
@@ -40,7 +28,6 @@ pub(crate) fn tile((x, y, z): Coord) -> Coord {
 
 /// How the renderer draws a [`Patch`]; each role owns one six-vertex range of
 /// `vertex_terrain` in `model.wgsl`.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
     /// A stationary tile with cut faces cancelled between resident columns.
@@ -51,7 +38,6 @@ pub(crate) enum Role {
     Seam,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Role {
     pub(crate) fn vertices(self) -> Range<u32> {
         let start = self as u32 * 6;
@@ -59,10 +45,8 @@ impl Role {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type TextureDraw = (u32, Range<u32>);
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Patch {
     pub coord: Coord,
     pub role: Role,
@@ -71,27 +55,18 @@ pub(crate) struct Patch {
     pub draws: Vec<TextureDraw>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct Caps<B = Vec<u8>> {
     pub instances: B,
     pub draws: Vec<(i32, TextureDraw)>,
 }
 
-pub(crate) fn at_layer<T>(ranges: &[T], layer: i32, key: impl Fn(&T) -> i32) -> &[T] {
-    let start = ranges.partition_point(|r| key(r) < layer);
-    let rest = &ranges[start..];
-    &rest[..rest.partition_point(|r| key(r) == layer)]
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 impl<B> Caps<B> {
     pub fn at(&self, layer: i32) -> &[(i32, TextureDraw)] {
         at_layer(&self.draws, layer, |r| r.0)
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct TerrainUpdate {
     pub patches: Vec<Patch>,
@@ -101,13 +76,11 @@ pub(crate) struct TerrainUpdate {
     pub ground: Arc<Cells>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CutUpdate {
     pub coord: Coord,
     pub parts: Vec<CutPartUpdate>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CutPartUpdate {
     pub part_index: usize,
     pub index_count: u32,
@@ -115,14 +88,12 @@ pub(crate) struct CutPartUpdate {
 }
 
 /// Blocks of a column, by layer.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct Cells {
     indices: [u8; SECTIONS],
     masks: Vec<[[u16; SIDE]; SECTION]>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Default for Cells {
     fn default() -> Self {
         Self {
@@ -132,7 +103,6 @@ impl Default for Cells {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Cells {
     pub(crate) fn is_empty(&self) -> bool {
         self.masks.is_empty()

@@ -50,6 +50,7 @@ mod preferences_ui;
 mod section;
 #[cfg(not(target_arch = "wasm32"))]
 mod shader_packs_ui;
+#[cfg(not(target_arch = "wasm32"))]
 mod terrain;
 #[cfg(not(target_arch = "wasm32"))]
 mod texture_packs_ui;

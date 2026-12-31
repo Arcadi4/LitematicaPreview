@@ -22,7 +22,6 @@ use crate::render::pipelines::{GROUND_COLUMNS, GROUND_SIDE, GROUND_TILE};
 use crate::render::pipelines::{MeshLayout, PART_UNIFORM_BYTES, Pipelines};
 use crate::render::upload::{OwnedBuffer, OwnedView, UploadPermit};
 use crate::section::{HiddenLiquids, LayerRange};
-use crate::terrain::at_layer;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::terrain::{
     Caps, Cells, Coord, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, tile,
@@ -38,6 +37,9 @@ use rune::wgpu;
 pub use transition::ColumnTransition;
 #[cfg(not(target_arch = "wasm32"))]
 use transition::Transitions;
+
+/// Columns per side of a terrain patch, also used by the motion uniform.
+pub(crate) const SPAN: i32 = 4;
 
 /// Chunk XZ, local XZ and layer, sizes, normal and tint. See `Patch::pack`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -332,6 +334,13 @@ impl Phase {
             Phase::Dry
         }
     }
+}
+
+/// Draw ranges for one layer in a sorted list of caps.
+pub(crate) fn at_layer<T>(ranges: &[T], layer: i32, key: impl Fn(&T) -> i32) -> &[T] {
+    let start = ranges.partition_point(|r| key(r) < layer);
+    let rest = &ranges[start..];
+    &rest[..rest.partition_point(|r| key(r) == layer)]
 }
 
 impl IndexedBatch {
@@ -1026,8 +1035,7 @@ impl Scene {
                 Role::Seam => self.transitions.seam(&self.device, &self.queue, patch),
             }
         }
-        permit.submit(&self.queue).map_err(RenderError::Device)?;
-        Ok(())
+        permit.submit(&self.queue).map_err(RenderError::Device)
     }
 
     pub(super) fn ground_revision(&self) -> u64 {
@@ -1677,7 +1685,8 @@ impl Scene {
             let key = Bound::Scene(batch.layout, alpha_mode);
             if draw.pipeline != Some(key) {
                 pass.set_pipeline(if draw.shadow {
-                    draw.pipelines.shadow_pipeline(batch.layout, alpha_mode)
+                    draw.pipelines
+                        .shadow_pipeline(&self.device, batch.layout, alpha_mode)
                 } else {
                     draw.pipelines.scene_pipeline(batch.layout, alpha_mode)
                 });

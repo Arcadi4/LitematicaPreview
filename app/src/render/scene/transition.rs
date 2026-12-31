@@ -3,12 +3,11 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::Frustum;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{Coord, GeometryBatch, Pipelines, TerrainPatch, tile, wgpu};
+use super::{Frustum, SPAN};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::terrain::MOTION_BYTES;
-use crate::terrain::SPAN;
 
 #[cfg(not(target_arch = "wasm32"))]
 const ENTER_SECONDS: f32 = 0.42;

@@ -33,6 +33,8 @@ Choose **Textures → Recommended** on the home screen or in the viewer. With a 
 
 The browser downloads the shader compiler only when you choose a shader pack (up to 128 MiB) and compiles it locally. Shaders run in perspective view in the Overworld. WebGPU limits can disable some options or prevent a pack from loading. Choose **Shaders → Remove shader pack** or **Textures → Remove texture pack** to restore the built-in lighting or textures.
 
+If a shader pack exceeds the GPU budget, the viewer lowers the preview resolution and shows the new dimensions. PNG exports use that resolution. The controls stay sharp, and the preview returns to full resolution when it fits again.
+
 Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
 ## Features

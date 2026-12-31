@@ -849,9 +849,19 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
         && !s.spectator
         && !s.shader_menu.is_open()
         && let Some(shader) = s.active_shader()
-        && let Some(toast) = shader_warning(shader, width)
     {
-        region = region.toast(entry(toast));
+        if let Some((w, h)) = s.reduced_shader_size() {
+            region = region.toast(entry(
+                Toast::new("shader-resolution", t!("web.shaders.reduced"))
+                    .description(t!("web.shaders.resolution", width = w, height = h))
+                    .width(width)
+                    .wrap_title(true)
+                    .on_close(App::dismiss_resolution_warning),
+            ));
+        }
+        if let Some(toast) = shader_warning(shader, width) {
+            region = region.toast(entry(toast));
+        }
     }
     if let Some(notice) = &s.notice {
         let toast = match notice {

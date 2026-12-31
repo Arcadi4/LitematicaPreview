@@ -2520,7 +2520,7 @@ impl PackRenderer {
         device: &wgpu::Device,
         size: (u32, u32),
         scene: &Scene,
-    ) -> Result<(), targets::WebError> {
+    ) -> Result<(u32, u32), targets::WebError> {
         let textures = scene.texture_owners.borrow();
         let texture_bytes: u64 = textures
             .iter()
@@ -2533,7 +2533,7 @@ impl PackRenderer {
             .sum();
         let game_bytes = super::bindings::game_texture_bytes(pack, scene.resource_pack());
         let scene_bytes = scene.geometry_bytes() + texture_bytes + game_bytes;
-        targets::validate_web(pack, device, size.into(), scene_bytes)
+        targets::validate_web(pack, device, size.into(), scene_bytes).map(Into::into)
     }
 
     pub(crate) fn new(

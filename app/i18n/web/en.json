@@ -28,6 +28,8 @@
   "web.shaders.remove": "Remove shader pack",
   "web.shaders.disabled": "Temporarily disabled: {{options}}",
   "web.shaders.storage_limit": "The shader pack needs more WebGPU workgroup storage than this device allows.",
+  "web.shaders.reduced": "Shader resolution reduced",
+  "web.shaders.resolution": "Using {{width}} × {{height}} to fit GPU limits.",
   "web.shaders.download": "Downloading shader compiler",
   "web.shaders.zip_only": "Choose a .zip shader pack.",
   "web.shaders.too_large": "Choose a shader pack no larger than {{limit}} MiB.",

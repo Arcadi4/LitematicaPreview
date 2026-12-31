@@ -650,7 +650,8 @@ struct WebPlan<'a> {
     sizes: Sizes,
     limits: wgpu::Limits,
     features: wgpu::Features,
-    storage: BTreeSet<u8>,
+    storage: BTreeMap<u8, Option<&'a str>>,
+    dispatches: Vec<&'a ComputeModule>,
     feedback: Buffers,
     depth_feedback: bool,
     shadow_feedback: bool,
@@ -659,7 +660,7 @@ struct WebPlan<'a> {
 }
 
 #[cfg(target_arch = "wasm32")]
-impl WebPlan<'_> {
+impl<'a> WebPlan<'a> {
     fn texture(
         &mut self,
         name: impl std::fmt::Display,
@@ -729,28 +730,20 @@ impl WebPlan<'_> {
 
     fn layout(
         &mut self,
-        name: &str,
+        name: &'a str,
         layout: &Layout,
         stages: bindings::Stages<'_>,
     ) -> Result<(), WebError> {
         bindings::validate_layout(name, layout, stages, &self.limits)?;
         for slot in &layout.buffers {
-            let bytes = storage_bytes(self.pack, slot.index, self.sizes.view);
-            check_limit(
-                name,
-                "maxStorageBufferBindingSize",
-                bytes,
-                self.limits.max_storage_buffer_binding_size,
-            )
-            .map_err(WebError::limit(self.relative_storage(slot.index)))?;
-            self.storage.insert(slot.index);
+            self.storage.insert(slot.index, Some(name));
         }
         Ok(())
     }
 
     fn draw(
         &mut self,
-        name: &str,
+        name: &'a str,
         role: Role,
         settings: &ProgramSettings,
         modules: &DrawModules,
@@ -820,7 +813,7 @@ impl WebPlan<'_> {
         Ok(())
     }
 
-    fn compute(&mut self, module: &ComputeModule) -> Result<(), WebError> {
+    fn compute(&mut self, module: &'a ComputeModule) -> Result<(), WebError> {
         let name = &module.name;
         let stages = [(wgpu::ShaderStages::COMPUTE, module.source.as_str())];
         self.layout(name, &module.layout, &stages)?;
@@ -856,31 +849,40 @@ impl WebPlan<'_> {
             x.saturating_mul(y).saturating_mul(z),
             limits.max_compute_invocations_per_workgroup,
         )?;
+        if let WorkGroups::Indirect { buffer, .. } = module.groups {
+            self.storage.entry(buffer).or_default();
+        }
+        self.dispatches.push(module);
+        Ok(())
+    }
+
+    fn check_dispatch(&self, module: &ComputeModule) -> Result<(), WebError> {
+        let name = &module.name;
         match renderer::dispatch(module.groups, module.local_size, self.sizes.view) {
             renderer::Dispatch::Direct([x, y, z]) => check_limit(
                 name,
                 "maxComputeWorkgroupsPerDimension",
                 x.max(y).max(z),
-                limits.max_compute_workgroups_per_dimension,
+                self.limits.max_compute_workgroups_per_dimension,
             )
             .map_err(WebError::limit(matches!(
                 module.groups,
                 WorkGroups::Relative(_)
             ))),
-            renderer::Dispatch::Indirect { buffer, offset } => {
-                self.storage.insert(buffer);
-                check_limit(
-                    name,
-                    &format!("bufferObject.{buffer}"),
-                    offset.saturating_add(12),
-                    storage_bytes(self.pack, buffer, self.sizes.view),
-                )
-                .map_err(WebError::limit(self.relative_storage(buffer)))
-            }
+            renderer::Dispatch::Indirect { buffer, offset } => check_limit(
+                name,
+                &format!("bufferObject.{buffer}"),
+                offset.saturating_add(12),
+                storage_bytes(self.pack, buffer, self.sizes.view),
+            )
+            .map_err(WebError::limit(self.relative_storage(buffer))),
         }
     }
 
     fn targets(&mut self) -> Result<(), WebError> {
+        for module in &self.dispatches {
+            self.check_dispatch(module)?;
+        }
         let pack = self.pack;
         let shadow = &pack.shadow;
         let view = WebExtent::View(self.sizes.flat(self.sizes.view));
@@ -990,9 +992,18 @@ impl WebPlan<'_> {
                 )?;
             }
         }
-        for &index in &self.storage {
+        for (&index, &bound_by) in &self.storage {
             let bytes = storage_bytes(pack, index, self.sizes.view);
             let relative = self.relative_storage(index);
+            if let Some(name) = bound_by {
+                check_limit(
+                    name,
+                    "maxStorageBufferBindingSize",
+                    bytes,
+                    self.limits.max_storage_buffer_binding_size,
+                )
+                .map_err(WebError::limit(relative))?;
+            }
             check_limit(
                 format_args!("bufferObject.{index}"),
                 "maxBufferSize",
@@ -1009,14 +1020,15 @@ impl WebPlan<'_> {
     }
 }
 
-/// Checks the requested sizes before the allocator clamps dimensions or creates any resources.
+/// Selects a render size before creating any resources. Keep fixed allocations and
+/// program limits intact, even when only a smaller view will fit.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn validate_web(
     pack: &Pack,
     device: &wgpu::Device,
     view: [u32; 2],
     scene_bytes: u64,
-) -> Result<(), WebError> {
+) -> Result<[u32; 2], WebError> {
     let mut plan = WebPlan {
         pack,
         demand: renderer::web_demand(pack),
@@ -1028,11 +1040,12 @@ pub(super) fn validate_web(
         },
         limits: device.limits(),
         features: device.features(),
-        storage: BTreeSet::new(),
+        storage: BTreeMap::new(),
+        dispatches: Vec::new(),
         feedback: Buffers::default(),
         depth_feedback: false,
         shadow_feedback: false,
-        bytes: scene_bytes,
+        bytes: 0,
         // A layer cut can change scene geometry. Only fixed pack resources rule out a retry.
         fixed_bytes: 0,
     };
@@ -1064,18 +1077,31 @@ pub(super) fn validate_web(
             }
         }
     }
-    plan.targets()?;
-    let required = plan.bytes.div_ceil(1 << 20);
+    // Below quarter size the fallback is preferable to a heavily pixelated view.
+    const MIN_PERCENT: u32 = 25;
     let budget = web_budget_mib();
-    if required > budget {
-        let error = WebError::limit(plan.fixed_bytes < budget << 20);
-        return Err(error(t!(
-            "graphics.pack.memory",
-            required = required,
-            budget = budget
-        )));
+    let mut percent = 100;
+    loop {
+        plan.sizes.view = view.map(|side| ((side * percent + 50) / 100).max(1));
+        plan.bytes = scene_bytes;
+        plan.fixed_bytes = 0;
+        match plan.targets() {
+            Ok(()) if plan.bytes <= budget << 20 => return Ok(plan.sizes.view),
+            Ok(()) => {
+                if percent == MIN_PERCENT || scene_bytes + plan.fixed_bytes >= budget << 20 {
+                    let error = WebError::limit(plan.fixed_bytes < budget << 20);
+                    return Err(error(t!(
+                        "graphics.pack.memory",
+                        required = plan.bytes.div_ceil(1 << 20),
+                        budget = budget
+                    )));
+                }
+            }
+            Err(WebError::Size(_)) if percent > MIN_PERCENT => {}
+            Err(error) => return Err(error),
+        }
+        percent -= 5;
     }
-    Ok(())
 }
 
 /// Bind group layout types for a texture and the sampler that reads it.

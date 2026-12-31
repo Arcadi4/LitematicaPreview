@@ -641,6 +641,24 @@ impl App {
         }
     }
 
+    pub(crate) fn reduced_shader_size(&self) -> Option<(u32, u32)> {
+        if self.active_shader()?.resolution_dismissed || !self.shader_drawing() {
+            return None;
+        }
+        self.gpu
+            .borrow()
+            .as_ref()?
+            .displayed
+            .as_ref()?
+            .pack_reduced_size()
+    }
+
+    pub(crate) fn dismiss_resolution_warning(&mut self) {
+        if let Some(shader) = &mut self.active_shader {
+            shader.resolution_dismissed = true;
+        }
+    }
+
     pub(crate) fn can_start_shader(&self) -> bool {
         self.active.is_some()
             && self.pending.is_none()
@@ -1078,7 +1096,13 @@ impl App {
                     self.fail(Failure::Model, t!("web_worker.response_failed").into());
                 }
             }
-            None => {}
+            None => {
+                if scene.pack_reduced_size().is_none()
+                    && let Some(shader) = &mut self.active_shader
+                {
+                    shader.resolution_dismissed = false;
+                }
+            }
         }
         true
     }
@@ -1379,7 +1403,6 @@ impl App {
             gpu.displayed.as_mut().or(gpu.building.as_mut())
         }?;
         self.camera.resize(width, height);
-        gpu.size = Some(size);
         let orthographic = validating && self.camera.is_orthographic();
         if orthographic {
             self.camera.set_orthographic(false);
@@ -1391,6 +1414,8 @@ impl App {
         }
         match rendered {
             Ok(frame) => {
+                let extent = frame.0.texture().size();
+                gpu.size = Some((extent.width, extent.height));
                 let limited = scene.pack_size_error().is_some();
                 if !validating && limited != was_limited {
                     self.shader_size_warning = scene.pack_size_error().map(str::to_owned);

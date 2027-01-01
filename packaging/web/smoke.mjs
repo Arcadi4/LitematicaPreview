@@ -357,14 +357,55 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   const scaled = await save();
   assert.ok(scaled.width < original.width && scaled.height < original.height);
   assert.ok(Math.abs(scaled.width * original.height / original.width - scaled.height) <= 1);
+  await warning.waitFor({ state: "attached" });
+  const interrupted = await warning.evaluateHandle(() => {
+    let lost = false;
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[role="status"][aria-label*="Shader resolution reduced"]')) lost = true;
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      return lost;
+    };
+  });
+  const top = page.getByRole("slider", { name: "Top visible layer" });
+  const high = await top.boundingBox();
+  const x = high.x + high.width / 2;
+  const y = high.y + high.height / 2;
+  const originalLayer = await top.getAttribute("aria-valuenow");
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 90, { steps: 8 });
+  await top.and(page.locator(`[aria-valuenow]:not([aria-valuenow="${originalLayer}"])`))
+    .first().waitFor({ state: "attached" });
+  await page.mouse.move(x, y, { steps: 8 });
+  await page.mouse.up();
+  const shrink = async size => {
+    await page.setViewportSize(size);
+    await page.waitForFunction(() => {
+      const save = document.querySelector('[role="document"] [aria-label="Save PNG"]');
+      return save && save.getBoundingClientRect().right <= innerWidth;
+    });
+  };
+  await shrink({ width: 1000, height: 700 });
+  await frame(page, "Reduced shader survived a layer drag and resize", undefined, tinted);
+  assert.equal(await interrupted.evaluate(stop => stop()), false, "resolution toast disappeared");
+  await interrupted.dispose();
   await button(page, "Close").click({ force: true });
   await warning.waitFor({ state: "detached" });
+  // Even a quarter-size viewport now exceeds the shader budget.
+  await page.setViewportSize({ width: 3584, height: 3200 });
+  await alert(page).waitFor({ state: "attached" });
+  assert.match(await alert(page).ariaSnapshot(), /GPU memory|maxTextureDimension2D/);
+  await shrink(original);
+  await alert(page).waitFor({ state: "detached" });
+  await button(viewer, "Shaders").and(page.locator('[aria-pressed="true"]')).waitFor();
+  await frame(page, "Reduced shader recovered after size fallback", undefined, tinted);
+  assert.equal(await warning.count(), 0, "fallback reset the dismissed resolution warning");
+  assert.deepEqual(await save(), scaled);
   const small = { width: 480, height: 330 };
-  await page.setViewportSize(small);
-  await page.waitForFunction(() => {
-    const save = document.querySelector('[role="document"] [aria-label="Save PNG"]');
-    return save && save.getBoundingClientRect().right <= innerWidth;
-  });
+  await shrink(small);
   assert.deepEqual(await save(), small, "shader did not return to native resolution");
   await page.setViewportSize(original);
   await warning.waitFor({ state: "attached" });

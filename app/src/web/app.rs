@@ -642,15 +642,19 @@ impl App {
     }
 
     pub(crate) fn reduced_shader_size(&self) -> Option<(u32, u32)> {
-        if self.active_shader()?.resolution_dismissed || !self.shader_drawing() {
+        if self.active_shader()?.resolution_dismissed
+            || self.camera.is_orthographic()
+            || self.previous_view.is_some()
+        {
             return None;
         }
-        self.gpu
-            .borrow()
-            .as_ref()?
-            .displayed
-            .as_ref()?
-            .pack_reduced_size()
+        let slot = self.gpu.borrow();
+        let gpu = slot.as_ref()?;
+        if gpu.validating.is_some() {
+            return None;
+        }
+        // The chosen size is synchronous even while WebGPU revalidates a resize or layer cut.
+        gpu.displayed.as_ref()?.pack_reduced_size()
     }
 
     pub(crate) fn dismiss_resolution_warning(&mut self) {
@@ -1097,7 +1101,8 @@ impl App {
                 }
             }
             None => {
-                if scene.pack_reduced_size().is_none()
+                if scene.pack_validated()
+                    && scene.pack_reduced_size().is_none()
                     && let Some(shader) = &mut self.active_shader
                 {
                     shader.resolution_dismissed = false;

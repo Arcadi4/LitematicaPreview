@@ -12,7 +12,7 @@ use rune::Tx;
 use rune_kit::{FileNode, FileTree, TreeModel, natural_cmp};
 
 use crate::formats;
-use crate::region::{region_coord, region_folder};
+use crate::region::{Dimension, region_folder, region_groups};
 use crate::resources::{self, Demo};
 use crate::source::{Source, World};
 use crate::watch::Changes;
@@ -657,21 +657,19 @@ struct Row {
 /// dimension become one world: a row in place of its save folder when nothing else is in there,
 /// or a row named after the dimension inside it.
 fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
-    let mut regions: HashMap<&Path, Vec<&PathBuf>> = HashMap::new();
-    if streaming {
-        for path in files {
-            if let Some(folder) = region_folder(path) {
-                regions.entry(folder).or_default().push(path);
-            }
-        }
-        regions.retain(|_, members| members.len() >= 2);
-    }
-    let single = |path: &&PathBuf| region_folder(path).is_none_or(|at| !regions.contains_key(at));
-    let worlds: Vec<(World, &Vec<&PathBuf>)> = regions
-        .iter()
-        .map(|(folder, members)| (World::Folder((*folder).to_owned()), members))
-        .collect();
-    let dimensions = || worlds.iter().filter_map(|(world, _)| world.dimension());
+    let regions = if streaming {
+        region_groups(files.iter().map(|path| (0, path.as_path())))
+    } else {
+        HashMap::new()
+    };
+    let single = |path: &&PathBuf| {
+        regions.is_empty() || region_folder(path).is_none_or(|at| !regions.contains_key(&(0, at)))
+    };
+    let dimensions = || {
+        regions
+            .keys()
+            .filter_map(|&(_, folder)| Dimension::from_regions(folder))
+    };
 
     let mut saves: HashMap<&Path, usize> = dimensions().map(|at| (at.save, 0)).collect();
     let mut names = HashMap::new();
@@ -690,7 +688,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
     }
     let mut stems: HashMap<(&Path, &OsStr), usize> = HashMap::new();
     for path in files.iter().filter(single) {
-        if !worlds.is_empty() {
+        if !regions.is_empty() {
             hold(path);
         }
         if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
@@ -716,8 +714,8 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
             item: Item::Schematic(source),
         });
     }
-    for (world, members) in &worlds {
-        let (Some(dimension), Some(start)) = (world.dimension(), start(members)) else {
+    for ((_, folder), group) in regions {
+        let Some(dimension) = Dimension::from_regions(folder) else {
             continue;
         };
         let save = id(base, dimension.save);
@@ -725,7 +723,7 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
         let inside = id(None, dimension.region);
         let twins = names.get(&(dimension.save, dimension.name)) > Some(&1);
         let label = if alone {
-            world.title()
+            dimension.title()
         } else if twins {
             let place = (dimension.region.strip_prefix("dimensions")).unwrap_or(dimension.region);
             let folder = place.parent().filter(|at| !at.as_os_str().is_empty());
@@ -742,22 +740,13 @@ fn rows(base: Option<&Path>, files: &[PathBuf], streaming: bool) -> Vec<Row> {
             },
             label,
             item: Item::World {
-                world: world.clone(),
-                start: Source::File(start.clone()),
-                regions: members.len(),
+                world: World::Folder(folder.to_owned()),
+                start: Source::File(files[group.start()].clone()),
+                regions: group.members.len(),
             },
         });
     }
     rows
-}
-
-/// The region nearest to the origin, where most worlds spawn.
-fn start<'a>(regions: &[&'a PathBuf]) -> Option<&'a PathBuf> {
-    regions.iter().copied().min_by_key(|path| {
-        let (x, z) = region_coord(path).unwrap_or_default();
-        let centre = |at: i32| (i128::from(at) * 2 + 1).pow(2);
-        (centre(x) + centre(z), x, z)
-    })
 }
 
 /// `path` relative to `base`, or empty when it is not below it. Different paths never look the
@@ -1464,12 +1453,5 @@ mod tests {
         assert!(!library.finish_scan(&first));
         assert!(library.finish_scan(&second));
         assert!(!library.is_outdated());
-    }
-
-    #[test]
-    fn a_world_starts_near_the_origin_however_far_it_reaches() {
-        let regions = [i32::MIN, 0, i32::MAX].map(|x| PathBuf::from(format!("r.{x}.{x}.mca")));
-        let members: Vec<&PathBuf> = regions.iter().collect();
-        assert_eq!(start(&members), Some(&regions[1]));
     }
 }

@@ -12,11 +12,12 @@ use rune::wgpu;
 
 use super::surface::{Heightfield, Tile};
 use super::terrain::Terrain;
-use super::{Coord, WIDTH, focus_column, region_focus};
+use super::{Coord, WIDTH, focus_column};
 use crate::diorama::Diorama;
 use crate::preferences::WorldBackground;
 use crate::preferences_ui::{PreviewChoice, PreviewPane};
 use crate::preview;
+use crate::region::region_focus;
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;

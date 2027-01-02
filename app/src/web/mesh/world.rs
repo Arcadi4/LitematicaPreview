@@ -20,10 +20,10 @@ use super::{
 };
 use crate::formats::{MAX_SCHEMATIC_BYTES, decode_limits};
 use crate::preferences::WorldSettings;
+use crate::region::{REGION_CHUNKS as WIDTH, saved_focus};
 
 const SECTOR: usize = 4096;
 const HEADER: usize = 2 * SECTOR;
-const WIDTH: i32 = 32;
 const BLOCKS: i32 = CHUNK_SIZE as i32;
 // A diameter of 256 columns plus the halo can touch ten regions per axis.
 pub(crate) const MAX_REGIONS: usize = 100;
@@ -80,9 +80,7 @@ impl Window {
             let entry: Array = file.unchecked_into();
             let coordinate = |i| entry.get(i).as_f64().unwrap() as i32;
             let (rx, rz) = (coordinate(0), coordinate(1));
-            // Core's block coordinates, including the halo, must fit in i32.
-            let limit = (i32::MAX / (WIDTH * BLOCKS) - 1) as u32;
-            if rx.unsigned_abs().max(rz.unsigned_abs()) > limit {
+            if !in_bounds((rx, rz)) {
                 continue;
             }
             let file: Blob = entry.get(2).unchecked_into();
@@ -91,7 +89,7 @@ impl Window {
             }
             let region = Region::read(file).await.map_err(read_error)?;
             if focus.is_none() {
-                focus = region.home((rx, rz));
+                focus = saved_focus((rx, rz), region.saved());
                 if focus.is_none() {
                     continue;
                 }
@@ -146,6 +144,12 @@ impl Window {
     }
 }
 
+fn in_bounds((rx, rz): Column) -> bool {
+    // Core's block coordinates, including the halo, must fit in i32.
+    let limit = (i32::MAX / (WIDTH * BLOCKS) - 1) as u32;
+    rx.unsigned_abs().max(rz.unsigned_abs()) <= limit
+}
+
 fn center(chunk: i32) -> f64 {
     (f64::from(chunk) + 0.5) * f64::from(BLOCKS)
 }
@@ -164,29 +168,16 @@ struct Region {
 }
 
 pub(crate) async fn archive_home(blob: &Blob, coord: Column) -> Result<Option<[f32; 3]>, String> {
-    if blob.size() < (HEADER + 5) as f64 {
+    if !in_bounds(coord) || blob.size() < (HEADER + 5) as f64 {
         return Ok(None);
     }
-    Ok(Region::read(blob.clone())
-        .await
-        .map_err(read_error)?
-        .home(coord))
+    let region = Region::read(blob.clone()).await.map_err(read_error)?;
+    Ok(saved_focus(coord, region.saved()))
 }
 
 impl Region {
     fn saved(&self) -> impl Iterator<Item = Column> + '_ {
         (0..WIDTH * WIDTH).filter_map(|i| self.location(i as usize).map(|_| (i % WIDTH, i / WIDTH)))
-    }
-
-    fn home(&self, (rx, rz): Column) -> Option<[f32; 3]> {
-        let (x, z) = self
-            .saved()
-            .min_by_key(|&(x, z)| (2 * x + 1 - WIDTH).pow(2) + (2 * z + 1 - WIDTH).pow(2))?;
-        Some([
-            center(rx.checked_mul(WIDTH)?.checked_add(x)?) as f32,
-            64.0,
-            center(rz.checked_mul(WIDTH)?.checked_add(z)?) as f32,
-        ])
     }
 
     async fn read(file: Blob) -> Result<Self, JsValue> {

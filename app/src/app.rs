@@ -2096,7 +2096,7 @@ impl App {
         if !tab.camera.is_world()
             && let Some(region) = tab.source.region()
         {
-            let focus = world::region_focus(region);
+            let focus = crate::region::region_focus(region);
             tab.interacted = false;
             tab.enter_world(focus, radius);
             unframed = Some((tab.id, tab.source.clone(), focus));
@@ -3306,7 +3306,7 @@ mod tests {
         let [near, far] = ["world/region/r.0.0.mca", "world/region/r.9.0.mca"].map(file);
         let id = app.open_region_or_tab(near.clone(), world.clone());
         assert_eq!(app.open_region_or_tab(far.clone(), world), id);
-        let there = world::region_focus((9, 0));
+        let there = crate::region::region_focus((9, 0));
         app.tabs[1].camera.set_world(there, 64.0, false);
         let before = app.tabs[1].camera.look_target();
 

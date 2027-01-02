@@ -1076,10 +1076,10 @@ impl App {
 
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let changed = self.poll_work(now, tx);
-        if changed {
-            let showing = Some(self.showing());
-            if self.shown != showing {
-                self.shown = showing;
+        let showing = Some(self.showing());
+        if self.shown != showing {
+            self.shown = showing;
+            if changed {
                 tx.animated();
             }
         }

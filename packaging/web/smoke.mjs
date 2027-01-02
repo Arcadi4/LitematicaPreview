@@ -340,7 +340,8 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   const original = page.viewportSize();
   const save = async () => {
     const enabled = viewer.getByRole("button", { name: "Save PNG", disabled: false });
-    await enabled.waitFor();
+    // SwiftShader must finish every settling frame before capture is enabled.
+    await enabled.waitFor({ timeout: linux ? 300_000 : undefined });
     const [download] = await Promise.all([
       page.waitForEvent("download"), enabled.click({ force: true }),
     ]);

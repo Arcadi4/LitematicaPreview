@@ -50,7 +50,7 @@ void main() {
 `,
     "shaders/gbuffers_terrain.fsh": `#version 120
 uniform sampler2D texture;
-${auxiliarySize ? "uniform sampler2D colortex1;" : ""}
+${auxiliarySize ? "uniform sampler2D colortex1;\nconst bool colortex1Clear = false;" : ""}
 varying vec2 atlasUV;
 void main() {
     vec4 block = texture2D(texture, atlasUV);

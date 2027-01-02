@@ -192,14 +192,17 @@ node packaging/web/archive.test.mjs
 
 ### Deploy the web viewer
 
-[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) watches `main` on `Arcadi4/LitematicaPreview` and deploys the viewer and shader compiler together as one static site. No server compiles shaders. Desktop releases are independent. Pull requests do not deploy. GitHub Actions needs no web deployment credentials.
+[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) deploys the viewer and shader compiler as one static site on every push to `main` in `Arcadi4/LitematicaPreview`. Shaders compile in the browser. Desktop releases are independent. GitHub Actions needs no deployment credentials.
 
-Use these settings for the `litematica-preview` Worker, with the repository root as the working directory and preview builds disabled:
+On other branches in the same repository, Cloudflare creates or updates an isolated preview only when a push changes web build inputs. These include the web viewer, shared Rust code, bundled assets and demos, dependencies, and web build tools. Desktop-only and documentation-only changes skip previews.
+
+Enable branch previews for the `litematica-preview` Worker and run these commands from the repository root:
 
 | Setting | Command |
 | --- | --- |
 | Build | `bash packaging/web/build.sh` |
-| Deploy | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+| Production | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+| Branch preview | `cd packaging/web && npx --yes cf@1.4.0 previews deploy ../../target/web` |
 
 The [Worker configuration](packaging/web/cloudflare.config.ts) sets the custom domain to `litematica.arcadia.moe`. To check the static assets locally without publishing:
 

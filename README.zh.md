@@ -188,14 +188,17 @@ node packaging/web/archive.test.mjs
 
 ### 部署网页版
 
-[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) 监听 `Arcadi4/LitematicaPreview` 的 `main` 分支，将查看器和光影编译器一起部署为一个静态网站。服务器不编译光影包。桌面版独立发布。拉取请求不会触发部署，GitHub Actions 无需配置网站部署凭据。
+每次向 `Arcadi4/LitematicaPreview` 的 `main` 分支推送代码时，[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) 都会将查看器和光影编译器一起部署为一个静态网站。光影包在浏览器中编译。桌面版独立发布。GitHub Actions 无需配置部署凭据。
 
-将 `litematica-preview` Worker 的工作目录设为仓库根目录，关闭预览构建，并使用以下设置：
+向同一仓库的其他分支推送时，只有改动涉及网页版构建所需的文件，Cloudflare 才会为该分支创建或更新独立的预览站点。这些文件包括网页版源码、共享 Rust 代码、内置资源和示例、依赖配置及网页版构建工具。仅修改桌面版或文档不会触发预览构建。
+
+为 `litematica-preview` Worker 启用分支预览，并将以下命令的工作目录设为仓库根目录：
 
 | 设置 | 命令 |
 | --- | --- |
 | 构建 | `bash packaging/web/build.sh` |
-| 部署 | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+| 生产部署 | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+| 分支预览 | `cd packaging/web && npx --yes cf@1.4.0 previews deploy ../../target/web` |
 
 [Worker 配置](packaging/web/cloudflare.config.ts) 指定的自定义域名为 `litematica.arcadia.moe`。如需在本地检查静态资源而不发布，运行：
 

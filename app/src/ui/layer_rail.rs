@@ -5,6 +5,7 @@ use rune::{
 use rune_kit::{Kit, TextInput};
 
 use crate::app::App;
+use crate::ui::motion;
 use crate::ui::section::{self, Overlay, Rail};
 use crate::ui::viewport::{VIEWPORT, vertical_steps};
 
@@ -248,6 +249,7 @@ fn section_picker(kit: &Kit, bounds: Bounds, ruler: section::Ruler) -> El {
     let width = section::ruler_width(rows);
     let mut picker = col()
         .key("section-ruler")
+        .transition(motion::fade())
         .absolute(section::ruler_left(width), ruler.top)
         .w(width)
         .h(ruler.height)
@@ -393,6 +395,7 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) 
     };
     let mut readout = row()
         .key("section-readout")
+        .transition(motion::fade())
         .absolute(0.0, top)
         .w(112.0)
         .h(section::READOUT_HEIGHT)

@@ -10,10 +10,10 @@
 
 use std::borrow::Cow;
 
+use rune::tok::motion::INSTANT;
 use rune::{
-    Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput, PhysicalKeyCode,
-    PointerEvent, Shape, Spring, SpringPair, TextStyle, Transition, Tx, canvas_with, col, el, icon,
-    row, text,
+    Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput, PhysicalKeyCode,
+    PointerEvent, Shape, TextStyle, Tx, canvas_with, col, el, icon, row, text,
 };
 use rune_kit::headless::{RadioGroup, RadioItem};
 use rune_kit::shell::{Sidebar, SidebarRow};
@@ -26,12 +26,12 @@ use crate::preferences::{
     Action, Conflict, KeyChord, Mode, Preferences, Theme, key_chord, key_chord_from_physical,
 };
 use crate::ui::icons::Icon;
+use crate::ui::motion;
 use crate::ui::preference_controls::{
     TIME_DRAG_STEP, TIME_KEY_STEP, camera, choice, copy, group, note, render_distance_setting,
     setting, setting_row, time_label, toggle_setting, world_time_description,
 };
 use crate::ui::viewer_ui::confirm::Confirm;
-use crate::ui::viewer_ui::replace;
 use litematica_render::scene::ColumnTransition;
 use litematica_render::settings::{WorldBackground, WorldSettings};
 
@@ -176,7 +176,7 @@ fn section(s: &App, k: &Kit) -> El {
             .child(
                 col()
                     .key(s.preferences_section.key())
-                    .transition(replace())
+                    .transition(motion::content())
                     .w_full()
                     .max_w(CONTENT_WIDTH)
                     .gap(24.0)
@@ -219,6 +219,7 @@ fn appearance(s: &App, k: &Kit) -> El {
             language(s, k),
         ));
     col()
+        .transition(motion::fade())
         .w_full()
         .h_full()
         .child(
@@ -742,12 +743,14 @@ fn preview_choice(s: &App, k: &Kit, choice: PreviewChoice) -> RadioItem {
     };
     // Three cards abreast are narrower than the longest title in a small window.
     let heading = row()
+        .mount_whole()
         .gap(6.0)
         .center_y()
         .child(pane_title(k, title).wrap().shrink());
     let heading = if chosen {
         heading.child(
             icon(Icon::Checkmark.glyph(), 14.0)
+                .transition(motion::mark())
                 .color(k.c.bg_accent)
                 .a11y_hidden(),
         )
@@ -833,10 +836,7 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
         .center_y()
         .radius(k.radius.md)
         .hover_group()
-        .hover_motion(
-            Anim::from(Spring::new(0.16, 0.0)),
-            Anim::from(Spring::new(0.16, 0.0)),
-        )
+        .hover_motion(INSTANT, INSTANT)
         .focus_ring(2.0, 2.0, k.c.border_focus)
         .on_press(move |s: &mut App, tx: &mut Tx| {
             s.recording_modifier = None;
@@ -895,11 +895,7 @@ fn binding_row(s: &App, k: &Kit, action: Action) -> El {
                         ),
                 )
         }
-        .transition(Transition::opacity().springs(SpringPair::new(
-            Spring::new(0.12, 0.0),
-            Spring::new(0.08, 0.0),
-        )))
-        .enter_delay(0.09)
+        .transition(motion::swap())
         .a11y_hidden(),
     );
     setting(k, action.key(), action.title(), None, control)

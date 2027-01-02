@@ -1,10 +1,13 @@
+use std::f32::consts::FRAC_PI_2;
+
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Divider, Kit};
 
 use crate::app::App;
 use crate::i18n::date_time;
 use crate::ui::icons::Icon;
-use crate::ui::materials_ui::{self, SidePanel};
+use crate::ui::motion;
+use crate::ui::side_panel::{self, SidePanel};
 use litematica_viewer::Details;
 use litematica_viewer::materials::number;
 
@@ -47,7 +50,7 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
             close: App::close_information,
         }
         .build(kit, None)
-        .child(materials_ui::divider(kit))
+        .child(side_panel::divider(kit))
         .child(kit.scroll_bar(body)),
     )
 }
@@ -291,11 +294,9 @@ fn source(kit: &Kit, d: &Details) -> El {
 }
 
 fn technical(kit: &Kit, d: &Details, open: bool) -> El {
-    let arrow = if open {
-        kit.glyph.chevron_down
-    } else {
-        kit.glyph.caret_right
-    };
+    let arrow = icon(kit.glyph.caret_right, 14.0)
+        .color(kit.c.icon_muted)
+        .a11y_hidden();
     let toggle = action(kit, "toggle-technical")
         .label(t!("information.technical"))
         .expanded(open)
@@ -305,7 +306,7 @@ fn technical(kit: &Kit, d: &Details, open: bool) -> El {
                 tx.scroll_into_view_in(SCROLL, TECHNICAL);
             }
         })
-        .child(icon(arrow, 14.0).color(kit.c.icon_muted).a11y_hidden())
+        .child(motion::turn(arrow, if open { FRAC_PI_2 } else { 0.0 }))
         .child(
             text(t!("information.technical"))
                 .shrink()

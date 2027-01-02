@@ -9,6 +9,7 @@ use rune_kit::{Divider, Kit, MenuState};
 use crate::app::App;
 use crate::preferences::{Action, Preferences};
 use crate::ui::layer_rail::RAIL_INSET;
+use crate::ui::motion;
 use crate::ui::section;
 use litematica_render::camera::Camera;
 
@@ -52,7 +53,7 @@ pub(crate) trait Viewport {
             camera.fit();
         } else {
             camera.animate_fit(tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
+            motion::next_frame(tx);
         }
     }
 
@@ -66,7 +67,7 @@ pub(crate) trait Viewport {
             camera.zoom(factor);
         } else {
             camera.animate_zoom(factor, tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
+            motion::next_frame(tx);
         }
     }
 }
@@ -196,7 +197,7 @@ impl App {
         }
     }
 
-    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
+    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent, tx: &mut Tx) {
         let sign = self.scroll_sign() as f32;
         if self.spectator {
             let steps = flight_steps(wheel);
@@ -216,7 +217,18 @@ impl App {
                 GesturePhase::Ended => *self.drag_previous() = [0.0; 2],
             }
         } else {
+            let from = if wheel.notch && !wheel.momentum && !self.reduced_motion() {
+                self.camera_mut().map(Camera::begin_zoom)
+            } else {
+                None
+            };
             self.zoom_at([wheel.x, wheel.y], Camera::wheel_factor(-wheel.dy * sign));
+            if let Some(from) = from
+                && let Some(camera) = self.camera_mut()
+            {
+                camera.animate_zoom_from(from, tx.clock());
+                motion::next_frame(tx);
+            }
         }
     }
 }
@@ -342,8 +354,8 @@ pub(crate) fn stage(spectator: bool) -> El {
         .h_full()
         .min_h(0.0)
         // The viewport and this parent share an origin. Rail controls get first refusal.
-        .on_wheel(|s: &mut App, wheel, _| {
-            s.wheel_camera(&wheel);
+        .on_wheel(|s: &mut App, wheel, tx| {
+            s.wheel_camera(&wheel, tx);
             true
         })
         .child(model)

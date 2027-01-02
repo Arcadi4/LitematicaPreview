@@ -279,7 +279,7 @@ fn camera_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, toolbar: &Toolbar<'_>) 
                             camera.preset(preset);
                         } else {
                             camera.animate_preset(preset, tx.clock());
-                            tx.wake_after(std::time::Duration::from_millis(16));
+                            crate::ui::motion::next_frame(tx);
                         }
                     }),
             );

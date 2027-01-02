@@ -4,6 +4,7 @@ use rune_kit::{Button, ControlSize, IconButton, IconButtonVariant, Kit};
 use crate::app::App;
 use crate::modrinth::{Loader, Project};
 use crate::ui::icons::Icon;
+use crate::ui::motion;
 
 pub(crate) const PACK_ICON: f32 = 40.0;
 const TOUCH: bool = cfg!(target_arch = "wasm32");
@@ -76,18 +77,25 @@ pub(crate) fn list<'a>(
 }
 
 fn pack_icon(kit: &Kit, image: Option<&rune::Image>) -> El {
-    let tile = row()
-        .key("icon")
-        .size(PACK_ICON, PACK_ICON)
-        .center()
-        .radius(kit.radius.md)
-        .a11y_hidden();
-    match image.filter(|image| image.error().is_none()) {
-        Some(image) => tile.pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
-        None => tile
+    let tile = || {
+        row()
+            .size(PACK_ICON, PACK_ICON)
+            .center()
+            .radius(kit.radius.md)
+    };
+    let picture = match image.filter(|image| image.error().is_none()) {
+        Some(image) => tile()
+            .key("picture")
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        None => tile()
+            .key("placeholder")
             .fill(kit.c.layer_01)
             .child(icon(Icon::BoxMultiple.glyph(), 20.0).color(kit.c.icon_muted)),
-    }
+    };
+    tile()
+        .key("icon")
+        .a11y_hidden()
+        .child(picture.transition(motion::fade()))
 }
 
 pub(crate) fn download_button(
@@ -153,6 +161,7 @@ fn project_row(
         .children(entry.error.map(|error| {
             text(error)
                 .key("error")
+                .transition(motion::fade())
                 .role("alert")
                 .font(kit.ty.caption())
                 .color(kit.c.danger.fg)
@@ -176,6 +185,11 @@ fn project_row(
         .py(8.0)
         .gap(12.0)
         .child(pack_icon(kit, entry.image));
+    let status = row()
+        .w(ACTION_WIDTH)
+        .justify_end()
+        .center_y()
+        .child(entry.status);
     if compact {
         let actions = row()
             .w_full()
@@ -184,12 +198,9 @@ fn project_row(
             .center_y()
             .justify_end()
             .child(page)
-            .child(entry.status);
+            .child(status);
         item.items_start().child(details.child(actions))
     } else {
-        item.center_y()
-            .child(details)
-            .child(page)
-            .child(row().w(ACTION_WIDTH).justify_end().child(entry.status))
+        item.center_y().child(details).child(page).child(status)
     }
 }

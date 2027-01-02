@@ -449,7 +449,8 @@ pub(crate) struct App {
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
     pub(crate) library: Library,
-    pub(crate) file_hint: Option<crate::desktop::library_ui::FileHint>,
+    /// One for each row that Rune still counts as hovered, the newest last. Only that one shows.
+    pub(crate) file_hints: Vec<crate::desktop::library_ui::FileHint>,
     pub(crate) library_filter: Option<TextEdit>,
     pub(crate) library_menu: rune_kit::MenuState,
     pub(crate) camera_menu: rune_kit::MenuState,
@@ -625,7 +626,7 @@ impl App {
             preferences_section: preferences_ui::PreferencesSection::default(),
             sidebar: rune_kit::shell::PaneState::new(232.0).range(200.0, 440.0),
             library: Library::default(),
-            file_hint: None,
+            file_hints: Vec::new(),
             library_filter: None,
             library_menu: rune_kit::MenuState::default(),
             camera_menu: rune_kit::MenuState::new(),
@@ -778,7 +779,7 @@ impl App {
             changed |= camera.advance(now);
             if camera.is_animating() {
                 arrived = false;
-                tx.wake_after(std::time::Duration::from_millis(16));
+                crate::ui::motion::next_frame(tx);
             }
         }
         if arrived {
@@ -2406,6 +2407,7 @@ impl App {
                 if s.copy_epoch != epoch {
                     return;
                 }
+                tx.animated();
                 match result {
                     Ok(()) if !s.copy_from_current_preview => (),
                     Ok(()) => {
@@ -3471,6 +3473,37 @@ mod tests {
     }
 
     #[test]
+    fn wheel_notches_accumulate_during_a_turn_without_jumping() {
+        use litematica_render::camera::Preset;
+
+        let mut app = ready_app(None);
+        app.preferences.set_invert_scroll(false);
+        let camera = &mut app.tabs[0].camera;
+        camera.resize(800.0, 600.0);
+        let mut expected = camera.clone();
+        expected.preset(Preset::Top);
+        let point = [540.0, 250.0];
+        let deltas = [120.0, 120.0, -48.0];
+        let factor = deltas.iter().map(|dy| Camera::wheel_factor(-dy)).product();
+        expected.zoom_at(factor, point, None);
+
+        camera.animate_preset(Preset::Top, 0.0);
+        let mut tx = Tx::default();
+        for dy in deltas {
+            assert!(app.tabs[0].camera.advance(0.04));
+            let shown = camera_projection(&app);
+            let wheel = WheelEvent::new(0.0, dy).at(point[0], point[1]).notch(true);
+            app.wheel_camera(&wheel, &mut tx);
+            assert_eq!(camera_projection(&app), shown);
+        }
+        app.tabs[0].camera.settle_motion();
+        assert!(projections_match(
+            camera_projection(&app),
+            expected.frame_camera(false).view_projection
+        ));
+    }
+
+    #[test]
     fn wheel_zoom_defaults_to_the_windows_direction() {
         // Rune reports wheel-up as a positive delta.
         let mut wheel_up = ready_app(None);
@@ -3562,7 +3595,7 @@ mod tests {
 
     fn scroll(app: &mut App, dy: f32) {
         let [x, y] = app.active_tab().unwrap().camera.viewport_center();
-        app.wheel_camera(&WheelEvent::new(0.0, dy).at(x, y));
+        app.wheel_camera(&WheelEvent::new(0.0, dy).at(x, y), &mut Tx::default());
     }
 
     #[test]
@@ -4006,11 +4039,11 @@ mod tests {
         let mut wheel = WheelEvent::new(0.0, 120.0);
         wheel.ticks = Some(3.0);
         app.preferences.set_invert_scroll(false);
-        app.wheel_camera(&wheel);
+        app.wheel_camera(&wheel, &mut tx);
         assert_eq!(app.tabs[0].camera.flight_speed(), 2.0 * initial);
         assert!(projections_match(before, camera_projection(&app)));
         app.preferences.set_invert_scroll(true);
-        app.wheel_camera(&wheel);
+        app.wheel_camera(&wheel, &mut tx);
         assert_eq!(app.tabs[0].camera.flight_speed(), initial);
     }
 

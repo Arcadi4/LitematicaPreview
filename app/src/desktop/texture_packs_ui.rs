@@ -9,6 +9,7 @@ use crate::app::App;
 use crate::desktop::packs_ui::{self, PackKind};
 use crate::desktop::texture_packs::{TexturePack, TexturePackLibrary, TexturePackState};
 use crate::ui::icons::Icon;
+use crate::ui::motion;
 
 const PAGE: &str = "texture-packs";
 const STACK: &str = "texture-pack-stack";
@@ -214,6 +215,8 @@ fn pack_card(kit: &Kit, pack: &TexturePack, busy: Option<&str>, grip: Option<El>
         .children((busy == Some(pack.id.as_str())).then(|| {
             packs_ui::busy(kit, t!("packs.textures.checking"))
                 .key("checking")
+                .transition(motion::fade())
+                .enter_delay(motion::INDICATOR_DELAY)
                 .role("status")
                 .label(t!("packs.textures.checking_name", name = pack.name))
         }))

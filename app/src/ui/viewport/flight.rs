@@ -86,7 +86,7 @@ impl App {
                 camera.fly_move(forward, right, up, dt as f32);
                 changed = true;
             }
-            tx.wake_after(std::time::Duration::from_millis(16));
+            crate::ui::motion::next_frame(tx);
         }
         changed
     }

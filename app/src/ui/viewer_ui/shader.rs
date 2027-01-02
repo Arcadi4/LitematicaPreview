@@ -10,6 +10,7 @@ use rune_kit::{
 
 use crate::app::App;
 use crate::ui::icons::Icon;
+use crate::ui::motion;
 use crate::ui::preference_controls::{group, note, setting_row, slider, switch, with_readout};
 
 /// Seconds without another option change before the pack loads again.
@@ -21,6 +22,8 @@ pub(crate) struct Editor {
     confirm_reset: bool,
     /// Sub-screens opened from the main one, innermost last.
     path: Vec<String>,
+    /// The open screen was reached from the one above it.
+    deeper: bool,
     warnings_open: bool,
     profiles: SelectState,
     /// The option whose values are listed.
@@ -206,6 +209,7 @@ fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
     const INSET: f32 = 6.0;
     let mut trail = row()
         .key("shader-options-path")
+        .instant_changes()
         .role("navigation")
         .label(t!("shaders.option_screens"))
         .grow(1.0)
@@ -261,6 +265,7 @@ fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
                         let key = format!("setting-screen-{}", editor.path[depth]);
                         editor.close();
                         editor.path.truncate(depth);
+                        editor.deeper = false;
                         tx.scroll_into_view(&key);
                         tx.focus(key, tx.by_keys());
                     }),
@@ -320,7 +325,8 @@ pub(crate) fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
         note(kit, t!("shaders.no_options"))
     } else {
         group(kit, &format!("shader-screen-{name}"), None, rows, None)
-    };
+    }
+    .transition(motion::screen(s.shader_editor.deeper));
     Some(col().w_full().gap(8.0).child(header).child(body))
 }
 
@@ -366,6 +372,7 @@ fn screen_row(kit: &Kit, options: &Options, name: &str) -> El {
             editor.close();
             let parent = editor.path.len();
             editor.path.push(target.clone());
+            editor.deeper = true;
             tx.scroll_into_view(OPTIONS_HEADER);
             tx.focus(format!("shader-options-up-{parent}"), tx.by_keys());
         })
@@ -463,13 +470,14 @@ impl Controls<'_> {
                 .on_press(move |s: &mut App, tx: &mut Tx| s.set_shader_option(&name, &default, tx))
                 .build(kit)
                 .key("reset")
+                .transition(motion::swap())
         });
         let control = row()
             .gap(8.0)
             .center_y()
             .shrink()
             .min_w(0.0)
-            .child(row().size(side, side).children(reset))
+            .child(row().size(side, side).mount_whole().children(reset))
             .child(control);
         setting(kit, &entry.name, &label, control).help(tooltip.as_ref())
     }

@@ -1,11 +1,10 @@
 //! Turns the files of a pack into everything the renderer needs to run it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZero;
+use std::iter;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::{iter, panic, thread};
 
 use crate::conditional::{self, Macros};
 use crate::directives::{self, Directives};
@@ -31,9 +30,6 @@ const MAX_SUFFIX: u8 = 99;
 const MAX_OUTPUTS: usize = 8;
 const COLOR_BUFFERS: u8 = 32;
 const SHADOW_BUFFERS: u8 = 8;
-/// Shader compilers recurse over nested code, so workers get as much stack as a
-/// main thread usually has.
-const STACK_BYTES: usize = 8 << 20;
 
 pub struct Request<'a> {
     pub path: &'a Path,
@@ -693,13 +689,17 @@ fn outputs(name: &str, fragment: &Shader, macros: &Macros) -> Result<Vec<u8>, Pa
     Ok(outputs)
 }
 
-/// Calls `work` with every index below `count`, on as many threads as the
-/// machine runs at once. `None` when `cancelled` stopped it early.
+/// Returns results in input order, or `None` if cancelled. WASM runs on the calling worker.
 fn run<T: Send>(
     count: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
     work: impl Fn(usize) -> T + Sync,
 ) -> Option<Vec<T>> {
+    use std::{num::NonZero, panic, thread};
+
+    // Shader compilers recurse over nested code, so workers get as much stack as a main thread.
+    const STACK_BYTES: usize = 8 << 20;
+
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut done = Vec::new();
@@ -712,27 +712,31 @@ fn run<T: Send>(
         }
         done
     };
-    let threads = thread::available_parallelism()
-        .map_or(1, NonZero::get)
-        .min(count);
-    let mut done: Vec<(usize, T)> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                thread::Builder::new()
-                    .stack_size(STACK_BYTES)
-                    .spawn_scoped(scope, worker)
-                    .expect("the system can start a thread per core")
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|payload| panic::resume_unwind(payload))
-            })
-            .collect()
-    });
+    let mut done: Vec<(usize, T)> = if cfg!(target_arch = "wasm32") {
+        worker()
+    } else {
+        let threads = thread::available_parallelism()
+            .map_or(1, NonZero::get)
+            .min(count);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    thread::Builder::new()
+                        .stack_size(STACK_BYTES)
+                        .spawn_scoped(scope, worker)
+                        .expect("the system can start a thread per core")
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|payload| panic::resume_unwind(payload))
+                })
+                .collect()
+        })
+    };
     if done.len() < count {
         return None;
     }
@@ -1663,7 +1667,7 @@ void main() {
             started.fetch_add(1, Ordering::SeqCst);
         });
         assert!(result.is_none());
-        let threads = thread::available_parallelism().map_or(1, NonZero::get);
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
         assert!(started.into_inner() <= threads);
     }
 

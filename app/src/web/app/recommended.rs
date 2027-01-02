@@ -16,7 +16,7 @@ pub(crate) fn dialog(
     delete: Option<&'static Project>,
     layers: &mut Vec<El>,
 ) {
-    let list = recommendations::list(
+    let mut list = recommendations::list(
         kit,
         loader,
         cx.window_width() < 520.0,
@@ -26,6 +26,10 @@ pub(crate) fn dialog(
         },
         |project| recommendation(s, kit, loader, project),
     );
+    // Mounted whole, the spinners would skip their delay.
+    if !s.recommendations.restoring() {
+        list = list.mount_whole();
+    }
     Dialog::new("recommended-packs", recommendations::title(loader))
         .open(true)
         // During Home animations Rune can leave the lower sibling holding the modal focus trap.

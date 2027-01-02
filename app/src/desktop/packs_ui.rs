@@ -601,7 +601,8 @@ fn recommended(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) -> El {
         false,
         |s, error| s.notice = Some(error),
         |project| recommendation(s, kit, kind, project),
-    );
+    )
+    .mount_whole();
     menu.open(true)
         .label(recommendations::title(loader))
         .placement(Placement::BottomStart)

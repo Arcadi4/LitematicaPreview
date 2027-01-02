@@ -48,7 +48,6 @@ pub(crate) fn list<'a>(
 ) -> El {
     let mut list = col()
         .key("recommended-list")
-        .mount_whole()
         .w_full()
         .shrink()
         .min_h(0.0)

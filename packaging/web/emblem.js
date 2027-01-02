@@ -10,10 +10,11 @@ export async function lightEmblem(canvas, signal) {
   if (!adapter || signal.aborted) return;
   const device = await adapter.requestDevice();
   if (signal.aborted) return device.destroy();
-  let frame;
+  let frame, ctx;
   const stop = () => {
     cancelAnimationFrame(frame);
     canvas.hidden = true;
+    ctx?.unconfigure();
     device.destroy();
   };
   signal.addEventListener("abort", stop, { once: true });
@@ -26,7 +27,7 @@ export async function lightEmblem(canvas, signal) {
       fragment: { module, entryPoint: "mark_fragment", targets: [{ format }] },
     });
     if (signal.aborted) return;
-    const ctx = canvas.getContext("webgpu");
+    ctx = canvas.getContext("webgpu");
     // Supersample the fine bevels even on a 1x display.
     canvas.width = canvas.height = 320;
     ctx.configure({ device, format, alphaMode: "premultiplied" });

@@ -280,7 +280,6 @@
       }
 
       function present() {
-        lighting.abort();
         clearTimeout(timer);
         startup.remove();
       }
@@ -345,7 +344,13 @@
 
           // Keep the original response URL and headers for the browser's WASM code cache.
           const progress = response.clone().body;
-          await Promise.all([init({ module_or_path: response }), trackDownload(progress)]);
+          const source = response.headers.get("Content-Type") === "application/wasm"
+            ? WebAssembly.compileStreaming(response)
+            : response.arrayBuffer();
+          const [module] = await Promise.all([source, trackDownload(progress)]);
+          // Release the loading canvas before Rune requests its own WebGPU device.
+          lighting.abort();
+          await init({ module_or_path: module });
         } catch (error) {
           controller.abort();
           fail("failed", error);

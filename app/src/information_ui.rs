@@ -4,9 +4,9 @@ use rune_kit::{Divider, Kit};
 use crate::app::App;
 use crate::i18n::date_time;
 use crate::icons::Icon;
-use crate::information::Details;
-use crate::materials::number;
 use crate::materials_ui::{self, SidePanel};
+use litematica_viewer::Details;
+use litematica_viewer::materials::number;
 
 const SCROLL: &str = "information-scroll";
 const TECHNICAL: &str = "technical-details";

@@ -6,8 +6,9 @@ use rune_kit::{
 
 use crate::app::App;
 use crate::icons::Icon;
-use crate::materials::{Column, Material, Materials, number, stacks};
+use crate::materials::{Material, Materials};
 use crate::viewport;
+use litematica_viewer::materials::{Column, number, stacks};
 
 pub(crate) const PANEL_WIDTH: f32 = 332.0;
 const SCROLL: &str = "materials-scroll";
@@ -136,10 +137,10 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
         return None;
     }
     let materials = &s.materials;
-    let widths = column_widths(materials.total());
+    let widths = column_widths(materials.list.total());
     let ready = !materials.loading() && materials.error().is_none();
     let types = ready.then(|| {
-        let types = materials.types();
+        let types = materials.list.types();
         let count = number(types as u64);
         if types == 1 {
             t!("materials.one_type", count = count)
@@ -212,7 +213,7 @@ fn columns() -> El {
 
 fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
     let heading = |column, key: &'static str, title: &'static str| {
-        let active = materials.sort == column;
+        let active = materials.list.sort == column;
         let mut cell = match column {
             Column::Material => row().grow(1.0).min_w(0.0),
             Column::Count => row().w(widths.count).justify_end(),
@@ -231,7 +232,7 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
                 .color(color),
         );
         if active {
-            let (arrow, direction) = if materials.descending {
+            let (arrow, direction) = if materials.list.descending {
                 (kit.glyph.chevron_down, t!("materials.descending"))
             } else {
                 (kit.glyph.chevron_up, t!("materials.ascending"))
@@ -289,7 +290,7 @@ fn viewport() -> El {
 }
 
 fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
-    let count = materials.rows().len();
+    let count = materials.list.rows().len();
     if count == 0 {
         return status(materials, kit);
     }
@@ -350,7 +351,11 @@ fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
 }
 
 fn material_at(s: &App, index: usize) -> &Material {
-    s.materials.rows().nth(index).expect("virtual material row")
+    s.materials
+        .list
+        .rows()
+        .nth(index)
+        .expect("virtual material row")
 }
 
 fn status(materials: &Materials, kit: &Kit) -> El {
@@ -360,7 +365,7 @@ fn status(materials: &Materials, kit: &Kit) -> El {
         t!("materials.counting")
     } else if let Some(error) = materials.error() {
         error
-    } else if materials.types() == 0 {
+    } else if materials.list.types() == 0 {
         t!("materials.empty")
     } else {
         t!("materials.no_matches")
@@ -375,7 +380,7 @@ fn status(materials: &Materials, kit: &Kit) -> El {
 }
 
 fn footer(materials: &Materials, kit: &Kit) -> El {
-    let total = materials.total();
+    let total = materials.list.total();
     let blocks = if total == 1 {
         t!("materials.one_block", count = total)
     } else {
@@ -398,7 +403,7 @@ fn footer(materials: &Materials, kit: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .icon(Icon::Copy.glyph())
                 .help(t!("materials.copy_help"))
-                .disabled(materials.rows().len() == 0)
+                .disabled(materials.list.rows().len() == 0)
                 .on_press(|s: &mut App, tx: &mut Tx| {
                     App::copy_text(
                         tx,

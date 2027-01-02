@@ -30,11 +30,11 @@ use crate::render::sun::ShadowView;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::render::upload::{DeviceStatus, UploadWindow};
 use crate::render::upload::{OwnedView, UploadPermit};
-use crate::section::{HiddenLiquids, LayerRange};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::terrain::TerrainUpdate;
 use litematica_preview_core::{MaterialMaps, MeshBatch, PreviewInfo, Texture};
 use litematica_shaderpack::{pack::Pack, source::World};
+use litematica_viewer::{HiddenLiquids, LayerRange};
 use nucleation::meshing::ResourcePackSource;
 use parking_lot::Mutex;
 use rune::wgpu;
@@ -1884,12 +1884,12 @@ pub(crate) mod tests {
     use super::{LiveScene, backing_size, padded_stride};
     use crate::preferences::WorldBackground;
     use crate::render::camera::{Camera, Preset};
-    use crate::section::{HiddenLiquids, LayerRange};
     use crate::terrain::{Caps, Cells, TerrainUpdate};
     use litematica_preview_core::{
         CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, PartClass, PreviewInfo, Texture,
     };
     use litematica_shaderpack::source::World;
+    use litematica_viewer::{HiddenLiquids, LayerRange};
     use rune::wgpu;
 
     pub(crate) const SIDE: u32 = 256;

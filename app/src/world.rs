@@ -21,6 +21,7 @@ use litematica_preview_core::{
     MeshBatch, PackAtlas, PreviewInfo, PreviewOptions, RegionSession, RegionSessionOptions,
     RegionSource, RegionStep, ShaderRules,
 };
+use litematica_viewer::HiddenLiquids;
 use parking_lot::{Mutex, RwLock};
 
 use crate::browse_thumbnail::FileVersion;
@@ -31,7 +32,6 @@ use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
 use crate::resources;
-use crate::section::HiddenLiquids;
 use crate::source::{Source, World};
 use crate::terrain::{Coord, TerrainUpdate, WIDTH, WORLD_LAYERS};
 use surface::Heightfield;

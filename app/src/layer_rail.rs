@@ -1,10 +1,11 @@
+use litematica_viewer::{Bounds, Edge, LayerRange, parse_layer};
 use rune::{
     Cursor, Drag, El, Key, Live, Phase, TextEdit, TextStyle, Tx, WheelEvent, col, el, row, text,
 };
 use rune_kit::{Kit, TextInput};
 
 use crate::app::App;
-use crate::section::{self, Bounds, Edge, LayerRange, Overlay, Rail};
+use crate::section::{self, Overlay, Rail};
 use crate::viewport::{VIEWPORT, vertical_steps};
 
 pub(crate) const RAIL_INSET: f32 = 12.0;
@@ -111,7 +112,7 @@ impl App {
         let Some(entry) = &mut self.rail_input.entry else {
             return;
         };
-        let Some(layer) = section::parse_layer(&entry.edit.text) else {
+        let Some(layer) = parse_layer(&entry.edit.text) else {
             entry.invalid = true;
             return;
         };
@@ -206,10 +207,10 @@ fn wheel_steps(wheel: &WheelEvent, sign: i32, accumulated: &mut f32) -> Option<i
     Some(steps.round() as i32 * sign * if wheel.mods.shift { 8 } else { 1 })
 }
 
-fn section_handle(kit: &Kit, edge: section::Edge, top: f32, value: i32, range: LayerRange) -> El {
+fn section_handle(kit: &Kit, edge: Edge, top: f32, value: i32, range: LayerRange) -> El {
     let (key, label) = match edge {
-        section::Edge::High => ("section-high", t!("view.layers.top")),
-        section::Edge::Low => ("section-low", t!("view.layers.bottom")),
+        Edge::High => ("section-high", t!("view.layers.top")),
+        Edge::Low => ("section-low", t!("view.layers.bottom")),
     };
     el().key(key)
         .absolute(section::TRACK_X - section::CAP_WIDTH * 0.5, top)
@@ -307,10 +308,10 @@ fn section_picker(kit: &Kit, bounds: Bounds, ruler: section::Ruler) -> El {
     picker
 }
 
-fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
+fn section_number(kit: &Kit, edge: Edge, label: String) -> El {
     let (key, help) = match edge {
-        section::Edge::High => ("section-high-number", t!("view.layers.edit_top")),
-        section::Edge::Low => ("section-low-number", t!("view.layers.edit_bottom")),
+        Edge::High => ("section-high-number", t!("view.layers.edit_top")),
+        Edge::Low => ("section-low-number", t!("view.layers.edit_bottom")),
     };
     row()
         .key(key)
@@ -340,8 +341,8 @@ fn section_number(kit: &Kit, edge: section::Edge, label: String) -> El {
 
 fn section_entry(kit: &Kit, entry: &SectionEntry) -> El {
     let label = match entry.edge {
-        section::Edge::High => t!("view.layers.top"),
-        section::Edge::Low => t!("view.layers.bottom"),
+        Edge::High => t!("view.layers.top"),
+        Edge::Low => t!("view.layers.bottom"),
     };
     let input = TextInput::new(&entry.edit)
         .label(label)
@@ -381,7 +382,7 @@ fn wheel_layers(s: &mut App, wheel: WheelEvent, _: &mut Tx) -> bool {
 
 fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) -> El {
     let entry = s.rail_input.entry.as_ref();
-    let cell = |edge: section::Edge, label: String| match entry {
+    let cell = |edge: Edge, label: String| match entry {
         Some(entry) if entry.edge == edge => section_entry(kit, entry),
         _ => section_number(kit, edge, label),
     };
@@ -401,17 +402,17 @@ fn section_readout(s: &App, kit: &Kit, rail: Rail, range: LayerRange, top: f32) 
         .on_wheel(wheel_layers)
         .border(1.0, border);
     readout = if rail.is_ceiling() {
-        readout.child(cell(section::Edge::High, format!("Y {}", range.high)))
+        readout.child(cell(Edge::High, format!("Y {}", range.high)))
     } else {
         readout
-            .child(cell(section::Edge::Low, range.low.to_string()))
+            .child(cell(Edge::Low, range.low.to_string()))
             .child(
                 text("–")
                     .font(kit.ty.small)
                     .color(kit.c.text_muted)
                     .a11y_hidden(),
             )
-            .child(cell(section::Edge::High, range.high.to_string()))
+            .child(cell(Edge::High, range.high.to_string()))
     };
     if s.rail_input.drag.is_some() {
         readout = readout.inert();
@@ -526,7 +527,7 @@ pub(crate) fn section_rail(
 
     rail = rail.child(section_handle(
         kit,
-        section::Edge::High,
+        Edge::High,
         band.top,
         range.high,
         LayerRange {
@@ -537,7 +538,7 @@ pub(crate) fn section_rail(
     if !ceiling {
         rail = rail.child(section_handle(
             kit,
-            section::Edge::Low,
+            Edge::Low,
             band.top + band.height - section::CAP_HEIGHT,
             range.low,
             LayerRange {

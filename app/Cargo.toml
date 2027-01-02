@@ -27,6 +27,7 @@ winresource = { version = "0.1", default-features = false }
 zip.workspace = true
 
 [dependencies]
+litematica-viewer.workspace = true
 litematica-i18n.workspace = true
 rune = { workspace = true, features = [
   "cpu-boot",

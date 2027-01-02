@@ -1,11 +1,11 @@
-//! Layer section model and rail geometry shared by the renderer and the rail UI.
+//! Layer rail geometry and gestures.
 //!
 //! The scene clips to an inclusive range of source block layers. The rail maps
 //! that range onto a vertical track with a minimum-size band so a one-layer
 //! section stays as easy to grab as a tall one. In a world only the top edge
 //! moves; see [`Mode`].
 
-use litematica_preview_core::Liquid;
+use litematica_viewer::{Bounds, Edge, LayerRange};
 
 const MAX_RAIL_HEIGHT: f32 = 340.0;
 /// Container width: the fine ruler or readout sits left of the track, the end
@@ -22,7 +22,7 @@ pub(crate) const CAP_HEIGHT: f32 = 10.0;
 /// The band never draws shorter than this, even for one layer.
 pub(crate) const MIN_BAND_HEIGHT: f32 = 30.0;
 /// Sections up to this many extra layers show the layer picker while dragging.
-pub(crate) const FINE_SPAN: i32 = 2;
+const FINE_SPAN: i32 = 2;
 pub(crate) const RULER_ROWS: usize = 9;
 pub(crate) const RULER_ROW_HEIGHT: f32 = 16.0;
 pub(crate) const RULER_PADDING: f32 = 8.0;
@@ -31,143 +31,12 @@ const PRECISE_SPEED: f32 = 0.125;
 /// Rail points either side of the marker where a dragged cut sticks to it.
 const SNAP_DISTANCE: f32 = 6.0;
 
-/// Liquids a view leaves out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HiddenLiquids {
-    pub water: bool,
-    pub lava: bool,
-}
-
-impl HiddenLiquids {
-    pub(crate) fn hides(self, liquid: Liquid) -> bool {
-        match liquid {
-            Liquid::Water => self.water,
-            Liquid::Lava => self.lava,
-        }
-    }
-
-    pub(crate) fn any(self) -> bool {
-        self.water || self.lava
-    }
-
-    pub(crate) fn toggle(&mut self, liquid: Liquid) {
-        match liquid {
-            Liquid::Water => self.water ^= true,
-            Liquid::Lava => self.lava ^= true,
-        }
-    }
-}
 pub(crate) const READOUT_HEIGHT: f32 = 26.0;
 const READOUT_GAP: f32 = 4.0;
 
 pub(crate) fn rail_height(stage_height: f32, top: f32, bottom: f32) -> Option<f32> {
     let available = stage_height - top - bottom;
     (available >= MIN_BAND_HEIGHT).then_some(available.min(MAX_RAIL_HEIGHT))
-}
-
-/// Every source block layer in the loaded schematic or world.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Bounds {
-    pub min: i32,
-    pub max: i32,
-}
-
-impl Bounds {
-    fn span(self) -> f32 {
-        (self.max - self.min).max(1) as f32
-    }
-
-    /// Every layer, which the rail draws as no section at all.
-    pub(crate) fn all(self) -> LayerRange {
-        LayerRange {
-            low: self.min,
-            high: self.max,
-        }
-    }
-
-    /// Clamps `range` to these layers; the whole range means no section.
-    pub(crate) fn section(self, range: LayerRange) -> Option<LayerRange> {
-        let low = range.low.clamp(self.min, self.max);
-        let high = range.high.clamp(low, self.max);
-        (low > self.min || high < self.max).then_some(LayerRange { low, high })
-    }
-
-    /// The section that hides every layer above `high`.
-    pub(crate) fn ceiling(self, high: i32) -> Option<LayerRange> {
-        self.section(LayerRange {
-            low: self.min,
-            high,
-        })
-    }
-
-    /// The cut nearest to `marker`: one below it when it is the top layer, which cuts nothing.
-    fn snap(self, marker: i32) -> i32 {
-        marker.min(self.max - 1).max(self.min)
-    }
-
-    /// Steps the free edge; a one-layer section moves as a whole.
-    pub(crate) fn step(self, section: Option<LayerRange>, delta: i32) -> Option<LayerRange> {
-        let current = section.unwrap_or_else(|| self.all());
-        let next = if current.low == current.high {
-            let layer = (current.low + delta).clamp(self.min, self.max);
-            LayerRange {
-                low: layer,
-                high: layer,
-            }
-        } else if current.high < self.max {
-            current.with_edge(Edge::High, current.high + delta, self)
-        } else if current.low > self.min {
-            current.with_edge(Edge::Low, current.low + delta, self)
-        } else if delta < 0 {
-            LayerRange {
-                low: self.min,
-                high: self.max - 1,
-            }
-        } else {
-            return section;
-        };
-        self.section(next)
-    }
-}
-
-/// An inclusive range of source block layers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LayerRange {
-    pub low: i32,
-    pub high: i32,
-}
-
-impl LayerRange {
-    pub(crate) fn new(low: i32, high: i32) -> Self {
-        Self {
-            low: low.min(high),
-            high: low.max(high),
-        }
-    }
-
-    pub(crate) fn span(self) -> i32 {
-        self.high - self.low
-    }
-
-    pub(crate) fn edge(self, edge: Edge) -> i32 {
-        match edge {
-            Edge::High => self.high,
-            Edge::Low => self.low,
-        }
-    }
-
-    /// Moves one edge, keeping the other fixed and the edges ordered.
-    pub(crate) fn with_edge(self, edge: Edge, layer: i32, bounds: Bounds) -> Self {
-        match edge {
-            Edge::High => Self::new(self.low, layer.clamp(self.low, bounds.max)),
-            Edge::Low => Self::new(layer.clamp(bounds.min, self.high), self.high),
-        }
-    }
-
-    /// Whether the rail shows the layer picker instead of a numeric readout.
-    pub(crate) fn is_thin(self) -> bool {
-        self.span() <= FINE_SPAN
-    }
 }
 
 /// The drawn band and the exact edge positions before the minimum size is applied.
@@ -201,13 +70,7 @@ impl Rail {
     pub(crate) fn step(self, section: Option<LayerRange>, delta: i32) -> Option<LayerRange> {
         match self.mode {
             Mode::Range => self.bounds.step(section, delta),
-            Mode::Ceiling { marker } => {
-                let high = match (section, marker) {
-                    (None, Some(marker)) if delta < 0 => self.bounds.snap(marker),
-                    _ => section.map_or(self.bounds.max, |cut| cut.high) + delta,
-                };
-                self.bounds.ceiling(high)
-            }
+            Mode::Ceiling { marker } => self.bounds.step_ceiling(section, delta, marker),
         }
     }
 
@@ -252,7 +115,7 @@ impl Rail {
             return None;
         }
         let range = section.unwrap_or_else(|| self.bounds.all());
-        if !self.is_ceiling() && section.is_some() && range.is_thin() {
+        if !self.is_ceiling() && section.is_some() && range.span() <= FINE_SPAN {
             let centre = drag.map_or(range.low, |drag| drag.picker_centre(range));
             let y = edge_y(centre, self.bounds, rail_h);
             if let Some(ruler) = Ruler::layout(centre, y, rail_h, drag.is_none()) {
@@ -270,12 +133,6 @@ enum Zone {
     Body,
     Above,
     Below,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Edge {
-    High,
-    Low,
 }
 
 /// The rail position a gesture holds. It moves with the pointer from where the press found it,
@@ -369,10 +226,7 @@ enum Axis {
         edge: Edge,
         fixed: i32,
     },
-    Body {
-        start_low: i32,
-        span: i32,
-    },
+    Body(LayerRange),
     /// The top edge of a world cut.
     Ceiling(Magnet),
 }
@@ -407,10 +261,7 @@ impl Drag {
             }
             Zone::Body if section.is_none() => edge(Edge::High, bounds.min, layer),
             Zone::Body => Self {
-                axis: Axis::Body {
-                    start_low: current.low,
-                    span: current.span(),
-                },
+                axis: Axis::Body(current),
                 grab: Grab::new(y, layer, bounds, rail_h),
                 from: section,
             },
@@ -473,14 +324,7 @@ impl Drag {
                 edge: Edge::Low,
                 fixed,
             } => LayerRange::new(layer, *fixed),
-            Axis::Body { start_low, span } => {
-                let low = *start_low + layer - self.grab.layer;
-                let low = low.clamp(bounds.min, bounds.max - *span);
-                LayerRange {
-                    low,
-                    high: low + *span,
-                }
-            }
+            Axis::Body(range) => range.shifted(layer - self.grab.layer, bounds),
             Axis::Ceiling(magnet) => LayerRange {
                 low: bounds.min,
                 high: magnet.pull(self.grab.position(), precise, bounds, rail_h),
@@ -493,7 +337,7 @@ impl Drag {
         match self.axis {
             Axis::Edge { edge, .. } => Some(edge),
             Axis::Ceiling(_) => Some(Edge::High),
-            Axis::Body { .. } => None,
+            Axis::Body(_) => None,
         }
     }
 
@@ -506,7 +350,7 @@ impl Drag {
     pub(crate) fn marker(self) -> Option<i32> {
         match self.axis {
             Axis::Ceiling(magnet) => magnet.marker,
-            Axis::Edge { .. } | Axis::Body { .. } => None,
+            Axis::Edge { .. } | Axis::Body(_) => None,
         }
     }
 
@@ -517,7 +361,7 @@ impl Drag {
                 edge: Edge::High, ..
             } => current.high,
             Axis::Ceiling(_) => current.high,
-            Axis::Edge { .. } | Axis::Body { .. } => current.low,
+            Axis::Edge { .. } | Axis::Body(_) => current.low,
         }
     }
 }
@@ -572,28 +416,12 @@ impl Ruler {
     }
 }
 
-/// The layer typed as `text`, saturated to `i32`; the rail clamps it to its bounds.
-pub(crate) fn parse_layer(text: &str) -> Option<i32> {
-    let text = text.trim();
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    // Only overflow is left to fail.
-    let limit = if text.starts_with('-') {
-        i32::MIN
-    } else {
-        i32::MAX
-    };
-    Some(text.parse().unwrap_or(limit))
-}
-
 /// Vertical position of `layer` on the rail, top layer at zero.
 pub(crate) fn edge_y(layer: i32, bounds: Bounds, rail_h: f32) -> f32 {
     if bounds.max <= bounds.min {
         return rail_h * 0.5;
     }
-    let t = (bounds.max - layer) as f32 / bounds.span();
+    let t = (bounds.max - layer) as f32 / bounds.all().span() as f32;
     rail_h * t.clamp(0.0, 1.0)
 }
 
@@ -608,7 +436,7 @@ pub(crate) fn layer_at(y: f32, bounds: Bounds, rail_h: f32) -> i32 {
         return bounds.min;
     }
     let t = (1.0 - y / rail_h).clamp(0.0, 1.0);
-    bounds.min + (t * bounds.span()).round() as i32
+    bounds.min + (t * bounds.all().span() as f32).round() as i32
 }
 
 /// Band rectangle after enforcing the minimum grab height and keeping it on the rail.
@@ -892,43 +720,6 @@ mod tests {
     }
 
     #[test]
-    fn world_steps_snap_only_down_from_no_cut() {
-        let step = |marker, high, delta| {
-            let next = world(marker).step(WORLD.ceiling(high), delta);
-            next.map(|cut| cut.high)
-        };
-        assert_eq!(step(Some(150), 319, -8), Some(150));
-        assert_eq!(step(Some(319), 319, -1), Some(318));
-        assert_eq!(step(None, 319, -8), Some(311));
-        assert_eq!(step(Some(150), 150, -1), Some(149));
-        assert_eq!(step(Some(150), 149, 8), Some(157));
-        assert_eq!(step(Some(150), 318, 1), None);
-        assert_eq!(step(Some(150), 319, 1), None);
-        assert_eq!(step(Some(150), -64, -1), Some(-64));
-    }
-
-    #[test]
-    fn typed_layers_saturate_and_reject_anything_but_a_number() {
-        assert_eq!(parse_layer(" -12 "), Some(-12));
-        assert_eq!(parse_layer("99999999999"), Some(i32::MAX));
-        assert_eq!(parse_layer("-99999999999"), Some(i32::MIN));
-        assert_eq!(parse_layer("+7"), Some(7));
-        for text in [
-            "",
-            "-",
-            "1.5",
-            "y64",
-            "+-1",
-            "- 1",
-            "999999999999x",
-            "-999999999999x",
-            "999999999999 1",
-        ] {
-            assert_eq!(parse_layer(text), None, "{text:?}");
-        }
-    }
-
-    #[test]
     fn a_cancelled_new_drag_restores_no_section() {
         let drag = Drag::start(None, HEIGHT * 0.5, BOUNDS, HEIGHT);
         assert_eq!(drag.from(), None);
@@ -1049,35 +840,6 @@ mod tests {
         assert_eq!(
             drag.follow(y, false, BOUNDS, short),
             LayerRange::new(BOUNDS.min, 42)
-        );
-    }
-
-    #[test]
-    fn steps_move_one_layer_or_the_free_edge() {
-        assert_eq!(BOUNDS.step(None, 1), None);
-        assert_eq!(
-            BOUNDS.step(None, -1),
-            Some(LayerRange::new(BOUNDS.min, BOUNDS.max - 1))
-        );
-        let one = Some(LayerRange::new(37, 37));
-        assert_eq!(BOUNDS.step(one, 1), Some(LayerRange::new(38, 38)));
-        let low = Some(LayerRange::new(30, 40));
-        assert_eq!(BOUNDS.step(low, 1), Some(LayerRange::new(30, 41)));
-        let high = Some(LayerRange::new(80, 95));
-        assert_eq!(BOUNDS.step(high, 1), Some(LayerRange::new(81, 95)));
-    }
-
-    #[test]
-    fn the_whole_range_is_no_section() {
-        assert_eq!(BOUNDS.section(BOUNDS.all()), None);
-        assert_eq!(
-            BOUNDS.section(LayerRange::new(-10, 200)),
-            None,
-            "clamping the whole range leaves every layer"
-        );
-        assert_eq!(
-            BOUNDS.section(LayerRange::new(200, 300)),
-            Some(LayerRange::new(95, 95))
         );
     }
 }

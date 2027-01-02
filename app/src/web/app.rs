@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use litematica_preview_core::{MeshBatch, PreviewInfo};
 use litematica_shaderpack::source::World;
+use litematica_viewer::{Bounds, Details, LayerRange};
 use rune::{AppHandle, Key, KeyEvent, Tx, Waker, wgpu};
 use rune_kit::MenuState;
 use web_sys::{Blob, File};
 
 use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
-use crate::information::{Details, Information};
+use crate::information::Information;
 use crate::layer_rail::RailInput;
 use crate::materials::Materials;
 use crate::modrinth::{Loader as PackLoader, Project};
@@ -23,7 +24,7 @@ use crate::preferences::{Action, Preferences, Theme};
 use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{Bounds, LayerRange, Mode, Rail};
+use crate::section::{Mode, Rail};
 use crate::view;
 use crate::viewport::flight::FlightKey;
 use crate::viewport::{self, Viewport};

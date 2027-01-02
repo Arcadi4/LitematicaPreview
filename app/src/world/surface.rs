@@ -4,9 +4,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use litematica_preview_core::{Liquid, MeshBatch, SHADER_VERTEX_STRIDE, VERTEX_STRIDE};
+use litematica_viewer::HiddenLiquids;
 
 use super::{Column, Coord, WIDTH, WORLD_LAYERS};
-use crate::section::HiddenLiquids;
 use crate::terrain::Cells;
 
 const SIDE: usize = WIDTH as usize;

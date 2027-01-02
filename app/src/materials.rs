@@ -4,6 +4,7 @@ use std::fmt::Write;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+use litematica_viewer::materials::{self, Column, MaterialList, stacks};
 use rune::{Image, TextEdit, Tx};
 
 use crate::app::App;
@@ -14,29 +15,15 @@ use crate::viewport::VIEWPORT;
 #[cfg(target_arch = "wasm32")]
 use crate::web::wire::MaterialRow;
 
-pub(crate) struct Material {
-    pub id: String,
-    pub name: String,
-    pub count: u64,
-    pub icon: Option<Image>,
-}
+pub(crate) type Material = materials::Material<Image>;
 
-impl Material {
-    fn new(id: String, count: u64, icon: Option<Image>) -> Self {
-        Self {
-            name: material_assets::display_name(&id),
-            id,
-            count,
-            icon,
-        }
+fn material(id: String, count: u64, icon: Option<Image>) -> Material {
+    Material {
+        name: material_assets::display_name(&id),
+        id,
+        count,
+        icon,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Column {
-    Material,
-    Count,
-    Stacks,
 }
 
 enum Load {
@@ -57,12 +44,8 @@ enum Load {
 pub(crate) struct Materials {
     pub open: bool,
     pub search: TextEdit,
-    pub sort: Column,
-    pub descending: bool,
+    pub list: MaterialList<Image>,
     load: Load,
-    all: Vec<Material>,
-    visible: Vec<usize>,
-    total: u64,
 }
 
 impl Default for Materials {
@@ -70,12 +53,8 @@ impl Default for Materials {
         Self {
             open: false,
             search: TextEdit::new(""),
-            sort: Column::Count,
-            descending: true,
+            list: MaterialList::default(),
             load: Load::Idle,
-            all: Vec::new(),
-            visible: Vec::new(),
-            total: 0,
         }
     }
 }
@@ -86,7 +65,7 @@ fn prepare(counts: Vec<(String, u64)>) -> Vec<Material> {
         .into_iter()
         .map(|(id, count)| {
             let icon = material_assets::thumbnail(&id);
-            Material::new(id, count, icon)
+            material(id, count, icon)
         })
         .collect()
 }
@@ -104,9 +83,7 @@ impl Materials {
 
     fn populate(&mut self, rows: Vec<Material>) {
         self.load = Load::Ready;
-        self.total = rows.iter().map(|row| row.count).sum();
-        self.all = rows;
-        self.sort_rows();
+        self.list.populate(rows, &self.search.text);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -119,18 +96,6 @@ impl Materials {
         }
     }
 
-    pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = &Material> {
-        self.visible.iter().map(|&index| &self.all[index])
-    }
-
-    pub(crate) fn total(&self) -> u64 {
-        self.total
-    }
-
-    pub(crate) fn types(&self) -> usize {
-        self.all.len()
-    }
-
     pub(crate) fn loading(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -138,7 +103,7 @@ impl Materials {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.all.is_empty()
+            self.list.types() == 0
                 && (matches!(self.load, Load::Loading { .. })
                     || self.open && matches!(self.load, Load::Idle))
         }
@@ -152,54 +117,11 @@ impl Materials {
     }
 
     pub(crate) fn sort_by(&mut self, column: Column) {
-        self.descending = if self.sort == column {
-            !self.descending
-        } else {
-            column != Column::Material
-        };
-        self.sort = column;
-        self.sort_rows();
-    }
-
-    fn sort_rows(&mut self) {
-        self.all.sort_unstable_by(|a, b| {
-            let order = match self.sort {
-                Column::Material => a.name.cmp(&b.name),
-                Column::Count | Column::Stacks => a.count.cmp(&b.count),
-            };
-            let order = if self.descending {
-                order.reverse()
-            } else {
-                order
-            };
-            order
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        self.filter();
+        self.list.sort_by(column, &self.search.text);
     }
 
     pub(crate) fn filter(&mut self) {
-        let query = self.search.text.trim().to_lowercase();
-        self.visible.clear();
-        if query.is_empty() {
-            self.visible.extend(0..self.all.len());
-            return;
-        }
-        let matches = |text: &str| {
-            if text.is_ascii() {
-                text.as_bytes()
-                    .windows(query.len())
-                    .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
-            } else {
-                text.to_lowercase().contains(&query)
-            }
-        };
-        for (index, row) in self.all.iter().enumerate() {
-            if matches(&row.name) || matches(&row.id) {
-                self.visible.push(index);
-            }
-        }
+        self.list.filter(&self.search.text);
     }
 
     pub(crate) fn tsv(&self) -> String {
@@ -209,7 +131,7 @@ impl Materials {
             t!("materials.count"),
             t!("materials.stacks")
         );
-        for row in self.rows() {
+        for row in self.list.rows() {
             write!(
                 text,
                 "\n{}\t{}\t{}\t{}",
@@ -229,7 +151,7 @@ impl Materials {
     /// Starting a mesh supersedes the worker's current request, not its document.
     pub(crate) fn interrupt(&mut self) {
         if matches!(self.load, Load::Loading { .. }) {
-            self.load = if self.all.is_empty() {
+            self.load = if self.list.types() == 0 {
                 Load::Idle
             } else {
                 Load::Colors
@@ -257,7 +179,7 @@ impl Materials {
         let rows = match result {
             Ok(rows) => rows,
             Err(error) => {
-                self.load = if self.all.is_empty() {
+                self.load = if self.list.types() == 0 {
                     Load::Failed(error)
                 } else {
                     Load::Colors
@@ -265,17 +187,14 @@ impl Materials {
                 return;
             }
         };
-        if !self.all.is_empty() {
+        if self.list.types() != 0 {
             // Only the icons changed. Preserve the sorted rows and filtered indices.
             let icons: HashMap<_, _> = rows
                 .iter()
                 .filter_map(|row| Some((row.id.as_str(), row.icon.as_deref()?)))
                 .collect();
-            for row in &mut self.all {
-                row.icon = icons
-                    .get(row.id.as_str())
-                    .copied()
-                    .map(material_assets::thumbnail_image);
+            for (id, icon) in self.list.icons_mut() {
+                *icon = icons.get(id).copied().map(material_assets::thumbnail_image);
             }
             self.load = Load::Ready;
             return;
@@ -284,11 +203,11 @@ impl Materials {
             rows.into_iter()
                 .map(|row| {
                     let icon = row.icon.as_deref().map(material_assets::thumbnail_image);
-                    Material::new(row.id, row.count, icon)
+                    material(row.id, row.count, icon)
                 })
                 .collect(),
         );
-        if !textured && !self.all.is_empty() {
+        if !textured && self.list.types() != 0 {
             self.load = Load::Colors;
         }
     }
@@ -345,25 +264,6 @@ impl App {
     }
 }
 
-pub(crate) fn number(n: u64) -> String {
-    let mut digits = n.to_string();
-    let mut at = digits.len();
-    while at > 3 {
-        at -= 3;
-        digits.insert(at, ',');
-    }
-    digits
-}
-
-pub(crate) fn stacks(n: u64) -> String {
-    let mut text = number(n / 64);
-    let remainder = n % 64;
-    if remainder != 0 {
-        write!(text, " + {remainder}").unwrap();
-    }
-    text
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -378,25 +278,7 @@ mod tests {
     }
 
     fn names(list: &Materials) -> Vec<&str> {
-        list.rows().map(|row| row.name.as_str()).collect()
-    }
-
-    #[test]
-    fn numeric_order_keeps_ties_alphabetical_in_both_directions() {
-        let mut list = Materials::from_counts(counts());
-        let descending = ["Stone Bricks", "Glass", "Dirt", "Stone"];
-        let ascending = ["Dirt", "Stone", "Glass", "Stone Bricks"];
-        assert_eq!(names(&list), descending);
-        list.sort_by(Column::Count);
-        assert_eq!(names(&list), ascending);
-        list.sort_by(Column::Stacks);
-        assert_eq!(names(&list), descending);
-        list.sort_by(Column::Stacks);
-        assert_eq!(names(&list), ascending);
-        list.sort_by(Column::Material);
-        assert_eq!(names(&list), ["Dirt", "Glass", "Stone", "Stone Bricks"]);
-        list.sort_by(Column::Material);
-        assert_eq!(names(&list), ["Stone Bricks", "Stone", "Glass", "Dirt"]);
+        list.list.rows().map(|row| row.name.as_str()).collect()
     }
 
     #[test]
@@ -408,8 +290,8 @@ mod tests {
         list.search = TextEdit::new("CRAFT:STONE");
         list.filter();
         list.sort_by(Column::Count);
-        assert_eq!(list.total(), 1_176);
-        assert_eq!(list.types(), 4);
+        assert_eq!(list.list.total(), 1_176);
+        assert_eq!(list.list.types(), 4);
         assert_eq!(
             list.tsv(),
             "Material\tID\tCount\tStacks\nStone\tminecraft:stone\t9\t0 + 9\nStone Bricks\tminecraft:stone_bricks\t1030\t16 + 6"
@@ -433,14 +315,5 @@ mod tests {
         list.finish(&current, Ok(prepare(counts())));
         assert_eq!(names(&list), ["Glass"]);
         assert!(!list.open);
-    }
-
-    #[test]
-    fn stack_boundaries_and_grouped_counts() {
-        assert_eq!(stacks(0), "0");
-        assert_eq!(stacks(63), "0 + 63");
-        assert_eq!(stacks(64), "1");
-        assert_eq!(stacks(65), "1 + 1");
-        assert_eq!(number(1_002_003), "1,002,003");
     }
 }

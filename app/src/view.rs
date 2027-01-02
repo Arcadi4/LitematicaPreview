@@ -12,7 +12,6 @@ use rune_kit::{
 
 use crate::app::{App, Page, Preview};
 use crate::icons::Icon;
-use crate::materials::number;
 use crate::materials_ui;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
@@ -25,6 +24,7 @@ use crate::viewer_ui::{
 };
 use crate::viewport::{self, Viewport, toolbar, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
+use litematica_viewer::materials::number;
 
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
 const TAB_RADIUS: f32 = 6.0;

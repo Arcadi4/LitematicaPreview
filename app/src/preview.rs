@@ -56,7 +56,7 @@ impl LoadOptions {
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
     #[serde(skip)]
-    pub(crate) details: Option<Box<crate::information::Details>>,
+    pub(crate) details: Option<Box<litematica_viewer::Details>>,
     #[serde(skip)]
     pub(crate) counts: Arc<Vec<(String, u64)>>,
     pub block_count: i64,
@@ -477,7 +477,7 @@ fn decode_stream<const LIVE: bool, T>(
         }
         if LIVE {
             let counts = source.block_counts();
-            let mut details = crate::information::Details::new(&source, file_bytes, &counts);
+            let mut details = litematica_viewer::Details::new(&source, file_bytes, &counts);
             details.triangles = metadata.triangle_count;
             details.textures = metadata.texture_count;
             details.geometry_bytes = metadata.geometry_byte_length as u64;

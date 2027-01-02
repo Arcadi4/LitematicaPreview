@@ -8,6 +8,7 @@ use litematica_preview_core::{
     RegionStep, Texture,
 };
 use litematica_shaderpack::source::World as ShaderWorld;
+use litematica_viewer::HiddenLiquids;
 use rune::wgpu;
 
 use super::surface::{Heightfield, Tile};
@@ -22,7 +23,6 @@ use crate::render::camera::Camera;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
 use crate::resources::{self, Demo};
-use crate::section::HiddenLiquids;
 use crate::source::Source;
 
 const RADIUS: i32 = 2;

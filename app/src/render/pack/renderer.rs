@@ -2851,8 +2851,8 @@ mod tests {
     use super::*;
     use crate::render::context::LiveScene;
     use crate::render::pack::shader_host;
-    use crate::section::LayerRange;
     use crate::world::surface::tests::{Unmapped, mesh};
+    use litematica_viewer::LayerRange;
 
     const VERTEX: &str = "\
 #version 120

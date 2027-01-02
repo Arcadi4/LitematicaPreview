@@ -14,8 +14,8 @@ use crate::app::App;
 use crate::formats;
 use crate::icons::Icon;
 use crate::layer_rail::section_rail;
-use crate::section::HiddenLiquids;
 use crate::viewport::{CAPTION_INSET, SCENE_EFFECT, VIEWPORT};
+use litematica_viewer::HiddenLiquids;
 
 pub(crate) const WELCOME_EMBLEM: &str = "welcome-emblem";
 

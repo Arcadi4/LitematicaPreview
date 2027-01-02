@@ -1,0 +1,14 @@
+[package]
+name = "litematica-viewer"
+version = "0.0.0"
+description = "Schematic metadata, materials and layer selection for Litematica Preview."
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+litematica-preview-core.workspace = true
+serde.workspace = true

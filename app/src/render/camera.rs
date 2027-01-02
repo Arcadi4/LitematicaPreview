@@ -2,7 +2,7 @@
 //! module; the camera owns no GPU state and the host compares encoded frames.
 
 use crate::render::math::{self, Mat4, Vec3, add3, cross3, dot3, mul3, normalize3, sub3};
-use crate::section::{HiddenLiquids, LayerRange};
+use litematica_viewer::{HiddenLiquids, LayerRange};
 
 mod navigation;
 pub(crate) use navigation::Preset;

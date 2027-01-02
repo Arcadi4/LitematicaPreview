@@ -11,6 +11,7 @@ use litematica_preview_core::{
     ShaderRules, decode_with_options, load_decoded_chunks, mesh_config, resource_pack_overlay,
 };
 use litematica_shaderpack::ids::IdMap;
+use litematica_viewer::Details;
 use nucleation::meshing::ResourcePackSource;
 use wasm_bindgen::prelude::*;
 
@@ -18,7 +19,6 @@ use super::colors;
 use super::wire::{self, Event};
 use crate::formats::{OccupiedBounds, decode_limits, occupied_bounds};
 use crate::i18n::Language;
-use crate::information::Details;
 use crate::material_assets::thumbnail_pixels;
 
 pub(crate) const MAX_PACK_BYTES: usize = 128 * 1024 * 1024;

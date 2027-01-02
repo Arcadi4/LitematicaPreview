@@ -2,6 +2,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use litematica_viewer::HiddenLiquids;
 use rune::{Drag, Phase};
 
 use crate::preferences::WorldSettings;
@@ -9,7 +10,6 @@ use crate::render::camera::Camera;
 use crate::render::daylight::{DaylightFrame, DaylightView};
 use crate::render::math::{Vec3, add3, mul3};
 use crate::render::sun;
-use crate::section::HiddenLiquids;
 use crate::world::demo::Sample;
 
 /// Blocks from the island's centre to the sun.

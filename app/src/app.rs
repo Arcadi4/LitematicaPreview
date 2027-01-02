@@ -9,6 +9,7 @@ use litematica_preview_core::Liquid;
 use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World as ShaderWorld;
+use litematica_viewer::{Bounds, HiddenLiquids, LayerRange};
 use parking_lot::Mutex;
 use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx, Waker, wgpu};
 
@@ -24,7 +25,7 @@ use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{self, Bounds, HiddenLiquids, LayerRange, Mode, Rail};
+use crate::section::{self, Mode, Rail};
 use crate::shader_packs::{ShaderPackLibrary, ShaderPackState};
 use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
@@ -2814,9 +2815,9 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::section::Edge;
     use crate::texture_packs::test_pack;
     use crate::viewport::ZOOM_STEP;
+    use litematica_viewer::{Details, Edge};
     use rune::WheelEvent;
     use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 
@@ -2849,7 +2850,7 @@ mod tests {
 
     fn metadata(bytes: usize) -> Metadata {
         Metadata {
-            details: Some(Box::new(crate::information::Details {
+            details: Some(Box::new(Details {
                 occupied: [16, 64, 16],
                 blocks: 64,
                 ..Default::default()

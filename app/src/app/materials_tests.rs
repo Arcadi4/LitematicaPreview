@@ -4,7 +4,7 @@ fn open_materials(mut app: App, counts: Vec<(String, u64)>) -> Runtime<App> {
     app.materials = crate::materials::Materials::from_counts(counts);
     app.materials.open = false;
     app.preview = Preview::Ready(Metadata {
-        block_count: app.materials.total() as i64,
+        block_count: app.materials.list.total() as i64,
         ..metadata(0)
     });
     let mut rt = runtime(app);

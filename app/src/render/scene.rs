@@ -18,7 +18,6 @@ use crate::render::pipelines::{
     GROUND_COLUMNS, GROUND_SIDE, GROUND_TILE, MeshLayout, PART_UNIFORM_BYTES, Pipelines,
 };
 use crate::render::upload::{OwnedBuffer, OwnedView, UploadPermit};
-use crate::section::{HiddenLiquids, LayerRange};
 use crate::terrain::{
     Caps, Cells, Coord, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, tile,
 };
@@ -28,6 +27,7 @@ use litematica_preview_core::{
     CapRange, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo,
     SHADER_VERTEX_STRIDE, ShadedCaps, Texture,
 };
+use litematica_viewer::{HiddenLiquids, LayerRange};
 use nucleation::meshing::ResourcePackSource;
 use rune::wgpu;
 pub use transition::ColumnTransition;

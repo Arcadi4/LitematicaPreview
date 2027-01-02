@@ -468,7 +468,10 @@ fn file_hint(source: &Source) -> Vec<String> {
             lines.push(crate::information_ui::dimensions(size));
         }
         if let Some(blocks) = header.blocks {
-            lines.push(t!("view.blocks", count = crate::materials::number(blocks)));
+            lines.push(t!(
+                "view.blocks",
+                count = litematica_viewer::materials::number(blocks)
+            ));
         }
     }
     let size = byte_size(bytes);

@@ -8,6 +8,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+litematica-viewer = { path = "crates/viewer" }
 litematica-i18n = { path = "crates/i18n" }
 litematica-pack-archive = { path = "crates/pack-archive" }
 litematica-preview-core = "0.5.9"

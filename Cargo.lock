@@ -1347,6 +1347,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "litematica-i18n"
+version = "0.0.0"
+dependencies = [
+ "rune-font",
+ "rune-i18n",
+]
+
+[[package]]
 name = "litematica-pack-archive"
 version = "0.0.0"
 dependencies = [
@@ -1370,6 +1378,7 @@ dependencies = [
  "image",
  "js-sys",
  "libc",
+ "litematica-i18n",
  "litematica-pack-archive",
  "litematica-preview-core",
  "litematica-shaderpack",
@@ -1377,7 +1386,6 @@ dependencies = [
  "parking_lot",
  "pollster",
  "rune",
- "rune-font",
  "rune-fs-watch",
  "rune-i18n",
  "rune-kit",

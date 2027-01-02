@@ -2,7 +2,7 @@ use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Divider, Kit};
 
 use crate::app::App;
-use crate::i18n::{self, date_time};
+use crate::i18n::date_time;
 use crate::icons::Icon;
 use crate::information::Details;
 use crate::materials::number;
@@ -87,7 +87,7 @@ fn copyable(kit: &Kit, key: &'static str, field: &str, value: String, content: E
             App::copy_text(
                 tx,
                 value.clone(),
-                const { i18n::key("information.copied") },
+                const { litematica_i18n::key("information.copied") },
                 |error| t!("information.copy_failed", error = error),
             );
         })

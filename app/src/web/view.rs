@@ -7,7 +7,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Modal, Notice, export, pack_controls, recommended};
-use crate::i18n::{self, Language};
+use crate::i18n::Language;
 use crate::icons::Icon;
 use crate::information_ui;
 use crate::layer_rail::RAIL_INSET;
@@ -952,7 +952,7 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     }
     if let Some(notice) = &s.notice {
         let toast = match notice {
-            Notice::Copied { message, .. } => Toast::new("notice", i18n::text(*message))
+            Notice::Copied { message, .. } => Toast::new("notice", litematica_i18n::text(*message))
                 .width(width)
                 .wrap_title(true),
             Notice::Error { message, retry } => {

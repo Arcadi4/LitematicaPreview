@@ -33,7 +33,7 @@ impl App {
             s.copy_result(copied, error);
             #[cfg(not(target_arch = "wasm32"))]
             {
-                s.notice = Some(error.unwrap_or_else(|| crate::i18n::text(copied).into()));
+                s.notice = Some(error.unwrap_or_else(|| litematica_i18n::text(copied).into()));
             }
         });
     }

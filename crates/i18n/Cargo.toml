@@ -1,0 +1,20 @@
+[package]
+name = "litematica-i18n"
+version = "0.0.0"
+description = "Localized messages for the viewer and renderer."
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Headless tests switch locales concurrently in one process.
+isolated-locales = []
+
+[build-dependencies]
+rune-i18n = { workspace = true, features = ["codegen"] }
+
+[dependencies]
+rune-i18n = { workspace = true, default-features = true }
+
+[dev-dependencies]
+rune-font.workspace = true

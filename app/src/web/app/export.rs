@@ -13,7 +13,6 @@ use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{ClipboardItem, DomException, File, FilePropertyBag, Navigator, ShareData};
 
 use super::{App, Modal, update};
-use crate::i18n;
 use crate::icons::Icon;
 use crate::preview_image::ImageFormat;
 use crate::render::capture::CaptureJob;
@@ -122,7 +121,7 @@ impl App {
                 spawn_local(async move {
                     let error = write.await.err();
                     finish(id, move |s| {
-                        s.copy_result(const { i18n::key("view.image.copied") }, error);
+                        s.copy_result(const { litematica_i18n::key("view.image.copied") }, error);
                         Ok(())
                     });
                 });

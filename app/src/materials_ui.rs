@@ -5,7 +5,6 @@ use rune_kit::{
 };
 
 use crate::app::App;
-use crate::i18n;
 use crate::icons::Icon;
 use crate::materials::{Column, Material, Materials, number, stacks};
 use crate::viewport;
@@ -404,7 +403,7 @@ fn footer(materials: &Materials, kit: &Kit) -> El {
                     App::copy_text(
                         tx,
                         s.materials.tsv(),
-                        const { i18n::key("materials.copied") },
+                        const { litematica_i18n::key("materials.copied") },
                         |error| t!("materials.copy_failed", error = error),
                     );
                 })

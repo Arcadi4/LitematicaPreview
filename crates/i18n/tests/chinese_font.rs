@@ -2,7 +2,7 @@ use rune_font::{FontRef, GlyphId};
 
 #[test]
 fn bundled_font_covers_simplified_chinese_without_system_fonts() {
-    let cmap = FontRef::from_data(include_bytes!("../fonts/NotoSansSC.ttf"))
+    let cmap = FontRef::from_data(include_bytes!("../../../app/fonts/NotoSansSC.ttf"))
         .and_then(|font| font.cmap())
         .expect("cannot read the bundled Chinese font; run `just chinese-font`");
     let translations = include_str!(concat!(env!("OUT_DIR"), "/i18n/zh-Hans.txt"));

@@ -48,7 +48,7 @@ chinese-font:
     curl -fsSL "$upstream/OFL.txt" -o "$tmp/OFL.txt"
     # 年月日 come from the date formatter, not from a catalog.
     jq -sj '("简体中文年月日", .[][]) | gsub("[^\\p{Han}\u3000-\u303f\uff01-\uff60\uffe0-\uffe6]"; "")' \
-        app/i18n/*/zh-Hans.json > "$tmp/text"
+        crates/i18n/locales/*/zh-Hans.json > "$tmp/text"
     hb-subset "$tmp/source.ttf" --variations=wght=400 --text-file="$tmp/text" \
         --output-file="$tmp/NotoSansSC.ttf"
     mkdir -p app/fonts

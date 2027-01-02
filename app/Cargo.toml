@@ -21,13 +21,13 @@ managed-install = []
 litematica-pack-archive.workspace = true
 image.workspace = true
 nucleation.workspace = true
-rune-i18n = { workspace = true, features = ["codegen"] }
 serde_json.workspace = true
 wincode.workspace = true
 winresource = { version = "0.1", default-features = false }
 zip.workspace = true
 
 [dependencies]
+litematica-i18n.workspace = true
 rune = { workspace = true, features = [
   "cpu-boot",
   "embedded-fonts",
@@ -164,4 +164,4 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
-rune-font.workspace = true
+litematica-i18n = { workspace = true, features = ["isolated-locales"] }

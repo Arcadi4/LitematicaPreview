@@ -60,6 +60,12 @@
         --text: light-dark(#1a1b1d, #f2f2f3);
         --muted: light-dark(#60646c, #b2b5ba);
         --ink: #307dee;
+        --duration-micro: 80ms;
+        --duration-quick: 150ms;
+        --duration-slow: 400ms;
+        --ease-smooth-out: cubic-bezier(0.22, 1, 0.36, 1);
+        --ease-in-out: ease-in-out;
+        --press-scale: 0.97;
       }
       body { margin: 0; background: var(--paper); }
       #startup {
@@ -77,6 +83,16 @@
         font: 13px/20px Inter, system-ui, sans-serif;
         text-align: center;
         overflow-wrap: anywhere;
+      }
+      /* The viewer lays its home page out differently, so the contents leave before the page. */
+      #startup[inert] {
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity var(--duration-quick) var(--ease-in-out) var(--duration-micro);
+      }
+      #startup[inert] > * {
+        opacity: 0;
+        transition: opacity var(--duration-micro) var(--ease-in-out);
       }
       #startup::before { content: ""; height: 44px; flex: none; }
       #startup section {
@@ -96,7 +112,9 @@
         top: 50%;
         left: 50%;
         transform: translate(-50%, -50%);
+        transform-origin: 0 0;
         pointer-events: none;
+        transition: opacity var(--duration-slow) var(--ease-smooth-out);
       }
       #startup.failed .mark { display: none; }
       #startup h1 {
@@ -118,7 +136,11 @@
         font-weight: 600;
         cursor: pointer;
       }
-      #startup button:hover { background: var(--muted); }
+      #slow, #retry { transition: opacity var(--duration-quick) var(--ease-in-out); }
+      #retry { transition-property: opacity, background-color; }
+      @starting-style {
+        #startup canvas, #slow, #retry { opacity: 0; }
+      }
       #startup a {
         display: flex;
         width: fit-content;
@@ -130,7 +152,10 @@
         font-size: 12px;
         text-decoration: none;
       }
-      #startup a:hover { color: var(--text); text-decoration: underline; }
+      @media (hover: hover) {
+        #startup button:hover { background: var(--muted); }
+        #startup a:hover { color: var(--text); text-decoration: underline; }
+      }
       #startup :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
       #download {
         position: absolute;
@@ -161,6 +186,12 @@
         mask: radial-gradient(circle, black 1px, transparent 1.6px) 0 0 / 4px 4px;
       }
       @media (prefers-reduced-motion: no-preference) {
+        #startup canvas { transition-property: opacity, scale; }
+        @starting-style {
+          #startup canvas { scale: 0.96; }
+        }
+        #retry { transition-property: opacity, background-color, scale; }
+        #retry:active { scale: var(--press-scale); }
         #status.busy::before { animation: radar 1.8s linear infinite; }
       }
       @media (max-height: 420px) {
@@ -263,6 +294,22 @@
       phase.textContent = text.connecting;
       retry.onclick = () => location.reload();
 
+      const motion = matchMedia("(prefers-reduced-motion: no-preference)");
+      let phaseAnimation;
+      function changePhase(message) {
+        phaseAnimation?.cancel();
+        phase.textContent = message;
+        if (!motion.matches) return;
+        const style = getComputedStyle(phase);
+        phaseAnimation = phase.animate([
+          { opacity: 0, transform: "translateY(4px)", filter: "blur(2px)" },
+          { opacity: 1, transform: "none", filter: "none" },
+        ], {
+          duration: parseFloat(style.getPropertyValue("--duration-quick")),
+          easing: style.getPropertyValue("--ease-smooth-out"),
+        });
+      }
+
       let timer;
       function watchStartup() {
         clearTimeout(timer);
@@ -277,6 +324,7 @@
         if (startup.classList.contains("failed")) return;
         lighting.abort();
         window.removeEventListener("runepresent", present);
+        startup.inert = false;
         startup.classList.add("failed");
         clearTimeout(timer);
         download.hidden = slow.hidden = true;
@@ -286,13 +334,14 @@
         // Use the current session preferences, even when storage is blocked.
         const { theme } = document.documentElement.dataset;
         if (theme) applyStartupTheme(theme);
+        phaseAnimation?.cancel();
         phase.textContent = localizeStartup()[reason];
         document.body.append(startup);
       }
 
-      function present() {
+      async function present() {
         clearTimeout(timer);
-        startup.remove();
+        startup.inert = true;
         if (requestedLowPower) {
           try {
             localStorage.setItem(gpuKey, navigator.userAgent);
@@ -302,12 +351,21 @@
           page.searchParams.delete("gpu");
           history.replaceState(history.state, "", page);
         }
+        if (!document.hidden) {
+          const animations = startup.getAnimations();
+          document.addEventListener("visibilitychange", () => {
+            for (const animation of animations) animation.cancel();
+          }, { once: true });
+          await Promise.allSettled(animations.map(animation => animation.finished));
+        }
+        if (!startup.inert) return;
+        startup.remove();
       }
       window.addEventListener("runepresent", present, { once: true });
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
         const { stage, reason } = event.detail;
-        if (startup.isConnected && !startup.classList.contains("failed")) {
+        if (!startup.inert && !startup.classList.contains("failed")) {
           if (lowPower && !requestedLowPower) localStorage.removeItem(gpuKey);
           if (!lowPower) {
             window.removeEventListener("runepresent", present);
@@ -333,13 +391,13 @@
         let previous = -1;
         while (true) {
           const { done, value } = await reader.read();
-          if (!startup.isConnected || download.hidden) return;
+          if (startup.inert || download.hidden) return;
           if (!done) download.value += value.byteLength;
           const percent = done ? 100 : Math.floor(download.position * 100);
           if (percent !== previous) {
             if (previous === -1) {
               status.classList.remove("busy");
-              phase.textContent = text.downloading;
+              changePhase(text.downloading);
             }
             percentage.textContent = `${percent}%`;
             previous = percent;
@@ -349,7 +407,7 @@
         }
         download.value = download.max;
         percentage.textContent = "";
-        phase.textContent = text.graphics;
+        changePhase(text.graphics);
         status.classList.add("busy");
         watchStartup();
       }

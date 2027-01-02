@@ -79,7 +79,6 @@ export async function lightEmblem(canvas, signal) {
       pass.draw(3);
       pass.end();
       device.queue.submit([encoder.finish()]);
-      canvas.hidden = false;
     }
     function refresh() {
       cancelAnimationFrame(frame);
@@ -89,6 +88,7 @@ export async function lightEmblem(canvas, signal) {
     motion.addEventListener("change", refresh, { signal });
     scheme.addEventListener("change", refresh, { signal });
     draw(start);
+    canvas.hidden = false;
     device.lost.then(() => {
       cancelAnimationFrame(frame);
       canvas.hidden = true;

@@ -318,6 +318,10 @@ impl ShaderCompiler {
         self.pending.is_some()
     }
 
+    pub(crate) fn pending_file(&self) -> Option<&File> {
+        Some(&self.pending.as_ref()?.file)
+    }
+
     pub(crate) fn progress(&self) -> Option<(u64, u64)> {
         self.task.as_ref()?.replies.borrow().progress
     }

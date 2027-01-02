@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs";
 import { createServer } from "node:http";
@@ -273,6 +274,62 @@ async function spectator(page) {
   await button(page, "Home").waitFor();
 }
 
+function greenShader(data) {
+  let green = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] < 35 && data[i + 1] > 90 && data[i + 2] < 35) green++;
+  }
+  return green > data.length / 4 * 0.05;
+}
+
+async function recommendedShader(page, viewer, trigger) {
+  const headers = { "Access-Control-Allow-Origin": "*" };
+  const { buffer } = shaderPack("green.zip", "vec3(0.0, 1.0, 0.0)");
+  const url = "https://cdn.modrinth.com/data/HVnmMxH1/versions/test/green.zip";
+  const hashes = { sha512: createHash("sha512").update(buffer).digest("hex") };
+  let corrupt = true;
+  await page.route("https://api.modrinth.com/v2/projects?*", route => route.fulfill({ headers, json: [] }));
+  await page.route("https://api.modrinth.com/v2/project/HVnmMxH1/version?*", route => route.fulfill({
+    headers,
+    json: [{ version_number: "1", version_type: "release", files: [{ url, primary: true, hashes }] }],
+  }));
+  await page.route(url, route => route.fulfill({ headers, body: corrupt ? buffer.subarray(1) : buffer }));
+  await trigger.click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
+  await button(viewer, "Download Complementary Reimagined").click({ force: true });
+  await page.getByRole("alert", { name: /does not match the hash/ }).waitFor({ state: "attached" });
+  assert.deepEqual(compilerRequests, [], "unverified download reached the shader compiler");
+  corrupt = false;
+  await button(page, "Retry download").click({ force: true });
+  await frame(page, "Retry verified the archive and applied the recommended shader", undefined, {
+    matches: greenShader,
+  });
+}
+
+async function savedShader(page) {
+  const before = requests;
+  packMode = "complete";
+  const downloads = [];
+  await page.route("https://*.modrinth.com/**", route => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/v2/projects") downloads.push(url.href);
+    return route.abort();
+  });
+  await page.goto(url());
+  await page.locator("#startup").waitFor({ state: "detached" });
+  await page.locator("#viewer-file").setInputFiles(`fixtures/demos/${cottage}`);
+  await scene(page, "textures");
+  const viewer = page.locator('[role="document"]');
+  await button(viewer, "Shaders").click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
+  await button(viewer, "Use Complementary Reimagined").click({ force: true });
+  await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
+    matches: greenShader,
+  });
+  assert.deepEqual(downloads, []);
+  assert.equal(requests - before, 1, "expected only the startup texture download");
+}
+
 async function shaders(page) {
   const viewer = page.locator('[role="document"]');
   const trigger = button(viewer, "Shaders");
@@ -292,8 +349,9 @@ async function shaders(page) {
   const normal = { matches: data => magenta(data) < 0.005 };
   await scene(page, "textures");
   const before = await frame(page, "Textured cottage before shaders", undefined, normal);
-  const first = await choose();
   assert.deepEqual(compilerRequests, [], "compiler fetched before selecting a shader pack");
+  await recommendedShader(page, viewer, trigger);
+  const first = await choose();
   await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)"));
   await active.or(alert(page)).first().waitFor({ state: "attached" });
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
@@ -571,6 +629,7 @@ async function smoke(page) {
 }
 
 async function recovery(page) {
+  const before = requests;
   const { errors } = monitor(page);
   packMode = "stall";
   await page.goto(url());
@@ -640,7 +699,7 @@ async function recovery(page) {
   await scene(page, "textures");
   await alert(page).waitFor({ state: "detached" });
   assert.deepEqual(await layers(), cut, "texture upgrade changed the layer bounds or cut");
-  assert.equal(requests, 4, "expected one download per startup and one per retry");
+  assert.equal(requests - before, 3, "expected one startup download and one per retry");
   assert.deepEqual(errors, []);
   console.log("Short HiDPI rail and cut survived a stalled pack, HTTP failure and retry");
 }
@@ -668,6 +727,18 @@ async function language(page) {
   });
   await startViewer(page, "正在下载查看器… 50%");
   await home("打开文件…", "中世纪小屋");
+  await page.route("https://api.modrinth.com/v2/projects?*", route => route.fulfill({
+    headers: { "Access-Control-Allow-Origin": "*" }, json: [],
+  }));
+  const homeTextures = button(viewer, "材质");
+  await frame(page, "Home texture menu ready for touch", undefined, { region: await homeTextures.boundingBox() });
+  await homeTextures.tap({ force: true });
+  await viewer.getByRole("menuitem", { name: "推荐" }).tap({ force: true });
+  const download = await button(viewer, "下载 XK Redstone Display").boundingBox();
+  assert.ok(download.x >= 0 && download.x + download.width <= 320 &&
+    download.height >= 44 && download.width >= 2 * download.height,
+    "download action must fit a phone at touch size");
+  await button(viewer, "关闭推荐列表").tap({ force: true });
   await select("语言", "跟随系统", "English");
   await home("Open File…", "Medieval Cottage");
   await button(viewer, "Language").waitFor();
@@ -730,9 +801,12 @@ const browser = await chromium.launch({
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  const page = await context.newPage();
   await smoke(page);
   await page.close();
+  await savedShader(await context.newPage());
+  await context.close();
   const short = await browser.newPage({
     locale: "en-US",
     viewport: { width: 800, height: 320 },

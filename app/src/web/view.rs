@@ -2,7 +2,7 @@
 
 use rune::{Cx, El, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     Placement, Spinner, Toast, ToastRegion,
 };
 
@@ -12,9 +12,11 @@ use crate::icons::Icon;
 use crate::layer_rail::RAIL_INSET;
 use crate::materials::number;
 use crate::materials_ui;
+use crate::modrinth::{Loader, Project};
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
 use crate::section;
+use crate::viewer_ui::recommendations::{self, Entry};
 use crate::viewer_ui::shader::label;
 use crate::viewer_ui::{
     caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
@@ -34,7 +36,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     let content = if s.info.is_some() {
         stage(s, cx, &kit, &mut layers).transition(rune::Transition::none())
     } else {
-        welcome(s, &kit, cx).transition(page_transition())
+        welcome(s, &kit, cx, &mut layers).transition(page_transition())
     };
     let mut viewer = col()
         .key("viewer")
@@ -58,6 +60,9 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
             Some(12.0),
             None,
         ));
+    }
+    if let Some(loader) = s.recommendations.open {
+        recommended(s, &kit, cx, loader, &mut layers);
     }
     if s.dropping {
         layers.push(drop_overlay(&kit, t!("web.drop"), None));
@@ -125,7 +130,7 @@ fn clear_pack(s: &mut App) {
     s.clear_pack();
 }
 
-fn welcome(s: &App, kit: &Kit, cx: &Cx<App>) -> El {
+fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let mut demos = col()
         .key("demos")
         .w_full()
@@ -176,8 +181,10 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>) -> El {
         );
     }
     let actions = row()
+        .max_w_full()
+        .flex_wrap()
         .gap(8.0)
-        .center_y()
+        .center()
         .child(
             Button::new(t!("web.open"))
                 .icon(Icon::OpenFiles.glyph())
@@ -187,15 +194,7 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>) -> El {
                 .build(kit)
                 .key("open-file"),
         )
-        .child(
-            Button::new(t!("view.textures.title"))
-                .icon(Icon::BoxMultiple.glyph())
-                .control_size(ControlSize::Large)
-                .help(t!("web.options.open_pack"))
-                .on_press(pick(true))
-                .build(kit)
-                .key("open-textures"),
-        );
+        .child(texture_menu(s, kit, layers, false));
     let examples = col()
         .w_full()
         .items_center()
@@ -443,6 +442,101 @@ fn pack_trigger(kit: &Kit, button: Button, narrow: bool) -> El {
     button.build(kit).px(6.0)
 }
 
+fn recommended_item(loader: Loader) -> MenuItem {
+    MenuItem::new(t!("packs.recommended.button"))
+        .key("recommended")
+        .icon(Icon::ArrowDownload.glyph())
+        .on_select(move |s: &mut App| s.open_recommendations(loader))
+}
+
+fn recommended(s: &App, kit: &Kit, cx: &Cx<App>, loader: Loader, layers: &mut Vec<El>) {
+    let list = recommendations::list(
+        kit,
+        loader,
+        cx.window_width() < 520.0,
+        |s, error| {
+            s.close_recommendations();
+            s.show_error(error, false);
+        },
+        |project| recommendation(s, kit, loader, project),
+    );
+    Dialog::new("recommended-packs", recommendations::title(loader))
+        .open(true)
+        .width(560.0)
+        .fit()
+        .focus_return(match loader {
+            Loader::Minecraft => "texture-picker-trigger",
+            Loader::Iris => "shader-picker-trigger",
+        })
+        .close_label(t!("web.options.close_recommended"))
+        .on_close(App::close_recommendations)
+        .child(kit.scroll_bar(list.px(16.0).pb(8.0)))
+        .footer(recommendations::disclaimer(kit).w_full())
+        .build(kit, layers);
+}
+
+fn recommendation<'a>(
+    s: &'a App,
+    kit: &Kit,
+    loader: Loader,
+    project: &'static Project,
+) -> Entry<'a> {
+    let ui = &s.recommendations;
+    let error = ui
+        .error(loader)
+        .filter(|(failed, _)| failed.id == project.id);
+    let status = if ui.restoring() {
+        Spinner::new().size(16.0).build(kit).a11y_hidden()
+    } else if ui
+        .download(loader)
+        .is_some_and(|(p, _, _)| p.id == project.id)
+    {
+        Spinner::new()
+            .size(16.0)
+            .color(kit.c.icon_muted)
+            .build(kit)
+            .role("status")
+            .label(t!("packs.download.downloading_name", name = project.title))
+    } else if s.selected_project(project) {
+        row()
+            .role("status")
+            .label(t!("packs.download.selected_name", name = project.title))
+            .child(
+                text(t!("web.options.selected"))
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.success.fg)
+                    .a11y_hidden(),
+            )
+    } else if let Some(pack) = ui.saved(project) {
+        let state = if pack.persistent {
+            t!("web.options.available")
+        } else {
+            t!("web.options.in_tab")
+        };
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(text(state).font(kit.ty.caption()).color(kit.c.success.fg))
+            .child(
+                Button::new(t!("web.options.use"))
+                    .control_size(ControlSize::Large)
+                    .on_press(move |s: &mut App| s.choose_project(loader, project))
+                    .build(kit)
+                    .key(format!("use-{}", project.id))
+                    .label(t!("packs.textures.use", name = project.title)),
+            )
+    } else {
+        recommendations::download_button(kit, project, error.is_some(), move |s| {
+            s.choose_project(loader, project)
+        })
+    };
+    Entry {
+        image: ui.icon(project.id),
+        status,
+        error: error.map(|(_, error)| recommendations::failure(project, error)),
+    }
+}
+
 fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> El {
     let title = t!("view.textures.title");
     let pack_name = s.pack_name();
@@ -450,21 +544,37 @@ fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> El {
         .help(t!("view.textures.choose"))
         .expanded(s.texture_menu.is_open())
         .pressed(pack_name.is_some());
-    let trigger = pack_trigger(kit, button, narrow).key("toggle-textures");
+    let home = s.info.is_none();
+    let trigger = if home {
+        button
+            .icon(Icon::BoxMultiple.glyph())
+            .control_size(ControlSize::Large)
+            .trailing(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted))
+            .build(kit)
+            .key("open-textures")
+    } else {
+        pack_trigger(kit, button, narrow).key("toggle-textures")
+    };
     let mut menu = Menu::new("texture-picker")
         .label(title)
-        .placement(Placement::TopEnd)
-        .boundary(viewport::VIEWPORT)
         .max_width(288.0)
         .trigger(trigger)
         .open_state(&s.texture_menu, |s: &mut App| &mut s.texture_menu);
+    menu = if home {
+        menu.placement(Placement::BottomEnd)
+    } else {
+        menu.placement(Placement::TopEnd)
+            .boundary(viewport::VIEWPORT)
+    };
     if s.texture_menu.is_open() {
-        menu = menu.item(
-            MenuItem::new(t!("web.options.open_pack"))
-                .key("import-pack")
-                .icon(Icon::OpenFiles.glyph())
-                .on_select(pick(true)),
-        );
+        menu = menu
+            .item(
+                MenuItem::new(t!("web.options.open_pack"))
+                    .key("import-pack")
+                    .icon(Icon::OpenFiles.glyph())
+                    .on_select(pick(true)),
+            )
+            .item(recommended_item(Loader::Minecraft));
         if let Some(name) = pack_name {
             menu = menu.item(
                 MenuItem::new(t!("web.options.remove_pack"))
@@ -525,20 +635,25 @@ fn shader_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> toolba
                     .key("cancel-shader")
                     .on_select(App::cancel_shader),
             );
+            if can_start {
+                menu = menu.item(recommended_item(Loader::Iris));
+            }
         } else {
-            menu = menu.item(
-                MenuItem::new(t!("web.shaders.open"))
-                    .key("open-shader")
-                    .icon(Icon::OpenFiles.glyph())
-                    .aria_disabled(!can_start)
-                    .on_select(|s: &mut App| {
-                        if s.can_start_shader()
-                            && let Err(error) = io::pick_shader()
-                        {
-                            s.show_error(error, false);
-                        }
-                    }),
-            );
+            menu = menu
+                .item(
+                    MenuItem::new(t!("web.shaders.open"))
+                        .key("open-shader")
+                        .icon(Icon::OpenFiles.glyph())
+                        .aria_disabled(!can_start)
+                        .on_select(|s: &mut App| {
+                            if s.can_start_shader()
+                                && let Err(error) = io::pick_shader()
+                            {
+                                s.show_error(error, false);
+                            }
+                        }),
+                )
+                .item(recommended_item(Loader::Iris).aria_disabled(!can_start));
             if let Some(shader) = active {
                 menu = menu.item(
                     MenuItem::new(t!("web.shaders.remove"))
@@ -664,6 +779,41 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
                     s.retry_download()
                 }),
         ));
+    }
+    for (loader, progress_key, error_key) in [
+        (
+            Loader::Minecraft,
+            "texture-project-download",
+            "texture-project-error",
+        ),
+        (
+            Loader::Iris,
+            "shader-project-download",
+            "shader-project-error",
+        ),
+    ] {
+        if let Some((project, received, total)) = s.recommendations.download(loader) {
+            let title = t!("packs.download.downloading_name", name = project.title);
+            let toast = download(progress_key, &title, received, total);
+            region = region.toast(entry(toast.action(
+                kit,
+                t!("web.download.cancel"),
+                false,
+                move |s: &mut App, _| s.cancel_project(loader),
+            )));
+        } else if let Some((project, error)) = s.recommendations.error(loader) {
+            let message = recommendations::failure(project, error);
+            region = region.toast(entry(
+                alert(error_key, &message)
+                    .on_close(move |s: &mut App| s.dismiss_project_error(loader))
+                    .action(
+                        kit,
+                        t!("web.download.retry"),
+                        true,
+                        move |s: &mut App, _| s.retry_project(loader),
+                    ),
+            ));
+        }
     }
     if s.shader_pending() {
         let toast = match s.shaders.progress() {

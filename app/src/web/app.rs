@@ -263,6 +263,7 @@ pub(crate) struct App {
     pub(crate) download_error: Option<String>,
     pub(crate) notice: Option<Notice>,
     pub(crate) shader_size_warning: Option<String>,
+    resolution_dismissed: bool,
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
@@ -318,6 +319,7 @@ impl App {
             download_error: None,
             notice: None,
             shader_size_warning: None,
+            resolution_dismissed: false,
             capturing: false,
             gpu: GpuSlot::default(),
             loader: Loader::new(),
@@ -642,7 +644,7 @@ impl App {
     }
 
     pub(crate) fn reduced_shader_size(&self) -> Option<(u32, u32)> {
-        if self.active_shader()?.resolution_dismissed
+        if self.resolution_dismissed
             || self.camera.is_orthographic()
             || self.previous_view.is_some()
         {
@@ -658,9 +660,7 @@ impl App {
     }
 
     pub(crate) fn dismiss_resolution_warning(&mut self) {
-        if let Some(shader) = &mut self.active_shader {
-            shader.resolution_dismissed = true;
-        }
+        self.resolution_dismissed = true;
     }
 
     pub(crate) fn can_start_shader(&self) -> bool {
@@ -1101,11 +1101,13 @@ impl App {
                 }
             }
             None => {
-                if scene.pack_validated()
+                // A transient resize or device fallback is not a return to native resolution.
+                if self.resolution_dismissed
+                    && scene.pack_validated()
+                    && !scene.pack_settling()
                     && scene.pack_reduced_size().is_none()
-                    && let Some(shader) = &mut self.active_shader
                 {
-                    shader.resolution_dismissed = false;
+                    self.resolution_dismissed = false;
                 }
             }
         }
@@ -1353,6 +1355,7 @@ impl App {
         if let Some(shader) = self.staged_shader.take() {
             self.active_shader = Some(shader);
             if !self.restoring_shader {
+                self.resolution_dismissed = false;
                 self.camera.set_orthographic(false);
             }
             self.restoring_shader = false;

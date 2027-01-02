@@ -88,7 +88,6 @@ pub(crate) struct Compiled {
     pub(crate) values: Values,
     pub(crate) disabled: Vec<String>,
     pub(crate) warning_dismissed: bool,
-    pub(crate) resolution_dismissed: bool,
 }
 
 impl Compiled {
@@ -117,7 +116,6 @@ impl Compiled {
             values,
             disabled,
             warning_dismissed: false,
-            resolution_dismissed: false,
         };
         compiled.report_diagnostics();
         Ok(compiled)

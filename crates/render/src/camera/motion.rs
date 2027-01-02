@@ -56,6 +56,17 @@ impl Motion {
     fn distance(&self) -> f32 {
         self.from.distance * (self.to.distance / self.from.distance).powf(self.progress)
     }
+
+    /// How far the target has moved. A zoom keeps it in step with the distance, which holds the
+    /// point under the pointer still.
+    fn travel(&self) -> f32 {
+        let zoom = (self.to.distance / self.from.distance).ln();
+        if self.command == Command::Zoom && zoom != 0.0 {
+            (zoom * self.progress).exp_m1() / zoom.exp_m1()
+        } else {
+            self.progress
+        }
+    }
 }
 
 impl Camera {
@@ -105,12 +116,13 @@ impl Camera {
         }
         let t = GLIDE.eval(elapsed as f32);
         motion.progress = t;
+        let travel = f64::from(motion.travel());
         let pose = Pose {
             yaw: lerp_angle(motion.from.yaw, motion.to.yaw, t),
             pitch: lerp(motion.from.pitch, motion.to.pitch, t),
             target: std::array::from_fn(|axis| {
                 let start = motion.from.target[axis];
-                start + (motion.to.target[axis] - start) * f64::from(t)
+                start + (motion.to.target[axis] - start) * travel
             }),
             distance: motion.distance(),
         };
@@ -178,7 +190,7 @@ fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        Preset,
+        Preset, offset,
         tests::{assert_vec_near, model_camera},
     };
     use super::*;
@@ -203,6 +215,56 @@ mod tests {
         camera.animate_zoom(2.0, 1.0);
         camera.settle_motion();
         assert!((camera.distance - initial).abs() < 1e-5);
+    }
+
+    #[test]
+    fn zoom_holds_the_point_under_the_pointer_throughout_the_glide() {
+        for orthographic in [false, true] {
+            let mut camera = model_camera();
+            camera.resize(800.0, 600.0);
+            camera.set_orthographic(orthographic);
+            let pointer = [700.0, 450.0];
+            let (start, direction) = camera.ray(pointer);
+            let hit = offset(start, direction, camera.distance);
+            let point = hit.map(|x| x as f32);
+            let expected = camera.project(point);
+            // The second notch arrives while the first still glides.
+            for (factor, now) in [(0.7, 0.0), (0.5, 0.1)] {
+                let from = camera.begin_zoom();
+                camera.zoom_at(factor, pointer, Some(hit));
+                camera.animate_zoom_from(from, now);
+                for step in [0.02, 0.05, 0.1] {
+                    assert!(camera.advance(now + step));
+                    assert!(camera.is_animating());
+                    let shown = camera.project(point);
+                    for axis in 0..2 {
+                        assert!(
+                            (shown[axis] - expected[axis]).abs() < 1e-3,
+                            "{orthographic} {step}: {shown:?} instead of {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_load_finds_out_does_not_cancel_a_zoom() {
+        let mut camera = model_camera();
+        let mut expected = camera.clone();
+        expected.zoom(0.5);
+        camera.animate_zoom(0.5, 0.0);
+        camera.update_model_bounds([-4.0; 3], [4.0; 3]);
+        camera.advance(ZOOM_DURATION);
+        assert_pose_eq(camera.pose(), expected.pose());
+
+        camera.set_world([0.0, 64.0, 0.0], 384.0, true);
+        let distance = camera.distance;
+        camera.animate_zoom(0.5, 0.0);
+        camera.set_home_height(80.0, true);
+        camera.advance(ZOOM_DURATION);
+        assert_eq!(camera.target[1], 80.0);
+        assert!((camera.distance / distance - 0.5).abs() < 1e-5);
     }
 
     #[test]

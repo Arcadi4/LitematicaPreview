@@ -82,6 +82,7 @@ impl Camera {
             world.home[1] = y;
             world.grounded = true;
             if initial {
+                self.settle_motion();
                 self.target[1] = y;
             }
         }

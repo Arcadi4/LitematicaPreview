@@ -159,7 +159,6 @@ impl Camera {
 
     /// Updates final geometry bounds without moving the world-space eye or target.
     pub fn update_model_bounds(&mut self, min: Vec3, max: Vec3) {
-        self.motion = None;
         let centre = std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5);
         self.centre = centre;
         self.minimum = sub3(min, centre);

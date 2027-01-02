@@ -197,7 +197,7 @@ impl App {
         }
     }
 
-    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
+    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent, tx: &mut Tx) {
         let sign = self.scroll_sign() as f32;
         if self.spectator {
             let steps = flight_steps(wheel);
@@ -217,7 +217,18 @@ impl App {
                 GesturePhase::Ended => *self.drag_previous() = [0.0; 2],
             }
         } else {
+            let from = if wheel.notch && !wheel.momentum && !self.reduced_motion() {
+                self.camera_mut().map(Camera::begin_zoom)
+            } else {
+                None
+            };
             self.zoom_at([wheel.x, wheel.y], Camera::wheel_factor(-wheel.dy * sign));
+            if let Some(from) = from
+                && let Some(camera) = self.camera_mut()
+            {
+                camera.animate_zoom_from(from, tx.clock());
+                motion::next_frame(tx);
+            }
         }
     }
 }
@@ -343,8 +354,8 @@ pub(crate) fn stage(spectator: bool) -> El {
         .h_full()
         .min_h(0.0)
         // The viewport and this parent share an origin. Rail controls get first refusal.
-        .on_wheel(|s: &mut App, wheel, _| {
-            s.wheel_camera(&wheel);
+        .on_wheel(|s: &mut App, wheel, tx| {
+            s.wheel_camera(&wheel, tx);
             true
         })
         .child(model)

@@ -299,6 +299,18 @@ async function shaders(page) {
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
   const shaded = await frame(page, "Shader turned the cottage magenta", before, tinted);
 
+  // A failed pack retires its worker. Exercise recovery on the same compiler
+  // instance, as required when a pack still has more stages to translate.
+  const worker = page.workers().find(worker => worker.url().endsWith("/shader-worker.js"));
+  assert.ok(worker, "expected the active shader worker");
+  await assert.rejects(
+    worker.evaluate(() => globalThis.lpCompile(1, "#version 450\nvoid main() { float x = ; }")),
+    /syntax error/i,
+  );
+  const magic = await worker.evaluate(() =>
+    globalThis.lpCompile(2, "#version 450\nlayout(local_size_x = 1) in;\nvoid main() {}")[0]);
+  assert.equal(magic, 0x07230203, "expected SPIR-V after a shader syntax error");
+
   const replacement = await choose();
   await replacement.setFiles(shaderPack("broken.zip", "unknownPigment"));
   await alert(page).waitFor({ state: "attached" });

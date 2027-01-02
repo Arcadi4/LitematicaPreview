@@ -9,7 +9,7 @@ use litematica_shaderpack::pack::{self, Pack, Request};
 use litematica_shaderpack::source::World;
 use litematica_shaderpack::translate::Backend;
 use litematica_shaderpack::types::PackError;
-use rune::{Align, El, Tx, col, icon, row, text};
+use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Callout, Collapsible, ControlSize, Dialog, IconButton,
     IconButtonVariant, Kit, Menu, MenuItem, RadioItem, RadioSurface, Select, SelectOption,
@@ -17,16 +17,13 @@ use rune_kit::{
 };
 use uuid::Uuid;
 
-use crate::app::{App, Page, Preview};
+use crate::app::{App, Page};
 use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind, PackUi};
-use crate::preference_controls::{
-    SLIDER_WIDTH, TIME_DRAG_STEP, TIME_KEY_STEP, group, note, setting, time_label, with_readout,
-    world_time_description,
-};
-use crate::preferences::{MAX_SHADER_TIME, WorldSettings};
+use crate::preference_controls::{SLIDER_WIDTH, group, note, setting, time_label, with_readout};
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
+use crate::viewer_ui::lighting::Clock;
 use crate::viewer_ui::replace;
 use crate::viewer_ui::shader::{label, plain, translation};
 
@@ -87,8 +84,6 @@ pub(crate) struct ShaderUi {
     choosing: Option<String>,
     /// The option slider under the pointer and the index it shows.
     sliding: Option<(String, usize)>,
-    /// Time before a drag, so returning to it (including Escape) does not queue a save.
-    time_start: Option<u32>,
     /// Counts loads. A load of an older generation is cancelled and its result ignored.
     generation: Arc<AtomicU64>,
     /// When changed options load, on the clock of [`App::poll`].
@@ -673,7 +668,7 @@ fn removal_dialog(s: &App, kit: &Kit, pack: &ShaderPack, layers: &mut Vec<El>) {
         )
         .child(row().grow(1.0))
         .child(
-            Button::new(t!("shaders.cancel"))
+            Button::new(t!("view.loading.cancel"))
                 .on_press(cancel)
                 .build(kit)
                 .key("cancel-remove-shader")
@@ -800,117 +795,6 @@ fn preview_lighting(s: &App, kit: &Kit) -> Option<El> {
             .build(kit)
             .key("shader-projection"),
     )
-}
-
-#[derive(Clone, Copy)]
-enum Clock {
-    Shader,
-    World,
-}
-
-impl Clock {
-    fn minute(self, s: &App) -> u32 {
-        match self {
-            Self::Shader => s.preferences.shader_time,
-            Self::World => s.preferences.world.sun_minute,
-        }
-    }
-
-    fn change(self, s: &mut App, minute: u32, done: bool) {
-        let previous = self.minute(s);
-        if minute != previous {
-            match self {
-                Self::Shader => s.preferences.set_shader_time(minute),
-                Self::World => s.preferences.world.sun_minute = minute,
-            }
-            s.request_frame();
-        }
-        if done {
-            // Rune commits the exact starting value on cancellation, even off the drag grid.
-            if s.shader_ui.time_start.take().unwrap_or(previous) != minute {
-                s.save_preferences();
-            }
-        } else {
-            s.shader_ui.time_start.get_or_insert(previous);
-        }
-    }
-
-    fn slider(self, s: &App, kit: &Kit, preview_width: Option<f32>) -> El {
-        let (first, last, description) = match self {
-            Self::Shader => (0, MAX_SHADER_TIME, t!("shaders.time_description")),
-            Self::World => (
-                WorldSettings::MIN_SUN_MINUTE,
-                WorldSettings::MAX_SUN_MINUTE,
-                world_time_description(),
-            ),
-        };
-        let minute = self.minute(s);
-        let (key, width, size, time) = match preview_width {
-            Some(width) => (
-                "preview-time",
-                width,
-                ControlSize::Small,
-                format!("{:02}:{:02}", minute / 60, minute % 60),
-            ),
-            None => (
-                "shader-time",
-                SLIDER_WIDTH,
-                ControlSize::Regular,
-                format!("{}:{:02}", minute / 60, minute % 60),
-            ),
-        };
-        let slider = Slider::new(key, minute as f32)
-            .range(first as f32..=last as f32)
-            .step(TIME_DRAG_STEP as f32)
-            .keyboard_step(TIME_KEY_STEP as f32)
-            .label(time_label())
-            .hide_label()
-            .value_text(time.as_str())
-            .width(width)
-            .control_size(size)
-            .on_change(move |s: &mut App, minute, done| self.change(s, minute as u32, done))
-            .build(kit)
-            .description(description);
-        if preview_width.is_none() {
-            return with_readout(kit, slider, &time);
-        }
-        // Switching between clocks must cancel a held drag rather than retarget it.
-        row()
-            .key(match self {
-                Self::Shader => "shader-clock",
-                Self::World => "world-clock",
-            })
-            .gap(6.0)
-            .center_y()
-            .child(slider)
-            .child(
-                text(time)
-                    .key("readout")
-                    .w(40.0)
-                    .align(Align::End)
-                    .font(kit.ty.small.features("'tnum' 1"))
-                    .color(kit.c.text_base)
-                    .a11y_hidden(),
-            )
-    }
-}
-
-pub(crate) fn preview_time(s: &App, kit: &Kit, width: f32) -> Option<El> {
-    s.active_tab()?;
-    if s.spectator
-        || !matches!(s.preview, Preview::Ready(_))
-        || s.shader_world() != World::Overworld
-    {
-        return None;
-    }
-    let clock = if s.world_sun().is_some() {
-        Clock::World
-    } else if s.pack_lights_view() {
-        Clock::Shader
-    } else {
-        return None;
-    };
-    Some(clock.slider(s, kit, Some(width)))
 }
 
 fn time_of_day(s: &App, kit: &Kit) -> El {
@@ -1250,7 +1134,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
-    use crate::app::Tab;
+    use crate::app::{Preview, Tab};
     use crate::preview::Metadata;
     use crate::render::camera::Camera;
     use crate::source::Source;
@@ -1655,7 +1539,7 @@ mod tests {
         let mut fixture = dimensions();
         let app = &mut fixture.app;
         let kit = Kit::neutral(true);
-        let visible = |app: &App| preview_time(app, &kit, 100.0).is_some();
+        let visible = |app: &App| crate::view::time_controls(app, &kit).is_some();
         app.active = Some(0);
         assert!(!visible(app));
         app.preview = preview();

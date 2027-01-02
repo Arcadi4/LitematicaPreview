@@ -96,8 +96,6 @@ type IconReplies = Vec<(&'static str, Vec<u8>)>;
 
 #[derive(Default)]
 pub(crate) struct Recommendations {
-    pub(crate) open: Option<Loader>,
-    pub(crate) confirming_delete: Option<&'static Project>,
     deletions: Vec<Deletion>,
     icons: HashMap<&'static str, Image>,
     images: Option<ImageCache>,
@@ -112,11 +110,7 @@ impl Recommendations {
     }
 
     pub(crate) fn open(&mut self, loader: Loader, wake: &Waker) {
-        if self.open == Some(loader) {
-            return;
-        }
         self.close();
-        self.open = Some(loader);
         if matches!(self.library, Library::Unopened) {
             let reply = Rc::new(RefCell::new(None));
             self.library = Library::Loading(Rc::clone(&reply));
@@ -165,8 +159,6 @@ impl Recommendations {
     }
 
     pub(crate) fn close(&mut self) {
-        self.open = None;
-        self.confirming_delete = None;
         self.icon_request = None;
     }
 
@@ -224,10 +216,7 @@ impl Recommendations {
         self.deletions.iter().any(|delete| delete.id == project.id)
     }
 
-    pub(crate) fn delete_confirmed(&mut self, wake: &Waker) {
-        let Some(project) = self.confirming_delete.take() else {
-            return;
-        };
+    pub(crate) fn delete_confirmed(&mut self, project: &'static Project, wake: &Waker) {
         let Library::Ready(packs) = &mut self.library else {
             return;
         };

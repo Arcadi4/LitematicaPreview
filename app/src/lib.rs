@@ -23,8 +23,6 @@ pub mod update;
 
 #[cfg_attr(target_arch = "wasm32", path = "web/app.rs")]
 mod app;
-#[cfg(any(target_arch = "wasm32", test))]
-mod collection;
 mod compositor;
 #[cfg(not(target_arch = "wasm32"))]
 mod diorama;
@@ -68,6 +66,9 @@ pub(crate) mod viewport;
 mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "web/collection.rs"]
+mod web_collection;
 #[cfg_attr(target_arch = "wasm32", path = "web/world.rs")]
 mod world;
 

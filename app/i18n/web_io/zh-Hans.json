@@ -6,6 +6,7 @@
   "web_io.picker.unavailable": "文件选择器不可用。",
   "web_io.file.read": "无法读取“{{name}}”。请重新选择文件。",
   "web_io.file.unsupported": "未找到支持的文件。请选择投影文件（{{extensions}}）、文件夹、压缩包或 .zip 格式的材质包或光影包。",
+  "web_io.file.incomplete": "文件列表不完整。部分文件夹无法读取，或所选内容超出了浏览器的限制。",
   "web_io.archive.limit": "所选内容超过了浏览器的大小、文件数量或解压时长限制。请减少文件数量或选择较小的文件。",
   "web_io.archive.encrypted": "不支持加密的压缩包。请先解压文件。",
   "web_io.archive.packs": "每次最多只能选择一个材质包和一个光影包。",

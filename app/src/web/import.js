@@ -16,6 +16,7 @@ export function listenDrops(open) {
 }
 
 export async function discover(inputs, extensions, archives, limit, signal) {
-  const { collect } = await import(new URL("archive/archive.js", document.baseURI));
+  const { collect } = await import(new URL("archive/archive.js", document.baseURI))
+    .catch(() => { throw "decoder"; });
   return collect(inputs, extensions.split(","), archives.split(","), limit, signal);
 }

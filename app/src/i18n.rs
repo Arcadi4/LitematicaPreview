@@ -51,7 +51,16 @@ impl Language {
             let locale = self.resolve(translator, Vec::new);
             translator.set_locale(locale);
             #[cfg(not(test))]
-            rune::text::set_language(Some(translator.locales()[locale].tag()));
+            {
+                let tag = translator.locales()[locale].tag();
+                rune::text::set_language(Some(tag));
+                rune::labels::set_locale(tag);
+                let close = translator.text(key("view.close"));
+                rune::set_labels(move |label| match label {
+                    rune::Label::Close => Some(close.to_owned()),
+                    _ => None,
+                });
+            }
         });
     }
 }

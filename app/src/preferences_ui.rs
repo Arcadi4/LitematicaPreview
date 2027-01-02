@@ -17,20 +17,22 @@ use rune::{
 };
 use rune_kit::headless::{RadioGroup, RadioItem};
 use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
 use crate::app::App;
+use crate::i18n::Language;
 use crate::icons::Icon;
 use crate::preference_controls::{
-    TIME_DRAG_STEP, TIME_KEY_STEP, camera, copy, group, language, note, render_distance_setting,
-    setting, setting_row, theme, time_label, toggle_setting, world_time_description,
+    TIME_DRAG_STEP, TIME_KEY_STEP, camera, choice, copy, group, note, render_distance_setting,
+    setting, setting_row, time_label, toggle_setting, world_time_description,
 };
 use crate::preferences::{
-    Action, Conflict, KeyChord, Mode, WorldBackground, WorldSettings, key_chord,
-    key_chord_from_physical,
+    Action, Conflict, KeyChord, Mode, Preferences, Theme, WorldBackground, WorldSettings,
+    key_chord, key_chord_from_physical,
 };
 use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
+use crate::viewer_ui::confirm::Confirm;
 use crate::viewer_ui::replace;
 
 /// The widest a section's column grows, its side padding included.
@@ -128,35 +130,6 @@ pub fn sidebar(s: &App, k: &Kit, footer: El) -> El {
     sidebar.footer(reset).footer(footer).build(k)
 }
 
-fn reset_dialog(k: &Kit, layers: &mut Vec<El>) {
-    let cancel = |s: &mut App| s.reset_confirming = false;
-    let actions = row()
-        .gap(8.0)
-        .child(
-            Button::new(t!("preferences.reset.cancel"))
-                .on_press(cancel)
-                .build(k)
-                .key("cancel-reset-settings")
-                .autofocus(),
-        )
-        .child(
-            Button::new(t!("preferences.reset.confirm"))
-                .variant(ButtonVariant::Danger)
-                .on_press(reset_all)
-                .build(k)
-                .key("confirm-reset-settings"),
-        );
-    Dialog::alert("reset-all", t!("preferences.reset.title"))
-        .open(true)
-        .description(t!("preferences.reset.description"))
-        .fit()
-        .close_button(false)
-        .focus_return("reset-settings")
-        .on_close(cancel)
-        .footer(actions)
-        .build(k, layers);
-}
-
 fn reset_all(s: &mut App) {
     s.preferences.reset();
     s.apply_language();
@@ -172,7 +145,12 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let mut layers = Vec::new();
     if s.reset_confirming {
-        reset_dialog(k, &mut layers);
+        Confirm::reset(t!("preferences.reset.description")).show(
+            k,
+            &mut layers,
+            |s| s.reset_confirming = false,
+            reset_all,
+        );
     }
     rune_kit::root(section(s, k), layers).key("preferences-body")
 }
@@ -262,6 +240,40 @@ fn appearance(s: &App, k: &Kit) -> El {
                 .items_center()
                 .child(footer),
         )
+}
+
+fn theme(s: &App, k: &Kit) -> El {
+    choice(
+        k,
+        "theme",
+        t!("preferences.appearance.theme"),
+        s.preferences.theme,
+        [
+            (t!("preferences.appearance.system"), Theme::System),
+            (t!("preferences.appearance.light"), Theme::Light),
+            (t!("preferences.appearance.dark"), Theme::Dark),
+        ],
+        Preferences::set_theme,
+    )
+    .description(t!("preferences.appearance.theme_description"))
+}
+
+fn language(s: &App, k: &Kit) -> El {
+    choice(
+        k,
+        "language",
+        t!("preferences.appearance.language"),
+        s.preferences.language,
+        [
+            (t!("preferences.appearance.system"), Language::System),
+            (t!("preferences.appearance.english"), Language::English),
+            (
+                t!("preferences.appearance.simplified_chinese"),
+                Language::SimplifiedChinese,
+            ),
+        ],
+        |p, language| p.language = language,
+    )
 }
 
 fn library(s: &App, k: &Kit) -> El {
@@ -1240,11 +1252,8 @@ fn update_status(s: &App, k: &Kit) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::Language;
     use crate::preference_controls::SLIDER_WIDTH;
-    use crate::preferences::{
-        HoldKey, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_SENSITIVITY, Preferences, Theme,
-    };
+    use crate::preferences::{HoldKey, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_SENSITIVITY};
 
     fn test_app() -> App {
         let mut app = App::new();
@@ -1618,7 +1627,7 @@ mod tests {
             assert_eq!(saved(&runtime), background);
         }
 
-        for key in ["reset-settings", "confirm-reset-settings"] {
+        for key in ["reset-settings", "confirm-action"] {
             let (x, y) = runtime.find(key).expect("reset action is in view");
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);

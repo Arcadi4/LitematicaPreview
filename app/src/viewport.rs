@@ -20,6 +20,7 @@ pub(crate) const OVERLAY_PADDING: f32 = 4.0;
 
 /// Hosts select the active camera. Streamed terrain can also anchor gestures to a picked point.
 pub(crate) trait Viewport {
+    fn camera(&self) -> Option<&Camera>;
     fn camera_mut(&mut self) -> Option<&mut Camera>;
     fn preferences(&self) -> &Preferences;
     fn drag_previous(&mut self) -> &mut [f32; 2];
@@ -100,20 +101,12 @@ fn flight_steps(wheel: &WheelEvent) -> f32 {
 
 impl App {
     fn world_camera(&self) -> Option<&Camera> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let camera = &self.active_tab()?.camera;
-        #[cfg(target_arch = "wasm32")]
-        let camera = &self.camera;
-        camera.is_world().then_some(camera)
+        self.camera().filter(|camera| camera.is_world())
     }
 
     fn start_drag(&mut self, point: [f32; 2], panning: bool) {
         *self.drag_previous() = point;
         if self.spectator {
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if !self.streaming() {
             return;
         }
         let Some(camera) = self.world_camera() else {

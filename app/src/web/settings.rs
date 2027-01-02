@@ -1,45 +1,25 @@
 //! Browser preferences use the same controls as desktop, without its live preview panes.
 
-use rune::{Cx, El, ScrollSpec, col, row};
+use rune::{Cx, El, ScrollSpec, col};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 
-use crate::app::App;
+use crate::app::{App, Modal};
 use crate::icons::Icon;
 use crate::preference_controls::{
-    TIME_DRAG_STEP, TIME_KEY_STEP, camera, change, choice, group, language, note,
-    render_distance_setting, setting, slide, slider, theme, time_label, toggle_setting,
-    with_readout, world_time_description,
+    TIME_DRAG_STEP, TIME_KEY_STEP, camera, choice, group, note, render_distance_setting, setting,
+    slide, slider, time_label, toggle_setting, with_readout, world_time_description,
 };
 use crate::preferences::{Preferences, WorldBackground, WorldSettings};
 use crate::render::scene::ColumnTransition;
+use crate::viewer_ui::confirm::Confirm;
 
-#[derive(Default, PartialEq, Eq)]
-pub(crate) enum State {
-    #[default]
-    Closed,
-    Open,
-    ConfirmReset,
+fn open(s: &mut App) {
+    s.modal = Some(Modal::Settings {
+        confirm_reset: false,
+    });
 }
 
-impl State {
-    pub(crate) fn is_open(&self) -> bool {
-        *self != Self::Closed
-    }
-
-    pub(crate) fn close(&mut self) {
-        *self = Self::Closed;
-    }
-
-    pub(crate) fn escape(&mut self) {
-        if *self == Self::ConfirmReset {
-            *self = Self::Open;
-        } else {
-            self.close();
-        }
-    }
-}
-
-pub(crate) fn trigger(s: &App, kit: &Kit, _layers: &mut Vec<El>) -> El {
+pub(crate) fn trigger(s: &App, kit: &Kit) -> El {
     IconButton::new(Icon::Settings.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(if s.info.is_some() {
@@ -49,16 +29,16 @@ pub(crate) fn trigger(s: &App, kit: &Kit, _layers: &mut Vec<El>) -> El {
         })
         .label(t!("view.preferences"))
         .help(t!("view.open_preferences"))
-        .expanded(s.settings.is_open())
-        .on_press(|s: &mut App| s.settings = State::Open)
+        .expanded(matches!(s.modal, Some(Modal::Settings { .. })))
+        .on_press(open)
         .build(kit)
         .key("settings-trigger")
 }
 
 pub(crate) fn dialog(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) {
-    if !s.settings.is_open() {
+    let Some(Modal::Settings { confirm_reset }) = s.modal else {
         return;
-    }
+    };
     // Leave room for the distance slider and its readout even at 320 points.
     let narrow = cx.window_width() < 400.0;
     let body = col()
@@ -74,9 +54,8 @@ pub(crate) fn dialog(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) {
             col()
                 .w_full()
                 .gap(20.0)
-                .px(if narrow { 6.0 } else { 16.0 })
+                .px(if narrow { 2.0 } else { 16.0 })
                 .pb(16.0)
-                .child(appearance(s, kit))
                 .child(camera(s, kit, t!("preferences.section.controls")))
                 .child(world(s, kit))
                 .child(projections(s, kit))
@@ -84,7 +63,11 @@ pub(crate) fn dialog(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) {
                     Button::new(t!("preferences.reset.all"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Large)
-                        .on_press(|s: &mut App| s.settings = State::ConfirmReset)
+                        .on_press(|s: &mut App| {
+                            s.modal = Some(Modal::Settings {
+                                confirm_reset: true,
+                            });
+                        })
                         .build(kit)
                         .key("reset-settings"),
                 ),
@@ -95,70 +78,15 @@ pub(crate) fn dialog(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) {
         .height(640.0)
         .layer_margin(if narrow { 4.0 } else { 16.0 })
         .focus_return("settings-trigger")
-        .close_label(t!("web_settings.close"))
-        .on_close(|s: &mut App| s.settings.close())
+        .on_close(App::close_modal)
         .child(kit.scroll_bar(body))
         .build(kit, layers);
-    if s.settings == State::ConfirmReset {
-        reset_dialog(kit, layers);
+    if confirm_reset {
+        Confirm::reset(t!("web_settings.reset_description")).show(kit, layers, open, |s| {
+            open(s);
+            s.edit_preferences(true, |p| *p = Preferences::default());
+        });
     }
-}
-
-fn reset_dialog(kit: &Kit, layers: &mut Vec<El>) {
-    let cancel = |s: &mut App| s.settings.escape();
-    let actions = row()
-        .gap(8.0)
-        .child(
-            Button::new(t!("preferences.reset.cancel"))
-                .on_press(cancel)
-                .build(kit)
-                .key("cancel-reset-settings")
-                .autofocus(),
-        )
-        .child(
-            Button::new(t!("preferences.reset.confirm"))
-                .variant(ButtonVariant::Danger)
-                .on_press(|s: &mut App| {
-                    s.settings = State::Open;
-                    s.apply_preferences(Preferences::default());
-                })
-                .build(kit)
-                .key("confirm-reset-settings"),
-        );
-    Dialog::alert("reset-all", t!("preferences.reset.title"))
-        .open(true)
-        .description(t!("web_settings.reset_description"))
-        .fit()
-        .close_button(false)
-        .focus_return("reset-settings")
-        .on_close(cancel)
-        .footer(actions)
-        .build(kit, layers);
-}
-
-fn appearance(s: &App, kit: &Kit) -> El {
-    group(
-        kit,
-        "appearance",
-        Some(t!("preferences.section.appearance")),
-        vec![
-            setting(
-                kit,
-                "theme",
-                t!("preferences.appearance.theme"),
-                None,
-                theme(s, kit),
-            ),
-            setting(
-                kit,
-                "language",
-                t!("preferences.appearance.language"),
-                None,
-                language(s, kit),
-            ),
-        ],
-        None,
-    )
 }
 
 fn projections(s: &App, kit: &Kit) -> El {
@@ -207,7 +135,7 @@ fn world(s: &App, kit: &Kit) -> El {
         t!("preferences.world.enable"),
         t!("preferences.world.enable_description"),
         world.enabled,
-        |s| change(s, true, |p| p.set_world_enabled(!p.world.enabled)),
+        |s| s.edit_preferences(true, |p| p.set_world_enabled(!p.world.enabled)),
     )];
     if world.enabled {
         rows.extend([
@@ -218,7 +146,7 @@ fn world(s: &App, kit: &Kit) -> El {
                 t!("preferences.world.fog"),
                 t!("preferences.world.fog_description"),
                 world.fog,
-                |s| change(s, true, |p| p.world.fog = !p.world.fog),
+                |s| s.edit_preferences(true, |p| p.world.fog = !p.world.fog),
             ),
             toggle_setting(
                 kit,
@@ -226,7 +154,7 @@ fn world(s: &App, kit: &Kit) -> El {
                 t!("view.options.highlight_cut"),
                 t!("web_settings.highlight_cut"),
                 world.highlight_cut,
-                |s| change(s, true, |p| p.world.highlight_cut = !p.world.highlight_cut),
+                |s| s.edit_preferences(true, |p| p.world.highlight_cut = !p.world.highlight_cut),
             ),
             time(kit, world.sun_minute),
             background(kit, world.background),

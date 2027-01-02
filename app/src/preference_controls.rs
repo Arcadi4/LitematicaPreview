@@ -4,18 +4,12 @@ use rune::{Align, El, col, el, row, text};
 use rune_kit::{ControlSize, Divider, Kit, SegmentedControl, Slider, Switch};
 
 use crate::app::App;
-use crate::i18n::Language;
 use crate::preferences::{
-    MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY, Preferences, Theme,
-    WorldSettings,
+    MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY, Preferences, WorldSettings,
 };
 
 /// Group titles and notes share the rows' text inset.
-const ROW_INSET: f32 = if cfg!(target_arch = "wasm32") {
-    10.0
-} else {
-    14.0
-};
+const ROW_INSET: f32 = 14.0;
 /// A slider's track length, knob included.
 pub(crate) const SLIDER_WIDTH: f32 = 168.0;
 pub(crate) const TIME_KEY_STEP: i32 = 15;
@@ -29,29 +23,7 @@ pub(crate) fn world_time_description() -> &'static str {
     t!("preferences.world.time_description")
 }
 
-/// Desktop sliders preview in place and queue a save on release (or cancellation).
-#[cfg(not(target_arch = "wasm32"))]
-fn change(s: &mut App, done: bool, edit: impl FnOnce(&mut Preferences)) {
-    let language = s.preferences.language;
-    edit(&mut s.preferences);
-    if s.preferences.language != language {
-        s.apply_language();
-    }
-    if done {
-        s.save_preferences();
-    }
-}
-
-/// The browser compares old and new preferences to update the current view and collection.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn change(s: &mut App, _done: bool, edit: impl FnOnce(&mut Preferences)) {
-    let mut next = s.preferences.clone();
-    edit(&mut next);
-    s.apply_preferences(next);
-}
-
-/// Snapped slider positions can repeat across many pointer moves. Only desktop needs
-/// the final callback when the value is unchanged, to commit the live preview.
+/// Skip repeated snapped positions, but always commit the final preview.
 pub(crate) fn slide<T: PartialEq>(
     s: &mut App,
     done: bool,
@@ -59,8 +31,8 @@ pub(crate) fn slide<T: PartialEq>(
     value: T,
     set: fn(&mut Preferences, T),
 ) {
-    if current != value || (done && cfg!(not(target_arch = "wasm32"))) {
-        change(s, done, |p| set(p, value));
+    if done || current != value {
+        s.edit_preferences(done, |p| set(p, value));
     }
 }
 
@@ -210,44 +182,10 @@ pub(crate) fn choice<T: Copy + PartialEq + 'static, const N: usize>(
         .width(Some(264.0))
         .on_pick(move |s: &mut App, index, _| {
             if Some(index) != selected {
-                change(s, true, |next| set(next, values[index]));
+                s.edit_preferences(true, |next| set(next, values[index]));
             }
         })
         .build(k)
-}
-
-pub(crate) fn theme(s: &App, k: &Kit) -> El {
-    choice(
-        k,
-        "theme",
-        t!("preferences.appearance.theme"),
-        s.preferences.theme,
-        [
-            (t!("preferences.appearance.system"), Theme::System),
-            (t!("preferences.appearance.light"), Theme::Light),
-            (t!("preferences.appearance.dark"), Theme::Dark),
-        ],
-        Preferences::set_theme,
-    )
-    .description(t!("preferences.appearance.theme_description"))
-}
-
-pub(crate) fn language(s: &App, k: &Kit) -> El {
-    choice(
-        k,
-        "language",
-        t!("preferences.appearance.language"),
-        s.preferences.language,
-        [
-            (t!("preferences.appearance.system"), Language::System),
-            (t!("preferences.appearance.english"), Language::English),
-            (
-                t!("preferences.appearance.simplified_chinese"),
-                Language::SimplifiedChinese,
-            ),
-        ],
-        |p, language| p.language = language,
-    )
 }
 
 pub(crate) fn camera(s: &App, k: &Kit, title: &str) -> El {
@@ -257,7 +195,7 @@ pub(crate) fn camera(s: &App, k: &Kit, title: &str) -> El {
         t!("preferences.controls.invert_mouse"),
         t!("preferences.controls.invert_mouse_description"),
         s.preferences.invert_mouse,
-        |s| change(s, true, |p| p.set_invert_mouse(!p.invert_mouse)),
+        |s| s.edit_preferences(true, |p| p.set_invert_mouse(!p.invert_mouse)),
     );
     let invert_scroll = toggle_setting(
         k,
@@ -265,7 +203,7 @@ pub(crate) fn camera(s: &App, k: &Kit, title: &str) -> El {
         t!("preferences.controls.invert_scroll"),
         t!("preferences.controls.invert_scroll_description"),
         s.preferences.invert_scroll,
-        |s| change(s, true, |p| p.set_invert_scroll(!p.invert_scroll)),
+        |s| s.edit_preferences(true, |p| p.set_invert_scroll(!p.invert_scroll)),
     );
     group(
         k,
@@ -388,12 +326,12 @@ pub(crate) fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
         .range_value(f64::from(distance), f64::from(MIN), f64::from(MAX))
         .range_step(1.0)
         .on_step(|s: &mut App, steps, _| {
-            change(s, true, |p| {
+            s.edit_preferences(true, |p| {
                 p.set_world_distance(p.world.render_distance.saturating_add_signed(steps));
             });
         })
         .on_set_value(|s: &mut App, value, _| {
-            change(s, true, |p| p.set_world_distance(value.round() as u32));
+            s.edit_preferences(true, |p| p.set_world_distance(value.round() as u32));
         });
     setting(
         k,

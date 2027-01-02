@@ -496,6 +496,8 @@ pub(crate) struct App {
     pub(crate) shader_pack: Option<Arc<Pack>>,
     pub(crate) shader_status: ShaderStatus,
     pub(crate) shader_ui: ShaderUi,
+    /// Time before a drag, so returning to it (including Escape) does not queue a save.
+    pub(crate) time_start: Option<u32>,
     pub(crate) choosing: bool,
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
@@ -639,6 +641,7 @@ impl App {
             shader_pack: None,
             shader_status: ShaderStatus::default(),
             shader_ui: ShaderUi::default(),
+            time_start: None,
             choosing: false,
             dropping: false,
             spectator: false,
@@ -931,6 +934,10 @@ impl Viewport for App {
         if let Some(tab) = self.active_tab_mut() {
             tab.camera.set_orthographic(orthographic);
         }
+    }
+
+    fn camera(&self) -> Option<&Camera> {
+        self.active_tab().map(|tab| &tab.camera)
     }
 
     fn camera_mut(&mut self) -> Option<&mut Camera> {
@@ -2465,9 +2472,9 @@ impl App {
         self.reground();
     }
 
-    pub(crate) fn toggle_highlight_cut(&mut self) {
-        self.preferences.world.highlight_cut ^= true;
-        self.save_preferences();
+    /// The compositor reads the live clock from preferences on the next frame.
+    pub(crate) fn refresh_lighting(&self) {
+        self.request_frame();
     }
 
     pub(crate) fn set_save_previews(&mut self, enabled: bool) {
@@ -2476,7 +2483,6 @@ impl App {
         }
         self.preferences.set_world_enabled(enabled);
         self.save_preferences();
-        self.request_frame();
     }
 
     pub(crate) fn rail(&self) -> Option<Rail> {
@@ -2575,6 +2581,7 @@ impl App {
             if self.streamer.is_some() || active.is_some() {
                 self.begin_preview();
             }
+            self.request_frame();
         }
     }
 
@@ -2587,6 +2594,17 @@ impl App {
             let first = |world: &World| worlds.insert(world.clone());
             Some(tab.id) == active || tab.world.as_ref().is_none_or(first)
         });
+    }
+
+    pub(crate) fn edit_preferences(&mut self, done: bool, edit: impl FnOnce(&mut Preferences)) {
+        let language = self.preferences.language;
+        edit(&mut self.preferences);
+        if self.preferences.language != language {
+            self.apply_language();
+        }
+        if done {
+            self.save_preferences();
+        }
     }
 
     pub(crate) fn save_preferences(&mut self) {

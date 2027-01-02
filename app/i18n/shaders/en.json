@@ -16,7 +16,6 @@
   "shaders.pack": "Shader pack",
   "shaders.copy_path": "Copy Path",
   "shaders.copy_path_label": "Copy installed ZIP path",
-  "shaders.cancel": "Cancel",
   "shaders.remove": "Remove",
   "shaders.remove_download": "This deletes the downloaded ZIP and its saved settings. Back up the ZIP first to keep a copy.",
   "shaders.remove_copy": "This deletes the installed copy of the ZIP and its saved settings. Your original ZIP is unchanged.",

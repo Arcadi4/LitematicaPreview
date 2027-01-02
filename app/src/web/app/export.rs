@@ -12,7 +12,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{ClipboardItem, DomException, File, FilePropertyBag, Navigator, ShareData};
 
-use super::{App, update};
+use super::{App, Modal, update};
 use crate::i18n;
 use crate::icons::Icon;
 use crate::preview_image::ImageFormat;
@@ -28,17 +28,18 @@ enum Action {
 }
 
 pub(crate) fn controls(s: &App, kit: &Kit, layers: &mut Vec<El>, compact: bool) -> El {
-    if s.pending_share.is_some() {
-        share_dialog(kit, layers);
-    }
     let disabled = !s.can_capture();
     let button = |icon: Icon, label, help| {
         IconButton::new(icon.glyph())
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .label(label)
-            .help(help)
-            .disabled(disabled)
+            .help(if disabled {
+                t!("web_export.wait")
+            } else {
+                help
+            })
+            .aria_disabled(disabled)
     };
     let icon = if compact { Icon::Save } else { Icon::More };
     let label = t!("web_export.menu");
@@ -134,8 +135,13 @@ impl App {
         let stem = self
             .name()
             .and_then(|name| name.rsplit(['/', '\\']).next())
-            .and_then(|name| Path::new(name).file_stem())
-            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                if self.is_world() {
+                    Some(name)
+                } else {
+                    Path::new(name).file_stem()?.to_str()
+                }
+            })
             .unwrap_or_else(|| t!("settings.mode.preview"));
         let name = format!("{stem}.{extension}");
         spawn_local(async move {
@@ -161,7 +167,8 @@ impl App {
         // longer than the activation window, keep this frame for one fresh press.
         let activation = nav.user_activation();
         if !activation.is_undefined() && !activation.is_active() {
-            self.pending_share = Some(data);
+            self.close_modal();
+            self.modal = Some(Modal::Share(data));
         } else {
             self.open_share_sheet(&data);
         }
@@ -264,20 +271,19 @@ fn can_share_png() -> bool {
     AVAILABLE.with(|available| *available)
 }
 
-fn share_dialog(kit: &Kit, layers: &mut Vec<El>) {
-    let cancel = |s: &mut App| s.pending_share = None;
+pub(crate) fn share_dialog(kit: &Kit, layers: &mut Vec<El>) {
     let actions = row()
         .gap(8.0)
         .child(
             Button::new(t!("view.loading.cancel"))
-                .on_press(cancel)
+                .on_press(App::close_modal)
                 .build(kit),
         )
         .child(
             Button::new(t!("web_export.share"))
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut App| {
-                    if let Some(data) = s.pending_share.take() {
+                    if let Some(Modal::Share(data)) = s.modal.take() {
                         s.open_share_sheet(&data);
                     }
                 })
@@ -289,7 +295,7 @@ fn share_dialog(kit: &Kit, layers: &mut Vec<El>) {
         .fit()
         .close_button(false)
         .focus_return("image-export-trigger")
-        .on_close(cancel)
+        .on_close(App::close_modal)
         .footer(actions)
         .build(kit, layers);
 }

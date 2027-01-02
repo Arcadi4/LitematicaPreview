@@ -1,16 +1,36 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
 use std::path::Path;
 
-use crate::region::region;
+use litematica_shaderpack::source::World;
+use rune_kit::natural_cmp;
+
+use crate::region::{Dimension, DimensionName, Group, region, region_groups};
+
+/// Compare all dimensions at their save's path, with its Overworld first.
+pub(crate) fn compare_paths(a: &str, b: &str) -> Ordering {
+    fn key(path: &str) -> (&str, bool) {
+        let Some(d) =
+            region(Path::new(path)).and_then(|(folder, _)| Dimension::from_regions(folder))
+        else {
+            return (path, false);
+        };
+        (
+            d.save.to_str().unwrap(),
+            d.name != DimensionName::Vanilla(World::Overworld),
+        )
+    }
+
+    let (left, left_other) = key(a);
+    let (right, right_other) = key(b);
+    natural_cmp(left, right)
+        .then_with(|| left_other.cmp(&right_other))
+        .then_with(|| natural_cmp(a, b))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
     File(usize),
     World(usize),
-}
-
-pub(crate) struct Group {
-    pub(crate) members: Vec<(usize, (i32, i32))>,
 }
 
 /// A cursor always identifies a source file, never its position in a filtered list.
@@ -24,30 +44,12 @@ pub(crate) struct Collection {
 impl Collection {
     pub(crate) fn new<'a>(paths: impl ExactSizeIterator<Item = (usize, &'a Path)>) -> Self {
         let count = paths.len();
-        let mut folders = HashMap::new();
-        let mut groups = Vec::new();
-        for (index, (root, path)) in paths.enumerate() {
-            let Some((folder, coord)) = region(path) else {
-                continue;
-            };
-            let group = *folders.entry((root, folder)).or_insert_with(|| {
-                groups.push(Group {
-                    members: Vec::new(),
-                });
-                groups.len() - 1
-            });
-            groups[group].members.push((index, coord));
-        }
-        groups.retain(|g| g.members.len() >= 2);
+        let groups: Vec<_> = region_groups(paths).into_values().collect();
         let mut membership = vec![None; count];
-        for (group, g) in groups.iter_mut().enumerate() {
+        for (group, g) in groups.iter().enumerate() {
             for &(index, _) in &g.members {
                 membership[index] = Some(group);
             }
-            g.members.sort_unstable_by_key(|&(_, (x, z))| {
-                let square = |n| (i128::from(n) * 2 + 1).pow(2);
-                (square(x) + square(z), x, z)
-            });
         }
         let mut slots = vec![None; groups.len()];
         let mut collapsed = Vec::new();
@@ -55,7 +57,7 @@ impl Collection {
         for (index, group) in membership.iter().enumerate() {
             let row = if let Some(group) = *group {
                 *slots[group].get_or_insert_with(|| {
-                    collapsed.push(groups[group].members[0].0);
+                    collapsed.push(groups[group].start());
                     collapsed.len() - 1
                 })
             } else {
@@ -105,29 +107,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_projects_the_same_source_without_merging_roots_or_dimensions() {
-        let paths = [
-            (0, "save/region/r.8.0.mca"),
-            (0, "other.schem"),
-            (1, "save/region/r.0.0.mca"),
-            (0, "save/DIM-1/region/r.0.-1.mca"),
-            (0, "save/region/r.0.0.mca"),
-            (0, "save/DIM-1/region/r.0.0.mca"),
-            (0, "loose/r.1.2.mca"),
+    fn toggling_grouping_preserves_the_source_with_naturally_sorted_dimensions() {
+        let mut paths = [
+            "save/DIM-1/region/r.0.0.mca",
+            "house10.schem",
+            "save/region/r.0.0.mca",
+            "save/DIM-1/region/r.0.-1.mca",
+            "house2.schem",
+            "save/region/r.8.0.mca",
         ];
-        let list = Collection::new(paths.iter().map(|&(root, path)| (root, Path::new(path))));
-        assert_eq!(list.len(true), 5);
-        assert_eq!(list.anchor(0, true), 4);
-        assert_eq!(list.item(0, true), list.item(4, true));
-        assert_ne!(list.item(0, true), list.item(5, true));
-        assert_eq!(list.item(2, true), Item::File(2));
-        assert_eq!(list.item(6, true), Item::File(6));
-        assert_eq!(list.position(5, true), 3);
-        assert_eq!(list.position(5, false), 5);
-        let Item::World(id) = list.item(5, true) else {
+        paths.sort_by(|a, b| compare_paths(a, b));
+        let list = Collection::new(paths.iter().map(|path| (0, Path::new(path))));
+        assert_eq!(list.len(true), 4);
+        assert_eq!(paths[list.anchor(0, true)], "house2.schem");
+        assert_eq!(paths[list.anchor(1, true)], "house10.schem");
+        assert_eq!(paths[list.anchor(2, true)], "save/region/r.0.0.mca");
+        assert_eq!(paths[list.anchor(3, true)], "save/DIM-1/region/r.0.-1.mca");
+        let Item::World(group) = list.item(5, true) else {
             panic!()
         };
-        assert_eq!(list.group(id).members[0].1, (0, -1));
+        assert_eq!(list.group(group).start(), list.anchor(3, true));
+        assert_eq!(list.position(5, true), 3);
+        assert_eq!(list.position(5, false), 5);
         for index in 0..paths.len() {
             for enabled in [true, false, true] {
                 let row = list.position(index, enabled);

@@ -330,6 +330,21 @@ async function savedShader(page) {
   await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
     matches: greenShader,
   });
+  await button(viewer, "Shaders").click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
+  const remove = button(viewer, "Remove Complementary Reimagined");
+  await remove.click({ force: true });
+  const confirm = button(viewer, "Remove");
+  await confirm.waitFor();
+  await page.keyboard.press("Escape");
+  await confirm.waitFor({ state: "detached" });
+  await remove.click({ force: true });
+  await confirm.click({ force: true });
+  await button(viewer, "Download Complementary Reimagined").waitFor();
+  await page.keyboard.press("Escape");
+  await frame(page, "Removing a saved shader preserves the active preview", undefined, {
+    matches: greenShader,
+  });
   assert.deepEqual(downloads, []);
   assert.equal(requests - before, 1, "expected only the startup texture download");
 }
@@ -694,13 +709,13 @@ async function smoke(page) {
   await caption.waitFor({ state: "detached" });
   await failedStream(page);
   await picker.setInputFiles("assets/pack.zip");
-  await button(page, "Remove pack").waitFor();
+  await button(page, "Remove texture pack").waitFor();
   await picker.setInputFiles({ name: "broken.schematic", mimeType: "application/octet-stream",
     buffer: Buffer.from("not a schematic") });
   await alert(page).waitFor({ state: "attached" });
-  assert.equal(await button(page, "Remove pack").count(), 1, "decode failure lost pending pack");
+  assert.equal(await button(page, "Remove texture pack").count(), 1, "decode failure lost pending pack");
   await button(page, "Close").click({ force: true });
-  await button(page, "Remove pack").click({ force: true });
+  await button(page, "Remove texture pack").click({ force: true });
 
   // Rune can request these fonts before or after exposing the Unicode caption.
   await picker.setInputFiles(`fixtures/demos/${cottage}`);
@@ -845,7 +860,7 @@ async function language(page) {
   assert.ok(download.x >= 0 && download.x + download.width <= 320 &&
     download.height >= 44 && download.width >= 2 * download.height,
     "download action must fit a phone at touch size");
-  await button(viewer, "关闭推荐列表").tap({ force: true });
+  await button(viewer, "关闭").tap({ force: true });
   await select("语言", "跟随系统", "English");
   await home("Open File…", "Medieval Cottage");
   await button(viewer, "Language").waitFor();
@@ -896,7 +911,8 @@ async function collections(page) {
   const press = name => click(button(viewer, name));
   const dir = await mkdtemp(join(tmpdir(), "preview-"));
   const folder = join(dir, "Collection");
-  const save = join(folder, "Woodlands");
+  const world = "Woodlands 1.20.4";
+  const save = join(folder, world);
   const regions = join(save, "region");
   const cdp = await page.context().newCDPSession(page);
   const drop = async file => {
@@ -912,11 +928,11 @@ async function collections(page) {
   };
   const choose = async (name, count) => {
     await press("Switch preview");
-    const menu = viewer.getByRole("menu", { name: "Switch preview" });
-    const items = menu.getByRole("menuitemradio");
+    const menu = viewer.getByRole("listbox");
+    const items = menu.getByRole("option");
     await items.nth(count - 1).waitFor();
     assert.equal(await items.count(), count);
-    await click(menu.getByRole("menuitemradio", { name }));
+    await click(menu.getByRole("option", { name }));
   };
   const toggle = async () => {
     await press("View options");
@@ -927,29 +943,32 @@ async function collections(page) {
     await copyFile(`fixtures/formats/${classic}`, join(folder, classic));
     execFileSync("unzip", ["-q", "fixtures/demos/Woodlands.zip", "r.0.*", "-d", regions]);
     const archive = join(dir, "collection.zip");
-    execFileSync("zip", ["-qr", archive, classic, "Woodlands"], { cwd: folder });
+    execFileSync("zip", ["-qr", archive, classic, world], { cwd: folder });
     await startViewer(page, "Downloading viewer… 50%");
     await button(viewer, "Open Folder…").waitFor();
     await drop(folder);
     await scene(page, "textures");
-    await choose("Woodlands", 2);
-    await ready("Woodlands");
+    await choose(world, 2);
+    await ready(world);
+    const image = page.waitForEvent("download");
+    await press("Save PNG");
+    assert.equal((await image).suggestedFilename(), `${world}.png`);
     await toggle();
     await ready("r.0.-1.mca");
     await choose("r.0.0.mca", 3);
     await ready("r.0.0.mca");
     await toggle();
-    await ready("Woodlands");
+    await ready(world);
     await toggle();
     await ready("r.0.0.mca");
     await toggle();
-    await ready("Woodlands");
+    await ready(world);
     await press("Home");
     await button(viewer, "Open Folder…").waitFor();
     await drop(archive);
     await ready(classic);
     await press("Next file");
-    await ready("Woodlands");
+    await ready(world);
     await press("Previous file");
     await ready(classic);
     await press("Preferences");

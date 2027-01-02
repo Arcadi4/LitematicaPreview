@@ -6,6 +6,7 @@
   "web_io.picker.unavailable": "The file picker is unavailable.",
   "web_io.file.read": "Could not read {{name}}. Choose the file again.",
   "web_io.file.unsupported": "No supported files found. Choose schematics ({{extensions}}), a folder, an archive, or a .zip pack.",
+  "web_io.file.incomplete": "The file list is incomplete. Some folders could not be read or the selection exceeded the browser’s limits.",
   "web_io.archive.limit": "The selection exceeds the browser’s size, file count, or extraction time limit. Choose fewer or smaller files.",
   "web_io.archive.encrypted": "Encrypted archives are not supported. Extract the files first.",
   "web_io.archive.packs": "Choose only one texture pack and one shader pack at a time.",

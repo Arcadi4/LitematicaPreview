@@ -11,22 +11,26 @@ use rune::Tx;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{App, LocalFile, update};
-use crate::collection::{Collection, Item};
-use crate::preferences::Preferences;
-use crate::region::Dimension;
+use crate::preferences::{Preferences, WorldSettings};
+use crate::region::{Dimension, REGION_BLOCKS, region_focus};
 use crate::render::camera::Camera;
+use crate::web::collection::{Collection, Item, compare_paths};
 use crate::web::io::{self, Entry};
 use crate::web::worker::WorldRequest;
 
-pub(crate) fn open_collection(entries: Vec<Entry>) {
+pub(crate) fn open_collection(entries: Vec<Entry>, incomplete: bool) {
     let take = io::stash_collection(entries);
     update(move |s| {
         let Some(mut entries) = take().filter(|entries| !entries.is_empty()) else {
             return;
         };
         // Directory readers return filesystem order. Keep drop order between roots.
-        entries.sort_by(|a, b| a.root.cmp(&b.root).then_with(|| a.path.cmp(&b.path)));
-        s.settings.close();
+        entries.sort_by(|a, b| {
+            a.root
+                .cmp(&b.root)
+                .then_with(|| compare_paths(&a.path, &b.path))
+        });
+        s.close_modal();
         let list = Collection::new(
             entries
                 .iter()
@@ -45,6 +49,7 @@ pub(crate) fn open_collection(entries: Vec<Entry>) {
             index,
             item,
         });
+        s.navigation.incomplete = incomplete;
     });
 }
 
@@ -122,10 +127,19 @@ impl Selection {
 
     fn description(&self) -> String {
         match self.item {
-            Item::World(id) => t!(
-                "web.regions",
-                count = self.catalog.list.group(id).members.len()
-            ),
+            Item::World(id) => {
+                let count = self.catalog.list.group(id).members.len();
+                match self.dimension().and_then(|d| d.save.parent()) {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
+                        t!(
+                            "browser.regions",
+                            location = parent.display(),
+                            count = count
+                        )
+                    }
+                    _ => t!("web.regions", count = count),
+                }
+            }
             Item::File(_) => self
                 .path()
                 .parent()
@@ -147,51 +161,59 @@ impl Selection {
             }
             Item::World(id) => {
                 let members = &self.catalog.list.group(id).members;
-                let (_, (x, z)) = members
+                let &(_, coord) = members
                     .iter()
                     .find(|(index, _)| *index == self.index)
                     .unwrap();
                 let anchor = &self.catalog.entries[self.index];
                 if focus.is_none() && anchor.archived() {
                     let blob = anchor.read().await?;
-                    let coord = (*x, *z);
                     focus = crate::web::mesh::world::archive_home(&blob, coord).await?;
                     cached.push((coord, blob));
                 }
-                let [cx, _, cz] =
-                    focus.unwrap_or([*x as f32 * 512.0 + 256.0, 64.0, *z as f32 * 512.0 + 256.0]);
+                let [cx, _, cz] = focus.unwrap_or_else(|| region_focus(coord));
                 // Before the first location table is read, the home chunk may be anywhere in this region.
-                let reach =
-                    (distance + 1) as f32 * 16.0 + if focus.is_none() { 512.0 } else { 256.0 };
+                let margin = if focus.is_none() {
+                    REGION_BLOCKS
+                } else {
+                    REGION_BLOCKS / 2.0
+                };
+                let reach = ((distance + 1) * WorldSettings::COLUMN_BLOCKS) as f32 + margin;
                 let mut nearby = Vec::new();
-                for &(index, (x, z)) in members {
-                    let dx = x as f32 * 512.0 + 256.0 - cx;
-                    let dz = z as f32 * 512.0 + 256.0 - cz;
+                for &(index, coord) in members {
+                    let [x, _, z] = region_focus(coord);
+                    let (dx, dz) = (x - cx, z - cz);
                     if dx.abs() <= reach && dz.abs() <= reach {
-                        nearby.push((dx * dx + dz * dz, index, (x, z)));
+                        nearby.push((dx * dx + dz * dz, index, coord));
                     }
                 }
                 nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                let mut regions = Vec::new();
-                let mut budget = crate::formats::MAX_SCHEMATIC_BYTES as u64;
-                for (_, index, coord) in nearby
-                    .into_iter()
-                    .take(crate::web::mesh::world::MAX_REGIONS)
-                {
-                    let entry = &self.catalog.entries[index];
-                    if entry.archived() {
-                        let Some(remaining) = budget.checked_sub(entry.size()) else {
-                            if !regions.is_empty() {
-                                continue;
-                            }
-                            return Err(t!(
-                                "web_io.file.too_large",
-                                name = &entry.path,
-                                limit = budget >> 20
-                            ));
-                        };
-                        budget = remaining;
+                nearby.truncate(crate::web::mesh::world::MAX_REGIONS);
+                if anchor.archived() {
+                    // Admit the closest regions first, then extract in one forward pass.
+                    let mut budget = crate::formats::MAX_SCHEMATIC_BYTES as u64;
+                    if let Some(&(_, index, _)) = nearby.first()
+                        && self.catalog.entries[index].size() > budget
+                    {
+                        return Err(t!(
+                            "web_io.file.too_large",
+                            name = &self.catalog.entries[index].path,
+                            limit = budget >> 20
+                        ));
                     }
+                    nearby.retain(|&(_, index, _)| {
+                        let size = self.catalog.entries[index].size();
+                        if size > budget {
+                            return false;
+                        }
+                        budget -= size;
+                        true
+                    });
+                    nearby.sort_unstable_by_key(|&(_, index, _)| self.catalog.entries[index].order);
+                }
+                let mut regions = Vec::with_capacity(nearby.len());
+                for (_, index, coord) in nearby {
+                    let entry = &self.catalog.entries[index];
                     let blob = if let Some((_, blob)) = cached.iter().find(|(key, _)| *key == coord)
                     {
                         blob.clone()
@@ -219,9 +241,9 @@ impl Selection {
 
 #[derive(Default)]
 pub(crate) struct Navigation {
-    pub(crate) page: Option<usize>,
     target: Option<Selection>,
     read: Option<oneshot::Receiver<Result<LocalFile, String>>>,
+    incomplete: bool,
     pub(super) window: Option<([f32; 3], u32)>,
     next_read: f64,
     pub(super) restored: bool,
@@ -277,10 +299,18 @@ impl App {
         true
     }
 
+    pub(crate) fn cancel_open(&mut self) {
+        io::cancel_open();
+        if self.navigation.read.take().is_some() {
+            self.picker.close();
+            self.navigation.incomplete = false;
+            self.navigation.target = self.active.as_ref().and_then(|file| file.source.clone());
+        }
+    }
+
     fn navigate(&mut self, target: Selection) {
-        self.navigation.page = None;
         self.dismiss();
-        self.collection_menu.close();
+        self.picker.close();
         if self.pending.take().is_some() {
             self.loader.cancel();
             self.discard_build();
@@ -342,8 +372,16 @@ impl App {
                 return false;
             };
             self.navigation.read = None;
+            // A mixed drop also opens its packs, which clear earlier notices.
+            let incomplete = std::mem::take(&mut self.navigation.incomplete);
             match result {
-                Err(message) => self.show_error(message, false),
+                Err(mut message) => {
+                    if incomplete {
+                        message.push('\n');
+                        message.push_str(t!("web_io.file.incomplete"));
+                    }
+                    self.show_error(message, false);
+                }
                 Ok(file)
                     if self
                         .active
@@ -354,7 +392,12 @@ impl App {
                     self.navigation.refresh = Some(file);
                     self.rebuild();
                 }
-                Ok(file) => self.open_model(file),
+                Ok(file) => {
+                    self.open_model(file);
+                    if incomplete {
+                        self.show_error(t!("web_io.file.incomplete").into(), false);
+                    }
+                }
             }
             return true;
         }
@@ -454,12 +497,14 @@ impl App {
             .map_or(self.packs.dimension, |d| d.name.shader_world())
     }
 
+    pub(crate) fn world_sun(&self) -> Option<f32> {
+        self.is_world()
+            .then_some(self.preferences.world.sun_minute as f32)
+    }
+
     pub(super) fn sun_minute(&self) -> f32 {
-        (if self.is_world() {
-            self.preferences.world.sun_minute
-        } else {
-            self.preferences.shader_time
-        }) as f32
+        self.world_sun()
+            .unwrap_or(self.preferences.shader_time as f32)
     }
 
     pub(crate) fn refresh_lighting(&mut self) {
@@ -502,39 +547,50 @@ impl App {
         scene.as_ref()?.pick_world(&self.camera, pixel)
     }
 
-    pub(crate) fn apply_preferences(&mut self, next: Preferences) {
-        let old = std::mem::replace(&mut self.preferences, next);
-        let prefs = &self.preferences;
-        let enabled = prefs.world.enabled;
+    pub(crate) fn edit_preferences(&mut self, done: bool, edit: impl FnOnce(&mut Preferences)) {
+        if !done {
+            edit(&mut self.preferences);
+            return;
+        }
+        let world = self.is_world();
         let projection = |p: &Preferences| {
-            if self.is_world() {
+            if world {
                 p.world_orthographic
             } else {
                 p.schematic_orthographic
             }
         };
-        if projection(&old) != projection(prefs) {
+        let prefs = &mut self.preferences;
+        let (orthographic, theme, language, grouped) = (
+            projection(prefs),
+            prefs.theme,
+            prefs.language,
+            prefs.world.enabled,
+        );
+        edit(prefs);
+        let enabled = prefs.world.enabled;
+        if orthographic != projection(prefs) {
             self.camera.set_orthographic(projection(prefs));
         }
         self.camera.set_fov(prefs.fov);
         self.camera.set_sensitivity(prefs.sensitivity);
-        if self.is_world() {
+        if world {
             self.camera.set_world_radius(prefs.world.block_radius());
         }
-        if old.theme != prefs.theme {
+        if theme != prefs.theme {
             super::apply_theme(prefs.theme);
         }
-        if old.language != prefs.language {
-            self.set_language(prefs.language);
+        if language != prefs.language {
+            let language = prefs.language;
+            self.set_language(language);
         } else {
             self.save_preferences();
         }
         self.refresh_lighting();
-        if old.world.enabled != enabled
+        if grouped != enabled
             && let Some(target) = &self.navigation.target
         {
-            self.navigation.page = None;
-            self.collection_menu.close();
+            self.picker.close();
             let item = target.catalog.list.item(target.index, enabled);
             if item != target.item {
                 self.navigate(Selection {

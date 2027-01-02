@@ -6,5 +6,6 @@
   "web_export.copy_failed": "无法复制图片。请允许访问剪贴板，或使用“保存 PNG”。",
   "web_export.share": "分享图片…",
   "web_export.ready": "图片已准备好，可以分享",
+  "web_export.wait": "请等待预览渲染完成后再导出。",
   "web_export.share_failed": "无法分享图片。请使用“保存 PNG”，然后分享下载的文件。"
 }

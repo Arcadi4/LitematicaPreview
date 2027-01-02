@@ -21,7 +21,15 @@ use crate::{app, formats};
 const PICKER: &str = "viewer-file";
 const SHADER_PICKER: &str = "viewer-shader";
 const FOLDER_PICKER: &str = "viewer-folder";
-const ARCHIVES: &str = ".zip,.7z,.rar,.tar,.gz,.tgz,.bz2,.tbz,.tbz2,.xz,.txz,.lzma,.zst,.tzst,.lz4,.cpio,.cab,.lha,.lzh";
+const ARCHIVES: &str = ".zip,.7z,.rar,.tar,.tar.gz,.tgz,.tar.bz2,.tbz,.tbz2,.tar.xz,.txz,.tar.lzma,.tar.zst,.tzst,.tar.lz4,.cpio,.cab,.lha,.lzh";
+
+// A drop can contain models and both kinds of pack. A later pack choice
+// supersedes only that part of the result, not the whole discovery.
+struct PendingDiscovery {
+    controller: AbortController,
+    skip_pack: bool,
+    skip_shader: bool,
+}
 
 thread_local! {
     // Rune queues Send updates, but browser files must stay on the UI thread.
@@ -29,7 +37,7 @@ thread_local! {
     static INCOMING: RefCell<Option<(u64, Vec<Entry>)>> = const { RefCell::new(None) };
     static PACK: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
     static SHADER: RefCell<Option<(u64, File)>> = const { RefCell::new(None) };
-    static DISCOVERY: RefCell<Option<AbortController>> = const { RefCell::new(None) };
+    static DISCOVERY: RefCell<Option<PendingDiscovery>> = const { RefCell::new(None) };
 }
 
 type Slot<T> = LocalKey<RefCell<Option<(u64, T)>>>;
@@ -62,17 +70,31 @@ pub(crate) fn shader_pick_pending() -> bool {
 
 pub(crate) fn cancel_shader() {
     SHADER.set(None);
+    DISCOVERY.with_borrow_mut(|pending| {
+        if let Some(discovery) = pending {
+            discovery.skip_shader = true;
+        }
+    });
+}
+
+pub(crate) fn discovering() -> bool {
+    DISCOVERY.with_borrow(Option::is_some)
 }
 
 pub(crate) fn cancel_open() {
     INCOMING.set(None);
-    if let Some(controller) = DISCOVERY.take() {
-        controller.abort();
+    if let Some(discovery) = DISCOVERY.take() {
+        discovery.controller.abort();
     }
 }
 
 pub(crate) fn cancel_pack() {
     PACK.set(None);
+    DISCOVERY.with_borrow_mut(|pending| {
+        if let Some(discovery) = pending {
+            discovery.skip_pack = true;
+        }
+    });
 }
 
 #[wasm_bindgen(module = "/src/web/import.js")]
@@ -91,6 +113,8 @@ extern "C" {
     type Discovery;
     #[wasm_bindgen(method, getter)]
     fn entries(this: &Discovery) -> Array;
+    #[wasm_bindgen(method, getter)]
+    fn incomplete(this: &Discovery) -> bool;
     #[wasm_bindgen(method, getter)]
     fn pack(this: &Discovery) -> Option<File>;
     #[wasm_bindgen(method, getter)]
@@ -124,6 +148,7 @@ impl Drop for Collection {
 pub(crate) struct Entry {
     pub(crate) path: String,
     pub(crate) root: usize,
+    pub(crate) order: usize,
     source: Source,
     // The last outstanding member owns the worker, including during a read.
     _collection: Rc<Collection>,
@@ -192,7 +217,7 @@ pub(crate) fn install() -> Result<(), String> {
     install_picker(&document, PICKER)?;
     install_picker(&document, FOLDER_PICKER)?;
     install_picker(&document, SHADER_PICKER)?;
-    let drop = Closure::<dyn FnMut(Array)>::new(|roots| open(roots, Mode::Any));
+    let drop = Closure::<dyn FnMut(Array)>::new(open);
     listen_drops(drop.into_js_value().unchecked_ref());
     Ok(())
 }
@@ -218,12 +243,13 @@ fn install_picker(document: &Document, id: &'static str) -> Result<(), String> {
         if let Some(files) = input.files()
             && files.length() > 0
         {
-            let mode = match id {
-                SHADER_PICKER => Mode::Shader,
-                PICKER if !input.multiple() => Mode::Texture,
-                _ => Mode::Any,
-            };
-            open(Array::from(files.as_ref()), mode);
+            if input.multiple() {
+                open(Array::from(files.as_ref()));
+            } else if let Some(file) = files.get(0)
+                && let Err(message) = open_pack(file, id == SHADER_PICKER)
+            {
+                app::error(message);
+            }
             if id == PICKER {
                 set_filter(&input, false);
             }
@@ -281,10 +307,28 @@ pub(crate) fn drop_target(viewer: El) -> El {
         .on_drop_file_handles(|s: &mut App, _, _| s.dropping = false)
 }
 
-enum Mode {
-    Any,
-    Shader,
-    Texture,
+fn open_pack(file: File, shader: bool) -> Result<(), String> {
+    let name = file.name();
+    if !Path::new(&name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        let message = if shader {
+            t!("web.shaders.zip_only")
+        } else {
+            t!("web_io.file.pack_only")
+        };
+        return Err(message.into());
+    }
+    check_size(&name, &file, MAX_PACK_BYTES)?;
+    if shader {
+        cancel_shader();
+        app::open_shader(file);
+    } else {
+        cancel_pack();
+        app::open_file(name, file.into());
+    }
+    Ok(())
 }
 
 fn import_error(code: &str) -> String {
@@ -292,21 +336,27 @@ fn import_error(code: &str) -> String {
         "limit" => t!("web_io.archive.limit"),
         "encrypted" => t!("web_io.archive.encrypted"),
         "packs" => t!("web_io.archive.packs"),
-        "read" => t!("web_io.archive.read"),
+        "archive" => t!("web_io.archive.invalid"),
         "decoder" => t!("web_io.archive.decoder"),
-        _ => t!("web_io.archive.invalid"),
+        _ => t!("web_io.archive.read"),
     }
     .to_owned()
 }
 
-fn open(inputs: Array, mode: Mode) {
+fn open(inputs: Array) {
     cancel_open();
     let Ok(controller) = AbortController::new() else {
         app::error(import_error("read"));
         return;
     };
     let signal = controller.signal();
-    DISCOVERY.set(Some(controller));
+    DISCOVERY.set(Some(PendingDiscovery {
+        controller,
+        skip_pack: false,
+        skip_shader: false,
+    }));
+    // The picker and drop listeners run outside Rune.
+    app::update(|_| {});
     spawn_local(async move {
         let result = discover(
             &inputs,
@@ -321,52 +371,61 @@ fn open(inputs: Array, mode: Mode) {
         if signal.aborted() {
             return;
         }
-        DISCOVERY.set(None);
-        if let Err(message) = result.and_then(|collection| dispatch(collection, mode)) {
+        let pending = DISCOVERY.take().expect("active discovery");
+        if let Err(message) = result.and_then(|collection| dispatch(collection, pending)) {
             app::error(message);
         }
     });
 }
 
-fn dispatch(collection: Collection, mode: Mode) -> Result<(), String> {
+fn dispatch(collection: Collection, pending: PendingDiscovery) -> Result<(), String> {
     let files = collection.0.entries();
     let pack = collection.0.pack();
     let shader = collection.0.shader();
-    match mode {
-        Mode::Texture if pack.is_none() => return Err(t!("web_io.file.pack_only").into()),
-        Mode::Shader if shader.is_none() => return Err(t!("web.shaders.zip_only").into()),
-        _ => {}
+    let has_entries = files.length() > 0;
+    if !has_entries && pack.is_none() && shader.is_none() {
+        return Err(t!(
+            "web_io.file.unsupported",
+            extensions = formats::EXTENSIONS.join(", ")
+        ));
     }
+    let incomplete = collection.0.incomplete();
+    let pack = pack.filter(|_| !pending.skip_pack);
+    let shader = shader.filter(|_| !pending.skip_shader);
     for file in pack.iter().chain(&shader) {
         check_size(&file.name(), file, MAX_PACK_BYTES)?;
     }
-    if files.length() > 0 {
+    if has_entries {
         let collection = Rc::new(collection);
         app::open_collection(
             files
                 .iter()
-                .map(|value| {
+                .enumerate()
+                .map(|(order, value)| {
                     let source = value.unchecked_into::<Source>();
                     Entry {
                         path: source.path(),
                         root: source.root(),
+                        order,
                         source,
                         _collection: Rc::clone(&collection),
                     }
                 })
                 .collect(),
+            incomplete,
         );
-    } else if pack.is_none() && shader.is_none() {
-        return Err(t!(
-            "web_io.file.unsupported",
-            extensions = formats::EXTENSIONS.join(", ")
-        ));
+    } else if pack.is_none() && shader.is_none() && !incomplete {
+        // All results were superseded. No open or error update will clear the toast.
+        app::update(|_| {});
     }
     if let Some(file) = pack {
         app::open_file(file.name(), file.into());
     }
     if let Some(file) = shader {
         app::open_shader(file);
+    }
+    if !has_entries && incomplete {
+        return Err(t!("web_io.file.incomplete").into());
     }
     Ok(())
 }

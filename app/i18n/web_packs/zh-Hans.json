@@ -1,6 +1,5 @@
 {
   "web_packs.settings": "光影设置与诊断",
-  "web_packs.close": "关闭光影设置",
   "web_packs.delete": "移除已保存的副本",
   "web_packs.deleting": "正在移除已保存的副本…",
   "web_packs.delete_failed": "无法移除已保存的副本",

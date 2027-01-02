@@ -8,7 +8,6 @@
   "preferences.reset.all": "Reset All Settings",
   "preferences.reset.title": "Reset All Settings?",
   "preferences.reset.description": "This restores all preferences, including keyboard shortcuts, to their defaults.",
-  "preferences.reset.cancel": "Cancel",
   "preferences.reset.confirm": "Confirm",
   "preferences.reset.done": "Settings reset to defaults.",
   "preferences.appearance.theme": "Theme",

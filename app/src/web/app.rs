@@ -32,12 +32,14 @@ use crate::web::shaders::{Compiled, ShaderCompiler};
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
 
-#[path = "export.rs"]
+#[path = "app/export.rs"]
 pub(crate) mod export;
-#[path = "navigation.rs"]
+#[path = "app/navigation.rs"]
 pub(crate) mod navigation;
-#[path = "pack_controls.rs"]
+#[path = "app/pack_controls.rs"]
 pub(crate) mod pack_controls;
+#[path = "app/recommended.rs"]
+pub(crate) mod recommended;
 
 pub(crate) use navigation::open_collection;
 
@@ -76,7 +78,7 @@ pub(crate) fn run() -> Result<(), String> {
     app.try_run()
 }
 
-fn update(f: impl FnOnce(&mut App) + Send + 'static) {
+pub(crate) fn update(f: impl FnOnce(&mut App) + Send + 'static) {
     HANDLE.with(|slot| {
         slot.get()
             .expect("viewer installed")
@@ -268,6 +270,18 @@ pub(crate) enum Notice {
     },
 }
 
+pub(crate) enum Modal {
+    Settings {
+        confirm_reset: bool,
+    },
+    Shader(rune_kit::SelectState),
+    Recommended {
+        loader: PackLoader,
+        delete: Option<&'static Project>,
+    },
+    Share(web_sys::ShareData),
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
@@ -275,9 +289,11 @@ pub(crate) struct App {
     pub(crate) demo_menu: MenuState,
     pub(crate) language_menu: MenuState,
     pub(crate) theme_menu: MenuState,
-    pub(crate) collection_menu: MenuState,
+    pub(crate) picker: crate::web::picker::Picker,
+    pub(crate) dimension_menu: MenuState,
+    pub(crate) time_start: Option<u32>,
     pub(crate) export_menu: MenuState,
-    pub(crate) settings: crate::web::settings::State,
+    pub(crate) modal: Option<Modal>,
     pub(crate) packs: pack_controls::State,
     pub(crate) navigation: navigation::Navigation,
     pub(crate) camera_menu: MenuState,
@@ -305,7 +321,6 @@ pub(crate) struct App {
     resolution_dismissed: bool,
     pub(crate) capturing: bool,
     pub(crate) capture_id: u64,
-    pending_share: Option<web_sys::ShareData>,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
     wake: Option<Waker>,
@@ -342,9 +357,11 @@ impl App {
             demo_menu: MenuState::new(),
             language_menu: MenuState::new(),
             theme_menu: MenuState::new(),
-            collection_menu: MenuState::new(),
+            picker: Default::default(),
+            dimension_menu: MenuState::new(),
+            time_start: None,
             export_menu: MenuState::new(),
-            settings: Default::default(),
+            modal: None,
             packs: Default::default(),
             navigation: Default::default(),
             camera_menu: MenuState::new(),
@@ -372,7 +389,6 @@ impl App {
             resolution_dismissed: false,
             capturing: false,
             capture_id: 0,
-            pending_share: None,
             gpu: GpuSlot::default(),
             loader: Loader::new(),
             wake: None,
@@ -507,7 +523,7 @@ impl App {
         match io::blob(demo.info().bytes) {
             Ok(bytes) => {
                 self.navigation = Default::default();
-                self.settings.close();
+                self.picker.close();
                 self.dismiss();
                 self.open_model(LocalFile {
                     demo: Some(demo),
@@ -530,8 +546,7 @@ impl App {
     }
 
     fn open_model(&mut self, file: LocalFile) {
-        self.packs.close_dialog();
-        self.close_recommendations();
+        self.close_modal();
         self.cancel_project(PackLoader::Iris);
         if self.restoring_shader {
             // A second open can interrupt the remesh or a device-specific recompile.
@@ -549,12 +564,11 @@ impl App {
     pub(crate) fn home(&mut self) {
         io::cancel_open();
         io::cancel_pack();
-        self.settings.close();
-        self.packs.close_dialog();
+        self.close_modal();
+        self.picker.close();
         self.navigation = Default::default();
         self.reset_capture();
         self.keep_shader_selection();
-        self.close_recommendations();
         self.cancel_project(PackLoader::Minecraft);
         self.cancel_project(PackLoader::Iris);
         self.reset_shader_request();
@@ -607,19 +621,25 @@ impl App {
 
     pub(crate) fn open_recommendations(&mut self, loader: PackLoader) {
         self.close_view_menus();
+        self.modal = Some(Modal::Recommended {
+            loader,
+            delete: None,
+        });
         self.recommendations
             .open(loader, self.wake.as_ref().expect("viewer installed"));
     }
 
-    pub(crate) fn close_recommendations(&mut self) {
-        self.recommendations.close();
+    pub(crate) fn close_modal(&mut self) {
+        if let Some(Modal::Recommended { .. }) = self.modal.take() {
+            self.recommendations.close();
+        }
     }
 
     pub(crate) fn choose_project(&mut self, loader: PackLoader, project: &'static Project) {
         if loader == PackLoader::Iris && !self.can_start_shader() {
             return;
         }
-        self.close_recommendations();
+        self.close_modal();
         self.dismiss();
         match loader {
             PackLoader::Minecraft => io::cancel_pack(),
@@ -704,7 +724,7 @@ impl App {
             || self.pending.is_some() && self.restoring_shader
     }
 
-    pub(crate) fn shader_drawing(&self) -> bool {
+    pub(crate) fn pack_lights_view(&self) -> bool {
         self.active_shader.is_some()
             && !self.camera.is_orthographic()
             && self.previous_view.is_none()
@@ -1572,7 +1592,9 @@ impl App {
     fn reset_capture(&mut self) {
         self.capture_id += 1;
         self.capturing = false;
-        self.pending_share = None;
+        if matches!(self.modal, Some(Modal::Share(_))) {
+            self.close_modal();
+        }
     }
 
     fn reset_camera(&mut self) {
@@ -1618,25 +1640,7 @@ impl App {
     }
 
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.settings.is_open() {
-            if matches!(event.key, Key::Escape) {
-                self.settings.escape();
-                return true;
-            }
-            return false;
-        }
-        if self.packs.dialog_open() {
-            if matches!(event.key, Key::Escape) {
-                self.packs.close_dialog();
-                return true;
-            }
-            return false;
-        }
-        if self.recommendations.open.is_some() {
-            if matches!(event.key, Key::Escape) {
-                self.close_recommendations();
-                return true;
-            }
+        if self.modal.is_some() {
             return false;
         }
         if self.flight_key(event, tx) {
@@ -1670,6 +1674,10 @@ impl App {
 }
 
 impl Viewport for App {
+    fn camera(&self) -> Option<&Camera> {
+        Some(&self.camera)
+    }
+
     fn flight_camera(&mut self) -> Option<&mut Camera> {
         self.info.as_ref()?;
         Some(&mut self.camera)
@@ -1689,7 +1697,7 @@ impl Viewport for App {
             &mut self.demo_menu,
             &mut self.language_menu,
             &mut self.theme_menu,
-            &mut self.collection_menu,
+            &mut self.dimension_menu,
             &mut self.export_menu,
         ]
     }

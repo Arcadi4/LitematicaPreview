@@ -11,6 +11,7 @@
     "imports",
     "preview",
     "materials",
+    "information",
     "web",
     "web_io",
     "web_worker",

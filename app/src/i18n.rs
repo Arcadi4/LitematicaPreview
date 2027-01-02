@@ -1,4 +1,4 @@
-use rune_i18n::{I18n, Key};
+use rune_i18n::{DateSkeleton, I18n, Key, TimeZone};
 use serde::{Deserialize, Serialize};
 
 #[allow(dead_code, reason = "Rune also generates a table of plural keys")]
@@ -66,6 +66,16 @@ pub(crate) const fn key(name: &str) -> Key {
 
 pub(crate) fn text(key: Key) -> &'static str {
     with_translator(|translator| translator.text(key))
+}
+
+/// Local date and time in the app language. `None` for a missing or corrupt file timestamp.
+pub(crate) fn date_time(epoch_ms: i64) -> Option<String> {
+    const YEAR_10000: i64 = 253_402_300_800_000;
+    (1..YEAR_10000).contains(&epoch_ms).then(|| {
+        with_translator(|translator| {
+            translator.date_time(epoch_ms, DateSkeleton::YMMMdJm, TimeZone::Local)
+        })
+    })
 }
 
 macro_rules! t {

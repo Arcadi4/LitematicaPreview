@@ -36,7 +36,6 @@ fluent_icons! {
     #[cfg(not(target_arch = "wasm32"))]
     Refresh => "arrow_sync",
     Home => "home",
-    #[cfg(not(target_arch = "wasm32"))]
     Info => "info",
     #[cfg(not(target_arch = "wasm32"))]
     Checkmark => "checkmark",

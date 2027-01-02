@@ -17,6 +17,7 @@ use web_sys::{Blob, File};
 
 use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
+use crate::information::{Details, Information};
 use crate::layer_rail::RailInput;
 use crate::materials::Materials;
 use crate::modrinth::{Loader as PackLoader, Project};
@@ -192,6 +193,8 @@ enum Presentation {
 
 struct Completion {
     info: PreviewInfo,
+    details: Option<Box<Details>>,
+    geometry_bytes: u64,
     bounds: Bounds,
     textured: bool,
 }
@@ -230,11 +233,19 @@ struct PreviousView {
     info: Option<PreviewInfo>,
     bounds: Option<Bounds>,
     materials: Materials,
+    details: Option<Box<Details>>,
+    information: Information,
 }
 
 pub(crate) enum Notice {
-    MaterialsCopied { since: Option<f64> },
-    Error { message: String, retry: bool },
+    Copied {
+        message: rune_i18n::Key,
+        since: Option<f64>,
+    },
+    Error {
+        message: String,
+        retry: bool,
+    },
 }
 
 pub(crate) struct App {
@@ -251,6 +262,8 @@ pub(crate) struct App {
     pub(crate) shaders: ShaderCompiler,
     pub(crate) dropping: bool,
     pub(crate) info: Option<PreviewInfo>,
+    details: Option<Box<Details>>,
+    pub(crate) information: Information,
     pub(crate) materials: Materials,
     pub(crate) camera: Camera,
     pub(crate) rail_input: RailInput,
@@ -307,6 +320,8 @@ impl App {
             shaders: ShaderCompiler::default(),
             dropping: false,
             info: None,
+            details: None,
+            information: Information::default(),
             materials: Materials::default(),
             camera: Camera::new(),
             rail_input: RailInput::new(),
@@ -445,6 +460,10 @@ impl App {
         file.as_ref().map(|file| file.name.as_str())
     }
 
+    pub(crate) fn details(&self) -> Option<&Details> {
+        self.details.as_deref()
+    }
+
     pub(crate) fn open_demo(&mut self, demo: Demo) {
         io::cancel_open();
         match io::blob(demo.info().bytes) {
@@ -510,6 +529,8 @@ impl App {
         self.reset_camera();
         self.close_view_menus();
         self.info = None;
+        self.details = None;
+        self.information = Information::default();
         self.materials = Materials::default();
         self.active = None;
         self.pending = None;
@@ -883,6 +904,8 @@ impl App {
             self.info = view.info;
             self.bounds = view.bounds;
             self.materials = view.materials;
+            self.details = view.details;
+            self.information = view.information;
         }
     }
 
@@ -900,12 +923,15 @@ impl App {
         self.notice = Some(Notice::Error { message, retry });
     }
 
-    pub(crate) fn materials_copy_result(&mut self, error: Option<String>) {
+    pub(crate) fn copy_result(&mut self, message: rune_i18n::Key, error: Option<String>) {
         self.dismiss();
         if let Some(message) = error {
             self.show_error(message, false);
         } else {
-            self.notice = Some(Notice::MaterialsCopied { since: None });
+            self.notice = Some(Notice::Copied {
+                message,
+                since: None,
+            });
         }
     }
 
@@ -986,7 +1012,7 @@ impl App {
             .replace(now)
             .map_or(0.0, |last| (now - last).clamp(0.0, 0.1));
         let mut changed = self.poll_flight(dt, tx);
-        if let Some(Notice::MaterialsCopied { since }) = &mut self.notice {
+        if let Some(Notice::Copied { since, .. }) = &mut self.notice {
             let left = *since.get_or_insert(now) + NOTICE_SECONDS - now;
             if left > 0.0 {
                 tx.wake_after(Duration::from_secs_f64(left));
@@ -1177,19 +1203,23 @@ impl App {
                     data:
                         wire::Event::Done {
                             info,
+                            details,
+                            geometry_bytes,
                             min_layer,
                             max_layer,
                         },
                     textured,
                 } => {
-                    self.finish(
+                    self.finish(Completion {
                         info,
-                        Bounds {
+                        details,
+                        geometry_bytes,
+                        bounds: Bounds {
                             min: min_layer,
                             max: max_layer,
                         },
                         textured,
-                    );
+                    });
                     return true;
                 }
                 Event::Materials(result) => {
@@ -1276,6 +1306,8 @@ impl App {
             info: self.info.take(),
             bounds: self.bounds.take(),
             materials: std::mem::take(&mut self.materials),
+            details: self.details.take(),
+            information: std::mem::take(&mut self.information),
         });
         self.camera
             .set_orthographic(self.preferences.schematic_orthographic);
@@ -1284,7 +1316,7 @@ impl App {
         self.info = Some(info);
     }
 
-    fn finish(&mut self, info: PreviewInfo, bounds: Bounds, textured: bool) {
+    fn finish(&mut self, completion: Completion) {
         let mut slot = self.gpu.borrow_mut();
         let gpu = slot.as_mut().unwrap();
         let Some(scene) = gpu
@@ -1296,12 +1328,7 @@ impl App {
             self.fail(Failure::Model, t!("web.no_geometry").into());
             return;
         };
-        scene.finish(&info);
-        let completion = Completion {
-            info,
-            bounds,
-            textured,
-        };
+        scene.finish(&completion.info);
         if self.build_shader().is_some() || scene.pack_pending() || scene.pack_error().is_some() {
             gpu.validating = Some(Validation::Uploads(completion));
             gpu.poll_pack = false;
@@ -1333,6 +1360,8 @@ impl App {
         &mut self,
         Completion {
             info,
+            details,
+            geometry_bytes,
             bounds,
             textured,
         }: Completion,
@@ -1381,6 +1410,16 @@ impl App {
         self.bounds = Some(bounds);
         self.apply_section(self.camera.section());
         self.info = Some(info);
+        let details = match details {
+            Some(details) => self.details.insert(details),
+            None => self
+                .details
+                .as_mut()
+                .expect("remeshing an existing preview"),
+        };
+        details.triangles = info.triangle_count;
+        details.textures = info.texture_count;
+        details.geometry_bytes = geometry_bytes;
         self.loading = false;
         if (textured || matches!(self.pending_overlay, Some(Change::Clear)))
             && let Some(change) = self.pending_overlay.take()
@@ -1579,7 +1618,9 @@ impl App {
         if self.flight_key(event, tx) {
             return true;
         }
-        if matches!(event.key, Key::Escape) && self.close_materials(tx) {
+        if matches!(event.key, Key::Escape)
+            && (self.close_materials(tx) || self.close_information(tx))
+        {
             return true;
         }
         if self.spectator || tx.text_focused() {

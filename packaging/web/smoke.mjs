@@ -519,13 +519,19 @@ async function materials(page) {
     ["stone", "oak_log", "stone"],
     ["oak_planks", "oak_planks", "oak_planks"],
   ]);
-  // Hide every plank before the first count, not after warming the materials cache.
+  // Both panels describe the whole build even after the layer cut.
   const top = page.getByRole("slider", { name: "Top visible layer" });
   await top.and(page.locator('[aria-valuenow="1"]')).click({ force: true });
   await page.keyboard.press("ArrowDown");
   await top.and(page.locator('[aria-valuenow="0"]')).waitFor();
+  const info = page.getByRole("region", { name: "Schematic information", exact: true });
+  await button(page, "Schematic information").click({ force: true });
+  await button(info, "Copy: Dimensions").click({ force: true });
+  await page.getByLabel("Copied to clipboard.", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "3 × 2 × 1");
   const view = button(page, "View materials");
   await view.click({ force: true });
+  await info.waitFor({ state: "detached" });
   const planks = ["Oak Planks", 3];
   const log = ["Oak Log", 1];
   await expectRows(planks, ["Stone", 2], log);

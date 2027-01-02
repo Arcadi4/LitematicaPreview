@@ -24,6 +24,7 @@ impl App {
         camera.set_sensitivity(sensitivity);
         camera.enter_flight(fov);
         self.close_materials(tx);
+        self.close_information(tx);
         self.close_view_menus();
         self.spectator = true;
         #[cfg(not(target_arch = "wasm32"))]

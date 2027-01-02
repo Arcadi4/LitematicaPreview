@@ -1,11 +1,14 @@
 //! The viewer's sidebar: the open [`Library`](crate::library::Library) as a tree, or the ways
 //! to open one.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use rune::{Color, DragItem, El, Key, Transition, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{
-    ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Spinner, TextInput, Tree,
-    TreeItem, TreeStyle, context_menu,
+    ControlSize, HoverCard, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Spinner,
+    TextInput, Tree, TreeItem, TreeStyle, context_menu,
 };
 
 use crate::app::{App, Page};
@@ -91,6 +94,9 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 row_menu(s, tree(s, kit), kit, layers)
             });
         }
+    }
+    if let Some(hint) = &s.file_hint {
+        hint.popup(kit, layers);
     }
     sidebar
         .footer(
@@ -358,6 +364,174 @@ fn row_menu(s: &App, tree: El, kit: &Kit, layers: &mut Vec<El>) -> El {
     menu.build(kit, layers)
 }
 
+pub(crate) struct FileHint {
+    row: Arc<str>,
+    title: String,
+    folder: Option<String>,
+    lines: Vec<String>,
+}
+
+impl FileHint {
+    fn popup(&self, kit: &Kit, layers: &mut Vec<El>) {
+        let body = col()
+            .padding(8.0)
+            .gap(3.0)
+            .child(
+                text(&self.title)
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base)
+                    .wrap_anywhere(),
+            )
+            .children(self.folder.as_ref().map(|folder| {
+                text(folder)
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .wrap_anywhere()
+                    .max_lines(2)
+                    .elide_head()
+            }))
+            .children(self.lines.iter().map(|line| {
+                text(line)
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .wrap_anywhere()
+                    .max_lines(2)
+            }));
+        HoverCard::new("file-preview")
+            .anchor_key(self.row.as_ref())
+            .placement(Placement::RightStart)
+            .gutter(8.0)
+            .width(264.0)
+            .open(true)
+            .on_escape(|s: &mut App, _| s.file_hint = None)
+            .child(body)
+            .build_overlay(kit, layers);
+    }
+}
+
+fn file_hint(source: &Source) -> Vec<String> {
+    use crate::i18n::date_time;
+    use crate::information_ui::byte_size;
+
+    let mut lines = Vec::new();
+    let (header, bytes, modified) = match source {
+        Source::File(path) => {
+            let Ok(stat) = path.metadata() else {
+                return lines;
+            };
+            let header = if stat.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("litematic"))
+            {
+                std::fs::File::open(path)
+                    .ok()
+                    .and_then(litematica_preview_core::read_litematic_metadata)
+            } else {
+                None
+            };
+            (header, stat.len(), stat.modified().ok())
+        }
+        Source::Demo(demo) => {
+            let demo = demo.info();
+            lines.push(t!("information.by", author = demo.author));
+            let bytes = demo.bytes;
+            let header = litematica_preview_core::read_litematic_metadata(bytes);
+            (header, bytes.len() as u64, None)
+        }
+        Source::Woodlands(..) => return lines,
+    };
+    if let Some(header) = header {
+        // Bound untrusted text before layout, which marks what it leaves out.
+        let short = |value: Option<String>| {
+            let value = value?;
+            let value = value.trim();
+            (!value.is_empty()).then(|| {
+                value
+                    .chars()
+                    .take(256)
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+            })
+        };
+        if let Source::File(path) = source {
+            if let Some(name) = short(header.name)
+                && path.file_stem().is_none_or(|stem| stem != name.as_str())
+            {
+                lines.push(name);
+            }
+            if let Some(author) = short(header.author) {
+                lines.push(t!("information.by", author = author));
+            }
+        }
+        if let Some(size) = header.dimensions {
+            lines.push(crate::information_ui::dimensions(size));
+        }
+        if let Some(blocks) = header.blocks {
+            lines.push(t!("view.blocks", count = crate::materials::number(blocks)));
+        }
+    }
+    let size = byte_size(bytes);
+    let modified = modified
+        .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .and_then(date_time);
+    lines.push(match modified {
+        Some(date) => t!("browser.file_details", size = size, date = date),
+        None => size,
+    });
+    lines
+}
+
+fn file_row(built: El, id: &str, source: &Source) -> El {
+    let id = id.to_owned();
+    let source = source.clone();
+    built
+        .hover_delays(Duration::from_secs(1), Duration::ZERO)
+        .on_pressing_change(|s: &mut App, pressed, _| {
+            if pressed {
+                s.file_hint = None;
+            }
+        })
+        .on_hover_change(move |s: &mut App, inside, _| {
+            if !inside {
+                if s.file_hint.as_ref().is_some_and(|h| *h.row == id) {
+                    s.file_hint = None;
+                }
+                return;
+            }
+            let row: Arc<str> = Arc::from(id.as_str());
+            let (title, folder) = match &source {
+                Source::File(path) => (
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned(),
+                    path.parent().map(|folder| folder.display().to_string()),
+                ),
+                _ => (source.title(), None),
+            };
+            s.file_hint = Some(FileHint {
+                row: row.clone(),
+                title,
+                folder,
+                lines: Vec::new(),
+            });
+            let read = source.clone();
+            s.background(
+                move || Ok(file_hint(&read)),
+                move |s, result, _| {
+                    if let Some(hint) = &mut s.file_hint
+                        && Arc::ptr_eq(&hint.row, &row)
+                        && let Ok(lines) = result
+                    {
+                        hint.lines = lines;
+                    }
+                },
+            );
+        })
+}
+
 fn tree(s: &App, kit: &Kit) -> El {
     let mut style = TreeStyle::from_kit(kit)
         .gap(6.0)
@@ -402,20 +576,17 @@ fn tree(s: &App, kit: &Kit) -> El {
     .row_el(move |s: &App, node, row, built| match &node.data {
         Some(Entry::Folder(count)) => built.description(count.to_string()),
         Some(Entry::Item { item, .. }) => {
-            let help = match item {
-                Item::Schematic(source) => source.location(),
+            let source = match item {
+                Item::Schematic(source) => source,
                 Item::World { world, regions, .. } => {
                     let location = world.location();
-                    if *regions == 1 {
+                    let help = if *regions == 1 {
                         t!("browser.one_region", location = location, count = regions)
                     } else {
                         t!("browser.regions", location = location, count = regions)
-                    }
+                    };
+                    return built.help(help);
                 }
-            };
-            let built = built.help(help);
-            let Item::Schematic(source) = item else {
-                return built;
             };
             let glyph = match s.thumbnails.get(source) {
                 Some(image) => viewport::thumbnail(image, GLYPH),
@@ -435,10 +606,11 @@ fn tree(s: &App, kit: &Kit) -> El {
             let built = watched(built.child(thumbnail), row.id);
             match item.path() {
                 Some(path) => {
+                    let built = file_row(built, row.id, source).description(source.location());
                     let path = path.to_owned();
                     built.drag_out(move |_: &App| Some(DragItem::new().file(&path)))
                 }
-                None => built,
+                None => built.help(source.location()),
             }
         }
         None => built,
@@ -446,6 +618,7 @@ fn tree(s: &App, kit: &Kit) -> El {
     .open_on_click(true)
     .on_open(App::open_row)
     .on_menu(|s: &mut App, id, point, _| {
+        s.file_hint = None;
         s.row_menu = (s.library.item(id).is_some() || s.library.path(id).is_some())
             .then(|| (id.to_owned(), point));
     })
@@ -496,7 +669,9 @@ fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
         Some(image) => row.avatar(viewport::thumbnail(image, GLYPH)),
         None => row.icon(Icon::Cube.glyph()),
     };
-    watched(row.build(kit), demo.name).key(format!("demo-{}", demo.name))
+    let id = format!("demo-{}", demo.name);
+    let built = watched(row.build(kit), demo.name);
+    file_row(built, &id, source).key(id)
 }
 
 /// Tells the app when the row `id` comes on screen or leaves, which decides what gets a
@@ -518,6 +693,7 @@ mod tests {
 
     use super::*;
     use crate::preferences::{Action, Preferences, key_chord};
+    use crate::resources::Demo;
     use crate::view;
 
     struct Files(PathBuf);
@@ -648,6 +824,70 @@ mod tests {
     }
 
     const HEADING: &str = "library-heading";
+
+    #[test]
+    fn file_hover_waits_and_identifies_an_unopened_file() {
+        let files = Files::new(&["first.litematic", "other.nbt"]);
+        std::fs::write(files.0.join("first.litematic"), b"broken").unwrap();
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        let (x, y) = window.0.find("first.litematic").unwrap();
+        window.0.pointer_move(x, y);
+        window.0.frame(0.01);
+        window.0.frame(0.9);
+        assert!(window.0.find("file-preview-card").is_none());
+        window.0.frame(0.11);
+        window.wait(|s| s.file_hint.as_ref().is_some_and(|h| !h.lines.is_empty()));
+        let [left, top, width, height] = window.0.presented("file-preview-card").unwrap().0;
+        assert!(left > x && top <= y && width > 0.0 && height > 0.0);
+        let elements = window.0.elements();
+        let shown = |needle: &str| {
+            elements.iter().any(|el| {
+                el.path.contains("/file-preview-card/")
+                    && el.text.as_ref().is_some_and(|t| t.contains(needle))
+            })
+        };
+        assert!(shown("first.litematic") && shown("6 B"));
+        assert!(window.tabs().is_empty());
+        window.0.pointer_move(0.0, 0.0);
+        window.draw();
+        assert!(window.0.find("file-preview-card").is_none());
+    }
+
+    #[test]
+    fn a_demo_preview_dismisses_without_changing_the_open_tab() {
+        let files = Files::new(&[]);
+        let mut window = files.window();
+        window.0.update(App::open_demos);
+        window.draw();
+        let before = window.active();
+        let key = "demo-Medieval Cottage";
+        let (x, y) = window.0.find(key).unwrap();
+        window.0.pointer_move(x, y);
+        window.0.frame(0.01);
+        window.0.frame(1.01);
+        window.wait(|s| s.file_hint.as_ref().is_some_and(|h| !h.lines.is_empty()));
+        assert!(window.0.elements().iter().any(|el| {
+            el.path.contains("/file-preview-card/") && el.text.as_deref() == Some("24 × 24 × 22")
+        }));
+        window.press(Key::Escape);
+        assert!(window.0.find("file-preview-card").is_none());
+        assert_eq!(window.active(), before);
+        window.click(key);
+        assert_eq!(window.active().as_deref(), Some("Medieval Cottage"));
+    }
+
+    #[test]
+    fn hover_finds_details_that_a_file_stores_after_its_blocks() {
+        for (demo, size) in [
+            (Demo::Cmis, "75 × 44 × 94"),
+            (Demo::IrisSundae, "321 × 211 × 321"),
+            (Demo::Yams, "208 × 57 × 176"),
+        ] {
+            let lines = file_hint(&Source::Demo(demo));
+            assert!(lines.iter().any(|line| line == size), "{lines:?}");
+        }
+    }
 
     #[test]
     fn a_click_opens_while_arrow_keys_only_move_the_highlight() {

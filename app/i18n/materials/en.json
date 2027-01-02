@@ -18,6 +18,5 @@
   "materials.copy_help": "Copy the visible materials as tab-separated text",
   "materials.copied": "Materials copied.",
   "materials.copy_failed": "Could not copy materials: {{error}}",
-  "materials.source_changed": "The file changed. Reload the preview to see its materials.",
   "materials.start_failed": "Could not start the material count."
 }

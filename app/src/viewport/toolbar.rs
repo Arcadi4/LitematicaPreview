@@ -1,10 +1,10 @@
 use rune::{El, Tx, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, Menu,
-    MenuItem, Placement,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Placement,
 };
 
-use super::{VIEWPORT, Viewport, ZOOM_STEP, viewport_overlay};
+use super::{VIEWPORT, Viewport, ZOOM_STEP, control_divider, viewport_overlay};
 use crate::app::App;
 use crate::icons::Icon;
 use crate::preferences::Action;
@@ -59,10 +59,6 @@ impl Toolbar<'_> {
             .child(rune::el().grow(1.0).inert())
             .child(appearance)
     }
-}
-
-fn control_divider(kit: &Kit) -> El {
-    Divider::vertical().build(kit).h(14.0).ml(4.0).mr(4.0)
 }
 
 fn footer() -> El {

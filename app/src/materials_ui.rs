@@ -5,6 +5,7 @@ use rune_kit::{
 };
 
 use crate::app::App;
+use crate::i18n;
 use crate::icons::Icon;
 use crate::materials::{Column, Material, Materials, number, stacks};
 use crate::viewport;
@@ -67,6 +68,70 @@ pub(crate) fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
         .px(6.0)
 }
 
+/// Frame and header of a panel beside the viewport.
+pub(crate) struct SidePanel {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub max_height: f32,
+    pub close_key: &'static str,
+    pub close_label: &'static str,
+    pub close: fn(&mut App, &mut Tx) -> bool,
+}
+
+impl SidePanel {
+    pub(crate) fn build(self, kit: &Kit, detail: Option<String>) -> El {
+        let close = self.close;
+        let header = row()
+            .h(44.0)
+            .pl(16.0)
+            .pr(10.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(self.title)
+                    .role("heading")
+                    .level(2)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate()
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base),
+            )
+            .children(detail.map(|detail| text(detail).font(kit.ty.small).color(kit.c.text_muted)))
+            .child(el().grow(1.0))
+            .child(
+                IconButton::new(Icon::Dismiss.glyph())
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .label(self.close_label)
+                    .help(self.close_label)
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        close(s, tx);
+                    })
+                    .build(kit)
+                    .key(self.close_key),
+            );
+        col()
+            .key(self.key)
+            .role("region")
+            .label(self.title)
+            .w(PANEL_WIDTH)
+            .max_w_full()
+            .max_h(self.max_height)
+            .shrink()
+            .min_w(0.0)
+            .min_h(0.0)
+            .radius(kit.radius.lg)
+            .fill(kit.c.bg_base)
+            .border(1.0, kit.c.border_base)
+            .hit()
+            .on_key_preview(move |s: &mut App, event, tx| {
+                matches!(event.key, Key::Escape) && close(s, tx)
+            })
+            .child(header)
+    }
+}
+
 pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
     if !s.materials.open || !s.materials_available() {
         return None;
@@ -74,24 +139,24 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
     let materials = &s.materials;
     let widths = column_widths(materials.total());
     let ready = !materials.loading() && materials.error().is_none();
-    let panel = col()
-        .key("materials-panel")
-        .role("region")
-        .label(t!("materials.title"))
-        .w(PANEL_WIDTH)
-        .max_w_full()
-        .max_h(352.0)
-        .shrink()
-        .min_w(0.0)
-        .min_h(0.0)
-        .radius(kit.radius.lg)
-        .fill(kit.c.bg_base)
-        .border(1.0, kit.c.border_base)
-        .hit()
-        .on_key_preview(|s: &mut App, event, tx| {
-            matches!(event.key, Key::Escape) && s.close_materials(tx)
-        })
-        .child(header(ready.then_some(materials.types()), kit));
+    let types = ready.then(|| {
+        let types = materials.types();
+        let count = number(types as u64);
+        if types == 1 {
+            t!("materials.one_type", count = count)
+        } else {
+            t!("materials.types", count = count)
+        }
+    });
+    let panel = SidePanel {
+        key: "materials-panel",
+        title: t!("materials.title"),
+        max_height: 352.0,
+        close_key: "materials-close",
+        close_label: t!("materials.close"),
+        close: App::close_materials,
+    }
+    .build(kit, types);
     let touch = kit.touch_controls();
     let body = |body: El| {
         let mut body = body.child(search(materials, kit));
@@ -118,47 +183,8 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
     })
 }
 
-fn divider(kit: &Kit) -> El {
+pub(crate) fn divider(kit: &Kit) -> El {
     el().px(14.0).child(Divider::horizontal().build(kit))
-}
-
-fn header(types: Option<usize>, kit: &Kit) -> El {
-    row()
-        .h(44.0)
-        .pl(16.0)
-        .pr(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(t!("materials.title"))
-                .role("heading")
-                .level(2)
-                .font(kit.ty.body_medium)
-                .color(kit.c.text_base),
-        )
-        .children(types.map(|n| {
-            let count = number(n as u64);
-            text(if n == 1 {
-                t!("materials.one_type", count = count)
-            } else {
-                t!("materials.types", count = count)
-            })
-            .font(kit.ty.small)
-            .color(kit.c.text_muted)
-        }))
-        .child(el().grow(1.0))
-        .child(
-            IconButton::new(Icon::Dismiss.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label(t!("materials.close"))
-                .help(t!("materials.close"))
-                .on_press(|s: &mut App, tx: &mut Tx| {
-                    s.close_materials(tx);
-                })
-                .build(kit)
-                .key("materials-close"),
-        )
 }
 
 fn search(materials: &Materials, kit: &Kit) -> El {
@@ -375,17 +401,12 @@ fn footer(materials: &Materials, kit: &Kit) -> El {
                 .help(t!("materials.copy_help"))
                 .disabled(materials.rows().len() == 0)
                 .on_press(|s: &mut App, tx: &mut Tx| {
-                    tx.copy_then(s.materials.tsv(), |s: &mut App, result, _| {
-                        let error = result
-                            .err()
-                            .map(|error| t!("materials.copy_failed", error = error));
-                        #[cfg(target_arch = "wasm32")]
-                        s.materials_copy_result(error);
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            s.notice = Some(error.unwrap_or_else(|| t!("materials.copied").into()));
-                        }
-                    });
+                    App::copy_text(
+                        tx,
+                        s.materials.tsv(),
+                        const { i18n::key("materials.copied") },
+                        |error| t!("materials.copy_failed", error = error),
+                    );
                 })
                 .build(kit)
                 .key("materials-copy"),

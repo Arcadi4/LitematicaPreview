@@ -520,7 +520,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
             .w_full()
             .center_y()
             .gap(4.0)
-            .child(caption(stage_caption(s, kit)))
+            .child(caption(stage_caption(s, cx, kit)))
             .child(el().grow(1.0).inert())
             .child(export_controls(s, kit, layers)),
     );
@@ -536,7 +536,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
         scene,
         controls,
         rail,
-        materials_ui::panel(s, kit),
+        materials_ui::panel(s, kit).or_else(|| crate::information_ui::panel(s, kit)),
         view_controls(s, kit, layers),
     )
 }
@@ -559,7 +559,7 @@ fn load_placeholder(image: &rune::Image) -> El {
         )
 }
 
-fn stage_caption(s: &App, kit: &Kit) -> El {
+fn stage_caption(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     let caption = || {
         row()
             .padding(8.0)
@@ -637,7 +637,14 @@ fn stage_caption(s: &App, kit: &Kit) -> El {
                     }),
             ),
         Preview::Ready(data) => {
-            let blocks = t!("view.blocks", count = number(data.block_count as u64));
+            let blocks = data.block_count as u64;
+            if !s.streaming() {
+                let wide = cx
+                    .layout_size("preview")
+                    .is_some_and(|size| size[0] >= 540.0);
+                return crate::information::caption(s, kit, blocks, wide);
+            }
+            let blocks = t!("view.blocks", count = number(blocks));
             let triangles = t!("view.triangles", count = number(data.triangle_count));
             viewport_overlay(kit)
                 .key("preview-metadata")

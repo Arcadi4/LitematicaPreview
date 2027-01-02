@@ -29,13 +29,15 @@ mod diorama;
 #[cfg(not(target_arch = "wasm32"))]
 mod download;
 mod icons;
+mod information;
+mod information_ui;
 mod layer_rail;
 #[cfg(not(target_arch = "wasm32"))]
 mod library;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_ui;
 mod material_assets;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod material_counts;
 mod materials;
 mod materials_ui;

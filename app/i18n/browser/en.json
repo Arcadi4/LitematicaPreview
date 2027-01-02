@@ -22,6 +22,7 @@
   "browser.copy_path": "Copy Path",
   "browser.one_region": "{{location}} · {{count}} region",
   "browser.regions": "{{location}} · {{count}} regions",
+  "browser.file_details": "{{size}} · Modified {{date}}",
   "browser.no_matches": "Nothing matches the filter.",
   "browser.empty_folder": "Nothing to preview here or in the folders below.",
   "browser.demo_author": "by {{author}}",

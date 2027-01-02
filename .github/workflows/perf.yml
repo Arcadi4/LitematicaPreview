@@ -2,7 +2,29 @@ name: Performance
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/perf.yml'
+      - 'perf/**'
+      - 'strobe.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'app/Cargo.toml'
+      - 'app/build.rs'
+      - 'app/src/bin/perf-load.rs'
+      - 'app/src/desktop/browse_thumbnail.rs'
+      - 'app/src/desktop/preview.rs'
+      - 'app/src/desktop/preview/**'
+      - 'app/src/desktop/source.rs'
+      - 'app/src/formats.rs'
+      - 'app/src/resources.rs'
+      - 'crates/pack-archive/**'
+      - 'crates/render/src/context.rs'
+      - 'crates/viewer/src/details.rs'
+      - 'assets/pack.zip'
+      - 'fixtures/pressure/**'
+      - 'fixtures/demos/中世纪小屋 by Linvin_.litematic'
 
 concurrency:
   group: perf-${{ github.event.pull_request.number }}
@@ -16,7 +38,6 @@ jobs:
   load:
     name: Load performance
     if: >
-      contains(github.event.pull_request.labels.*.name, 'perf') &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
     runs-on: [self-hosted, perf]

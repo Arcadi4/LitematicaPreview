@@ -190,27 +190,6 @@ node packaging/web/smoke.mjs
 node packaging/web/archive.test.mjs
 ```
 
-### Deploy the web viewer
-
-[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) deploys the viewer and shader compiler as one static site on every push to `main` in `Arcadi4/LitematicaPreview`. Shaders compile in the browser. Desktop releases are independent. GitHub Actions needs no deployment credentials.
-
-On other branches in the same repository, Cloudflare creates or updates an isolated preview only when a push changes web build inputs. These include the web viewer, shared Rust code, bundled assets and demos, dependencies, and web build tools. Desktop-only and documentation-only changes skip previews.
-
-Enable branch previews for the `litematica-preview` Worker and run these commands from the repository root:
-
-| Setting | Command |
-| --- | --- |
-| Build | `bash packaging/web/build.sh` |
-| Production | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
-| Branch preview | `cd packaging/web && npx --yes cf@1.4.0 previews deploy ../../target/web` |
-
-The [Worker configuration](packaging/web/cloudflare.config.ts) sets the custom domain to `litematica.arcadia.moe`. To check the static assets locally without publishing:
-
-```bash
-just package-web
-(cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web --dry-run)
-```
-
 ## Credits
 
 - [Nucleation](https://github.com/Schem-at/Nucleation) by [@Nano112](https://github.com/Nano112) reads the files and builds the geometry. Thank you!

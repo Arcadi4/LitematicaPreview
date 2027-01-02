@@ -25,6 +25,12 @@ const ROW_HEIGHT: f32 = 28.0;
 const DEMO_HEIGHT: f32 = 48.0;
 const GLYPH: f32 = 16.0;
 const PILL: f32 = 16.0;
+/// How long the pointer rests on a file before its popup opens, as long as for a tooltip.
+const HINT_DELAY: Duration = Duration::from_millis(500);
+/// The same while a popup is open, so that it follows the pointer down the list.
+const HINT_SWITCH: Duration = Duration::from_millis(80);
+/// Longer than [`HINT_SWITCH`], so that a popup stays open from one file to the next.
+const HINT_LINGER: Duration = Duration::from_millis(150);
 
 const FILTER_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘F"
@@ -495,11 +501,16 @@ fn file_hint(source: &Source) -> Vec<String> {
     lines
 }
 
-fn file_row(built: El, id: &str, source: &Source) -> El {
+fn file_row(s: &App, built: El, id: &str, source: &Source) -> El {
     let id = id.to_owned();
     let source = source.clone();
+    let delay = if s.file_hint.is_some() {
+        HINT_SWITCH
+    } else {
+        HINT_DELAY
+    };
     built
-        .hover_delays(Duration::from_secs(1), Duration::ZERO)
+        .hover_delays(delay, HINT_LINGER)
         .on_pressing_change(|s: &mut App, pressed, _| {
             if pressed {
                 s.file_hint = None;
@@ -532,12 +543,14 @@ fn file_row(built: El, id: &str, source: &Source) -> El {
             let read = source.clone();
             s.background(
                 move || Ok(file_hint(&read)),
-                move |s, result, _| {
+                move |s, result, tx| {
                     if let Some(hint) = &mut s.file_hint
                         && Arc::ptr_eq(&hint.row, &row)
                         && let Ok(lines) = result
                     {
                         hint.lines = lines;
+                        // The card must not stretch after its text.
+                        tx.instant();
                     }
                 },
             );
@@ -618,7 +631,7 @@ fn tree(s: &App, kit: &Kit) -> El {
             let built = watched(built.child(thumbnail), row.id);
             match item.path() {
                 Some(path) => {
-                    let built = file_row(built, row.id, source).description(source.location());
+                    let built = file_row(s, built, row.id, source).description(source.location());
                     let path = path.to_owned();
                     built.drag_out(move |_: &App| Some(DragItem::new().file(&path)))
                 }
@@ -688,7 +701,7 @@ fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
     };
     let id = format!("demo-{}", demo.name);
     let built = watched(row.build(kit), demo.name);
-    file_row(built, &id, source).key(id)
+    file_row(s, built, &id, source).key(id)
 }
 
 /// Tells the app when the row `id` comes on screen or leaves, which decides what gets a
@@ -851,9 +864,9 @@ mod tests {
         let (x, y) = window.0.find("first.litematic").unwrap();
         window.0.pointer_move(x, y);
         window.0.frame(0.01);
-        window.0.frame(0.9);
+        window.0.frame(0.45);
         assert!(window.0.find("file-preview-card").is_none());
-        window.0.frame(0.11);
+        window.0.frame(0.06);
         window.wait(|s| s.file_hint.as_ref().is_some_and(|h| !h.lines.is_empty()));
         let [left, top, width, height] = window.0.presented("file-preview-card").unwrap().0;
         assert!(left > x && top <= y && width > 0.0 && height > 0.0);
@@ -867,8 +880,30 @@ mod tests {
         assert!(shown("first.litematic") && shown("6 B"));
         assert!(window.tabs().is_empty());
         window.0.pointer_move(0.0, 0.0);
+        window.0.frame(0.01);
+        window.0.frame(0.2);
         window.draw();
         assert!(window.0.find("file-preview-card").is_none());
+    }
+
+    #[test]
+    fn an_open_file_popup_moves_to_the_next_file_without_closing() {
+        let files = Files::new(&["first.litematic", "other.nbt"]);
+        let mut window = files.window();
+        window.open(&[&files.0]);
+        let rest = |window: &mut Window, key: &str, seconds: f64| {
+            let (x, y) = window.0.find(key).unwrap();
+            window.0.pointer_move(x, y);
+            window.0.frame(0.01);
+            window.0.frame(seconds);
+        };
+        let shown = |window: &Window| window.0.state.file_hint.as_ref().map(|h| h.row.to_string());
+        rest(&mut window, "first.litematic", 0.51);
+        assert_eq!(shown(&window).as_deref(), Some("first.litematic"));
+        rest(&mut window, "other.nbt", 0.1);
+        assert_eq!(shown(&window).as_deref(), Some("other.nbt"));
+        window.0.frame(0.1);
+        assert_eq!(shown(&window).as_deref(), Some("other.nbt"));
     }
 
     #[test]

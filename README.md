@@ -39,7 +39,7 @@ The browser downloads the shader compiler only when a preview needs a shader pac
 
 Copy the image or save a PNG or JPEG from the top bar. On phones, open the save menu for these actions. If a shader pack exceeds the GPU budget, the viewer lowers the preview resolution and shows the new dimensions. Exports use that resolution. The controls stay sharp, and the preview returns to full resolution when it fits again.
 
-On desktop, hover over a sidebar file for a second to see its folder, size and modification date. For Litematic files, the popup also shows the creator and build details saved in the file.
+On desktop, rest the pointer on a sidebar file for half a second to see its folder, size and modification date. Move down the list to compare files without waiting again. For Litematic files, the popup also shows the creator and build details saved in the file.
 
 Select **Schematic information** beside the block count to see the dimensions (X × Y × Z), author, Minecraft version and other details saved in the file. When the selection includes empty space, the panel also shows the size of the occupied area.
 

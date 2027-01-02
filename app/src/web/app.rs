@@ -263,6 +263,7 @@ pub(crate) struct App {
     pub(crate) download_error: Option<String>,
     pub(crate) notice: Option<Notice>,
     pub(crate) shader_size_warning: Option<String>,
+    resolution_dismissed: bool,
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
@@ -318,6 +319,7 @@ impl App {
             download_error: None,
             notice: None,
             shader_size_warning: None,
+            resolution_dismissed: false,
             capturing: false,
             gpu: GpuSlot::default(),
             loader: Loader::new(),
@@ -639,6 +641,26 @@ impl App {
         if let Some(shader) = &mut self.active_shader {
             shader.warning_dismissed = true;
         }
+    }
+
+    pub(crate) fn reduced_shader_size(&self) -> Option<(u32, u32)> {
+        if self.resolution_dismissed
+            || self.camera.is_orthographic()
+            || self.previous_view.is_some()
+        {
+            return None;
+        }
+        let slot = self.gpu.borrow();
+        let gpu = slot.as_ref()?;
+        if gpu.validating.is_some() {
+            return None;
+        }
+        // The chosen size is synchronous even while WebGPU revalidates a resize or layer cut.
+        gpu.displayed.as_ref()?.pack_reduced_size()
+    }
+
+    pub(crate) fn dismiss_resolution_warning(&mut self) {
+        self.resolution_dismissed = true;
     }
 
     pub(crate) fn can_start_shader(&self) -> bool {
@@ -1078,7 +1100,16 @@ impl App {
                     self.fail(Failure::Model, t!("web_worker.response_failed").into());
                 }
             }
-            None => {}
+            None => {
+                // A transient resize or device fallback is not a return to native resolution.
+                if self.resolution_dismissed
+                    && scene.pack_validated()
+                    && !scene.pack_settling()
+                    && scene.pack_reduced_size().is_none()
+                {
+                    self.resolution_dismissed = false;
+                }
+            }
         }
         true
     }
@@ -1324,6 +1355,7 @@ impl App {
         if let Some(shader) = self.staged_shader.take() {
             self.active_shader = Some(shader);
             if !self.restoring_shader {
+                self.resolution_dismissed = false;
                 self.camera.set_orthographic(false);
             }
             self.restoring_shader = false;
@@ -1379,7 +1411,6 @@ impl App {
             gpu.displayed.as_mut().or(gpu.building.as_mut())
         }?;
         self.camera.resize(width, height);
-        gpu.size = Some(size);
         let orthographic = validating && self.camera.is_orthographic();
         if orthographic {
             self.camera.set_orthographic(false);
@@ -1391,6 +1422,8 @@ impl App {
         }
         match rendered {
             Ok(frame) => {
+                let extent = frame.0.texture().size();
+                gpu.size = Some((extent.width, extent.height));
                 let limited = scene.pack_size_error().is_some();
                 if !validating && limited != was_limited {
                     self.shader_size_warning = scene.pack_size_error().map(str::to_owned);

@@ -161,6 +161,7 @@ struct PackValidation {
     layers: Option<LayerRange>,
     layers_dirty: bool,
     checked_size: Option<(u32, u32)>,
+    reduced_size: Option<(u32, u32)>,
     size_error: Option<String>,
     checks: Rc<PackChecks>,
 }
@@ -186,8 +187,12 @@ impl PackValidation {
         if self.checked_size != Some(size) {
             self.checks.submitted.set(false);
             self.checks.validated.set(false);
+            self.reduced_size = None;
             self.size_error = match PackRenderer::validate_web(pack, device, size, scene) {
-                Ok(()) => None,
+                Ok(render_size) => {
+                    self.reduced_size = (render_size != size).then_some(render_size);
+                    None
+                }
                 Err(WebError::Size(message)) => Some(message),
                 Err(WebError::Pack(message)) => return Err(message),
             };
@@ -767,6 +772,11 @@ impl LiveScene {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn pack_reduced_size(&self) -> Option<(u32, u32)> {
+        self.validation.as_ref()?.reduced_size
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn advance_pack(&mut self, dt: f32) {
         self.pack.pass_time(dt);
     }
@@ -862,7 +872,8 @@ impl LiveScene {
     /// `false`. Encoding any other scene overwrites the cache.
     ///
     /// A shader pack draws in its own submission ahead of `encoder`. Failed packs fall
-    /// back to built-in lighting as soon as the device reports the error.
+    /// back to built-in lighting as soon as the device reports the error. On the web,
+    /// a pack may return a smaller view to fit the device budget.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -872,6 +883,7 @@ impl LiveScene {
         #[cfg(not(target_arch = "wasm32"))]
         self.device_status.check().map_err(RenderError::Device)?;
         let size = backing_size(size, self.max_texture_side());
+        #[cfg(not(target_arch = "wasm32"))]
         let scene_frame = self.scene_frame(camera, size.1);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.request_pages(camera, scene_frame) {
@@ -910,6 +922,14 @@ impl LiveScene {
                 }
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        let size = if pack.is_some() {
+            self.pack_reduced_size().unwrap_or(size)
+        } else {
+            size
+        };
+        #[cfg(target_arch = "wasm32")]
+        let scene_frame = self.scene_frame(camera, size.1);
         let mut content = self.encoded_frame(size, camera, scene_frame, pack.is_some());
         let mut targets = self.targets.lock();
         #[cfg(target_arch = "wasm32")]
@@ -936,6 +956,15 @@ impl LiveScene {
             .content
             .as_ref()
             .is_some_and(|(id, last)| *id == self.id && *last == content);
+        // Different viewport sizes can round to the same scaled target. A new
+        // preflight still needs a submission for its validation scopes.
+        #[cfg(target_arch = "wasm32")]
+        let unchanged = unchanged
+            && (pack.is_none()
+                || self
+                    .validation
+                    .as_ref()
+                    .is_some_and(|s| s.checks.submitted.get()));
         // Don't spend settling frames on a submission WebGPU hasn't validated yet.
         #[cfg(target_arch = "wasm32")]
         let waiting = unchanged && self.pack_pending();

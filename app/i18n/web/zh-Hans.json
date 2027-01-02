@@ -28,6 +28,8 @@
   "web.shaders.remove": "移除光影包",
   "web.shaders.disabled": "已暂时关闭：{{options}}",
   "web.shaders.storage_limit": "光影包所需的工作组共享内存超出了此设备的 WebGPU 限制。",
+  "web.shaders.reduced": "已降低光影分辨率",
+  "web.shaders.resolution": "受 GPU 限制，降至 {{width}} × {{height}}",
   "web.shaders.download": "正在下载着色器编译器",
   "web.shaders.zip_only": "请选择 .zip 格式的光影包。",
   "web.shaders.too_large": "请选择不超过 {{limit}} MiB 的光影包。",

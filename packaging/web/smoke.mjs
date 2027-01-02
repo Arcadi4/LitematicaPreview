@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
 import { shaderPack } from "./shader-fixture.mjs";
@@ -330,6 +331,100 @@ async function savedShader(page) {
   assert.equal(requests - before, 1, "expected only the startup texture download");
 }
 
+async function adaptiveResolution(page, viewer, choose, tinted) {
+  // Constrain the viewer budget, not the GPU. The auxiliary buffer alone
+  // exceeds the small-device budget at full size.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "deviceMemory", { value: 2 });
+  });
+  const original = page.viewportSize();
+  const save = async () => {
+    const enabled = viewer.getByRole("button", { name: "Save PNG", disabled: false });
+    // SwiftShader must finish every settling frame before capture is enabled.
+    await enabled.waitFor({ timeout: linux ? 300_000 : undefined });
+    const [download] = await Promise.all([
+      page.waitForEvent("download"), enabled.click({ force: true }),
+    ]);
+    const { width, height, data } = PNG.sync.read(await buffer(await download.createReadStream()));
+    assert.ok(tinted.matches(data), "PNG lost the shader");
+    return { width, height };
+  };
+  const warning = viewer.getByRole("status", { name: /Shader resolution reduced/ });
+  const chooser = await choose();
+  await chooser.setFiles(shaderPack("adaptive.zip", "vec3(1.0, 0.0, 1.0)", "7.0 7.0"));
+  await warning.or(alert(page)).first().waitFor({ state: "attached" });
+  if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
+  await frame(page, "Shader stayed active above the native resolution budget", undefined, tinted);
+  const scaled = await save();
+  assert.ok(scaled.width < original.width && scaled.height < original.height);
+  assert.ok(Math.abs(scaled.width * original.height / original.width - scaled.height) <= 1);
+  await warning.waitFor({ state: "attached" });
+  const interrupted = await warning.evaluateHandle(() => {
+    let lost = false;
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[role="status"][aria-label*="Shader resolution reduced"]')) lost = true;
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      return lost;
+    };
+  });
+  const top = page.getByRole("slider", { name: "Top visible layer" });
+  const high = await top.boundingBox();
+  const x = high.x + high.width / 2;
+  const y = high.y + high.height / 2;
+  const originalLayer = await top.getAttribute("aria-valuenow");
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 90, { steps: 8 });
+  await top.and(page.locator(`[aria-valuenow]:not([aria-valuenow="${originalLayer}"])`))
+    .first().waitFor({ state: "attached" });
+  await page.mouse.move(x, y, { steps: 8 });
+  await page.mouse.up();
+  const shrink = async size => {
+    await page.setViewportSize(size);
+    await page.waitForFunction(() => {
+      const save = document.querySelector('[role="document"] [aria-label="Save PNG"]');
+      return save && save.getBoundingClientRect().right <= innerWidth;
+    });
+  };
+  await shrink({ width: 1000, height: 700 });
+  await frame(page, "Reduced shader survived a layer drag and resize", undefined, tinted);
+  assert.equal(await interrupted.evaluate(stop => stop()), false, "resolution toast disappeared");
+  await interrupted.dispose();
+  await button(page, "Close").click({ force: true });
+  await warning.waitFor({ state: "detached" });
+  // Even a quarter-size viewport now exceeds the shader budget.
+  await page.setViewportSize({ width: 3584, height: 3200 });
+  await alert(page).waitFor({ state: "attached" });
+  assert.match(await alert(page).ariaSnapshot(), /GPU memory|maxTextureDimension2D/);
+  await shrink(original);
+  await alert(page).waitFor({ state: "detached" });
+  await button(viewer, "Shaders").and(page.locator('[aria-pressed="true"]')).waitFor();
+  await frame(page, "Reduced shader recovered after size fallback", undefined, tinted);
+  assert.equal(await warning.count(), 0, "fallback reset the dismissed resolution warning");
+  assert.deepEqual(await save(), scaled);
+  const small = { width: 480, height: 330 };
+  // Rune lays out the toolbar before the resized frame invalidates capture.
+  await Promise.all([
+    viewer.getByRole("button", { name: "Save PNG", disabled: true }).waitFor(),
+    shrink(small),
+  ]);
+  assert.deepEqual(await save(), small, "shader did not return to native resolution");
+  await page.setViewportSize(original);
+  await warning.waitFor({ state: "attached" });
+  const fixed = await choose();
+  await fixed.setFiles(shaderPack("fixed.zip", "vec3(0.0, 1.0, 0.0)", "8192 8192"));
+  await alert(page).waitFor({ state: "attached" });
+  assert.match(await alert(page).ariaSnapshot(), /GPU memory|maxTextureDimension2D/);
+  await button(page, "Close").click({ force: true });
+  assert.deepEqual(await save(), scaled, "fixed pack failure lost the scaled shader");
+  await warning.waitFor({ state: "attached" });
+  await button(page, "Close").click({ force: true });
+  console.log("Adaptive PNG size, toast dismissal and native resolution recovery");
+}
+
 async function shaders(page) {
   const viewer = page.locator('[role="document"]');
   const trigger = button(viewer, "Shaders");
@@ -355,7 +450,9 @@ async function shaders(page) {
   await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)"));
   await active.or(alert(page)).first().waitFor({ state: "attached" });
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
-  const shaded = await frame(page, "Shader turned the cottage magenta", before, tinted);
+  await frame(page, "Shader turned the cottage magenta", before, tinted);
+  await adaptiveResolution(page, viewer, choose, tinted);
+  const shaded = await frame(page, "Scaled shader survived a fixed-size pack failure", undefined, tinted);
 
   // A failed pack retires its worker. Exercise recovery on the same compiler
   // instance, as required when a pack still has more stages to translate.
@@ -385,6 +482,7 @@ async function shaders(page) {
   await viewer.getByRole("menuitem", { name: "Remove shader pack" }).click({ force: true });
   await active.waitFor({ state: "detached" });
   await frame(page, "Removing the shader restored normal colors", rotated, normal);
+  assert.equal(await viewer.getByRole("status", { name: /Shader resolution reduced/ }).count(), 0);
   assert.equal(compilerRequests.filter(file => file.endsWith(".wasm")).length, 1,
     "expected one compiler download across shader selections");
 }

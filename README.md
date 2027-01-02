@@ -27,19 +27,21 @@
 
 A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
 
-The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. You can rotate and zoom as soon as the preview appears, while Minecraft's textures download. Blocks use Nucleation's colors until the textures are ready. Your files stay on your device. To open a world, use the desktop app.
+The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or drop files, a folder or an archive (ZIP, 7z, RAR or tar) onto the viewer. Your files stay on your device. You can rotate and zoom while Minecraft's textures download. Blocks use Nucleation's colors until the textures are ready.
 
-Choose **Textures → Recommended** on the home screen or in the viewer. With a schematic open, you can also choose **Shaders → Recommended**. Select **Download** to fetch a pack directly from Modrinth. The viewer checks the file against Modrinth’s SHA-512 hash, saves it in this browser and applies it. Next time, select **Use** beside an **Available** pack to apply it without downloading it again. Clearing site data removes saved packs. If browser storage is unavailable, downloads last only in the current tab. Local `.zip` files are never saved.
+Use the arrows or the numbered dropdown to switch previews. A save with multiple `.mca` files under `region/` appears as one item per dimension. Turn off **Enable Save Previews** in **View options** to inspect individual regions. **Preferences** controls render distance, lighting, camera and appearance. **Home** closes the collection.
 
-The browser downloads the shader compiler only when you choose a shader pack (up to 128 MiB) and compiles it locally. Shaders run in perspective view in the Overworld. WebGPU limits can disable some options or prevent a pack from loading. Choose **Shaders → Remove shader pack** or **Textures → Remove texture pack** to restore the built-in lighting or textures.
+Choose **Textures → Recommended** or **Shaders → Recommended** on the home screen or in the viewer. Select **Download** to fetch a pack directly from Modrinth. The viewer checks the file against Modrinth’s SHA-512 hash and saves it in this browser. Next time, select **Use** beside an **Available** pack to apply it without downloading it again. Clearing site data removes saved packs. If browser storage is unavailable, downloads last only in the current tab. Local `.zip` files are never saved.
 
-If a shader pack exceeds the GPU budget, the viewer lowers the preview resolution and shows the new dimensions. PNG exports use that resolution. The controls stay sharp, and the preview returns to full resolution when it fits again.
+The browser downloads the shader compiler only when a preview needs a shader pack (up to 128 MiB) and compiles it locally. Shaders run in perspective view. A world uses its own dimension; for schematics you can choose the dimension and time of day. WebGPU limits can disable some options or prevent a pack from loading. Use the **Shaders** and **Textures** menus to compare against built-in lighting and textures without removing your packs.
+
+Copy the image or save a PNG or JPEG from the top bar. On phones, open the save menu for these actions. If a shader pack exceeds the GPU budget, the viewer lowers the preview resolution and shows the new dimensions. Exports use that resolution. The controls stay sharp, and the preview returns to full resolution when it fits again.
 
 On desktop, hover over a sidebar file for a second to see its folder, size and modification date. For Litematic files, the popup also shows the creator and build details saved in the file.
 
 Select **Schematic information** beside the block count to see the dimensions (X × Y × Z), author, Minecraft version and other details saved in the file. When the selection includes empty space, the panel also shows the size of the occupied area.
 
-Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
+Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. The **Language** and **Theme** menus in the top bar follow your browser by default.
 
 ## Features
 
@@ -167,7 +169,7 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
-The web build uses `curl` to download [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2) from the npm registry and `tar` to extract it. The build caches the archive at `target/glslang/glslang-wasm-1.2.2.tgz` and checks it against the pinned SHA-512 digest before each extraction.
+The web build uses `curl` and `tar` to fetch [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2), [zip.js@2.39.0](https://www.npmjs.com/package/@zip.js/zip.js/v/2.39.0) and [streamarchive@0.2.0](https://www.npmjs.com/package/streamarchive/v/0.2.0) from npm. The build verifies each archive against its pinned SHA-512 digest. For offline builds, point `LP_ARCHIVE_DIR` at the directory containing `zip.js-2.39.0.tgz` and `streamarchive-0.2.0.tgz` (cached in `target/archive`).
 
 To supply the compiler offline, set `LP_GLSLANG_DIR` to a directory containing the original `glslang-wasm-1.2.2.tgz` archive. The same checksum applies. For example, to reuse a copy from a previous build:
 
@@ -183,6 +185,7 @@ To run the browser smoke test, build the site first, then use Node.js 24:
 npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
 npx playwright install --no-shell chromium
 node packaging/web/smoke.mjs
+node packaging/web/archive.test.mjs
 ```
 
 ### Deploy the web viewer

@@ -274,7 +274,7 @@ pub(crate) enum Modal {
     Settings {
         confirm_reset: bool,
     },
-    Shader(rune_kit::SelectState),
+    Shader,
     Recommended {
         loader: PackLoader,
         delete: Option<&'static Project>,
@@ -295,6 +295,7 @@ pub(crate) struct App {
     pub(crate) export_menu: MenuState,
     pub(crate) modal: Option<Modal>,
     pub(crate) packs: pack_controls::State,
+    pub(crate) shader_editor: crate::viewer_ui::shader::Editor,
     pub(crate) navigation: navigation::Navigation,
     pub(crate) camera_menu: MenuState,
     pub(crate) view_menu: MenuState,
@@ -363,6 +364,7 @@ impl App {
             export_menu: MenuState::new(),
             modal: None,
             packs: Default::default(),
+            shader_editor: Default::default(),
             navigation: Default::default(),
             camera_menu: MenuState::new(),
             view_menu: MenuState::new(),
@@ -630,8 +632,10 @@ impl App {
     }
 
     pub(crate) fn close_modal(&mut self) {
-        if let Some(Modal::Recommended { .. }) = self.modal.take() {
-            self.recommendations.close();
+        match self.modal.take() {
+            Some(Modal::Recommended { .. }) => self.recommendations.close(),
+            Some(Modal::Shader) => self.shader_editor = Default::default(),
+            _ => {}
         }
     }
 
@@ -718,7 +722,8 @@ impl App {
     }
 
     pub(crate) fn shader_pending(&self) -> bool {
-        self.shaders.busy()
+        self.packs.edit.is_some()
+            || self.shaders.busy()
             || self.queued_shader.is_some()
             || self.staged_shader.is_some()
             || self.pending.is_some() && self.restoring_shader
@@ -739,6 +744,7 @@ impl App {
 
     fn reset_shader_request(&mut self) {
         io::cancel_shader();
+        self.packs.edit = None;
         let _ = self.shaders.cancel();
         self.restoring_shader = false;
         self.queued_shader = None;
@@ -1060,6 +1066,7 @@ impl App {
         {
             self.apply_project(PackLoader::Iris, file);
         }
+        changed |= self.poll_shader_edit(now, tx);
         // Give the loading indicator and camera one turn before draining worker replies.
         if std::mem::take(&mut self.defer_uploads) {
             tx.wake_after(Duration::ZERO);

@@ -2,22 +2,18 @@
 //! Core takes complete in-memory regions, so give it compact Anvil images with
 //! rewritten location tables. Compressed records still go through Core unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use js_sys::{Array, Function, Uint8Array};
+use js_sys::{Array, Float32Array, Function, Promise, Uint8Array};
 use litematica_preview_core::{
     PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep, ShaderRules,
 };
-use litematica_shaderpack::ids::IdMap;
-use nucleation::meshing::ResourcePackSource;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Blob;
 
-use super::{
-    CACHE, CHUNK_SIZE, Event, MAX_ATLAS_SIDE, MAX_SCENE_BYTES, Output, preview_options, wire,
-};
+use super::{CACHE, CHUNK_SIZE, Event, MAX_ATLAS_SIDE, MAX_SCENE_BYTES, Output, preview_options};
 use crate::formats::{MAX_SCHEMATIC_BYTES, decode_limits};
 use crate::preferences::WorldSettings;
 use crate::region::{REGION_CHUNKS as WIDTH, saved_focus};
@@ -27,8 +23,6 @@ const HEADER: usize = 2 * SECTOR;
 const BLOCKS: i32 = CHUNK_SIZE as i32;
 // A diameter of 256 columns plus the halo can touch ten regions per axis.
 pub(crate) const MAX_REGIONS: usize = 100;
-// The fixed-size Done record must still fit if a window ends at its byte limit.
-const DONE_BYTES: usize = 128;
 
 type Column = (i32, i32);
 
@@ -43,20 +37,19 @@ pub async fn mesh_world(
     max_side: u32,
     shader: Option<Vec<u8>>,
     emit: Function,
+    next: Function,
 ) -> Result<(), JsValue> {
-    CACHE.with_borrow_mut(|cache| cache.document = None);
+    let mut packs = CACHE.with_borrow_mut(|cache| {
+        cache.document = None;
+        std::mem::take(&mut cache.packs)
+    });
+    packs.update(vanilla)?;
+    let mut output = packs.prepare(overlay, max_side, shader, &emit)?;
     let focus = focus.map(|v| [v[0], v[1], v[2]]);
-    let window = Window::read(regions, focus, distance)
+    output
+        .world(regions, focus, distance, next)
         .await
-        .map_err(|error| wire::failure("model", &error))?;
-    CACHE.with_borrow_mut(|cache| {
-        cache.packs.update(vanilla)?;
-        cache
-            .packs
-            .mesh(overlay, max_side, shader, &emit, |output, pack, rules| {
-                output.world(window, pack, rules)
-            })
-    })
+        .map_err(|error| output.failure(error))
 }
 
 struct Window {
@@ -64,6 +57,7 @@ struct Window {
     radius: f32,
     sources: Vec<RegionSource>,
     columns: Vec<Column>,
+    regions: HashMap<Column, Region>,
 }
 
 impl Window {
@@ -71,6 +65,9 @@ impl Window {
         files: Array,
         mut focus: Option<[f32; 3]>,
         distance: u32,
+        session: Option<&RegionSession<'_>>,
+        capacity: usize,
+        mut cached: HashMap<Column, Region>,
     ) -> Result<Self, String> {
         let mut regions = HashMap::new();
         let mut candidates = Vec::new();
@@ -87,7 +84,10 @@ impl Window {
             if file.size() < (HEADER + 5) as f64 {
                 continue;
             }
-            let region = Region::read(file).await.map_err(read_error)?;
+            let region = match cached.remove(&(rx, rz)) {
+                Some(region) => region,
+                None => Region::read(file).await.map_err(read_error)?,
+            };
             if focus.is_none() {
                 focus = saved_focus((rx, rz), region.saved());
                 if focus.is_none() {
@@ -108,9 +108,14 @@ impl Window {
             regions.insert((rx, rz), region);
         }
         candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(capacity);
         let mut remaining = MAX_SCHEMATIC_BYTES;
         let mut columns = Vec::new();
         'columns: for (_, (x, z)) in candidates {
+            if session.is_some_and(|s| s.is_resident((x, 0, z))) {
+                columns.push((x, z));
+                continue;
+            }
             for cz in z - 1..=z + 1 {
                 for cx in x - 1..=x + 1 {
                     let key = (cx.div_euclid(WIDTH), cz.div_euclid(WIDTH));
@@ -126,12 +131,13 @@ impl Window {
             }
             columns.push((x, z));
         }
-        if columns.is_empty() {
+        if focus.is_none() {
             return Err(t!("web_worker.world.empty").into());
         }
         let mut sources = Vec::new();
-        for (coord, region) in regions {
-            if region.sectors > 2 {
+        for (&coord, region) in &mut regions {
+            if region.sectors > 2 || session.is_none() && columns.is_empty() && sources.is_empty() {
+                region.header.resize(HEADER, 0);
                 sources.push(region.source(coord).await.map_err(read_error)?);
             }
         }
@@ -140,6 +146,7 @@ impl Window {
             radius: radius as f32,
             sources,
             columns,
+            regions,
         })
     }
 }
@@ -235,10 +242,13 @@ impl Region {
         Ok(true)
     }
 
-    async fn source(self, region: Column) -> Result<RegionSource, JsValue> {
+    async fn source(&mut self, region: Column) -> Result<RegionSource, JsValue> {
         self.parts
             .set(0, Uint8Array::from(self.header.as_slice()).into());
         let image = Blob::new_with_blob_sequence(&self.parts)?;
+        self.header.clear();
+        self.parts = Array::new_with_length(1);
+        self.sectors = 2;
         let data = Uint8Array::new(&JsFuture::from(image.array_buffer()).await?);
         let mut bytes = Arc::<[u8]>::new_uninit_slice(data.length() as usize);
         data.copy_to_uninit(Arc::get_mut(&mut bytes).unwrap());
@@ -249,19 +259,23 @@ impl Region {
 }
 
 impl Output<'_> {
-    fn world(
+    async fn world(
         &mut self,
-        window: Window,
-        pack: &ResourcePackSource,
-        mut rules: Option<wire::Shader<IdMap>>,
+        files: Array,
+        focus: Option<[f32; 3]>,
+        distance: u32,
+        next: Function,
     ) -> Result<(), String> {
+        let mut window =
+            Window::read(files, focus, distance, None, usize::MAX, HashMap::new()).await?;
         let [x, y, z] = window.focus;
         let radius = window.radius;
+        let pack = self.pack;
+        let mut rules = self.rules.take();
         self.send(Event::Bounds {
             min: [x - radius, y - 128.0, z - radius],
             max: [x + radius, y + 128.0, z + radius],
         })?;
-        self.remaining -= DONE_BYTES;
         self.atlas_side = self.max_side.min(MAX_ATLAS_SIDE);
         let atlas = if rules.is_some() {
             PackAtlas::build_for_shaders(pack, self.atlas_side)
@@ -291,55 +305,142 @@ impl Output<'_> {
         let mut session =
             RegionSession::open_columns(window.sources, pack, atlas, options, &current)
                 .map_err(|error| t!("web_worker.world.invalid", error = error))?;
-        let mut warning = None;
-        let mut info = session.info();
-        for &(x, z) in &window.columns {
-            // Queued requests pin all their decoded neighbours in Core's LRU.
-            // Submit just one column so a wide view cannot pin the entire world.
-            let coord = (x, 0, z);
-            session.set_requests(&[coord]);
-            let step = session.step(&current)?;
-            let warnings = session.take_warnings();
-            if warning.is_none() {
-                warning = warnings.into_iter().next();
-            }
-            if session.resident_bytes() > MAX_SCENE_BYTES {
-                session.release(&[coord]);
-                break;
-            }
-            if let RegionStep::Batch(mut batch) = step {
-                if let Some(texture) = session.take_atlas() {
-                    batch.textures.insert(0, texture);
-                }
-                if !self.try_batch(batch)? {
-                    session.release(&[coord]);
-                    break;
-                }
-                if let Some((paths, maps)) = assets.take() {
-                    self.shader_assets(pack, paths, maps)?;
-                }
-            }
-            info = session.info();
-        }
-        if info.part_count == 0 {
-            return Err(if let Some(error) = warning {
-                t!("web_worker.world.invalid", error = error)
-            } else if session.resident().len() < window.columns.len() {
-                t!("web_io.wire.mesh_too_large").into()
-            } else {
-                t!("web_worker.world.empty").into()
+        let mut capacity = usize::MAX;
+        let mut costs = HashMap::new();
+        let mut overhead = 0;
+        loop {
+            let [fx, _, fz] = window.focus.map(f64::from);
+            let mut wanted: HashSet<_> = window.columns.iter().copied().collect();
+            let removed = session
+                .resident()
+                .iter()
+                .copied()
+                .filter(|&(x, _, z)| !wanted.contains(&(x, z)))
+                .collect();
+            self.release(&mut session, &mut costs, &mut overhead, removed)?;
+            let mut missing: Vec<_> = window
+                .columns
+                .iter()
+                .copied()
+                .filter(|&(x, z)| !session.is_resident((x, 0, z)))
+                .collect();
+            missing.sort_by_cached_key(|&(x, z)| {
+                let (u, v) = (x.div_euclid(8), z.div_euclid(8));
+                let mid = |t| center(t * 8 + 3) + 8.0;
+                (
+                    ((mid(u) - fx).powi(2) + (mid(v) - fz).powi(2)).to_bits(),
+                    u,
+                    v,
+                )
             });
+            let mut update = JsValue::UNDEFINED;
+            for (i, &(x, z)) in missing.iter().enumerate() {
+                if !wanted.contains(&(x, z)) {
+                    continue;
+                }
+                if i != 0 && i % 16 == 0 {
+                    update = next_focus(&next, false).await?;
+                    if !update.is_undefined() {
+                        break;
+                    }
+                }
+                let coord = (x, 0, z);
+                session.set_requests(&[coord]);
+                let step = session.step(&current)?;
+                session.take_warnings();
+                if let RegionStep::Batch(mut batch) = step {
+                    if let Some(texture) = session.take_atlas() {
+                        batch.textures.insert(0, texture);
+                    }
+                    let pixels = batch.textures.iter().map(|t| t.pixels.len()).sum::<usize>();
+                    let geometry = batch.geometry.len() as u64;
+                    self.remaining = MAX_SCENE_BYTES;
+                    self.batch(batch)?;
+                    // Core counts shared textures and resident geometry, not wire metadata or cut scratch.
+                    let extra = (MAX_SCENE_BYTES - self.remaining - pixels)
+                        .saturating_sub(session.geometry_bytes(coord));
+                    costs.insert(coord, (extra, geometry));
+                    overhead += extra;
+                    if let Some((paths, maps)) = assets.take() {
+                        let before = self.remaining;
+                        self.shader_assets(pack, paths, maps)?;
+                        overhead += before - self.remaining;
+                    }
+                }
+                let mut victims = Vec::new();
+                let mut used = session.resident_bytes() + overhead;
+                while used > MAX_SCENE_BYTES {
+                    let Some((x, z)) = window.columns.pop() else {
+                        return Err(t!("web_io.wire.mesh_too_large").into());
+                    };
+                    wanted.remove(&(x, z));
+                    let coord = (x, 0, z);
+                    if session.is_resident(coord) {
+                        used = used.saturating_sub(
+                            session.geometry_bytes(coord) + costs.get(&coord).map_or(0, |c| c.0),
+                        );
+                        victims.push(coord);
+                    }
+                    capacity = window.columns.len().max(1);
+                }
+                self.release(&mut session, &mut costs, &mut overhead, victims)?;
+            }
+            if update.is_undefined() {
+                let (min_layer, max_layer) = session
+                    .layer_range()
+                    .unwrap_or(RegionSession::COLUMN_LAYERS);
+                self.remaining = MAX_SCENE_BYTES;
+                self.send(Event::Done {
+                    info: session.info(),
+                    details: None,
+                    geometry_bytes: self.geometry_bytes,
+                    min_layer,
+                    max_layer,
+                })?;
+                update = next_focus(&next, true).await?;
+            }
+            let request: Array = update.unchecked_into();
+            let mut focus = [0.; 3];
+            Float32Array::new(&request.get(1)).copy_to(&mut focus);
+            window = Window::read(
+                request.get(0).unchecked_into(),
+                Some(focus),
+                request.get(2).as_f64().unwrap() as u32,
+                Some(&session),
+                capacity,
+                window.regions,
+            )
+            .await?;
+            session.set_regions(std::mem::take(&mut window.sources));
         }
-        self.remaining += DONE_BYTES;
-        let (min_layer, max_layer) = session
-            .layer_range()
-            .unwrap_or(RegionSession::COLUMN_LAYERS);
-        self.send(Event::Done {
-            info,
-            details: None,
-            geometry_bytes: self.geometry_bytes,
-            min_layer,
-            max_layer,
-        })
     }
+
+    fn release(
+        &mut self,
+        session: &mut RegionSession<'_>,
+        costs: &mut HashMap<(i32, i32, i32), (usize, u64)>,
+        overhead: &mut usize,
+        removed: Vec<(i32, i32, i32)>,
+    ) -> Result<(), String> {
+        if !removed.is_empty() {
+            session.release(&removed);
+            for coord in &removed {
+                if let Some((extra, geometry)) = costs.remove(coord) {
+                    *overhead -= extra;
+                    self.geometry_bytes -= geometry;
+                }
+            }
+            self.remaining = MAX_SCENE_BYTES;
+            self.send(Event::Release(removed))?;
+        }
+        Ok(())
+    }
+}
+
+async fn next_focus(next: &Function, wait: bool) -> Result<JsValue, String> {
+    let promise: Promise = next
+        .call1(&JsValue::UNDEFINED, &wait.into())
+        .map_err(read_error)?
+        .unchecked_into();
+    JsFuture::from(promise).await.map_err(read_error)
 }

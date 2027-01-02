@@ -112,7 +112,6 @@ impl Cells {
         self.masks.shrink_to_fit();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.masks.capacity() * size_of::<[[u16; SIDE]; SECTION]>()
     }

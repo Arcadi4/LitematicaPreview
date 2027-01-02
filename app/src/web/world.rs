@@ -1,6 +1,3 @@
-//! A browser load delivers one finite set of columns. Keep the picking surface after the
-//! final upload, but not the source faces used to rebuild neighbouring patches.
-
 #[path = "../world/surface.rs"]
 mod surface;
 #[path = "../world/terrain.rs"]
@@ -17,7 +14,7 @@ type Column = (i32, i32);
 
 #[derive(Default)]
 pub(crate) struct Columns {
-    terrain: Option<Terrain>,
+    terrain: Terrain,
     surface: Heightfield,
 }
 
@@ -25,7 +22,7 @@ impl Columns {
     pub(crate) fn insert(&mut self, coord: Coord, batch: &mut MeshBatch) -> TerrainUpdate {
         // Extract the surface before terrain batching compacts the original vertices.
         let tile = Tile::extract(coord, batch);
-        let mut update = self.terrain.get_or_insert_default().insert(coord, batch);
+        let mut update = self.terrain.insert(coord, batch);
         if let Some(tile) = tile {
             update.ground = tile.ground();
             self.surface.insert(coord, tile);
@@ -33,12 +30,9 @@ impl Columns {
         update
     }
 
-    pub(crate) fn finish(&mut self) {
-        self.terrain = None;
-    }
-
-    pub(crate) fn finished(&self) -> bool {
-        self.terrain.is_none()
+    pub(crate) fn remove(&mut self, removed: &[Coord]) -> TerrainUpdate {
+        self.surface.remove(removed);
+        self.terrain.remove(removed)
     }
 
     pub(crate) fn resolve_home(&self, camera: &mut Camera, initial: bool) {
@@ -57,7 +51,9 @@ impl Columns {
         }
     }
 
-    pub(crate) fn pick(&self, camera: &Camera, pixel: [f32; 2]) -> Option<[f64; 3]> {
+    pub(crate) fn pick(&mut self, camera: &Camera, pixel: [f32; 2]) -> Option<[f64; 3]> {
+        self.surface
+            .set_bounds(camera.focus(), camera.ground_reach()?);
         let (origin, ray) = camera.ray(pixel);
         self.surface.pick(
             origin,

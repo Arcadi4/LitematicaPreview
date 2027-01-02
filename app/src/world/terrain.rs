@@ -13,10 +13,8 @@ use litematica_preview_core::{
 
 use super::{Coord, WIDTH, WORLD_LAYERS};
 use crate::render::scene::SPAN;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::terrain::MOTION_BYTES;
 use crate::terrain::{
-    Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, tile,
+    Caps, CutPartUpdate, CutUpdate, MOTION_BYTES, Patch, Role, TerrainUpdate, TextureDraw, tile,
 };
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
@@ -138,7 +136,6 @@ impl Terrain {
         patch
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn remove(&mut self, coords: &[Coord]) -> TerrainUpdate {
         let mut dirty = HashSet::new();
         let mut leaving = Vec::new();
@@ -563,7 +560,6 @@ impl Chunk {
         (chunk, caps)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn full_cut_update(&self, coord: Coord) -> CutUpdate {
         let parts = self
             .cut_parts

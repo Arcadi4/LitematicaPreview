@@ -1110,10 +1110,6 @@ impl Scene {
         self.transition = transition;
         let moved = self.transitions.advance(&self.queue, dt, reduced_motion);
         let flushed = self.flush_settled_cuts();
-        #[cfg(target_arch = "wasm32")]
-        if moved && self.columns.as_deref().is_some_and(Columns::finished) {
-            self.release_settled_columns();
-        }
         moved || flushed
     }
 }
@@ -1359,32 +1355,10 @@ impl Scene {
         !self.patches.is_empty() || !self.batches.is_empty()
     }
 
-    /// Once the last column settles there are no further neighbour changes in a finite load.
-    #[cfg(target_arch = "wasm32")]
-    fn release_settled_columns(&mut self) {
-        if self.animating() {
-            return;
-        }
-        self.transitions = Transitions::default();
-        self.batch_by_coord = HashMap::new();
-        self.pending_cuts = HashMap::new();
-        for batch in self.batches.iter_mut().filter_map(|b| b.indexed.as_mut()) {
-            for part in &mut batch.parts {
-                part.cut_indices = None;
-            }
-        }
-    }
-
     /// Builds the ground-grid geometry from the completed model bounds.
     /// Keeps it within a block of the model footprint so the plane cannot
     /// stretch behind a cutoff and read as part of the section.
     pub fn finish(&mut self, metadata: &PreviewInfo) {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(columns) = &mut self.columns {
-            columns.finish();
-            self.release_settled_columns();
-            return;
-        }
         let half_x = (metadata.max[0] - metadata.min[0]).max(0.0) * 0.5 + 1.0;
         let half_z = (metadata.max[2] - metadata.min[2]).max(0.0) * 0.5 + 1.0;
         let extent = half_x.max(half_z) * 2.0;

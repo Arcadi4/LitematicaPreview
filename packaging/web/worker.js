@@ -16,8 +16,22 @@ async function readFile(blob, kind) {
 }
 
 let viewer
+let pending, resume
+async function nextFocus(wait) {
+  if (!wait) await new Promise(resolve => setTimeout(resolve, 0))
+  if (wait && !pending) await new Promise(resolve => { resume = resolve })
+  const next = pending
+  pending = resume = undefined
+  return next
+}
+
 self.onmessage = async ({ data }) => {
   try {
+    if (data.kind === "focus") {
+      pending = [data.regions, data.focus, data.distance]
+      resume?.()
+      return
+    }
     if (data.kind === "download") {
       const bytes = await download("./pack.zip", packSize, data.reload)
       // Reuse an immutable Blob without cloning the archive on the UI thread.
@@ -42,7 +56,7 @@ self.onmessage = async ({ data }) => {
     const overlay = data.clearOverlay ? new Uint8Array() : await readFile(data.overlay, "overlay")
     if (data.regions) {
       await viewer.mesh_world(data.regions, data.focus, data.distance, vanilla, overlay,
-        data.maxSide, data.shader, transfer)
+        data.maxSide, data.shader, transfer, nextFocus)
       return
     }
     viewer.mesh(model, vanilla, overlay, data.maxSide, data.needBounds, data.shader, transfer)

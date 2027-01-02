@@ -57,6 +57,7 @@ struct Cache {
     packs: Packs,
 }
 
+#[derive(Default)]
 struct Packs {
     colors: Option<ResourcePackSource>,
     vanilla: Option<ResourcePackSource>,
@@ -156,9 +157,10 @@ pub fn mesh(
     emit: &Function,
 ) -> Result<(), JsValue> {
     with_document(data, vanilla, |document, packs, options| {
-        packs.mesh(overlay, max_side, shader, emit, |output, pack, rules| {
-            output.stream(document, pack, options, need_bounds, rules)
-        })
+        let mut output = packs.prepare(overlay, max_side, shader, emit)?;
+        output
+            .stream(document, options, need_bounds)
+            .map_err(|error| output.failure(error))
     })
 }
 
@@ -173,18 +175,13 @@ impl Packs {
         Ok(())
     }
 
-    fn mesh(
-        &mut self,
+    fn prepare<'a>(
+        &'a mut self,
         overlay: Option<Vec<u8>>,
         max_side: u32,
         shader: Option<Vec<u8>>,
-        emit: &Function,
-        stream: impl FnOnce(
-            &mut Output<'_>,
-            &ResourcePackSource,
-            Option<wire::Shader<IdMap>>,
-        ) -> Result<(), String>,
-    ) -> Result<(), JsValue> {
+        emit: &'a Function,
+    ) -> Result<Output<'a>, JsValue> {
         if self.vanilla.is_none() && self.colors.is_none() {
             self.colors = Some(colors::pack().map_err(|error| wire::failure("model", &error))?);
         }
@@ -215,27 +212,34 @@ impl Packs {
             Some(pack) => (pack, "overlay"),
             None => (base, "model"),
         };
-        let mut output = Output {
+        Ok(Output {
+            pack,
+            rules,
+            texture_kind,
             remaining: MAX_SCENE_BYTES,
             geometry_bytes: 0,
             atlas_side: mesh_config().atlas_max_size,
             max_side,
             texture_limit: false,
             emit,
-        };
-        stream(&mut output, pack, rules).map_err(|error| {
-            if error.contains("Atlas building error: Failed to pack ") {
-                let side = output.atlas_side;
-                wire::failure(
-                    texture_kind,
-                    &t!("preview.atlas.limit", error = error, side = side),
-                )
-            } else if output.texture_limit {
-                wire::failure(texture_kind, &error)
-            } else {
-                wire::failure("model", &error)
-            }
         })
+    }
+}
+
+impl Output<'_> {
+    fn failure(&self, error: String) -> JsValue {
+        let texture_kind = self.texture_kind;
+        if error.contains("Atlas building error: Failed to pack ") {
+            let side = self.atlas_side;
+            wire::failure(
+                texture_kind,
+                &t!("preview.atlas.limit", error = error, side = side),
+            )
+        } else if self.texture_limit {
+            wire::failure(texture_kind, &error)
+        } else {
+            wire::failure("model", &error)
+        }
     }
 }
 
@@ -249,6 +253,9 @@ fn vanilla_pack(bytes: &[u8]) -> Result<ResourcePackSource, String> {
 }
 
 struct Output<'a> {
+    pack: &'a ResourcePackSource,
+    rules: Option<wire::Shader<IdMap>>,
+    texture_kind: &'static str,
     remaining: usize,
     geometry_bytes: u64,
     max_side: u32,
@@ -347,10 +354,8 @@ impl Output<'_> {
     fn stream(
         &mut self,
         document: &Document,
-        pack: &ResourcePackSource,
         options: PreviewOptions,
         need_bounds: bool,
-        rules: Option<wire::Shader<IdMap>>,
     ) -> Result<(), String> {
         let bounds = &document.bounds;
         if need_bounds {
@@ -359,7 +364,8 @@ impl Output<'_> {
                 max: bounds.max,
             })?;
         }
-        let info = if let Some(rules) = rules {
+        let pack = self.pack;
+        let info = if let Some(rules) = self.rules.take() {
             self.shaded(&document.source, pack, rules)?
         } else {
             load_decoded_chunks(

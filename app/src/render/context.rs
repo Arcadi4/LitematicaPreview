@@ -545,6 +545,23 @@ impl LiveScene {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn remove_web_columns(
+        &mut self,
+        removed: &[(i32, i32, i32)],
+    ) -> Result<(), RenderError> {
+        let Some(columns) = self.scene.as_mut().and_then(|s| s.columns.as_mut()) else {
+            return Ok(());
+        };
+        let mut update = columns.remove(removed);
+        let permit = UploadPermit::web(&self.device);
+        self.has_visible_batch = false;
+        self.attach_geometry(|scene, pipelines| {
+            scene.update_terrain(pipelines, None, removed, &mut update, permit)?;
+            Ok(scene.has_visible_batch())
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn resolve_world_home(&self, camera: &mut Camera, initial: bool) {
         if let Some(columns) = self.scene.as_ref().and_then(|s| s.columns.as_ref()) {
             columns.resolve_home(camera, initial);
@@ -552,8 +569,8 @@ impl LiveScene {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn pick_world(&self, camera: &Camera, pixel: [f32; 2]) -> Option<[f64; 3]> {
-        self.scene.as_ref()?.columns.as_ref()?.pick(camera, pixel)
+    pub(crate) fn pick_world(&mut self, camera: &Camera, pixel: [f32; 2]) -> Option<[f64; 3]> {
+        self.scene.as_mut()?.columns.as_mut()?.pick(camera, pixel)
     }
 
     /// Publish column and patch replacements together. The scene takes
@@ -576,8 +593,7 @@ impl LiveScene {
         Ok(())
     }
 
-    /// Finishes the stream and adopts exact geometry bounds. Schematics get a ground grid;
-    /// finite world loads release their column converter and keep the picking surface.
+    /// Finishes the schematic stream and adopts exact geometry bounds.
     pub fn finish(&mut self, metadata: &PreviewInfo) {
         if self.upload(|scene, _| scene.finish(metadata)).is_none() {
             return;

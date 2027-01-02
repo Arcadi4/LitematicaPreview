@@ -2,12 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use futures_channel::oneshot;
 use litematica_preview_core::PreviewInfo;
 use litematica_shaderpack::source::World;
-use rune::Tx;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{App, LocalFile, update};
@@ -222,10 +220,14 @@ impl Selection {
                     };
                     regions.push((coord, blob));
                 }
-                let Some((_, first)) = regions.first() else {
-                    return Err(t!("web.no_geometry").into());
-                };
-                let mut file = LocalFile::new(self.title(), first.clone());
+                if regions.is_empty() {
+                    // A saved camera can be outside the save. Keep one source for pack rebuilds.
+                    regions.push(match cached.pop() {
+                        Some(region) => region,
+                        None => (coord, anchor.read().await?),
+                    });
+                }
+                let mut file = LocalFile::new(self.title(), regions[0].1.clone());
                 file.world = Some(WorldRequest {
                     regions,
                     distance,
@@ -245,15 +247,14 @@ pub(crate) struct Navigation {
     read: Option<oneshot::Receiver<Result<LocalFile, String>>>,
     incomplete: bool,
     pub(crate) page: Option<usize>,
-    pub(super) window: Option<([f32; 3], u32)>,
-    next_read: f64,
+    streaming: bool,
+    distance: Option<u32>,
     pub(super) restored: bool,
-    pub(super) refresh: Option<LocalFile>,
 }
 
 impl Navigation {
     pub(crate) fn reading(&self) -> bool {
-        self.read.is_some()
+        self.read.is_some() && !self.streaming
     }
 
     pub(crate) fn grouped(&self) -> bool {
@@ -335,21 +336,20 @@ impl App {
             .saved_camera()
             .filter(|c| c.is_world())
             .map(|c| c.look_target());
-        self.read_selection(target, focus, false);
+        self.read_selection(target, focus, Vec::new());
     }
 
-    fn read_selection(&mut self, selection: Selection, focus: Option<[f32; 3]>, refresh: bool) {
-        let distance = self.preferences.world.render_distance;
-        let cached = if refresh {
-            self.active
-                .as_ref()
-                .and_then(|file| file.world.as_ref())
-                .unwrap()
-                .regions
-                .clone()
-        } else {
-            Vec::new()
-        };
+    fn read_selection(
+        &mut self,
+        selection: Selection,
+        focus: Option<[f32; 3]>,
+        cached: Vec<((i32, i32), web_sys::Blob)>,
+    ) {
+        let distance = *self
+            .navigation
+            .distance
+            .get_or_insert(self.preferences.world.render_distance);
+        self.navigation.streaming = !cached.is_empty();
         let (mut send, receive) = oneshot::channel();
         self.navigation.read = Some(receive);
         let wake = self.wake.clone().expect("viewer installed");
@@ -369,7 +369,7 @@ impl App {
         });
     }
 
-    pub(super) fn poll_navigation(&mut self, now: f64, tx: &mut Tx) -> bool {
+    pub(super) fn poll_navigation(&mut self) -> bool {
         if let Some(read) = &mut self.navigation.read {
             let Ok(Some(result)) = read.try_recv() else {
                 return false;
@@ -385,15 +385,16 @@ impl App {
                     }
                     self.show_error(message, false);
                 }
-                Ok(file)
+                Ok(file) if self.navigation.streaming => {
+                    let target = self.pending.as_mut().or(self.active.as_mut()).unwrap();
+                    target.world = file.world;
                     if self
-                        .active
-                        .as_ref()
-                        .and_then(|f| f.source.as_ref())
-                        .is_some_and(|s| s.same_item(file.source.as_ref().unwrap())) =>
-                {
-                    self.navigation.refresh = Some(file);
-                    self.rebuild();
+                        .loader
+                        .focus_world(target.world.as_ref().unwrap())
+                        .is_err()
+                    {
+                        self.rebuild();
+                    }
                 }
                 Ok(file) => {
                     self.open_model(file);
@@ -404,40 +405,25 @@ impl App {
             }
             return true;
         }
-        if self.loading || !self.camera.is_world() || self.shader_pending() {
+        if !self.camera.is_world() || self.loading && self.previous_view.is_none() {
             return false;
         }
-        let Some(target) = &self.navigation.target else {
+        let Some(file) = self.pending.as_ref().or(self.active.as_ref()) else {
             return false;
         };
-        if !self
-            .active
-            .as_ref()
-            .and_then(|f| f.source.as_ref())
-            .is_some_and(|s| s.same_item(target))
-        {
+        let (Some(world), Some(target)) = (&file.world, &self.navigation.target) else {
             return false;
-        }
+        };
         let focus = self.camera.look_target();
-        let distance = self.preferences.world.render_distance;
-        let Some((center, last)) = self.navigation.window else {
-            return false;
-        };
-        if distance == last
-            && (focus[0] - center[0])
-                .abs()
-                .max((focus[2] - center[2]).abs())
-                < self.preferences.world.block_radius() * 0.4
+        let column =
+            |[x, _, z]: [f32; 3]| [x, z].map(|v| (v / WorldSettings::COLUMN_BLOCKS as f32).floor());
+        if !file.source.as_ref().is_some_and(|s| s.same_item(target))
+            || world.focus.map(column) == Some(column(focus))
+                && self.navigation.distance == Some(world.distance)
         {
             return false;
         }
-        if now < self.navigation.next_read {
-            tx.wake_after(Duration::from_secs_f64(self.navigation.next_read - now));
-            return false;
-        }
-        self.navigation.next_read = now + 0.25;
-        self.navigation.window = Some((focus, distance));
-        self.read_selection(target.clone(), Some(focus), true);
+        self.read_selection(target.clone(), Some(focus), world.regions.clone());
         true
     }
 
@@ -452,16 +438,19 @@ impl App {
     }
 
     pub(super) fn frame_selection(&mut self, info: &PreviewInfo) {
-        let file = self.pending.as_ref().unwrap();
+        let file = self.pending.as_mut().unwrap();
         let saved = file
             .source
             .as_ref()
             .and_then(|s| s.saved_camera().map(|camera| camera.clone()));
+        let center = std::array::from_fn(|i| (info.min[i] + info.max[i]) * 0.5);
+        if let Some(world) = &mut file.world {
+            world.focus.get_or_insert(center);
+        }
         self.navigation.restored = saved.is_some();
         if let Some(camera) = saved {
             self.camera = camera;
         } else if file.world.is_some() {
-            let center = std::array::from_fn(|i| (info.min[i] + info.max[i]) * 0.5);
             self.camera.set_world(
                 center,
                 self.preferences.world.block_radius(),
@@ -540,14 +529,14 @@ impl App {
     }
 
     pub(crate) fn pick(&self, pixel: [f32; 2]) -> Option<[f64; 3]> {
-        let slot = self.gpu.borrow();
-        let gpu = slot.as_ref()?;
+        let mut slot = self.gpu.borrow_mut();
+        let gpu = slot.as_mut()?;
         let scene = if self.previous_view.is_some() {
-            &gpu.building
+            &mut gpu.building
         } else {
-            &gpu.displayed
+            &mut gpu.displayed
         };
-        scene.as_ref()?.pick_world(&self.camera, pixel)
+        scene.as_mut()?.pick_world(&self.camera, pixel)
     }
 
     pub(crate) fn edit_preferences(&mut self, done: bool, edit: impl FnOnce(&mut Preferences)) {
@@ -571,6 +560,7 @@ impl App {
             prefs.world.enabled,
         );
         edit(prefs);
+        self.navigation.distance = Some(prefs.world.render_distance);
         let enabled = prefs.world.enabled;
         if orthographic != projection(prefs) {
             self.camera.set_orthographic(projection(prefs));

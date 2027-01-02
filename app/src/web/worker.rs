@@ -45,6 +45,7 @@ enum Input<'a> {
 }
 
 enum Request<'a> {
+    Focus(&'a WorldRequest),
     Download {
         reload: bool,
     },
@@ -78,7 +79,23 @@ impl Request<'_> {
             }
             Ok(())
         };
+        let set_world = |world: &WorldRequest| -> Result<(), JsValue> {
+            let regions = Array::new();
+            for ((x, z), file) in &world.regions {
+                regions.push(&Array::of3(&(*x).into(), &(*z).into(), file));
+            }
+            set("regions", &regions)?;
+            set("distance", &world.distance.into())?;
+            if let Some(focus) = world.focus {
+                set("focus", &Float32Array::from(focus.as_slice()))?;
+            }
+            Ok(())
+        };
         match self {
+            Self::Focus(world) => {
+                set("kind", &"focus".into())?;
+                set_world(world)?;
+            }
             Self::Download { reload } => {
                 set("kind", &"download".into())?;
                 set("reload", &reload.into())?;
@@ -103,15 +120,7 @@ impl Request<'_> {
                     Input::Document(file) => source(need_bounds.then_some(file), vanilla)?,
                     Input::World(world) => {
                         source(None, vanilla)?;
-                        let regions = Array::new();
-                        for ((x, z), file) in &world.regions {
-                            regions.push(&Array::of3(&(*x).into(), &(*z).into(), file));
-                        }
-                        set("regions", &regions)?;
-                        set("distance", &world.distance.into())?;
-                        if let Some(focus) = world.focus {
-                            set("focus", &Float32Array::from(focus.as_slice()))?;
-                        }
+                        set_world(world)?;
                     }
                 }
                 if let Some(pack) = overlay {
@@ -216,6 +225,7 @@ impl<T> Drop for Task<T> {
 enum Job {
     Idle,
     Mesh,
+    World,
     Materials,
 }
 
@@ -330,6 +340,17 @@ impl Loader {
         self.submit(Input::World(world), true, overlay, max_side, shader)
     }
 
+    pub(crate) fn focus_world(&self, world: &WorldRequest) -> Result<(), String> {
+        let mesher = self
+            .mesher
+            .as_ref()
+            .filter(|m| m.job == Job::World)
+            .ok_or_else(|| t!("web_worker.response_failed").to_owned())?;
+        Request::Focus(world)
+            .send(&mesher.task.worker)
+            .map_err(message)
+    }
+
     fn submit(
         &mut self,
         input: Input<'_>,
@@ -363,7 +384,11 @@ impl Loader {
         let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
         self.mesher = Some(Mesher {
             task,
-            job: Job::Mesh,
+            job: if document.is_none() {
+                Job::World
+            } else {
+                Job::Mesh
+            },
             document: document.cloned(),
             textured,
             overlay: overlay.cloned(),
@@ -422,7 +447,7 @@ impl Loader {
             reply.and_then(|bytes| wire::decode(&bytes).map_err(|error| (Failure::Worker, error)));
         Some(match result {
             Ok(data) => {
-                if matches!(data, wire::Event::Done { .. }) {
+                if mesher.job == Job::Mesh && matches!(data, wire::Event::Done { .. }) {
                     mesher.job = Job::Idle;
                 }
                 Event::Mesh {

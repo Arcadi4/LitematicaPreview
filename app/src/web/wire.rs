@@ -43,6 +43,7 @@ pub(crate) enum Event {
         min_layer: i32,
         max_layer: i32,
     },
+    Release(Vec<(i32, i32, i32)>),
 }
 
 #[derive(Serialize, Deserialize)]

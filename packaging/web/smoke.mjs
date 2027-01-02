@@ -938,6 +938,80 @@ async function language(page) {
   console.log("Chinese browser startup, live language switching and saved English override");
 }
 
+async function travel(page, open) {
+  const stream = await page.evaluateHandle(() => {
+    const send = Worker.prototype.postMessage;
+    const stats = { windows: [], workers: 0, atlases: 0 };
+    let worker, atlas, outside, columns = 0, bytes = 0;
+    const receive = ({ data }) => {
+      if (data[4] === 2) { // Batch: the first payload starts with the atlas pixels.
+        const start = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
+        atlas ??= data.slice(start, start + 64);
+        if (atlas.every((byte, i) => data[start + i] === byte)) stats.atlases++;
+        columns++;
+        bytes += data.byteLength;
+      } else if (data[4] === 4) { // Done
+        stats.windows.push({ outside, columns, bytes });
+        columns = bytes = 0;
+      }
+    };
+    Worker.prototype.postMessage = function(request, ...args) {
+      if (request.regions) {
+        if (this !== worker) {
+          worker = this;
+          stats.workers++;
+          stats.distance = request.distance;
+          worker.addEventListener("message", receive);
+        }
+        const [x, , z] = request.focus ?? [0, 0, 0];
+        const reach = (request.distance + 1) * 16;
+        outside = x < -reach || x > 512 + reach || Math.abs(z) > 512 + reach;
+      }
+      send.call(this, request, ...args);
+    };
+    stats.stop = () => {
+      Worker.prototype.postMessage = send;
+      worker.removeEventListener("message", receive);
+    };
+    return stats;
+  });
+  await open();
+  const pan = async (x, y) => {
+    await page.mouse.move(128, 128);
+    await page.mouse.down({ button: "right" });
+    await page.mouse.move(x, y);
+    await page.mouse.up({ button: "right" });
+  };
+  const exportDisabled = await page.evaluateHandle(() => {
+    let disabled = false;
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[aria-label="Save PNG"]:not([aria-disabled="true"])')) disabled = true;
+    });
+    observer.observe(document.body, { attributes: true, childList: true, subtree: true });
+    return () => { observer.disconnect(); return disabled; };
+  });
+  await pan(464, 320);
+  await page.waitForFunction(s => s.windows.length >= 2, stream);
+  assert.equal(await exportDisabled.evaluate(stop => stop()), false, "pan interrupted export");
+  const [initial, moved] = await stream.evaluate(s => s.windows);
+  for (const key of ["columns", "bytes"]) {
+    console.log(`World pan: ${moved[key]} ${key} vs ${initial[key]} initially`);
+    assert.ok(moved[key] > 0 && moved[key] < initial[key] / 2,
+      `pan transferred ${moved[key]} of ${initial[key]} initial ${key}`);
+  }
+  for (let i = 0; i < 3; i++) await pan(912, 584);
+  await page.waitForFunction(s => s.windows.at(-1).outside, stream);
+  const away = PNG.sync.read(await page.screenshot({ clip })).data;
+  await page.keyboard.press("f");
+  await page.waitForFunction(s => !s.windows.at(-1).outside && s.windows.at(-1).columns, stream);
+  await frame(page, "Fit restored Woodlands after panning beyond saved terrain", away);
+  assert.equal(await alert(page).count(), 0);
+  const { workers, atlases, distance } = await stream.evaluate(s => { s.stop(); return s; });
+  assert.equal(distance, 8);
+  assert.equal(workers, 1);
+  assert.equal(atlases, 1, "world atlas sent again");
+}
+
 async function collections(page) {
   const { errors } = monitor(page);
   const viewer = page.locator('[role="document"]');
@@ -982,8 +1056,10 @@ async function collections(page) {
     await button(viewer, "Open Folder…").waitFor();
     await drop(folder);
     await scene(page, "textures");
-    await choose(world, 2);
-    await ready(world);
+    await travel(page, async () => {
+      await choose(world, 2);
+      await ready(world);
+    });
     const image = page.waitForEvent("download");
     await press("Save PNG");
     assert.equal((await image).suggestedFilename(), `${world}.png`);

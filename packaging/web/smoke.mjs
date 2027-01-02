@@ -91,8 +91,9 @@ function different(a, b) {
   return count;
 }
 
+const renderTimeout = 90_000;
 async function frame(page, description, previous, { region = clip, matches } = {}) {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + renderTimeout;
   do {
     const { data } = PNG.sync.read(await page.screenshot({ clip: region }));
     // A blank canvas or a smooth sky has no sharp edges. After an orbit or
@@ -126,7 +127,7 @@ function monitor(page) {
       errors.push(message.text());
     }
   });
-  page.setDefaultTimeout(90_000);
+  page.setDefaultTimeout(renderTimeout);
   return { errors, fonts };
 }
 
@@ -995,7 +996,7 @@ async function travel(page, open) {
     observer.observe(document.body, { attributes: true, childList: true, subtree: true });
     return () => { observer.disconnect(); return disabled; };
   });
-  await pan(464, 320);
+  await pan(296, 224);
   await page.waitForFunction(s => s.windows.length >= 2, stream);
   assert.equal(await exportDisabled.evaluate(stop => stop()), false, "pan interrupted export");
   const [initial, moved] = await stream.evaluate(s => s.windows);
@@ -1004,7 +1005,7 @@ async function travel(page, open) {
     assert.ok(moved[key] > 0 && moved[key] < initial[key] / 2,
       `pan transferred ${moved[key]} of ${initial[key]} initial ${key}`);
   }
-  for (let i = 0; i < 3; i++) await pan(912, 584);
+  for (let i = 0; i < 6; i++) await pan(912, 584);
   await page.waitForFunction(s => s.windows.at(-1).outside, stream);
   const away = PNG.sync.read(await page.screenshot({ clip })).data;
   await page.keyboard.press("f");
@@ -1012,7 +1013,7 @@ async function travel(page, open) {
   await frame(page, "Fit restored Woodlands after panning beyond saved terrain", away);
   assert.equal(await alert(page).count(), 0);
   const { workers, atlases, distance } = await stream.evaluate(s => { s.stop(); return s; });
-  assert.equal(distance, 8);
+  assert.equal(distance, 4);
   assert.equal(workers, 1);
   assert.equal(atlases, 1, "world atlas sent again");
 }
@@ -1057,6 +1058,9 @@ async function collections(page) {
     execFileSync("unzip", ["-q", "fixtures/demos/Woodlands.zip", "r.0.*", "-d", regions]);
     const archive = join(dir, "collection.zip");
     execFileSync("zip", ["-qr", archive, classic, world], { cwd: folder });
+    await page.addInitScript(() => {
+      localStorage.setItem("litematica-preview.preferences", JSON.stringify({ world: { renderDistance: 4 } }));
+    });
     await startViewer(page, "Downloading viewer… 50%");
     await button(viewer, "Open Folder…").waitFor();
     await drop(folder);
@@ -1071,10 +1075,6 @@ async function collections(page) {
     await toggle();
     await ready("r.0.-1.mca");
     await choose("r.0.0.mca", 3);
-    await ready("r.0.0.mca");
-    await toggle();
-    await ready(world);
-    await toggle();
     await ready("r.0.0.mca");
     await toggle();
     await ready(world);

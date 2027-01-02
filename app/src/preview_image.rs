@@ -15,10 +15,10 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
 /// Quality used for JPEG exports.
-const JPEG_QUALITY: u8 = 90;
+pub(crate) const JPEG_QUALITY: u8 = 90;
 
 /// JPEG has no alpha channel; transparent pixels flatten to this backdrop.
-const JPEG_BACKDROP: [u8; 3] = [11, 16, 22];
+pub(crate) const JPEG_BACKDROP: [u8; 3] = [11, 16, 22];
 
 /// One preview stage image with four bytes per pixel of straight sRGBA.
 pub struct PreviewImage {
@@ -163,7 +163,7 @@ fn write_file(
 }
 
 #[derive(Clone, Copy)]
-enum ImageFormat {
+pub(crate) enum ImageFormat {
     Png,
     Jpeg,
 }

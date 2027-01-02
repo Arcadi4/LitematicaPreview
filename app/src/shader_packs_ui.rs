@@ -20,11 +20,11 @@ use uuid::Uuid;
 use crate::app::{App, Page, Preview};
 use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind, PackUi};
-use crate::preferences::{MAX_SHADER_TIME, WorldSettings};
-use crate::preferences_ui::{
+use crate::preference_controls::{
     SLIDER_WIDTH, TIME_DRAG_STEP, TIME_KEY_STEP, group, note, setting, time_label, with_readout,
     world_time_description,
 };
+use crate::preferences::{MAX_SHADER_TIME, WorldSettings};
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
 use crate::viewer_ui::replace;

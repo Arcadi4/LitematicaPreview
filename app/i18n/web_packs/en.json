@@ -1,0 +1,8 @@
+{
+  "web_packs.settings": "Shader settings and diagnostics",
+  "web_packs.close": "Close shader settings",
+  "web_packs.delete": "Remove saved copy",
+  "web_packs.deleting": "Removing saved copy…",
+  "web_packs.delete_failed": "Could not remove saved copy",
+  "web_packs.delete_description": "This removes the saved copy from this browser. The current preview does not change. You can download the pack again."
+}

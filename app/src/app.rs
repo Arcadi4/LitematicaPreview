@@ -502,7 +502,7 @@ pub(crate) struct App {
     pub(crate) grid: bool,
     pub(crate) rail_input: RailInput,
     drag_previous: [f32; 2],
-    drag_height: f64,
+    pub(crate) drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) diorama: Diorama,
     pub(crate) thumbnails: Thumbnails,
@@ -942,51 +942,6 @@ impl Viewport for App {
         Some(&mut tab.camera)
     }
 
-    fn start_drag(&mut self, point: [f32; 2], panning: bool) {
-        self.drag_previous = point;
-        if self.spectator || self.streamer.is_none() {
-            return;
-        }
-        let Some(tab) = self.active_tab() else { return };
-        let center = tab.camera.viewport_center();
-        self.drag_height = tab.camera.focus()[1];
-        if panning {
-            if let Some(hit) = self.pick(point) {
-                self.drag_height = hit[1];
-            }
-        } else if let Some(hit) = self.pick(center)
-            && let Some(camera) = self.camera_mut()
-        {
-            camera.anchor_orbit(hit);
-        }
-    }
-
-    fn pan_camera(&mut self, dx: f32, dy: f32) {
-        let from = self.drag_previous;
-        let height = self.drag_height;
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if camera.is_world() {
-            camera.pan_ground(from, [from[0] + dx, from[1] + dy], height);
-            self.ground_pivot(height);
-        } else {
-            camera.pan(dx, dy);
-        }
-    }
-
-    fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
-        let hit = self.pick(point);
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        let height = hit.map_or(camera.focus()[1], |hit| hit[1]);
-        camera.zoom_at(factor, point, hit);
-        if camera.is_world() {
-            self.ground_pivot(height);
-        }
-    }
-
     fn reduced_motion(&self) -> bool {
         self.reduced_motion.get()
     }
@@ -1000,20 +955,11 @@ impl Viewport for App {
 }
 
 impl App {
-    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
+    pub(crate) fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
         let stream = self.streamer.as_ref()?;
         let camera = &self.active_tab()?.camera;
         let (origin, ray) = camera.ray(point);
         stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
-    }
-
-    /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
-    fn ground_pivot(&mut self, height: f64) {
-        let Some(tab) = self.active_tab() else { return };
-        let hit = self.pick(tab.camera.viewport_center());
-        if let Some(camera) = self.camera_mut() {
-            camera.ground_pivot(hit, height);
-        }
     }
 
     /// Moves the pivot along the view to the terrain that a cut or hidden liquid leaves in

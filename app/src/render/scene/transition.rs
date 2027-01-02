@@ -1,17 +1,12 @@
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::{Coord, GeometryBatch, Pipelines, TerrainPatch, tile, wgpu};
-use super::{Frustum, SPAN};
-#[cfg(not(target_arch = "wasm32"))]
+use super::{Coord, Frustum, GeometryBatch, Pipelines, SPAN, TerrainPatch, tile, wgpu};
+use crate::render::upload::OwnedBuffer;
 use crate::terrain::MOTION_BYTES;
 
-#[cfg(not(target_arch = "wasm32"))]
 const ENTER_SECONDS: f32 = 0.42;
-#[cfg(not(target_arch = "wasm32"))]
 const EXIT_SECONDS: f32 = 0.32;
 /// Blocks a [`ColumnTransition::Rise`] column travels while it fades.
 const TRAVEL: f32 = 24.0;
@@ -61,7 +56,6 @@ pub(super) fn in_view(
     frustum.intersects_aabb(min, max)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct Column {
     coord: Coord,
     progress: f32,
@@ -71,7 +65,6 @@ struct Column {
     batch: Option<GeometryBatch>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Column {
     fn bytes(&self) -> u64 {
         [&self.terrain, &self.seam]
@@ -83,14 +76,12 @@ impl Column {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct Motion {
     columns: Vec<Column>,
-    buffer: wgpu::Buffer,
+    buffer: OwnedBuffer,
     binding: wgpu::BindGroup,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(super) struct Transitions {
     tiles: HashMap<Coord, Motion>,
@@ -100,7 +91,6 @@ pub(super) struct Transitions {
     retained: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Transitions {
     pub fn idle(&self) -> bool {
         self.active.is_empty()
@@ -144,7 +134,7 @@ impl Transitions {
             let (buffer, binding) = pipelines.column_motion(device, queue);
             Motion {
                 columns: Vec::new(),
-                buffer,
+                buffer: OwnedBuffer(buffer),
                 binding,
             }
         });

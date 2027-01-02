@@ -27,16 +27,16 @@ const TIMEOUT_MS: i32 = 180_000;
 pub fn compile_shader_pack(
     name: &str,
     bytes: &[u8],
-    values: &[u8],
+    settings: &[u8],
     max_workgroup_bytes: u32,
 ) -> Result<Vec<u8>, JsValue> {
     install_worker_panic_hook();
-    if bytes.len() > MAX_PACK_BYTES || values.len() > MAX_VALUES_BYTES {
+    if bytes.len() > MAX_PACK_BYTES || settings.len() > MAX_VALUES_BYTES {
         return Err("Shader pack input exceeds the browser limit".into());
     }
-    let values: Values = bincode::DefaultOptions::new()
+    let (world, values): (World, Values) = bincode::DefaultOptions::new()
         .with_limit(MAX_VALUES_BYTES as u64)
-        .deserialize(values)
+        .deserialize(settings)
         .map_err(|error| error.to_string())?;
     let source = PackSource::from_zip(name, bytes).map_err(|error| error.to_string())?;
     let host = shader_host();
@@ -44,7 +44,7 @@ pub fn compile_shader_pack(
         path: Path::new(name),
         values: &values,
         host: &host,
-        world: World::Overworld,
+        world,
         backend: Backend::WebGpu,
     };
     let compiled = pack::load_for_device(&source, &request, max_workgroup_bytes)
@@ -88,20 +88,17 @@ pub(crate) struct Compiled {
     pub(crate) values: Values,
     pub(crate) disabled: Vec<String>,
     pub(crate) warning_dismissed: bool,
+    workgroup_limit: u32,
 }
 
 impl Compiled {
-    fn decode(bytes: Uint8Array, file: File, values: Values) -> Result<Self, String> {
+    fn decode(bytes: Uint8Array) -> Result<pack::DevicePack, String> {
         let length = bytes.length();
         if length as usize > MAX_COMPILED_BYTES {
             return Err(t!("web_worker.response_failed").into());
         }
         let mut input = BufReader::new(ReplyReader { bytes, offset: 0 });
-        let pack::DevicePack {
-            pack,
-            options,
-            disabled,
-        } = bincode::DefaultOptions::new()
+        let compiled = bincode::DefaultOptions::new()
             .with_limit(u64::from(length))
             .deserialize_from(&mut input)
             .map_err(|error| error.to_string())?;
@@ -109,15 +106,6 @@ impl Compiled {
         if !input.buffer().is_empty() || input.get_ref().offset != length {
             return Err(t!("web_worker.response_failed").into());
         }
-        let compiled = Self {
-            file,
-            pack: Arc::new(pack),
-            options,
-            values,
-            disabled,
-            warning_dismissed: false,
-        };
-        compiled.report_diagnostics();
         Ok(compiled)
     }
 
@@ -249,6 +237,7 @@ pub(crate) struct ShaderCompiler {
     max_workgroup_bytes: u32,
     task: Option<Task<Reply>>,
     pending: Option<Pending>,
+    failed: Option<(File, Values)>,
     reload: bool,
 }
 
@@ -261,7 +250,33 @@ impl ShaderCompiler {
         self.max_workgroup_bytes = bytes;
     }
 
-    pub(crate) fn start(&mut self, file: File, values: Values) -> Result<(), String> {
+    pub(crate) fn reusable(&self, shader: &Compiled, world: World) -> bool {
+        shader.pack.world == world && shader.workgroup_limit == self.max_workgroup_bytes
+    }
+
+    pub(crate) fn take_failed(&mut self) -> Option<(File, Values)> {
+        self.failed.take()
+    }
+
+    pub(crate) fn start(&mut self, file: File, values: Values, world: World) -> Result<(), String> {
+        self.failed = None;
+        match self.send(&file, &values, world) {
+            Ok(timer) => {
+                self.pending = Some(Pending {
+                    file,
+                    values,
+                    _timer: timer,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.failed = Some((file, values));
+                Err(error)
+            }
+        }
+    }
+
+    fn send(&mut self, file: &File, values: &Values, world: World) -> Result<Timer, String> {
         // Take ownership before validation so local rejections free the idle worker too.
         if self.busy() {
             self.shutdown();
@@ -272,7 +287,7 @@ impl ShaderCompiler {
         }
         let data = bincode::DefaultOptions::new()
             .with_limit(MAX_VALUES_BYTES as u64)
-            .serialize(&values)
+            .serialize(&(world, values))
             .map_err(|error| error.to_string())?;
         let failed = |error: JsValue| t!("web_worker.failed", detail = format!("{error:?}"));
         let wake = self.wake.clone().expect("viewer installed");
@@ -285,7 +300,7 @@ impl ShaderCompiler {
         let timer = Timer::start(&task, wake).map_err(failed)?;
         let data = Uint8Array::from(data.as_slice());
         let request = Array::of5(
-            &file,
+            file,
             &data,
             &self.max_workgroup_bytes.into(),
             &wasm_bindgen::module(),
@@ -295,12 +310,7 @@ impl ShaderCompiler {
             .post_message_with_transfer(&request, &Array::of1(&data.buffer()))
             .map_err(failed)?;
         self.task = Some(task);
-        self.pending = Some(Pending {
-            file,
-            values,
-            _timer: timer,
-        });
-        Ok(())
+        Ok(timer)
     }
 
     pub(crate) fn cancel(&mut self) -> Option<(File, Values)> {
@@ -330,18 +340,32 @@ impl ShaderCompiler {
         let reply = self.task.as_ref()?.replies.borrow_mut().result.take()?;
         let pending = self.pending.take()?;
         let result = match reply.dyn_into::<Uint8Array>() {
-            Ok(bytes) => Compiled::decode(bytes, pending.file, pending.values),
+            Ok(bytes) => Compiled::decode(bytes),
             Err(error) => {
                 let kind = field(&error, "kind");
                 self.reload = kind.as_deref() == Some("download");
                 Err(failure(error, kind.as_deref()))
             }
         };
-        if result.is_err() {
-            self.task = None;
-        } else {
-            self.reload = false;
-        }
-        Some(result)
+        let compiled = match result {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                self.task = None;
+                self.failed = Some((pending.file, pending.values));
+                return Some(Err(error));
+            }
+        };
+        self.reload = false;
+        let shader = Compiled {
+            file: pending.file,
+            pack: Arc::new(compiled.pack),
+            options: compiled.options,
+            values: pending.values,
+            disabled: compiled.disabled,
+            warning_dismissed: false,
+            workgroup_limit: self.max_workgroup_bytes,
+        };
+        shader.report_diagnostics();
+        Some(Ok(shader))
     }
 }

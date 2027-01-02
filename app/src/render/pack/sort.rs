@@ -10,7 +10,6 @@ pub(crate) struct QuadSorter {
     /// By original quad index.
     centers: Vec<[f32; 3]>,
     /// By original quad index.
-    #[cfg(any(not(target_arch = "wasm32"), test))]
     visible: Vec<bool>,
     /// The inverted distance bits above the original quad index, so ascending
     /// entries run back to front with ties in emission order.
@@ -74,7 +73,6 @@ impl QuadSorter {
             })
             .collect();
         Some(Self {
-            #[cfg(any(not(target_arch = "wasm32"), test))]
             visible: vec![true; centers.len()],
             order: (0..centers.len() as u64).collect(),
             centers,
@@ -117,7 +115,6 @@ impl QuadSorter {
 
     /// Limits [`Self::indices`] to the quads `visible` accepts by original
     /// quad index. Replaces the previous selection and holds across sorts.
-    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn retain(&mut self, visible: impl Fn(usize) -> bool) {
         for (quad, slot) in self.visible.iter_mut().enumerate() {
             *slot = visible(quad);
@@ -127,7 +124,6 @@ impl QuadSorter {
 
     fn write_indices(&mut self) {
         let quads = self.order.iter().copied().map(quad_of);
-        #[cfg(any(not(target_arch = "wasm32"), test))]
         let quads = quads.filter(|quad| self.visible[*quad]);
         // A constant quad size keeps each copy a few moves instead of a call.
         self.sorted_len = if self.index_size == 2 {

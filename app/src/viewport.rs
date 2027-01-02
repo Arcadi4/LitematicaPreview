@@ -68,22 +68,6 @@ pub(crate) trait Viewport {
             tx.wake_after(std::time::Duration::from_millis(16));
         }
     }
-
-    fn start_drag(&mut self, point: [f32; 2], _panning: bool) {
-        *self.drag_previous() = point;
-    }
-
-    fn pan_camera(&mut self, dx: f32, dy: f32) {
-        if let Some(camera) = self.camera_mut() {
-            camera.pan(dx, dy);
-        }
-    }
-
-    fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
-        if let Some(camera) = self.camera_mut() {
-            camera.zoom_at(factor, point, None);
-        }
-    }
 }
 
 /// Count discrete notches before applying the control's scale to continuous motion.
@@ -115,6 +99,76 @@ fn flight_steps(wheel: &WheelEvent) -> f32 {
 }
 
 impl App {
+    fn world_camera(&self) -> Option<&Camera> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let camera = &self.active_tab()?.camera;
+        #[cfg(target_arch = "wasm32")]
+        let camera = &self.camera;
+        camera.is_world().then_some(camera)
+    }
+
+    fn start_drag(&mut self, point: [f32; 2], panning: bool) {
+        *self.drag_previous() = point;
+        if self.spectator {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.streaming() {
+            return;
+        }
+        let Some(camera) = self.world_camera() else {
+            return;
+        };
+        let center = camera.viewport_center();
+        self.drag_height = camera.focus()[1];
+        if panning {
+            if let Some(hit) = self.pick(point) {
+                self.drag_height = hit[1];
+            }
+        } else if let Some(hit) = self.pick(center)
+            && let Some(camera) = self.camera_mut()
+        {
+            camera.anchor_orbit(hit);
+        }
+    }
+
+    fn pan_camera(&mut self, dx: f32, dy: f32) {
+        let from = *self.drag_previous();
+        let height = self.drag_height;
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        if camera.is_world() {
+            camera.pan_ground(from, [from[0] + dx, from[1] + dy], height);
+            self.ground_pivot(height);
+        } else {
+            camera.pan(dx, dy);
+        }
+    }
+
+    fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
+        let hit = self.pick(point);
+        let Some(camera) = self.camera_mut() else {
+            return;
+        };
+        let height = hit.map_or(camera.focus()[1], |hit| hit[1]);
+        camera.zoom_at(factor, point, hit);
+        if camera.is_world() {
+            self.ground_pivot(height);
+        }
+    }
+
+    /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
+    pub(crate) fn ground_pivot(&mut self, height: f64) {
+        let Some(camera) = self.world_camera() else {
+            return;
+        };
+        let hit = self.pick(camera.viewport_center());
+        if let Some(camera) = self.camera_mut() {
+            camera.ground_pivot(hit, height);
+        }
+    }
+
     fn mouse_sign(&self) -> f32 {
         if self.preferences().invert_mouse {
             -1.0

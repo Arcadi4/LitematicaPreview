@@ -1,0 +1,10 @@
+{
+  "web_export.menu": "导出图片",
+  "web_export.jpeg": "保存 JPEG",
+  "web_export.jpeg_failed": "无法将预览编码为 JPEG 图片。",
+  "web_export.copy_unavailable": "此浏览器不支持复制图片。请改用“保存 PNG”。",
+  "web_export.copy_failed": "无法复制图片。请允许访问剪贴板，或使用“保存 PNG”。",
+  "web_export.share": "分享图片…",
+  "web_export.ready": "图片已准备好，可以分享",
+  "web_export.share_failed": "无法分享图片。请使用“保存 PNG”，然后分享下载的文件。"
+}

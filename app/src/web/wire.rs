@@ -37,7 +37,7 @@ pub(crate) enum Event {
     Done {
         #[serde(with = "Info")]
         info: PreviewInfo,
-        // Cached remeshes only replace the mesh statistics.
+        // Cached remeshes and world windows only replace mesh statistics.
         details: Option<Box<Details>>,
         geometry_bytes: u64,
         min_layer: i32,
@@ -171,10 +171,12 @@ pub(super) fn encode_resources(
         &Event::Resources(Resources(files)),
         pixels.iter().copied(),
         budget,
-    )
+    )?
+    .ok_or_else(|| t!("web_io.wire.mesh_too_large").to_owned())
 }
 
-pub(super) fn encode(event: &Event, budget: usize) -> Result<Uint8Array, String> {
+/// A world can stop at the last complete column when the next one does not fit.
+pub(super) fn encode(event: &Event, budget: usize) -> Result<Option<Uint8Array>, String> {
     fn pixels(texture: &Texture) -> &[u8] {
         &texture.pixels
     }
@@ -202,7 +204,7 @@ fn encode_payload<'a>(
     event: &Event,
     payload: impl Iterator<Item = &'a [u8]> + Clone,
     budget: usize,
-) -> Result<Uint8Array, String> {
+) -> Result<Option<Uint8Array>, String> {
     let mut header = vec![0; 4];
     bincode::DefaultOptions::new()
         .serialize_into(&mut header, event)
@@ -213,7 +215,7 @@ fn encode_payload<'a>(
         .clone()
         .fold(header.len(), |size, data| size.saturating_add(data.len()));
     if size > budget {
-        return Err(t!("web_io.wire.mesh_too_large").into());
+        return Ok(None);
     }
     let bytes = Uint8Array::new_with_length(size as u32);
     bytes.subarray(0, end).copy_from(&header);
@@ -223,7 +225,7 @@ fn encode_payload<'a>(
         bytes.subarray(offset, next).copy_from(data);
         offset = next;
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 pub(crate) fn decode(bytes: &Uint8Array) -> Result<Event, String> {
@@ -370,10 +372,9 @@ struct Part {
     index_size: u32,
     alpha_mode: u32,
     texture_index: u32,
-    // Column seams only occur in world streams.
-    #[serde(skip)]
+    #[serde(with = "Side")]
     cut_side: CutSide,
-    #[serde(skip)]
+    #[serde(with = "Group")]
     cut_group: CutGroup,
     #[serde(with = "liquid")]
     liquid: Option<Liquid>,
@@ -382,6 +383,32 @@ struct Part {
     class: PartClass,
     min: [f32; 3],
     max: [f32; 3],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CutSide")]
+enum Side {
+    None,
+    NegX,
+    PosX,
+    NegZ,
+    PosZ,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CutGroup")]
+enum Group {
+    None,
+    Water,
+    Glass,
+    StainedGlass,
+    TintedGlass,
+    Ice,
+    PackedIce,
+    BlueIce,
+    FrostedIce,
+    SlimeBlock,
+    HoneyBlock,
 }
 
 #[derive(Serialize, Deserialize)]

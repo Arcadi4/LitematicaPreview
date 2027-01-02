@@ -1,0 +1,7 @@
+{
+  "web_settings.close": "关闭偏好设置",
+  "web_settings.reset_description": "所有设置都将恢复为默认值。材质包和光影包都会保留。",
+  "web_settings.highlight_cut": "为切层后露出的地形切面绘制轮廓。",
+  "web_settings.background": "“天空”在世界上方显示云层，“浮岛”还会在世界下方显示云海。使用光影包时，天空由光影包绘制。",
+  "web_settings.islands": "浮岛"
+}

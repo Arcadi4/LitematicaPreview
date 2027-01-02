@@ -23,6 +23,8 @@ pub mod update;
 
 #[cfg_attr(target_arch = "wasm32", path = "web/app.rs")]
 mod app;
+#[cfg(any(target_arch = "wasm32", test))]
+mod collection;
 mod compositor;
 #[cfg(not(target_arch = "wasm32"))]
 mod diorama;
@@ -46,12 +48,13 @@ mod memory;
 mod modrinth;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs_ui;
+mod preference_controls;
 #[cfg(not(target_arch = "wasm32"))]
 mod preferences_ui;
+mod region;
 mod section;
 #[cfg(not(target_arch = "wasm32"))]
 mod shader_packs_ui;
-#[cfg(not(target_arch = "wasm32"))]
 mod terrain;
 #[cfg(not(target_arch = "wasm32"))]
 mod texture_packs_ui;
@@ -65,7 +68,7 @@ pub(crate) mod viewport;
 mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", path = "web/world.rs")]
 mod world;
 
 #[cfg(target_arch = "wasm32")]

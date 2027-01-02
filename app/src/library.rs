@@ -12,8 +12,9 @@ use rune::Tx;
 use rune_kit::{FileNode, FileTree, TreeModel, natural_cmp};
 
 use crate::formats;
+use crate::region::{region_coord, region_folder};
 use crate::resources::{self, Demo};
-use crate::source::{Source, World, region_coord, region_folder};
+use crate::source::{Source, World};
 use crate::watch::Changes;
 use crate::world;
 

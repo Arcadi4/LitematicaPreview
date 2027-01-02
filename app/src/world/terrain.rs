@@ -5,15 +5,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use litematica_preview_core::PreviewInfo;
 use litematica_preview_core::{
-    CutGroup, CutSide, MeshBatch, MeshPart, PartClass, PreviewInfo, SHADER_VERTEX_STRIDE,
-    VERTEX_STRIDE,
+    CutGroup, CutSide, MeshBatch, MeshPart, PartClass, SHADER_VERTEX_STRIDE, VERTEX_STRIDE,
 };
 
 use super::{Coord, WIDTH, WORLD_LAYERS};
 use crate::render::scene::SPAN;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::terrain::MOTION_BYTES;
 use crate::terrain::{
-    Caps, CutPartUpdate, CutUpdate, MOTION_BYTES, Patch, Role, TerrainUpdate, TextureDraw, tile,
+    Caps, CutPartUpdate, CutUpdate, Patch, Role, TerrainUpdate, TextureDraw, tile,
 };
 
 const HEIGHT: i32 = WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1;
@@ -49,6 +52,7 @@ pub(super) struct Terrain {
 }
 
 impl Terrain {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn resident_bytes(&self, core: usize) -> usize {
         core - self.replaced.bytes
             + self.retained
@@ -56,6 +60,7 @@ impl Terrain {
             + self.scratch.capacity() * size_of::<Quad>()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn geometry_bytes(&self, coord: Coord, core: usize) -> usize {
         let Some(chunk) = self.chunks.get(&coord) else {
             return core;
@@ -65,6 +70,7 @@ impl Terrain {
         core - chunk.replaced.bytes + chunk.bytes()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn info(&self, mut info: PreviewInfo) -> PreviewInfo {
         info.triangle_count =
             info.triangle_count - 2 * self.replaced.quads as u64 + 2 * self.rendered.quads as u64;
@@ -132,6 +138,7 @@ impl Terrain {
         patch
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn remove(&mut self, coords: &[Coord]) -> TerrainUpdate {
         let mut dirty = HashSet::new();
         let mut leaving = Vec::new();
@@ -556,6 +563,7 @@ impl Chunk {
         (chunk, caps)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn full_cut_update(&self, coord: Coord) -> CutUpdate {
         let parts = self
             .cut_parts
@@ -853,5 +861,6 @@ impl Patch {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "terrain/tests.rs"]
 pub(crate) mod tests;

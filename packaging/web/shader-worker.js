@@ -64,7 +64,8 @@ self.onmessageerror = () => self.postMessage({ kind: "message" })
 self.onmessage = async ({ data }) => {
   let kind = "download"
   try {
-    const [file, values, maxWorkgroupBytes, viewerModule, reload] = data
+    // The viewer encodes the selected dimension and profile values together.
+    const [file, settings, maxWorkgroupBytes, viewerModule, reload] = data
     if (!viewer) {
       const [glslang, wasmBinary, module] = await Promise.all([
         import(compilerRoot + "glslang.js"),
@@ -88,7 +89,7 @@ self.onmessage = async ({ data }) => {
     const result = viewer.compile_shader_pack(
       file.name.replace(/\.zip$/i, ""),
       bytes,
-      values,
+      settings,
       maxWorkgroupBytes,
     )
     if (compilerFault) throw compilerFault

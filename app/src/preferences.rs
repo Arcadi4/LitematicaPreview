@@ -546,7 +546,7 @@ impl Default for WorldSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            render_distance: 24,
+            render_distance: if cfg!(target_arch = "wasm32") { 8 } else { 24 },
             fog: true,
             background: WorldBackground::default(),
             sun_minute: 14 * 60 + 30,

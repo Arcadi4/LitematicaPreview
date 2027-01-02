@@ -16,7 +16,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod pages;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::preferences::WorldBackground;
 use crate::render::Shared;
 use crate::render::camera::{Camera, FrameCamera, Frustum};
@@ -293,7 +292,6 @@ struct Targets {
     content: Option<(u64, EncodedFrame)>,
     shadow: Option<ShadowContent>,
     /// Scene, layer and revision of the cut that `Pipelines::write_ground` last uploaded.
-    #[cfg(not(target_arch = "wasm32"))]
     ground: Option<(u64, i32, u64)>,
     /// The compiled shader pack of the scene drawn last, kept for the next one that uses it.
     pack: RendererSlot,
@@ -502,20 +500,31 @@ impl LiveScene {
     /// This never draws; the host encodes the next frame itself. A malformed
     /// batch clears the scene so a broken stream cannot leave partial geometry.
     pub fn attach(&mut self, batch: &MeshBatch, permit: UploadPermit) -> Result<(), RenderError> {
+        self.attach_geometry(|scene, pipelines| {
+            scene.attach_batch(pipelines, batch, permit)?;
+            Ok(!batch.parts.is_empty())
+        })
+    }
+
+    fn attach_geometry(
+        &mut self,
+        write: impl FnOnce(&mut Scene, &Pipelines) -> Result<bool, RenderError>,
+    ) -> Result<(), RenderError> {
         let result = self
-            .upload(|scene, pipelines| scene.attach_batch(pipelines, batch, permit))
+            .upload(write)
             .ok_or_else(|| RenderError::malformed_batch(t!("capture.batch_before_load")))?;
-        if let Err(error) = result {
-            self.clear();
-            return Err(error);
-        }
+        let visible = match result {
+            Ok(visible) => visible,
+            Err(error) => {
+                self.clear();
+                return Err(error);
+            }
+        };
         #[cfg(target_arch = "wasm32")]
         if let Some(state) = &mut self.validation {
             state.layers_dirty = state.layers.is_some();
         }
-        if !batch.parts.is_empty() {
-            self.has_visible_batch = true;
-        }
+        self.has_visible_batch |= visible;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -524,6 +533,27 @@ impl LiveScene {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn attach_web(&mut self, batch: &MeshBatch) -> Result<(), RenderError> {
         self.attach(batch, UploadPermit::web(&self.device))
+    }
+
+    /// Convert a raw worker column before uploading its geometry and replacement patches.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn attach_web_column(&mut self, batch: &mut MeshBatch) -> Result<(), RenderError> {
+        self.attach_geometry(|scene, pipelines| {
+            scene.attach_web_column(pipelines, batch)?;
+            Ok(scene.has_visible_batch())
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn resolve_world_home(&self, camera: &mut Camera, initial: bool) {
+        if let Some(columns) = self.scene.as_ref().and_then(|s| s.columns.as_ref()) {
+            columns.resolve_home(camera, initial);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn pick_world(&self, camera: &Camera, pixel: [f32; 2]) -> Option<[f64; 3]> {
+        self.scene.as_ref()?.columns.as_ref()?.pick(camera, pixel)
     }
 
     /// Publish column and patch replacements together. The scene takes
@@ -546,8 +576,8 @@ impl LiveScene {
         Ok(())
     }
 
-    /// Finishes the stream: builds the ground grid and adopts exact geometry
-    /// bounds. The host decides whether to refit or preserve its camera.
+    /// Finishes the stream and adopts exact geometry bounds. Schematics get a ground grid;
+    /// finite world loads release their column converter and keep the picking surface.
     pub fn finish(&mut self, metadata: &PreviewInfo) {
         if self.upload(|scene, _| scene.finish(metadata)).is_none() {
             return;
@@ -626,7 +656,6 @@ impl LiveScene {
         self.has_visible_batch
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_world_fog(&mut self, fog: bool) {
         if self.fog != fog {
             self.fog = fog;
@@ -642,7 +671,6 @@ impl LiveScene {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_world_sun(&mut self, minute: Option<f32>) {
         if self.sun != minute {
             self.sun = minute;
@@ -652,7 +680,6 @@ impl LiveScene {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_highlight_cut(&mut self, highlight: bool) {
         if self.highlight_cut != highlight {
             self.highlight_cut = highlight;
@@ -663,7 +690,6 @@ impl LiveScene {
     /// Draws `background` behind the built-in Overworld render, in captures too. Other
     /// dimensions, [`WorldBackground::Original`] and no minute leave the background transparent.
     /// Shader packs draw their own sky.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_world_sky(&mut self, minute: Option<f32>, background: WorldBackground) {
         let floating_islands = match background {
             WorldBackground::Original => None,
@@ -696,7 +722,6 @@ impl LiveScene {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_column_transition(&mut self, transition: ColumnTransition) {
         if self.transition != transition {
             self.transition = transition;
@@ -777,11 +802,6 @@ impl LiveScene {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn advance_pack(&mut self, dt: f32) {
-        self.pack.pass_time(dt);
-    }
-
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn pack_pending(&self) -> bool {
         self.validation
             .as_ref()
@@ -798,17 +818,19 @@ impl LiveScene {
                 .is_some_and(|state| state.checks.validated.get())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Advances both animation clocks. Browser hosts also need to request the final settled
+    /// frame, whereas the desktop compositor is already drawing the current frame.
     pub(crate) fn advance_terrain(&mut self, dt: f32, reduced_motion: bool) -> bool {
         self.pack.pass_time(dt);
         let Some(scene) = &mut self.scene else {
             return false;
         };
         self.clock += dt;
-        if scene.advance(dt, reduced_motion, self.transition) {
+        let changed = scene.advance(dt, reduced_motion, self.transition);
+        if changed {
             self.revision = self.revision.wrapping_add(1);
         }
-        scene.animating()
+        scene.animating() || (cfg!(target_arch = "wasm32") && changed)
     }
 
     /// The camera of the scene pass for a target this many pixels high.
@@ -821,7 +843,6 @@ impl LiveScene {
         frame
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn write_ground(&self, content: &mut Option<(u64, i32, u64)>, camera: &Camera) {
         let Some((scene, cut)) = self.scene.as_ref().zip(camera.section()) else {
             return;
@@ -1042,7 +1063,6 @@ impl LiveScene {
         }
         self.pipelines
             .write_cameras(&self.queue, content.grid, scene_frame);
-        #[cfg(not(target_arch = "wasm32"))]
         self.write_ground(&mut targets.ground, camera);
         if let Some(frame) = &content.daylight {
             self.daylight().write(&self.queue, frame);
@@ -1239,7 +1259,6 @@ impl LiveScene {
             camera.frame_camera(true),
             self.scene_frame(camera, size.1),
         );
-        #[cfg(not(target_arch = "wasm32"))]
         self.write_ground(&mut self.targets.lock().ground, camera);
         if let Some(frame) = self.world_sky(camera) {
             self.daylight().write(&self.queue, &frame);
@@ -1272,10 +1291,7 @@ impl LiveScene {
         let frame = view.frame(camera.frame_camera(false));
         let section = camera.section();
         let hidden_liquids = camera.hidden_liquids();
-        #[cfg(not(target_arch = "wasm32"))]
         let moving = animate && scene.animating();
-        #[cfg(target_arch = "wasm32")]
-        let moving = false;
         let current = content.is_some_and(|last| {
             last.scene == self.id
                 && last.animate == animate
@@ -1330,13 +1346,10 @@ impl LiveScene {
         let diorama = self.diorama.as_ref().filter(|_| animate);
         let daylight =
             (diorama.is_some() || self.sky_settings().is_some()).then(|| self.daylight());
-        #[cfg(not(target_arch = "wasm32"))]
         let scene = self
             .scene
             .as_ref()
             .filter(|scene| self.has_visible_batch || (animate && scene.animating()));
-        #[cfg(target_arch = "wasm32")]
-        let scene = self.scene.as_ref().filter(|_| self.has_visible_batch);
         let attachments = (scene.is_some() || daylight.is_some()).then(|| {
             target
                 .attachments

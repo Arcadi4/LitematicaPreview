@@ -112,6 +112,7 @@ impl Cells {
         self.masks.shrink_to_fit();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.masks.capacity() * size_of::<[[u16; SIDE]; SECTION]>()
     }
@@ -144,7 +145,7 @@ impl Cells {
         self.rows(y)[z] & (1 << x) != 0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn flat(y: i32, xs: Range<usize>, zs: Range<usize>) -> Self {
         let mut cells = Self::default();
         cells.add((y - WORLD_LAYERS.0) as usize, xs, zs);

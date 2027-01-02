@@ -6,7 +6,7 @@ use rune_kit::{
     Placement, Spinner, Toast, ToastRegion,
 };
 
-use crate::app::{App, Notice};
+use crate::app::{App, Notice, export, pack_controls};
 use crate::i18n::{self, Language};
 use crate::icons::Icon;
 use crate::information_ui;
@@ -23,8 +23,8 @@ use crate::viewer_ui::{
     welcome_content,
 };
 use crate::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
-use crate::web::io;
 use crate::web::shaders::Compiled;
+use crate::web::{io, settings};
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
@@ -54,13 +54,11 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         });
     }
     if s.info.is_none() {
-        viewer = viewer.child(language_menu(s, &kit, &mut layers).pin(
-            None,
-            Some(12.0),
-            Some(12.0),
-            None,
-        ));
+        viewer =
+            viewer.child(appearance(s, &kit, &mut layers).pin(None, Some(12.0), Some(12.0), None));
     }
+    settings::dialog(s, &kit, cx, &mut layers);
+    pack_controls::dialogs(s, &kit, cx, &mut layers);
     if let Some(loader) = s.recommendations.open {
         recommended(s, &kit, cx, loader, &mut layers);
     }
@@ -76,6 +74,113 @@ fn pick(pack_only: bool) -> impl Fn(&mut App) {
             s.show_error(error, false);
         }
     }
+}
+
+fn pick_folder(s: &mut App) {
+    if let Err(error) = io::pick_folder() {
+        s.show_error(error, false);
+    }
+}
+
+fn appearance(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let title = t!("preferences.appearance.theme");
+    let trigger = IconButton::new(Icon::Color.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(if s.info.is_some() {
+            ControlSize::Small
+        } else {
+            ControlSize::Large
+        })
+        .label(title)
+        .help(title)
+        .expanded(s.theme_menu.is_open())
+        .build(kit);
+    let mut theme = Menu::new("theme")
+        .label(title)
+        .placement(Placement::BottomEnd)
+        .trigger(trigger)
+        .open_state(&s.theme_menu, |s: &mut App| &mut s.theme_menu);
+    if s.theme_menu.is_open() {
+        theme = theme_items(s, theme);
+    }
+    row()
+        .center_y()
+        .gap(2.0)
+        .child(language_menu(s, kit, layers))
+        .child(theme.build(kit, layers))
+        .child(settings::trigger(s, kit, layers))
+}
+
+fn collection(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
+    let (current, count) = s.position()?;
+    let title = t!("web.collection");
+    let trigger = Button::new(format!("{} / {count}", current + 1))
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(s.collection_menu.is_open())
+        .trailing(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted))
+        .help(title)
+        .build(kit)
+        .label(title);
+    let mut menu = Menu::new("collection")
+        .label(title)
+        .placement(Placement::BottomStart)
+        .max_width(320.0)
+        .trigger(trigger)
+        .open_state(&s.collection_menu, |s: &mut App| &mut s.collection_menu);
+    if s.collection_menu.is_open() {
+        const PAGE: usize = 64;
+        let page = s.navigation.page.unwrap_or(current / PAGE);
+        let start = page * PAGE;
+        let end = (start + PAGE).min(count);
+        let jump = |page: usize, glyph| {
+            MenuItem::new(format!(
+                "{} – {}",
+                1 + page * PAGE,
+                ((page + 1) * PAGE).min(count)
+            ))
+            .key(format!("page-{page}"))
+            .icon(glyph)
+            .close_on_select(false)
+            .on_select(move |s: &mut App| s.navigation.page = Some(page))
+        };
+        if page > 0 {
+            menu = menu.item(jump(page - 1, Icon::Back.glyph()));
+        }
+        if end < count {
+            menu = menu.item(jump(page + 1, Icon::Forward.glyph()));
+        }
+        for index in start..end {
+            let (name, path) = s.row_label(index);
+            let mut item = MenuItem::new(name)
+                .key(format!("entry-{index}"))
+                .radio(current == index)
+                .on_select(move |s: &mut App| s.select_row(index));
+            if !path.is_empty() {
+                item = item.description(path);
+            }
+            menu = menu.item(item);
+        }
+    }
+    let arrow = |glyph, action: Action, delta| {
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(action.title())
+            .help(action.title())
+            .on_press(move |s: &mut App| {
+                s.step_file(delta);
+            })
+            .build(kit)
+            .key(format!("step-{delta}"))
+    };
+    Some(
+        viewport_overlay(kit)
+            .key("navigation")
+            .child(arrow(Icon::Back.glyph(), Action::PreviousFile, -1))
+            .child(menu.build(kit, layers))
+            .child(arrow(Icon::Forward.glyph(), Action::NextFile, 1)),
+    )
 }
 
 fn language_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -194,11 +299,21 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("open-file"),
         )
-        .child(texture_menu(s, kit, layers, false));
+        .child(
+            Button::new(t!("view.welcome.open_folder"))
+                .icon(Icon::OpenFolder.glyph())
+                .control_size(ControlSize::Large)
+                .on_press(pick_folder)
+                .build(kit)
+                .key("open-folder"),
+        )
+        .child(texture_menu(s, kit, layers, false))
+        .child(shader_menu(s, kit, layers, false).control);
     let examples = col()
         .w_full()
         .items_center()
         .gap(12.0)
+        .children(collection(s, kit, layers))
         .children(s.pack_name().map(|name| {
             row()
                 .center_y()
@@ -249,6 +364,8 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .max_w(560.0)
         .min_h(height)
         .padding(16.0)
+        .pt(64.0)
+        .pb(64.0)
         .center();
     kit.scroll_bar(
         col()
@@ -299,7 +416,19 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
                         .on_select(App::toggle_grid),
                 );
             }
-            theme_items(s, menu)
+            if s.navigation.grouped() {
+                menu = menu.item(
+                    MenuItem::new(t!("view.options.save_previews"))
+                        .key("save-previews")
+                        .checked(s.preferences.world.enabled)
+                        .on_select(|s: &mut App| {
+                            let mut prefs = s.preferences.clone();
+                            prefs.world.enabled = !prefs.world.enabled;
+                            s.apply_preferences(prefs);
+                        }),
+                );
+            }
+            menu
         },
     );
     let rail = if show_rail(s, width) {
@@ -375,36 +504,70 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("open-file"),
         )
-        .child(demos.build(kit, layers));
+        .children((width >= 520.0).then(|| {
+            IconButton::new(Icon::OpenFolder.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(t!("view.welcome.open_folder"))
+                .help(t!("view.welcome.open_folder"))
+                .on_press(pick_folder)
+                .build(kit)
+                .key("open-folder")
+        }))
+        .children((width >= 440.0).then(|| demos.build(kit, layers)));
     let info = s.info.as_ref().expect("preview is open");
-    let metadata = crate::information::caption(s, kit, info.block_count as u64, width >= 620.0);
+    let metadata = if s.is_world() && width < 480.0 {
+        viewport_overlay(kit).shrink().min_w(0.0).child(
+            text(s.name().unwrap_or_default())
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .min_w(0.0)
+                .truncate()
+                .shrink(),
+        )
+    } else {
+        crate::information::caption(s, kit, info.block_count as u64, width >= 620.0)
+    };
     let export = viewport_overlay(kit)
         .key("export-controls")
         .gap(2.0)
-        .child(language_menu(s, kit, layers))
-        .child(
-            IconButton::new(Icon::Save.glyph())
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label(t!("web.save_png"))
-                .help(t!("web.save_png_help"))
-                .disabled(!s.can_capture())
-                .on_press(App::capture)
-                .build(kit)
-                .key("save-image"),
-        );
+        .child(appearance(s, kit, layers))
+        .child(export::controls(
+            s,
+            kit,
+            layers,
+            width < 480.0 || kit.touch_controls(),
+        ));
+    let navigation = collection(s, kit, layers);
     let actions = row().w_full().center_y().gap(6.0).child(files);
     let spacer = el().grow(1.0).inert();
-    if kit.touch_controls() && width < 440.0 {
+    if width < 520.0
+        || kit.touch_controls() && width < 660.0
+        || navigation.is_some() && width < 800.0
+    {
         col()
             .key("preview-header")
             .w_full()
             .items_start()
             .child(actions.child(spacer).child(export))
-            .child(caption(metadata).max_w_full())
+            .child(if width >= 420.0 || s.is_world() {
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .children(navigation)
+                    .child(caption(metadata))
+            } else {
+                col()
+                    .w_full()
+                    .items_start()
+                    .children(navigation)
+                    .child(caption(metadata).max_w_full())
+            })
     } else {
         actions
             .key("preview-header")
+            .children(navigation)
             .child(caption(metadata))
             .child(spacer)
             .child(export)
@@ -476,34 +639,8 @@ fn recommendation<'a>(
             .build(kit)
             .role("status")
             .label(t!("packs.download.downloading_name", name = project.title))
-    } else if s.selected_project(project) {
-        row()
-            .role("status")
-            .label(t!("packs.download.selected_name", name = project.title))
-            .child(
-                text(t!("web.options.selected"))
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.success.fg)
-                    .a11y_hidden(),
-            )
-    } else if let Some(pack) = ui.saved(project) {
-        let state = if pack.persistent {
-            t!("web.options.available")
-        } else {
-            t!("web.options.in_tab")
-        };
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(text(state).font(kit.ty.caption()).color(kit.c.success.fg))
-            .child(
-                Button::new(t!("web.options.use"))
-                    .control_size(ControlSize::Large)
-                    .on_press(move |s: &mut App| s.choose_project(loader, project))
-                    .build(kit)
-                    .key(format!("use-{}", project.id))
-                    .label(t!("packs.textures.use", name = project.title)),
-            )
+    } else if ui.saved(project).is_some() {
+        pack_controls::saved_status(s, kit, loader, project)
     } else {
         recommendations::download_button(kit, project, error.is_some(), move |s| {
             s.choose_project(loader, project)
@@ -522,7 +659,7 @@ fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> El {
     let button = Button::new(title)
         .help(t!("view.textures.choose"))
         .expanded(s.texture_menu.is_open())
-        .pressed(pack_name.is_some());
+        .pressed(s.texture_enabled());
     let home = s.info.is_none();
     let trigger = if home {
         button
@@ -554,6 +691,7 @@ fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> El {
                     .on_select(pick(true)),
             )
             .item(recommended_item(Loader::Minecraft));
+        menu = pack_controls::texture_items(s, menu);
         if let Some(name) = pack_name {
             menu = menu.item(
                 MenuItem::new(t!("web.options.remove_pack"))
@@ -599,14 +737,28 @@ fn shader_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> toolba
         .disabled(!pending && !can_start)
         .expanded(s.shader_menu.is_open())
         .pressed(s.shader_drawing());
-    let trigger = pack_trigger(kit, button, narrow).key("toggle-shaders");
+    let home = s.info.is_none();
+    let trigger = if home {
+        button
+            .icon(Icon::Color.glyph())
+            .control_size(ControlSize::Large)
+            .trailing(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted))
+            .build(kit)
+            .key("open-shaders")
+    } else {
+        pack_trigger(kit, button, narrow).key("toggle-shaders")
+    };
     let mut menu = Menu::new("shader-picker")
         .label(title)
-        .placement(Placement::TopEnd)
-        .boundary(viewport::VIEWPORT)
         .max_width(288.0)
         .trigger(trigger)
         .open_state(&s.shader_menu, |s: &mut App| &mut s.shader_menu);
+    menu = if home {
+        menu.placement(Placement::BottomEnd)
+    } else {
+        menu.placement(Placement::TopEnd)
+            .boundary(viewport::VIEWPORT)
+    };
     if s.shader_menu.is_open() {
         if pending {
             menu = menu.item(
@@ -633,6 +785,7 @@ fn shader_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> toolba
                         }),
                 )
                 .item(recommended_item(Loader::Iris).aria_disabled(!can_start));
+            menu = pack_controls::shader_items(s, menu);
             if let Some(shader) = active {
                 menu = menu.item(
                     MenuItem::new(t!("web.shaders.remove"))
@@ -672,9 +825,6 @@ fn shader_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> toolba
 }
 
 fn theme_items(s: &App, mut menu: Menu) -> Menu {
-    menu = menu
-        .separator()
-        .group_label(t!("preferences.appearance.theme"));
     for (key, label, theme) in [
         ("System", t!("preferences.appearance.system"), Theme::System),
         ("Light", t!("preferences.appearance.light"), Theme::Light),
@@ -813,9 +963,11 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
             false,
             |s: &mut App, _| s.cancel_shader(),
         )));
-    } else if s.loading || s.capturing {
-        let status = if s.capturing {
-            t!("web.preparing_png")
+    } else if s.loading || s.capturing || s.navigation.reading() {
+        let status = if s.navigation.reading() {
+            t!("web.reading")
+        } else if s.capturing {
+            t!("web.preparing_image")
         } else if s.applying_textures() {
             t!("web.applying_textures")
         } else {

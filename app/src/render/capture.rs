@@ -5,6 +5,8 @@
 //! task when the mapped rows are ready.
 
 use crate::preview_image::PreviewImage;
+#[cfg(target_arch = "wasm32")]
+use crate::preview_image::{ImageFormat, JPEG_BACKDROP, JPEG_QUALITY};
 use crate::render::context::RenderError;
 use rune::wgpu;
 #[cfg(not(target_arch = "wasm32"))]
@@ -16,6 +18,16 @@ use std::time::{Duration, Instant};
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 #[cfg(not(target_arch = "wasm32"))]
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+#[cfg(target_arch = "wasm32")]
+impl ImageFormat {
+    pub(crate) fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
 
 /// A submitted texture-to-buffer copy whose pixels have not been mapped yet.
 pub struct CaptureJob {
@@ -99,12 +111,14 @@ impl CaptureJob {
         self.read_image()
     }
 
-    /// Let the browser handle both the WebGPU readback and asynchronous PNG encoding.
+    /// Let the browser handle both the WebGPU readback and asynchronous image encoding.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) async fn png(self) -> Result<web_sys::Blob, String> {
+    pub(crate) async fn encode(self, format: ImageFormat) -> Result<web_sys::Blob, String> {
         use wasm_bindgen::{Clamped, JsCast};
         use wasm_bindgen_futures::JsFuture;
-        use web_sys::{ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
+        use web_sys::{
+            ImageData, ImageEncodeOptions, OffscreenCanvas, OffscreenCanvasRenderingContext2d,
+        };
 
         let (sender, mapped) = futures_channel::oneshot::channel();
         self.buffer
@@ -117,6 +131,10 @@ impl CaptureJob {
             .map_err(|_| t!("capture.cancelled"))?
             .map_err(|error| t!("capture.map", error = error))?;
 
+        let encode_error = || match format {
+            ImageFormat::Png => t!("capture.png"),
+            ImageFormat::Jpeg => t!("web_export.jpeg_failed"),
+        };
         let encoding = {
             let image = self.read_image().map_err(|error| error.to_string())?;
             let canvas = OffscreenCanvas::new(image.width(), image.height())
@@ -136,12 +154,33 @@ impl CaptureJob {
             context
                 .put_image_data(&pixels, 0.0, 0.0)
                 .map_err(|_| t!("capture.pixels"))?;
-            canvas.convert_to_blob().map_err(|_| t!("capture.png"))?
+            match format {
+                ImageFormat::Png => canvas.convert_to_blob(),
+                ImageFormat::Jpeg => {
+                    // Composite behind the pixels; a browser would otherwise flatten to black.
+                    let [r, g, b] = JPEG_BACKDROP;
+                    context
+                        .set_global_composite_operation("destination-over")
+                        .map_err(|_| t!("capture.pixels"))?;
+                    context.set_fill_style_str(&format!("rgb({r}, {g}, {b})"));
+                    context.fill_rect(0.0, 0.0, image.width().into(), image.height().into());
+                    let options = ImageEncodeOptions::new();
+                    options.set_type(format.mime_type());
+                    options.set_quality(f64::from(JPEG_QUALITY) / 100.0);
+                    canvas.convert_to_blob_with_options(&options)
+                }
+            }
+            .map_err(|_| encode_error())?
         };
-        let png = JsFuture::from(encoding)
+        let blob: web_sys::Blob = JsFuture::from(encoding)
             .await
-            .map_err(|_| t!("capture.png"))?;
-        Ok(png.unchecked_into())
+            .map_err(|_| encode_error())?
+            .unchecked_into();
+        // Canvas silently falls back to PNG if the requested encoder is missing.
+        if blob.type_() != format.mime_type() {
+            return Err(encode_error().into());
+        }
+        Ok(blob)
     }
 
     fn read_image(self) -> Result<PreviewImage, RenderError> {

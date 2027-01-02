@@ -139,7 +139,7 @@ impl Tile {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn flat(surfaces: &[(f32, bool)]) -> Box<Self> {
         let mut tile = Self::default();
         for &(y, cap) in surfaces {
@@ -171,6 +171,7 @@ impl Tile {
         [&*self.ground, &self.loose, &self.water, &self.lava].into_iter()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn bytes(&self) -> usize {
         size_of::<Self>()
             + size_of::<Cells>()
@@ -218,6 +219,7 @@ fn layer(height: i16) -> usize {
 #[derive(Default)]
 pub(super) struct Heightfield {
     tiles: HashMap<Column, Box<Tile>>,
+    #[cfg(not(target_arch = "wasm32"))]
     retained: usize,
     bounds: [[f64; 2]; 3],
 }
@@ -237,12 +239,32 @@ impl Heightfield {
     }
 
     pub(super) fn insert(&mut self, (x, _, z): Coord, tile: Box<Tile>) {
-        self.retained += tile.bytes();
-        if let Some(old) = self.tiles.insert((x, z), tile) {
-            self.retained -= old.bytes();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.retained += tile.bytes();
+            if let Some(old) = self.tiles.insert((x, z), tile) {
+                self.retained -= old.bytes();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // A finite browser load has no moving residency radius. Bound the picking ray
+            // by the columns actually received, including those away from the initial view.
+            let x0 = f64::from(x) * f64::from(WIDTH);
+            let z0 = f64::from(z) * f64::from(WIDTH);
+            if self.tiles.is_empty() {
+                self.set_bounds([x0, 0.0, z0], 0.0);
+            }
+            for (axis, start) in [(0, x0), (2, z0)] {
+                let [lo, hi] = &mut self.bounds[axis];
+                *lo = lo.min(start - 0.5);
+                *hi = hi.max(start + f64::from(WIDTH) - 0.5);
+            }
+            self.tiles.insert((x, z), tile);
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn remove(&mut self, victims: &[Coord]) {
         for &(x, _, z) in victims {
             if let Some(tile) = self.tiles.remove(&(x, z)) {
@@ -251,10 +273,12 @@ impl Heightfield {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn tile_bytes(&self, (x, _, z): Coord) -> usize {
         self.tiles.get(&(x, z)).map_or(0, |tile| tile.bytes())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn bytes(&self) -> usize {
         self.retained + self.tiles.capacity() * size_of::<(Column, Box<Tile>)>()
     }
@@ -402,7 +426,7 @@ impl Axis {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use litematica_preview_core::{

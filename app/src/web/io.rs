@@ -2,12 +2,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::rc::Rc;
 use std::thread::LocalKey;
 
 use js_sys::{Array, Uint8Array};
-use rune::{El, FileDragId};
-use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::{Blob, Document, Event, File, HtmlAnchorElement, HtmlInputElement, Url};
+use rune::El;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{
+    AbortController, AbortSignal, Blob, Document, Event, File, HtmlAnchorElement, HtmlInputElement,
+    Url,
+};
 
 use crate::app::App;
 use crate::web::mesh::MAX_PACK_BYTES;
@@ -15,20 +20,16 @@ use crate::{app, formats};
 
 const PICKER: &str = "viewer-file";
 const SHADER_PICKER: &str = "viewer-shader";
+const FOLDER_PICKER: &str = "viewer-folder";
+const ARCHIVES: &str = ".zip,.7z,.rar,.tar,.gz,.tgz,.bz2,.tbz,.tbz2,.xz,.txz,.lzma,.zst,.tzst,.lz4,.cpio,.cab,.lha,.lzh";
 
 thread_local! {
     // Rune queues Send updates, but browser files must stay on the UI thread.
     static NEXT_ID: Cell<u64> = const { Cell::new(0) };
-    static SCHEMATIC: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
+    static INCOMING: RefCell<Option<(u64, Vec<Entry>)>> = const { RefCell::new(None) };
     static PACK: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
     static SHADER: RefCell<Option<(u64, File)>> = const { RefCell::new(None) };
-    static LAST_DROP: Cell<Option<(FileDragId, bool)>> = const { Cell::new(None) };
-}
-
-pub(crate) fn is_pack(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    static DISCOVERY: RefCell<Option<AbortController>> = const { RefCell::new(None) };
 }
 
 type Slot<T> = LocalKey<RefCell<Option<(u64, T)>>>;
@@ -43,8 +44,12 @@ fn stash<T: 'static>(slot: &'static Slot<T>, file: T) -> impl FnOnce() -> Option
     }
 }
 
-pub(crate) fn stash_file(name: &str, file: Blob) -> impl FnOnce() -> Option<Blob> + Send + use<> {
-    stash(if is_pack(name) { &PACK } else { &SCHEMATIC }, file)
+pub(crate) fn stash_collection(entries: Vec<Entry>) -> impl FnOnce() -> Option<Vec<Entry>> + Send {
+    stash(&INCOMING, entries)
+}
+
+pub(crate) fn stash_file(file: Blob) -> impl FnOnce() -> Option<Blob> + Send {
+    stash(&PACK, file)
 }
 
 pub(crate) fn stash_shader(file: File) -> impl FnOnce() -> Option<File> + Send {
@@ -60,11 +65,120 @@ pub(crate) fn cancel_shader() {
 }
 
 pub(crate) fn cancel_open() {
-    SCHEMATIC.set(None);
+    INCOMING.set(None);
+    if let Some(controller) = DISCOVERY.take() {
+        controller.abort();
+    }
 }
 
 pub(crate) fn cancel_pack() {
     PACK.set(None);
+}
+
+#[wasm_bindgen(module = "/src/web/import.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = listenDrops)]
+    fn listen_drops(open: &js_sys::Function);
+    #[wasm_bindgen(catch)]
+    async fn discover(
+        inputs: &Array,
+        extensions: &str,
+        archives: &str,
+        limit: usize,
+        signal: &AbortSignal,
+    ) -> Result<Discovery, JsValue>;
+
+    type Discovery;
+    #[wasm_bindgen(method, getter)]
+    fn entries(this: &Discovery) -> Array;
+    #[wasm_bindgen(method, getter)]
+    fn pack(this: &Discovery) -> Option<File>;
+    #[wasm_bindgen(method, getter)]
+    fn shader(this: &Discovery) -> Option<File>;
+    #[wasm_bindgen(method)]
+    fn close(this: &Discovery);
+
+    #[derive(Clone)]
+    type Source;
+    #[wasm_bindgen(method, getter)]
+    fn path(this: &Source) -> String;
+    #[wasm_bindgen(method, getter)]
+    fn root(this: &Source) -> usize;
+    #[wasm_bindgen(method, getter)]
+    fn size(this: &Source) -> f64;
+    #[wasm_bindgen(method, getter)]
+    fn archived(this: &Source) -> bool;
+    #[wasm_bindgen(method, catch)]
+    async fn read(this: &Source, signal: &AbortSignal) -> Result<Blob, JsValue>;
+}
+
+struct Collection(Discovery);
+
+impl Drop for Collection {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub(crate) path: String,
+    pub(crate) root: usize,
+    source: Source,
+    // The last outstanding member owns the worker, including during a read.
+    _collection: Rc<Collection>,
+}
+
+impl Entry {
+    pub(crate) fn archived(&self) -> bool {
+        self.source.archived()
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.source.size() as u64
+    }
+
+    pub(crate) async fn read(&self) -> Result<Blob, String> {
+        struct Read(AbortController);
+        impl Drop for Read {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let read = Read(AbortController::new().map_err(|_| import_error("read"))?);
+        let blob = self.source.read(&read.0.signal()).await.map_err(|error| {
+            if self.archived() {
+                import_error(&error.as_string().unwrap_or_default())
+            } else {
+                t!("web_io.file.read", name = &self.path)
+            }
+        })?;
+        // Direct world regions support sparse Blob.slice reads, even if the
+        // complete region would be too large for the schematic decoder.
+        if !self.archived()
+            && Path::new(&self.path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mca"))
+        {
+            return Ok(blob);
+        }
+        check_size(&self.path, &blob, formats::MAX_SCHEMATIC_BYTES)?;
+        Ok(blob)
+    }
+}
+
+fn check_size(name: &str, file: &Blob, limit: usize) -> Result<(), String> {
+    if file.size() == 0.0 {
+        return Err(t!("web_io.file.empty", name = name));
+    }
+    if file.size() > limit as f64 {
+        return Err(t!(
+            "web_io.file.too_large",
+            name = name,
+            limit = limit >> 20
+        ));
+    }
+    Ok(())
 }
 
 fn document() -> Result<Document, String> {
@@ -76,7 +190,11 @@ fn document() -> Result<Document, String> {
 pub(crate) fn install() -> Result<(), String> {
     let document = document()?;
     install_picker(&document, PICKER)?;
-    install_picker(&document, SHADER_PICKER)
+    install_picker(&document, FOLDER_PICKER)?;
+    install_picker(&document, SHADER_PICKER)?;
+    let drop = Closure::<dyn FnMut(Array)>::new(|roots| open(roots, Mode::Any));
+    listen_drops(drop.into_js_value().unchecked_ref());
+    Ok(())
 }
 
 fn install_picker(document: &Document, id: &'static str) -> Result<(), String> {
@@ -87,19 +205,27 @@ fn install_picker(document: &Document, id: &'static str) -> Result<(), String> {
     input.set_id(id);
     input.set_type("file");
     input.set_hidden(true);
-    let shader = id == SHADER_PICKER;
-    set_filter(&input, shader);
+    if id == FOLDER_PICKER {
+        input.set_multiple(true);
+        input
+            .set_attribute("webkitdirectory", "")
+            .map_err(|_| t!("web_io.picker.create"))?;
+    } else {
+        set_filter(&input, id == SHADER_PICKER);
+    }
     let change = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
         let input: HtmlInputElement = event.current_target().unwrap().unchecked_into();
-        if let Some(files) = input.files() {
-            if files.length() != 1 {
-                app::error(t!("web_io.file.one").into());
-            } else if let Some(file) = files.get(0) {
-                if shader {
-                    open_shader(file);
-                } else {
-                    open(file, input.accept() == ".zip", None);
-                }
+        if let Some(files) = input.files()
+            && files.length() > 0
+        {
+            let mode = match id {
+                SHADER_PICKER => Mode::Shader,
+                PICKER if !input.multiple() => Mode::Texture,
+                _ => Mode::Any,
+            };
+            open(Array::from(files.as_ref()), mode);
+            if id == PICKER {
+                set_filter(&input, false);
             }
         }
         // Selecting the same file again must still emit a change event.
@@ -115,10 +241,11 @@ fn install_picker(document: &Document, id: &'static str) -> Result<(), String> {
 }
 
 fn set_filter(input: &HtmlInputElement, pack_only: bool) {
+    input.set_multiple(!pack_only);
     if pack_only {
         input.set_accept(".zip");
     } else {
-        input.set_accept(&format!("{},.zip", formats::EXTENSIONS.join(",")));
+        input.set_accept(&format!("{},{ARCHIVES}", formats::EXTENSIONS.join(",")));
     }
 }
 
@@ -134,15 +261,9 @@ pub(crate) fn pick_shader() -> Result<(), String> {
     Ok(())
 }
 
-fn open_shader(file: File) {
-    let name = file.name();
-    if !is_pack(&name) {
-        app::error(t!("web.shaders.zip_only").into());
-    } else if file.size() == 0.0 {
-        app::error(t!("web_io.file.empty", name = name));
-    } else {
-        app::open_shader(file);
-    }
+pub(crate) fn pick_folder() -> Result<(), String> {
+    picker(FOLDER_PICKER)?.click();
+    Ok(())
 }
 
 pub(crate) fn pick(pack_only: bool) -> Result<(), String> {
@@ -153,81 +274,101 @@ pub(crate) fn pick(pack_only: bool) -> Result<(), String> {
 }
 
 pub(crate) fn drop_target(viewer: El) -> El {
-    let mut extensions = [".zip"; formats::EXTENSIONS.len() + 1];
-    extensions[1..].copy_from_slice(formats::EXTENSIONS);
+    // The DOM listener captures both files and folders in one transaction,
+    // before Rune partitions handles by extension and loses directory entries.
     viewer
-        .accepts_extensions(&extensions)
         .on_drop_hover(|s: &mut App, inside, _| s.dropping = inside)
-        .on_drop_file_handles(|_: &mut App, files, tx| {
-            let [handle] = files else {
-                app::error(t!("web_io.file.one").into());
-                return;
-            };
-            match handle
-                .js_file()
-                .and_then(|value| value.dyn_into::<File>().ok())
-            {
-                Some(file) => open(file, false, tx.drag_id()),
-                None => app::error(t!("web_io.file.read", name = handle.name())),
-            }
-        })
-        .on_drop_rejected_file_handles(|_: &mut App, files, tx| {
-            // Rune delivers the accepted part of a mixed drop before the rejected part.
-            if let Some((id, pack)) = LAST_DROP.take()
-                && Some(id) == tx.drag_id()
-            {
-                if pack {
-                    cancel_pack();
-                } else {
-                    cancel_open();
-                }
-                app::error(t!("web_io.file.one").into());
-            } else if files.len() != 1 {
-                app::error(t!("web_io.file.one").into());
-            } else {
-                app::error(unsupported());
-            }
-        })
+        .on_drop_file_handles(|s: &mut App, _, _| s.dropping = false)
 }
 
-fn unsupported() -> String {
-    t!(
-        "web_io.file.unsupported",
-        extensions = formats::EXTENSIONS.join(", ")
-    )
+enum Mode {
+    Any,
+    Shader,
+    Texture,
 }
 
-fn open(file: File, pack_only: bool, drag: Option<FileDragId>) {
-    let name = file.name();
-    let pack = is_pack(&name);
-    let limit = if pack {
-        cancel_pack();
-        MAX_PACK_BYTES
-    } else if pack_only {
-        app::error(t!("web_io.file.pack_only").into());
-        return;
-    } else if formats::is_supported_path(Path::new(&name)) {
-        cancel_open();
-        formats::MAX_SCHEMATIC_BYTES
-    } else {
-        app::error(unsupported());
+fn import_error(code: &str) -> String {
+    match code {
+        "limit" => t!("web_io.archive.limit"),
+        "encrypted" => t!("web_io.archive.encrypted"),
+        "packs" => t!("web_io.archive.packs"),
+        "read" => t!("web_io.archive.read"),
+        "decoder" => t!("web_io.archive.decoder"),
+        _ => t!("web_io.archive.invalid"),
+    }
+    .to_owned()
+}
+
+fn open(inputs: Array, mode: Mode) {
+    cancel_open();
+    let Ok(controller) = AbortController::new() else {
+        app::error(import_error("read"));
         return;
     };
-    let size = file.size();
-    if size == 0.0 {
-        app::error(t!("web_io.file.empty", name = name));
-        return;
+    let signal = controller.signal();
+    DISCOVERY.set(Some(controller));
+    spawn_local(async move {
+        let result = discover(
+            &inputs,
+            &formats::EXTENSIONS.join(","),
+            ARCHIVES,
+            formats::MAX_SCHEMATIC_BYTES,
+            &signal,
+        )
+        .await
+        .map(Collection)
+        .map_err(|error| import_error(&error.as_string().unwrap_or_default()));
+        if signal.aborted() {
+            return;
+        }
+        DISCOVERY.set(None);
+        if let Err(message) = result.and_then(|collection| dispatch(collection, mode)) {
+            app::error(message);
+        }
+    });
+}
+
+fn dispatch(collection: Collection, mode: Mode) -> Result<(), String> {
+    let files = collection.0.entries();
+    let pack = collection.0.pack();
+    let shader = collection.0.shader();
+    match mode {
+        Mode::Texture if pack.is_none() => return Err(t!("web_io.file.pack_only").into()),
+        Mode::Shader if shader.is_none() => return Err(t!("web.shaders.zip_only").into()),
+        _ => {}
     }
-    if size > limit as f64 {
-        app::error(t!(
-            "web_io.file.too_large",
-            name = name,
-            limit = limit >> 20
+    for file in pack.iter().chain(&shader) {
+        check_size(&file.name(), file, MAX_PACK_BYTES)?;
+    }
+    if files.length() > 0 {
+        let collection = Rc::new(collection);
+        app::open_collection(
+            files
+                .iter()
+                .map(|value| {
+                    let source = value.unchecked_into::<Source>();
+                    Entry {
+                        path: source.path(),
+                        root: source.root(),
+                        source,
+                        _collection: Rc::clone(&collection),
+                    }
+                })
+                .collect(),
+        );
+    } else if pack.is_none() && shader.is_none() {
+        return Err(t!(
+            "web_io.file.unsupported",
+            extensions = formats::EXTENSIONS.join(", ")
         ));
-        return;
     }
-    LAST_DROP.set(drag.map(|id| (id, pack)));
-    app::open_file(name, file.into());
+    if let Some(file) = pack {
+        app::open_file(file.name(), file.into());
+    }
+    if let Some(file) = shader {
+        app::open_shader(file);
+    }
+    Ok(())
 }
 
 pub(crate) fn blob(bytes: &[u8]) -> Result<Blob, String> {

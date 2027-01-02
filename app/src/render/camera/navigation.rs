@@ -10,7 +10,6 @@ const MIN_SCHEMATIC_SPAN: f32 = 0.125;
 pub(super) struct World {
     pub home: Point,
     /// Whether loaded terrain has set the height of `home`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub grounded: bool,
     pub radius: f32,
     pub minimum_pitch: f32,
@@ -41,7 +40,6 @@ impl Camera {
         self.world.is_some()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_world(&mut self, focus: Vec3, radius: f32, orthographic: bool) {
         self.world = Some(World {
             home: focus.map(f64::from),
@@ -65,24 +63,20 @@ impl Camera {
         self.distance = span / (2.0 * self.half_fov_tan());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_world_radius(&mut self, radius: f32) {
         if let Some(world) = &mut self.world {
             world.radius = radius;
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn home(&self) -> Option<Point> {
         self.world.map(|world| world.home)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_home_grounded(&self) -> bool {
         self.world.is_some_and(|world| world.grounded)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_home_height(&mut self, y: f64, initial: bool) {
         if let Some(world) = &mut self.world {
             world.home[1] = y;
@@ -237,7 +231,6 @@ impl Camera {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn anchor_orbit(&mut self, hit: Point) {
         self.motion = None;
         if !self.is_orthographic() {
@@ -250,7 +243,6 @@ impl Camera {
 
     /// Slides the pivot along the view axis to `hit`, or to `height` without one. The picture
     /// stays the same, but the pivot no longer keeps a height left over from other terrain.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn ground_pivot(&mut self, hit: Option<Point>, height: f64) {
         let forward = self.forward();
         let along = ((height - self.target[1]) / f64::from(forward[1])) as f32;

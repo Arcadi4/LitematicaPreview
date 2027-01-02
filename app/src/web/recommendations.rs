@@ -1,6 +1,6 @@
 //! Browser files stay on Rune's UI thread, including those restored from IndexedDB.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -20,11 +20,29 @@ extern "C" {
     async fn load_packs() -> Result<Map, JsValue>;
     #[wasm_bindgen(catch, js_name = savePack)]
     async fn save_pack(id: &str, file: &File, signal: &AbortSignal) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = deletePack)]
+    async fn delete_pack(id: &str) -> Result<(), JsValue>;
 }
 
 pub(crate) struct SavedPack {
     pub(crate) file: File,
     pub(crate) persistent: bool,
+    pub(crate) delete_failed: bool,
+}
+
+impl SavedPack {
+    fn new(file: File, persistent: bool) -> Self {
+        Self {
+            file,
+            persistent,
+            delete_failed: false,
+        }
+    }
+}
+
+struct Deletion {
+    id: &'static str,
+    reply: Rc<Cell<Option<bool>>>,
 }
 
 #[derive(Default)]
@@ -79,6 +97,8 @@ type IconReplies = Vec<(&'static str, Vec<u8>)>;
 #[derive(Default)]
 pub(crate) struct Recommendations {
     pub(crate) open: Option<Loader>,
+    pub(crate) confirming_delete: Option<&'static Project>,
+    deletions: Vec<Deletion>,
     icons: HashMap<&'static str, Image>,
     images: Option<ImageCache>,
     icon_request: Option<Request<IconReplies>>,
@@ -146,6 +166,7 @@ impl Recommendations {
 
     pub(crate) fn close(&mut self) {
         self.open = None;
+        self.confirming_delete = None;
         self.icon_request = None;
     }
 
@@ -154,6 +175,21 @@ impl Recommendations {
     }
 
     pub(crate) fn poll_library(&mut self) -> bool {
+        if let Library::Ready(packs) = &mut self.library {
+            let pending = self.deletions.len();
+            self.deletions.retain(|deletion| {
+                let Some(success) = deletion.reply.take() else {
+                    return true;
+                };
+                if success {
+                    packs.remove(deletion.id);
+                } else if let Some(pack) = packs.get_mut(deletion.id) {
+                    pack.delete_failed = true;
+                }
+                false
+            });
+            return pending != self.deletions.len();
+        }
         let Library::Loading(reply) = &self.library else {
             return false;
         };
@@ -168,13 +204,7 @@ impl Recommendations {
                         && file.size() > 0.0
                         && file.size() <= MAX_PACK_BYTES as f64
                     {
-                        packs.insert(
-                            project.id,
-                            SavedPack {
-                                file,
-                                persistent: true,
-                            },
-                        );
+                        packs.insert(project.id, SavedPack::new(file, true));
                     }
                 }
             }
@@ -188,6 +218,39 @@ impl Recommendations {
             Library::Ready(packs) => packs.get(project.id),
             _ => None,
         }
+    }
+
+    pub(crate) fn deleting(&self, project: &Project) -> bool {
+        self.deletions.iter().any(|delete| delete.id == project.id)
+    }
+
+    pub(crate) fn delete_confirmed(&mut self, wake: &Waker) {
+        let Some(project) = self.confirming_delete.take() else {
+            return;
+        };
+        let Library::Ready(packs) = &mut self.library else {
+            return;
+        };
+        let Some(pack) = packs.get_mut(project.id) else {
+            return;
+        };
+        if !pack.persistent {
+            packs.remove(project.id);
+            return;
+        }
+        // Keep the ZIP available until IndexedDB commits. A failed delete must
+        // not turn into an unnecessary download, or overwrite a later save.
+        let reply = Rc::new(Cell::new(None));
+        self.deletions.push(Deletion {
+            id: project.id,
+            reply: Rc::clone(&reply),
+        });
+        pack.delete_failed = false;
+        let wake = wake.clone();
+        spawn_local(async move {
+            reply.set(Some(delete_pack(project.id).await.is_ok()));
+            wake();
+        });
     }
 
     pub(crate) fn poll_icons(&mut self) -> bool {
@@ -261,7 +324,7 @@ impl Recommendations {
             let result = match result {
                 Ok(file) => {
                     let persistent = save_pack(project.id, &file, &signal).await.is_ok();
-                    Ok(SavedPack { file, persistent })
+                    Ok(SavedPack::new(file, persistent))
                 }
                 Err(error) => Err(error),
             };

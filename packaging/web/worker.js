@@ -40,6 +40,11 @@ self.onmessage = async ({ data }) => {
       return
     }
     const overlay = data.clearOverlay ? new Uint8Array() : await readFile(data.overlay, "overlay")
+    if (data.regions) {
+      await viewer.mesh_world(data.regions, data.focus, data.distance, vanilla, overlay,
+        data.maxSide, data.shader, transfer)
+      return
+    }
     viewer.mesh(model, vanilla, overlay, data.maxSide, data.needBounds, data.shader, transfer)
   } catch (error) {
     const kind = data.kind === "download" ? "download" : error?.kind ?? "worker"

@@ -19,6 +19,48 @@ fn open_materials(mut app: App, counts: Vec<(String, u64)>) -> Runtime<App> {
 }
 
 #[test]
+fn information_shows_whole_selection_and_shares_the_materials_slot() {
+    let mut rt = open_materials(
+        ready_app(Some(LayerRange::new(4, 12))),
+        vec![("minecraft:stone".into(), 64)],
+    );
+    let viewport = rt.presented(VIEWPORT).unwrap().0;
+    rt.update(|s, _| {
+        let Preview::Ready(data) = &mut s.preview else {
+            unreachable!()
+        };
+        let info = data.details.as_mut().unwrap();
+        info.dimensions = Some([24, 80, 32]);
+        info.data_version = Some(4189);
+    });
+    draw(&mut rt);
+    click(&mut rt, "toggle-information");
+    assert!(rt.find("materials-panel").is_none());
+    assert_eq!(rt.presented(VIEWPORT).unwrap().0, viewport);
+    assert!(rt.find("copy-occupied").is_some());
+    click(&mut rt, "copy-dimensions");
+    assert_eq!(
+        rt.take_copy_request().unwrap().content().text(),
+        "24 × 80 × 32"
+    );
+    click(&mut rt, "copy-minecraft-version");
+    assert_eq!(rt.take_copy_request().unwrap().content().text(), "1.21.4");
+    click(&mut rt, "toggle-technical");
+    assert!(rt.find("copy-triangles").is_some());
+    click(&mut rt, "toggle-materials");
+    assert!(rt.find("information-panel").is_none());
+    assert!(rt.find("materials-panel").is_some());
+    rt.set_viewport((480.0, 380.0), 1.0);
+    draw(&mut rt);
+    assert!(rt.find("schematic-dimensions").is_none());
+    click(&mut rt, "toggle-information");
+    assert!(rt.find("information-panel").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("information-panel").is_none());
+    assert_eq!(rt.state.section(), Some(LayerRange::new(4, 12)));
+}
+
+#[test]
 fn materials_copy_follows_the_filtered_and_sorted_rows() {
     let mut rt = open_materials(
         ready_app(None),
@@ -123,6 +165,7 @@ fn materials_depend_on_streaming_not_the_camera_mode() {
     });
     draw(&mut rt);
     assert!(rt.find("toggle-materials").is_none());
+    assert!(rt.find("toggle-information").is_none());
     assert!(rt.find("materials-panel").is_none());
     let elements = rt.elements();
     for label in ["1,234,567 blocks", "98,765 triangles"] {

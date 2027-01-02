@@ -3,7 +3,8 @@ pub(crate) mod shader;
 
 use litematica_preview_core::Liquid;
 use rune::{
-    Align, Cx, Effect, El, Spring, SpringPair, Stagger, TextStyle, Transition, col, el, icon, text,
+    Align, Cx, Effect, El, Spring, SpringPair, Stagger, TextStyle, Transition, Tx, col, el, icon,
+    text,
 };
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement};
 
@@ -15,6 +16,26 @@ use crate::section::HiddenLiquids;
 use crate::viewport::{CAPTION_INSET, SCENE_EFFECT, VIEWPORT};
 
 pub(crate) const WELCOME_EMBLEM: &str = "welcome-emblem";
+
+impl App {
+    /// Copies `text` and reports the outcome in place of the current notice.
+    pub(crate) fn copy_text(
+        tx: &mut Tx,
+        text: String,
+        copied: rune_i18n::Key,
+        failed: fn(String) -> String,
+    ) {
+        tx.copy_then(text, move |s: &mut App, result, _| {
+            let error = result.err().map(|error| failed(error.to_string()));
+            #[cfg(target_arch = "wasm32")]
+            s.copy_result(copied, error);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                s.notice = Some(error.unwrap_or_else(|| crate::i18n::text(copied).into()));
+            }
+        });
+    }
+}
 
 fn instant_exit(enter: Transition) -> Transition {
     Transition {

@@ -7,10 +7,10 @@ use rune_kit::{
 };
 
 use crate::app::{App, Notice};
-use crate::i18n::Language;
+use crate::i18n::{self, Language};
 use crate::icons::Icon;
+use crate::information_ui;
 use crate::layer_rail::RAIL_INSET;
-use crate::materials::number;
 use crate::materials_ui;
 use crate::modrinth::{Loader, Project};
 use crate::preferences::{Action, Theme};
@@ -267,7 +267,7 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
 fn show_rail(s: &App, width: f32) -> bool {
     let side_by_side =
         2.0 * CAPTION_INSET + materials_ui::PANEL_WIDTH + section::RAIL_WIDTH + RAIL_INSET;
-    !s.spectator && (!s.materials.open || width >= side_by_side)
+    !s.spectator && (!(s.materials.open || s.information.open) || width >= side_by_side)
 }
 
 fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -323,7 +323,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
             .transition(page_transition())
             .child(header(s, kit, width, layers)),
         rail,
-        materials_ui::panel(s, kit),
+        materials_ui::panel(s, kit).or_else(|| information_ui::panel(s, kit)),
         footer,
     )
 }
@@ -376,29 +376,8 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .key("open-file"),
         )
         .child(demos.build(kit, layers));
-    let mut metadata = viewport_overlay(kit)
-        .key("preview-metadata")
-        .gap(8.0)
-        .child(
-            text(s.name().unwrap_or_default())
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_base)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
-        );
-    if let Some(info) = &s.info {
-        let blocks = t!("view.blocks", count = number(info.block_count as u64));
-        metadata = metadata.child(materials_ui::block_count(s, kit, blocks));
-        if width >= 620.0 {
-            metadata = metadata.child(
-                text(t!("view.triangles", count = number(info.triangle_count)))
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted)
-                    .inert(),
-            );
-        }
-    }
+    let info = s.info.as_ref().expect("preview is open");
+    let metadata = crate::information::caption(s, kit, info.block_count as u64, width >= 620.0);
     let export = viewport_overlay(kit)
         .key("export-controls")
         .gap(2.0)
@@ -865,7 +844,7 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     }
     if let Some(notice) = &s.notice {
         let toast = match notice {
-            Notice::MaterialsCopied { .. } => Toast::new("notice", t!("materials.copied"))
+            Notice::Copied { message, .. } => Toast::new("notice", i18n::text(*message))
                 .width(width)
                 .wrap_title(true),
             Notice::Error { message, retry } => {

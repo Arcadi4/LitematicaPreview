@@ -35,6 +35,10 @@ The browser downloads the shader compiler only when you choose a shader pack (up
 
 If a shader pack exceeds the GPU budget, the viewer lowers the preview resolution and shows the new dimensions. PNG exports use that resolution. The controls stay sharp, and the preview returns to full resolution when it fits again.
 
+On desktop, hover over a sidebar file for a second to see its folder, size and modification date. For Litematic files, the popup also shows the creator and build details saved in the file.
+
+Select **Schematic information** beside the block count to see the dimensions (X × Y × Z), author, Minecraft version and other details saved in the file. When the selection includes empty space, the panel also shows the size of the occupied area.
+
 Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
 ## Features

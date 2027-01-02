@@ -1,6 +1,6 @@
 //! Synchronous entry points of the dedicated browser worker, never the UI thread.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use bincode::Options;
 use js_sys::{Function, Uint8Array};
@@ -16,6 +16,7 @@ use super::colors;
 use super::wire::{self, Event};
 use crate::formats::{OccupiedBounds, decode_limits, occupied_bounds};
 use crate::i18n::Language;
+use crate::information::Details;
 use crate::material_assets::thumbnail_pixels;
 
 pub(crate) const MAX_PACK_BYTES: usize = 128 * 1024 * 1024;
@@ -39,6 +40,14 @@ impl ShaderRules for wire::Shader<IdMap> {
 struct Document {
     source: DecodedSchematic,
     bounds: OccupiedBounds,
+    file_bytes: usize,
+    counts: OnceCell<Vec<(String, u64)>>,
+}
+
+impl Document {
+    fn counts(&self) -> &[(String, u64)] {
+        self.counts.get_or_init(|| self.source.block_counts())
+    }
 }
 
 struct Cache {
@@ -98,7 +107,12 @@ fn with_document<T>(
                 })?;
             let bounds =
                 occupied_bounds(&source).map_err(|error| wire::failure("model", &error))?;
-            cache.document = Some(Document { source, bounds });
+            cache.document = Some(Document {
+                source,
+                bounds,
+                file_bytes: bytes.len(),
+                counts: OnceCell::new(),
+            });
         }
         let document = cache
             .document
@@ -117,14 +131,11 @@ fn with_document<T>(
 #[wasm_bindgen]
 pub fn materials(data: Option<Vec<u8>>, vanilla: Option<Vec<u8>>) -> Result<Uint8Array, JsValue> {
     with_document(data, vanilla, |document, packs, _| {
-        let counts = document.source.block_counts();
         // Never use the color stand-ins or a user overlay for item artwork.
         let pack = packs.vanilla.as_ref().map(ResourcePackSource::pack);
-        wire::encode_materials(counts.into_iter().map(|(id, count)| wire::MaterialRow {
-            icon: pack.and_then(|pack| thumbnail_pixels(pack, &id)),
-            id,
-            count,
-        }))
+        wire::encode_materials(document.counts(), |id| {
+            pack.and_then(|pack| thumbnail_pixels(pack, id))
+        })
         .map_err(|error| wire::failure("materials", &error))
     })
 }
@@ -171,6 +182,7 @@ pub fn mesh(
         };
         let mut output = Output {
             remaining: MAX_SCENE_BYTES,
+            geometry_bytes: 0,
             atlas_side: mesh_config().atlas_max_size,
             max_side,
             texture_limit: false,
@@ -210,6 +222,7 @@ fn vanilla_pack(bytes: &[u8]) -> Result<ResourcePackSource, String> {
 
 struct Output<'a> {
     remaining: usize,
+    geometry_bytes: u64,
     max_side: u32,
     atlas_side: u32,
     texture_limit: bool,
@@ -249,6 +262,7 @@ impl Output<'_> {
                 .checked_sub(retained)
                 .ok_or_else(|| t!("web_io.wire.mesh_too_large").to_owned())?;
         }
+        self.geometry_bytes += batch.geometry.len() as u64;
         self.send(Event::Batch(batch))
     }
 
@@ -307,6 +321,14 @@ impl Output<'_> {
         };
         self.send(Event::Done {
             info,
+            details: need_bounds.then(|| {
+                Box::new(Details::new(
+                    &document.source,
+                    document.file_bytes,
+                    document.counts(),
+                ))
+            }),
+            geometry_bytes: self.geometry_bytes,
             min_layer: bounds.min_layer,
             max_layer: bounds.max_layer,
         })

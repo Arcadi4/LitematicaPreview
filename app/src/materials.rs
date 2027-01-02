@@ -8,10 +8,8 @@ use rune::{Image, TextEdit, Tx};
 
 use crate::app::App;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::app::{Preview, source_version};
+use crate::app::Preview;
 use crate::material_assets;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::material_counts;
 use crate::viewport::VIEWPORT;
 #[cfg(target_arch = "wasm32")]
 use crate::web::wire::MaterialRow;
@@ -306,28 +304,17 @@ impl App {
         if self.close_materials(tx) || !self.materials_available() {
             return;
         }
+        self.close_information(tx);
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.materials.load, Load::Idle | Load::Failed(_)) {
-            let Some(tab) = self.active_tab() else {
+            let Preview::Ready(metadata) = &self.preview else {
                 return;
             };
-            let source = tab.source.clone();
-            let loaded = self.source;
+            let counts = Arc::clone(&metadata.counts);
             let request = Arc::new(());
             let reply = request.clone();
             self.background(
-                move || {
-                    let changed = t!("materials.source_changed");
-                    let version = source_version(&source)?;
-                    if loaded.is_some_and(|loaded| version != loaded) {
-                        return Err(changed.into());
-                    }
-                    let counts = material_counts::count(&source)?;
-                    if source_version(&source)? != version {
-                        return Err(changed.into());
-                    }
-                    Ok(prepare(counts))
-                },
+                move || Ok(prepare(Arc::unwrap_or_clone(counts))),
                 move |s, result, _| s.materials.finish(&reply, result),
             );
             // A missing dispatcher or failed thread spawn drops the reply immediately.

@@ -1378,6 +1378,8 @@ mod tests {
 
     fn preview() -> Preview {
         Preview::Ready(Metadata {
+            details: None,
+            counts: Default::default(),
             block_count: 1,
             block_entity_count: 0,
             triangle_count: 12,

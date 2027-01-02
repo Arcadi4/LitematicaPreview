@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wasm_bindgen::JsValue;
 
 use crate::formats::decode_limits;
+use crate::information::Details;
 use crate::material_assets::THUMBNAIL_BYTES;
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +37,9 @@ pub(crate) enum Event {
     Done {
         #[serde(with = "Info")]
         info: PreviewInfo,
+        // Cached remeshes only replace the mesh statistics.
+        details: Option<Box<Details>>,
+        geometry_bytes: u64,
         min_layer: i32,
         max_layer: i32,
     },
@@ -76,7 +80,8 @@ const MAX_MATERIALS_BYTES: usize = 16 * 1024 * 1024;
 
 /// Row count followed by (ID, block count, has icon) and optional fixed-size RGBA.
 pub(super) fn encode_materials(
-    rows: impl ExactSizeIterator<Item = MaterialRow>,
+    rows: &[(String, u64)],
+    thumbnail: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Uint8Array, String> {
     if rows.len() > decode_limits().max_palette_entries {
         return Err(t!("web_io.wire.materials_too_large").into());
@@ -86,11 +91,12 @@ pub(super) fn encode_materials(
     codec
         .serialize_into(&mut bytes, &rows.len())
         .map_err(|error| error.to_string())?;
-    for row in rows {
+    for (id, count) in rows {
+        let icon = thumbnail(id);
         codec
-            .serialize_into(&mut bytes, &(row.id, row.count, row.icon.is_some()))
+            .serialize_into(&mut bytes, &(id, count, icon.is_some()))
             .map_err(|error| error.to_string())?;
-        if let Some(icon) = row.icon {
+        if let Some(icon) = icon {
             bytes.extend_from_slice(&icon);
         }
         if bytes.len() > MAX_MATERIALS_BYTES {

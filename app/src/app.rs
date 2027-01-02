@@ -443,6 +443,7 @@ pub(crate) struct App {
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
     pub(crate) library: Library,
+    pub(crate) file_hint: Option<crate::library_ui::FileHint>,
     pub(crate) library_filter: Option<TextEdit>,
     pub(crate) library_menu: rune_kit::MenuState,
     pub(crate) camera_menu: rune_kit::MenuState,
@@ -458,6 +459,7 @@ pub(crate) struct App {
     pub(crate) active: Option<u64>,
     pub(crate) preview: Preview,
     pub(crate) materials: crate::materials::Materials,
+    pub(crate) information: crate::information::Information,
     streamer: Option<world::Streamer>,
     /// Layers of the dimension `streamer` shows.
     world_layers: Option<(i32, i32)>,
@@ -599,6 +601,7 @@ impl App {
             active: None,
             preview: Preview::None,
             materials: Default::default(),
+            information: Default::default(),
             streamer: None,
             world_layers: None,
             active_key: None,
@@ -613,6 +616,7 @@ impl App {
             preferences_section: preferences_ui::PreferencesSection::default(),
             sidebar: rune_kit::shell::PaneState::new(232.0).range(200.0, 440.0),
             library: Library::default(),
+            file_hint: None,
             library_filter: None,
             library_menu: rune_kit::MenuState::default(),
             camera_menu: rune_kit::MenuState::new(),
@@ -1526,6 +1530,7 @@ impl App {
         self.stop_flying();
         self.reset_copy();
         self.materials = Default::default();
+        self.information = Default::default();
         self.load_id = self.fresh_load();
         self.reap_loader();
         self.active_key = None;
@@ -1640,6 +1645,7 @@ impl App {
         self.capture = None;
         self.reset_copy();
         self.materials = Default::default();
+        self.information = Default::default();
         self.rail_input.reset();
         self.close_view_menus();
     }
@@ -1782,7 +1788,6 @@ impl App {
             && self.source != version
             && self.noticed.replace(version) != Some(version)
         {
-            self.materials = Default::default();
             self.source_changed = true;
         }
     }
@@ -2317,6 +2322,8 @@ impl App {
                 }
                 self.reveal_scene(tx);
                 let metadata = Metadata {
+                    details: None,
+                    counts: Arc::default(),
                     block_count: info.block_count,
                     block_entity_count: info.block_entity_count,
                     triangle_count: info.triangle_count,
@@ -2802,7 +2809,8 @@ impl App {
             self.open_filter(tx);
             return true;
         }
-        if matches!(event.key, Key::Escape) && (self.close_view_menus() || self.close_materials(tx))
+        if matches!(event.key, Key::Escape)
+            && (self.close_view_menus() || self.close_materials(tx) || self.close_information(tx))
         {
             return true;
         }
@@ -2874,6 +2882,12 @@ mod tests {
 
     fn metadata(bytes: usize) -> Metadata {
         Metadata {
+            details: Some(Box::new(crate::information::Details {
+                occupied: [16, 64, 16],
+                blocks: 64,
+                ..Default::default()
+            })),
+            counts: Arc::default(),
             block_count: 64,
             block_entity_count: 0,
             triangle_count: 128,

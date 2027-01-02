@@ -18,6 +18,5 @@
   "materials.copy_help": "复制当前显示的方块清单，各列以制表符分隔",
   "materials.copied": "已复制方块清单。",
   "materials.copy_failed": "无法复制方块清单：{{error}}",
-  "materials.source_changed": "文件已更改。请重新加载预览以查看方块清单。",
   "materials.start_failed": "无法开始统计方块。"
 }

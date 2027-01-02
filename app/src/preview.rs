@@ -57,6 +57,10 @@ impl LoadOptions {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
+    #[serde(skip)]
+    pub(crate) details: Option<Box<crate::information::Details>>,
+    #[serde(skip)]
+    pub(crate) counts: Arc<Vec<(String, u64)>>,
     pub block_count: i64,
     pub block_entity_count: i64,
     pub triangle_count: u64,
@@ -387,7 +391,7 @@ fn decode_stream<const LIVE: bool, T>(
     let result = catch_unwind(AssertUnwindSafe(|| {
         options.validate()?;
         progress("decode", 0, 0);
-        let mut source = decode_source(source, &limits, options, &current)?;
+        let (mut source, file_bytes) = decode_source(source, &limits, options, &current)?;
         let pack = packs.resolve(layers, &current)?;
         let bounds = crate::formats::occupied_bounds(&source)?;
         prepared(bounds.min, bounds.max)?;
@@ -420,6 +424,8 @@ fn decode_stream<const LIVE: bool, T>(
         progress("mesh", 0, total);
         let mut atlas = Some(stream.take_atlas());
         let mut metadata = Metadata {
+            details: None,
+            counts: Arc::default(),
             block_count: source.block_count(),
             block_entity_count: source.block_entity_count(),
             triangle_count: 0,
@@ -471,6 +477,15 @@ fn decode_stream<const LIVE: bool, T>(
         if metadata.part_count == 0 {
             return Err(t!("preview.schematic.no_geometry").into());
         }
+        if LIVE {
+            let counts = source.block_counts();
+            let mut details = crate::information::Details::new(&source, file_bytes, &counts);
+            details.triangles = metadata.triangle_count;
+            details.textures = metadata.texture_count;
+            details.geometry_bytes = metadata.geometry_byte_length as u64;
+            metadata.details = Some(Box::new(details));
+            metadata.counts = Arc::new(counts);
+        }
         progress("upload", completed, total);
         finish(metadata, &mut stream)
     }));
@@ -482,21 +497,23 @@ fn decode_source(
     limits: &DecodeLimits,
     options: PreviewOptions,
     current: &impl Fn() -> Result<(), String>,
-) -> Result<litematica_preview_core::DecodedSchematic, String> {
+) -> Result<(litematica_preview_core::DecodedSchematic, usize), String> {
     if let Source::File(path) = source
         && path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("litematic"))
     {
-        let (file, _) = open_file(path, t!("preview.file.schematic"))?;
+        let (file, len) = open_file(path, t!("preview.file.schematic"))?;
         if let Some(decoded) =
             litematica_preview_core::decode_litematic_reader(file, limits, options, current)
                 .map_err(|error| error.to_string())?
         {
-            return Ok(decoded);
+            return Ok((decoded, len as usize));
         }
     }
-    litematica_preview_core::decode_with_options(&source.read(current)?, limits, options, current)
+    let data = source.read(current)?;
+    litematica_preview_core::decode_with_options(&data, limits, options, current)
+        .map(|decoded| (decoded, data.len()))
         .map_err(|error| error.to_string())
 }
 
@@ -721,7 +738,7 @@ pub(crate) mod tests {
             &|| Ok(()),
         );
         std::fs::remove_file(file).unwrap();
-        assert!(result.unwrap().block_count() > 0);
+        assert!(result.unwrap().0.block_count() > 0);
     }
 
     #[test]
@@ -792,6 +809,13 @@ pub(crate) mod tests {
                 },
                 |_, _, _| {},
                 |metadata, stream| {
+                    let details = metadata.details.as_ref().unwrap();
+                    assert_eq!(details.file_bytes, schematic.read(|| Ok(()))?.len() as u64);
+                    assert_eq!(
+                        details.blocks,
+                        metadata.counts.iter().map(|(_, n)| *n).sum::<u64>()
+                    );
+                    assert_eq!(details.block_types, Some(metadata.counts.len()));
                     let (index, original) = visible.take().expect("a visible page");
                     let restored = stream.remesh(index, &|| Ok(()))?;
                     assert_eq!(restored.origin, original.origin);

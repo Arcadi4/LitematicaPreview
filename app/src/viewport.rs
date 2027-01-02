@@ -4,7 +4,7 @@ pub(crate) mod flight;
 pub(crate) mod toolbar;
 
 use rune::{El, GesturePhase, KeyEvent, Phase, PointerButton, Tx, WheelEvent, col, row};
-use rune_kit::{Kit, MenuState};
+use rune_kit::{Divider, Kit, MenuState};
 
 use crate::app::App;
 use crate::layer_rail::RAIL_INSET;
@@ -344,6 +344,10 @@ pub(crate) fn viewport_overlay(kit: &Kit) -> El {
         .padding(OVERLAY_PADDING)
         .radius(6.0)
         .fill(kit.alpha(kit.c.bg_base, 0.9))
+}
+
+pub(crate) fn control_divider(kit: &Kit) -> El {
+    Divider::vertical().build(kit).h(14.0).ml(4.0).mr(4.0)
 }
 
 #[cfg(test)]

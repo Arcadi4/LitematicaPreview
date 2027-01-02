@@ -57,7 +57,7 @@ image = { version = "0.25", default-features = false, features = [
   "jpeg",
 ] }
 parking_lot = "0.13"
-litematica-preview-core = "0.5.7"
+litematica-preview-core = "0.5.8"
 litematica-shaderpack = { path = "../shaderpack" }
 nucleation = { version = "0.22", features = ["meshing"] }
 schematic-mesher = "0.2.2"

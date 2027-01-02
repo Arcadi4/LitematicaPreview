@@ -2,11 +2,11 @@
 
 use litematica_shaderpack::source::World;
 use rune::{Align, El, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, Slider};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement};
 
 use crate::app::App;
 use crate::preference_controls::{
-    SLIDER_WIDTH, TIME_DRAG_STEP, TIME_KEY_STEP, time_label, with_readout, world_time_description,
+    TIME_DRAG_STEP, TIME_KEY_STEP, slider, time_label, with_readout, world_time_description,
 };
 use crate::preferences::{MAX_SHADER_TIME, WorldSettings};
 use crate::resources::{DIMENSIONS, dimension_name};
@@ -55,29 +55,25 @@ impl Clock {
             ),
         };
         let minute = self.minute(s);
-        let (key, width, size, time) = match preview_width {
-            Some(width) => (
+        let (key, time) = if preview_width.is_some() {
+            (
                 "preview-time",
-                width,
-                ControlSize::Small,
                 format!("{:02}:{:02}", minute / 60, minute % 60),
-            ),
-            None => (
-                "shader-time",
-                SLIDER_WIDTH,
-                ControlSize::Regular,
-                format!("{}:{:02}", minute / 60, minute % 60),
-            ),
+            )
+        } else {
+            ("shader-time", format!("{}:{:02}", minute / 60, minute % 60))
         };
-        let slider = Slider::new(key, minute as f32)
+        let mut track = slider(kit, key, minute as f32, time_label(), &time);
+        if let Some(width) = preview_width {
+            track = track.width(width);
+            if !kit.touch_controls() {
+                track = track.control_size(ControlSize::Small);
+            }
+        }
+        let slider = track
             .range(first as f32..=last as f32)
             .step(TIME_DRAG_STEP as f32)
             .keyboard_step(TIME_KEY_STEP as f32)
-            .label(time_label())
-            .hide_label()
-            .value_text(time.as_str())
-            .width(width)
-            .control_size(size)
             .on_change(move |s: &mut App, minute, done| self.change(s, minute as u32, done))
             .build(kit)
             .description(description);

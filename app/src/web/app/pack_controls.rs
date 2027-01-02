@@ -1,15 +1,17 @@
 //! Pack selections belong to this tab. A cached ZIP, a selection and the pack
 //! installed on the displayed scene have separate lifetimes.
 
-use litematica_shaderpack::options::Values;
+use std::time::Duration;
+
+use litematica_shaderpack::options::{Options, Values};
 use litematica_shaderpack::source::World;
 use rune::{El, Tx, col, text};
-use rune_kit::{Button, Dialog, Kit, Menu, MenuItem, Select, SelectOption, SelectState};
+use rune_kit::{Button, Dialog, Kit, Menu, MenuItem};
 use web_sys::File;
 
 use super::{App, Change, LocalFile, Modal};
 use crate::modrinth::{Loader, Project};
-use crate::viewer_ui::shader::label;
+use crate::viewer_ui::shader::{self, label};
 use crate::web::io;
 use crate::web::shaders::Compiled;
 
@@ -29,6 +31,7 @@ pub(crate) struct State {
     paused_shader: Option<Box<Compiled>>,
     deferred: Option<ShaderInput>,
     failed: Option<Failure>,
+    pub(super) edit: Option<(f64, Values)>,
 }
 
 impl Default for State {
@@ -39,6 +42,7 @@ impl Default for State {
             paused_shader: None,
             deferred: None,
             failed: None,
+            edit: None,
         }
     }
 }
@@ -120,6 +124,9 @@ impl App {
     }
 
     pub(crate) fn select_shader(&mut self, file: File) {
+        if matches!(self.modal, Some(Modal::Shader)) {
+            self.close_modal();
+        }
         self.request_shader(ShaderInput {
             file,
             values: Values::default(),
@@ -288,32 +295,57 @@ impl App {
         }
     }
 
-    fn choose_profile(&mut self, name: &str, _tx: &mut Tx) {
-        let Some(shader) = self.active_shader() else {
-            return;
-        };
-        let Some(profile) = shader.options.profiles().iter().find(|p| p.name == name) else {
-            return;
-        };
-        // As on desktop, keep options not named by this profile. Persist the
-        // requested values, never the device's temporary WebGPU reductions.
-        let mut values = shader.values.clone();
-        for (name, value) in &profile.values {
-            let Some(entry) = shader.options.entry(name) else {
-                continue;
-            };
-            if value == entry.default_value() {
-                values.remove(name);
-            } else {
-                values.insert(name.clone(), value.clone());
-            }
+    pub(crate) fn shader_options(&self) -> Option<&Options> {
+        Some(&self.active_shader()?.options)
+    }
+
+    pub(crate) fn shader_values(&self) -> &Values {
+        let current = self.active_shader().expect("editing an active shader");
+        if let Some((_, values)) = &self.packs.edit {
+            return values;
         }
-        if values != shader.values {
+        if let Some(values) = self.shaders.pending_values(&current.file) {
+            return values;
+        }
+        self.queued_shader
+            .as_ref()
+            .or(self.staged_shader.as_ref())
+            .filter(|shader| shader.file == current.file)
+            .map_or(&current.values, |shader| &shader.values)
+    }
+
+    pub(crate) fn set_shader_values(&mut self, values: Values, tx: &mut Tx) {
+        if self.active_shader.is_none() || *self.shader_values() == values {
+            return;
+        }
+        self.cancel_shader();
+        self.packs.failed = None;
+        if self
+            .active_shader
+            .as_ref()
+            .is_some_and(|shader| shader.values != values)
+        {
+            self.packs.edit = Some((tx.clock() + shader::OPTION_DELAY, values));
+            tx.wake_after(Duration::from_secs_f64(shader::OPTION_DELAY));
+        }
+    }
+
+    pub(super) fn poll_shader_edit(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some((due, _)) = self.packs.edit else {
+            return false;
+        };
+        if due > now {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            return false;
+        }
+        let (_, values) = self.packs.edit.take().unwrap();
+        if let Some(shader) = self.active_shader() {
             self.request_shader(ShaderInput {
                 file: shader.file.clone(),
                 values,
             });
         }
+        true
     }
 }
 
@@ -360,17 +392,19 @@ pub(crate) fn shader_items(s: &App, mut menu: Menu) -> Menu {
         );
     }
     let shader_options = s.active_shader().is_some_and(|shader| {
-        !shader.options.profiles().is_empty() || !shader.pack.errors.is_empty()
+        !shader.options.entries().is_empty()
+            || !shader.options.profiles().is_empty()
+            || !shader.pack.errors.is_empty()
     });
     if shader_options || s.packs.failed.is_some() {
         let mut item = MenuItem::new(t!("web_packs.settings"))
             .key("shader-settings")
             .aria_disabled(disabled)
-            .on_select(|s: &mut App| s.modal = Some(Modal::Shader(Default::default())));
+            .on_select(|s: &mut App| s.modal = Some(Modal::Shader));
         if let Some(shader) = s.active_shader() {
             let count = shader.pack.errors.len();
             if count > 0 {
-                item = item.description(warning_count(count));
+                item = item.description(shader::warning_count(count));
             } else if let Some(name) = shader.options.current_profile(&shader.values) {
                 item = item.description(label(&shader.options, "profile", name).as_ref());
             }
@@ -393,14 +427,6 @@ pub(crate) fn shader_items(s: &App, mut menu: Menu) -> Menu {
     menu
 }
 
-fn warning_count(count: usize) -> String {
-    if count == 1 {
-        t!("shaders.warning", count = count)
-    } else {
-        t!("shaders.warnings", count = count)
-    }
-}
-
 fn heading(kit: &Kit, title: &str) -> El {
     text(title)
         .role("heading")
@@ -410,7 +436,7 @@ fn heading(kit: &Kit, title: &str) -> El {
         .wrap()
 }
 
-pub(crate) fn settings_dialog(s: &App, kit: &Kit, profiles: &SelectState, layers: &mut Vec<El>) {
+pub(crate) fn settings_dialog(s: &App, kit: &Kit, layers: &mut Vec<El>) {
     let mut content = col().w_full().gap(12.0);
     if let Some(failed) = &s.packs.failed {
         content = content
@@ -432,46 +458,15 @@ pub(crate) fn settings_dialog(s: &App, kit: &Kit, profiles: &SelectState, layers
                     .key("retry-failed"),
             );
     }
-    if let Some(shader) = s.active_shader() {
-        if !shader.options.profiles().is_empty() {
-            let current = shader.options.current_profile(&shader.values);
-            let choices = shader.options.profiles().iter().map(|profile| {
-                SelectOption::new(
-                    profile.name.as_str(),
-                    label(&shader.options, "profile", &profile.name).as_ref(),
-                )
-            });
-            let choices = Select::options("shader-profile", choices)
-                .label(t!("shaders.profile"))
-                .current_label(current.is_none().then(|| t!("shaders.custom")))
-                .current(current)
-                .open_state(profiles, |s: &mut App| {
-                    let Some(Modal::Shader(profiles)) = &mut s.modal else {
-                        unreachable!()
-                    };
-                    profiles
-                })
-                .on_choose(App::choose_profile)
-                .build(kit, layers);
-            content = content
-                .child(heading(kit, t!("shaders.profile")))
-                .child(choices);
-        }
-        let errors = &shader.pack.errors;
-        if !errors.is_empty() {
-            content = content.child(heading(kit, &warning_count(errors.len())));
-            // Match the compiler console limits for untrusted GLSL diagnostics.
-            content = content.children(errors.iter().take(128).map(|error| {
-                text(format!("{:.256}: {:.4096}", error.origin, error.message))
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted)
-                    .wrap_anywhere()
-            }));
-        }
+    let mut popups = Vec::new();
+    if let Some(active) = s.active_shader() {
+        content = content
+            .children(shader::warnings(s, kit, &active.pack.errors))
+            .children(shader::options(s, kit, &mut popups));
     }
     Dialog::new("shader-options", t!("web_packs.settings"))
         .open(true)
-        .width(400.0)
+        .width(560.0)
         .fit()
         .focus_return("shader-picker-trigger")
         .on_close(App::close_modal)
@@ -479,4 +474,5 @@ pub(crate) fn settings_dialog(s: &App, kit: &Kit, profiles: &SelectState, layers
         .body_scrollable(true)
         .child(content)
         .build(kit, layers);
+    layers.extend(popups);
 }

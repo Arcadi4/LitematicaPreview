@@ -4,33 +4,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use litematica_shaderpack::options::{OptionEntry, OptionKind, Options, ScreenItem, Values};
+use litematica_shaderpack::options::{Options, Values};
 use litematica_shaderpack::pack::{self, Pack, Request};
 use litematica_shaderpack::source::World;
 use litematica_shaderpack::translate::Backend;
 use litematica_shaderpack::types::PackError;
-use rune::{El, Tx, col, icon, row, text};
+use rune::{El, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, Collapsible, ControlSize, Dialog, IconButton,
-    IconButtonVariant, Kit, Menu, MenuItem, RadioItem, RadioSurface, Select, SelectOption,
-    SelectState, Slider, Switch,
+    Button, ButtonVariant, Callout, Dialog, Kit, Menu, MenuItem, RadioItem, RadioSurface,
 };
 use uuid::Uuid;
 
 use crate::app::{App, Page};
-use crate::icons::Icon;
 use crate::packs_ui::{self, PackKind, PackUi};
-use crate::preference_controls::{SLIDER_WIDTH, group, note, setting, time_label, with_readout};
+use crate::preference_controls::{group, note, setting, time_label};
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
 use crate::viewer_ui::lighting::Clock;
 use crate::viewer_ui::replace;
-use crate::viewer_ui::shader::{label, plain, translation};
+use crate::viewer_ui::shader::{self, OPTION_DELAY};
 
-/// Seconds without another option change before the pack loads again.
-const OPTION_DELAY: f64 = 0.4;
 const PAGE: &str = "shader-packs";
-const OPTIONS_HEADER: &str = "shader-options-header";
 
 static DEFAULTS: Values = Values::new();
 
@@ -76,14 +70,6 @@ pub(crate) struct ShaderUi {
     pub(crate) paused: bool,
     /// ID of the installed ZIP awaiting confirmation.
     pub(crate) pending_removal: Option<String>,
-    /// Sub-screens opened from the main one, innermost last.
-    path: Vec<String>,
-    warnings_open: bool,
-    profiles: SelectState,
-    /// The option whose values are listed.
-    choosing: Option<String>,
-    /// The option slider under the pointer and the index it shows.
-    sliding: Option<(String, usize)>,
     /// Counts loads. A load of an older generation is cancelled and its result ignored.
     generation: Arc<AtomicU64>,
     /// When changed options load, on the clock of [`App::poll`].
@@ -127,18 +113,17 @@ pub(crate) fn validate(name: &str, bytes: &[u8]) -> Result<(), String> {
     result.map_err(|error| t!("shaders.unusable", name = name, error = error))
 }
 
-/// Values that equal the default are stored as absent.
-fn stored<'a>(entry: &OptionEntry, value: &'a str) -> Option<&'a str> {
-    (value != entry.default_value()).then_some(value)
-}
-
 impl App {
     fn active_shader_pack(&self) -> Option<&ShaderPack> {
         let id = self.shader_packs.active.as_ref()?;
         self.shader_packs.packs.iter().find(|pack| pack.id == *id)
     }
 
-    fn shader_values(&self) -> &Values {
+    pub(crate) fn shader_options(&self) -> Option<&Options> {
+        self.shader_options.as_deref()
+    }
+
+    pub(crate) fn shader_values(&self) -> &Values {
         self.shader_packs
             .active
             .as_ref()
@@ -271,12 +256,7 @@ impl App {
     fn switch_shader_pack(&mut self) {
         self.shader_ui.paused = false;
         self.shader_options = None;
-        self.shader_ui.path.clear();
-        self.shader_ui.warnings_open = false;
-        self.shader_ui.profiles.close();
-        self.shader_ui.choosing = None;
-        self.shader_ui.sliding = None;
-        self.reset_confirming = false;
+        self.shader_editor = Default::default();
         self.apply_shader_pack();
     }
 
@@ -427,70 +407,17 @@ impl App {
         tx.wake_after(Duration::from_secs_f64(OPTION_DELAY));
     }
 
-    fn set_shader_option(&mut self, name: &str, value: &str, tx: &mut Tx) {
-        let (Some(options), Some(id)) = (
-            self.shader_options.clone(),
-            self.shader_packs.active.clone(),
-        ) else {
+    /// Persist one edit without copying the rest of the active pack's values.
+    pub(crate) fn set_shader_override(&mut self, name: &str, value: Option<&str>, tx: &mut Tx) {
+        let Some(id) = self.shader_packs.active.clone() else {
             return;
         };
-        let Some(entry) = options.entry(name) else {
-            return;
-        };
-        if entry.value(self.shader_values()) != value
-            && self.update_shader_library(|library| {
-                library.set_option(&id, name, stored(entry, value))
-            })
-        {
+        if self.update_shader_library(|library| library.set_option(&id, name, value)) {
             self.shader_options_changed(tx);
         }
     }
 
-    /// Shows a value while its slider moves and keeps the one it is `done` on.
-    fn slide_shader_option(&mut self, name: &str, index: usize, done: bool, tx: &mut Tx) {
-        if !done {
-            self.shader_ui.sliding = Some((name.to_owned(), index));
-            return;
-        }
-        self.shader_ui.sliding = None;
-        let Some(options) = self.shader_options.clone() else {
-            return;
-        };
-        if let Some(entry) = options.entry(name)
-            && let OptionKind::Value { allowed, .. } = &entry.kind
-            && let Some(value) = allowed.get(index)
-        {
-            self.set_shader_option(name, value, tx);
-        }
-    }
-
-    /// Options the profile does not name keep their values.
-    fn apply_shader_profile(&mut self, name: &str, tx: &mut Tx) {
-        let Some(options) = self.shader_options.clone() else {
-            return;
-        };
-        let Some(profile) = options
-            .profiles()
-            .iter()
-            .find(|profile| profile.name == name)
-        else {
-            return;
-        };
-        let mut values = self.shader_values().clone();
-        for (name, value) in &profile.values {
-            let Some(entry) = options.entry(name) else {
-                continue;
-            };
-            if let Some(value) = stored(entry, value) {
-                values.insert(name.clone(), value.to_owned());
-            } else {
-                values.remove(name);
-            }
-        }
-        self.set_shader_values(values, tx);
-    }
-
-    fn set_shader_values(&mut self, values: Values, tx: &mut Tx) {
+    pub(crate) fn set_shader_values(&mut self, values: Values, tx: &mut Tx) {
         let Some(id) = self.shader_packs.active.clone() else {
             return;
         };
@@ -553,7 +480,7 @@ pub(crate) fn view(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             .children(problems(s, kit))
             .children(preview_lighting(s, kit))
             .child(time_of_day(s, kit))
-            .children(options(s, kit, layers));
+            .children(shader::options(s, kit, layers));
     }
     if let Some(id) = &s.shader_ui.pending_removal
         && let Some(pack) = s.shader_packs.packs.iter().find(|pack| &pack.id == id)
@@ -705,34 +632,7 @@ fn removal_dialog(s: &App, kit: &Kit, pack: &ShaderPack, layers: &mut Vec<El>) {
 
 fn problems(s: &App, kit: &Kit) -> Option<El> {
     match &s.shader_status {
-        ShaderStatus::Ready { warnings } if !warnings.is_empty() => {
-            let count = warnings.len();
-            let title = if count == 1 {
-                t!("shaders.warning", count = count)
-            } else {
-                t!("shaders.warnings", count = count)
-            };
-            let open = s.shader_ui.warnings_open;
-            let mut list = Collapsible::new(title, open)
-                .key("shader-warnings")
-                .arrow_always()
-                .on_toggle(|s: &mut App| {
-                    s.shader_ui.warnings_open = !s.shader_ui.warnings_open;
-                });
-            if open {
-                for warning in warnings {
-                    list = list.child(
-                        text(warning.to_string())
-                            .w_full()
-                            .pb(4.0)
-                            .font(kit.ty.caption())
-                            .color(kit.c.text_muted)
-                            .wrap_anywhere(),
-                    );
-                }
-            }
-            Some(list.build(kit))
-        }
+        ShaderStatus::Ready { warnings } => shader::warnings(s, kit, warnings),
         ShaderStatus::Failed(error) => {
             let name = &s.active_shader_pack()?.name;
             let description = match error {
@@ -756,7 +656,7 @@ fn problems(s: &App, kit: &Kit) -> Option<El> {
                     .key("shader-problem"),
             )
         }
-        ShaderStatus::Off | ShaderStatus::Loading | ShaderStatus::Ready { .. } => None,
+        ShaderStatus::Off | ShaderStatus::Loading => None,
     }
 }
 
@@ -811,317 +711,6 @@ fn time_of_day(s: &App, kit: &Kit) -> El {
         )],
         Some(note(kit, t!("shaders.world_time_note"))),
     )
-}
-
-fn value_label(options: &Options, name: &str, value: &str) -> String {
-    let part = |kind| translation(options, &format!("{kind}.{name}")).unwrap_or_default();
-    let text = translation(options, &format!("value.{name}.{value}"));
-    let text = text.as_deref().unwrap_or(value);
-    format!("{}{text}{}", part("prefix"), part("suffix"))
-}
-
-/// Where the open screen is, from the main one down. Every screen above it is a link.
-fn breadcrumb(kit: &Kit, options: &Options, path: &[String]) -> El {
-    const INSET: f32 = 6.0;
-    let mut trail = row()
-        .key("shader-options-path")
-        .role("navigation")
-        .label(t!("shaders.option_screens"))
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .center_y();
-    let names = std::iter::once("").chain(path.iter().map(String::as_str));
-    for (depth, name) in names.enumerate() {
-        let title = (!name.is_empty()).then(|| label(options, "screen", name));
-        let title = title.as_deref().unwrap_or_else(|| t!("shaders.options"));
-        if depth == path.len() {
-            let current = text(title)
-                .role("heading")
-                .level(2)
-                .font(kit.ty.ui_medium)
-                .color(kit.c.text_base)
-                .truncate()
-                .min_w(0.0);
-            return trail.child(if depth == 0 {
-                current
-            } else {
-                current.ml(INSET)
-            });
-        }
-        let link = row()
-            .key(format!("shader-options-up-{depth}"))
-            .px(INSET)
-            .py(4.0)
-            // The first link's text lines up with the heading of the main screen.
-            .ml(if depth == 0 { -INSET } else { 0.0 })
-            .min_w(0.0)
-            .shrink()
-            .radius(kit.radius.sm)
-            .child(
-                text(title)
-                    .font(kit.ty.ui)
-                    .color(kit.c.text_muted)
-                    .truncate()
-                    .min_w(0.0),
-            );
-        trail = trail
-            .child(
-                kit.interactive(link)
-                    .role("link")
-                    .focusable(true)
-                    .focus_ring(2.0, 0.0, kit.c.border_focus)
-                    .label(title)
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        let key = format!("setting-screen-{}", s.shader_ui.path[depth]);
-                        s.shader_ui.path.truncate(depth);
-                        tx.scroll_into_view_in(PAGE, &key);
-                        tx.focus(key, tx.by_keys());
-                        s.reset_confirming = false;
-                    }),
-            )
-            .child(
-                icon(kit.glyph.caret_right, 12.0)
-                    .color(kit.c.icon_muted)
-                    .a11y_hidden(),
-            );
-    }
-    trail
-}
-
-fn options(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
-    let options = s.shader_options.as_deref()?;
-    let path = &s.shader_ui.path;
-    let name = path.last().map_or("", String::as_str);
-    let screen = options.screens().get(name)?;
-    let header = row()
-        .key(OPTIONS_HEADER)
-        .w_full()
-        .min_h(28.0)
-        .gap(8.0)
-        .center_y()
-        .child(breadcrumb(kit, options, path))
-        .child(reset_all(s, kit));
-
-    let mut rows = Vec::with_capacity(screen.items.len());
-    let placed = options
-        .screens()
-        .values()
-        .any(|screen| screen.items.contains(&ScreenItem::Profile));
-    if name.is_empty() && !placed {
-        rows.extend(profile_row(s, kit, options, layers));
-    }
-    for item in &screen.items {
-        match item {
-            ScreenItem::Option(name) => rows.extend(
-                options
-                    .entry(name)
-                    .map(|entry| option_row(s, kit, options, entry, layers)),
-            ),
-            ScreenItem::Screen(name) => rows.push(screen_row(kit, options, name)),
-            ScreenItem::Profile => rows.extend(profile_row(s, kit, options, layers)),
-            ScreenItem::Rest => rows.extend(
-                options
-                    .rest()
-                    .map(|entry| option_row(s, kit, options, entry, layers)),
-            ),
-            // The rows are a list, so there is no grid to keep in shape.
-            ScreenItem::Empty => {}
-        }
-    }
-    let body = if rows.is_empty() {
-        note(kit, t!("shaders.no_options"))
-    } else {
-        group(kit, &format!("shader-screen-{name}"), None, rows, None)
-    };
-    Some(col().w_full().gap(8.0).child(header).child(body))
-}
-
-/// Asks once more before it resets, as the preferences do.
-fn reset_all(s: &App, kit: &Kit) -> El {
-    let button = if s.reset_confirming {
-        Button::new(t!("shaders.confirm"))
-            .variant(ButtonVariant::Danger)
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                s.reset_confirming = false;
-                s.set_shader_values(Values::new(), tx);
-            })
-    } else {
-        Button::new(t!("shaders.reset_all"))
-            .variant(ButtonVariant::GhostMuted)
-            .disabled(s.shader_values().is_empty())
-            .on_press(|s: &mut App| s.reset_confirming = true)
-    };
-    button
-        .icon(Icon::Refresh.glyph())
-        .build(kit)
-        .key("reset-shader-options")
-}
-
-fn screen_row(kit: &Kit, options: &Options, name: &str) -> El {
-    let label = label(options, "screen", name);
-    let tooltip = translation(options, &format!("screen.{name}.comment")).unwrap_or_default();
-    let target = name.to_owned();
-    let arrow = icon(kit.glyph.caret_right, 14.0)
-        .color(kit.c.icon_muted)
-        .a11y_hidden();
-    let link = setting(kit, &format!("screen-{name}"), &label, None, arrow).radius(kit.radius.lg);
-    kit.interactive(link)
-        .role("button")
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, -2.0, kit.c.border_focus)
-        .label(label.as_ref())
-        .description(tooltip.as_ref())
-        .help(tooltip.as_ref())
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            s.shader_ui.path.push(target.clone());
-            s.reset_confirming = false;
-            tx.scroll_into_view_in(PAGE, OPTIONS_HEADER);
-            let parent = s.shader_ui.path.len() - 1;
-            tx.focus(format!("shader-options-up-{parent}"), tx.by_keys());
-        })
-}
-
-fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> Option<El> {
-    if options.profiles().is_empty() {
-        return None;
-    }
-    let choices = options.profiles().iter().map(|profile| {
-        SelectOption::new(
-            profile.name.as_str(),
-            label(options, "profile", &profile.name).as_ref(),
-        )
-    });
-    let current = options.current_profile(s.shader_values());
-    let control = Select::options("shader-profile", choices)
-        .label(t!("shaders.profile"))
-        .current_label(current.is_none().then(|| t!("shaders.custom")))
-        .current(current)
-        .open_state(&s.shader_ui.profiles, |s: &mut App| {
-            &mut s.shader_ui.profiles
-        })
-        .on_choose(|s: &mut App, name: &str, tx: &mut Tx| s.apply_shader_profile(name, tx))
-        .build(kit, layers);
-    let tooltip = translation(options, "profile.comment").unwrap_or_default();
-    Some(
-        setting(kit, "shader-profile", t!("shaders.profile"), None, control).help(tooltip.as_ref()),
-    )
-}
-
-fn option_row(
-    s: &App,
-    kit: &Kit,
-    options: &Options,
-    entry: &OptionEntry,
-    layers: &mut Vec<El>,
-) -> El {
-    let label = label(options, "option", &entry.name);
-    let tooltip = translation(options, &format!("option.{}.comment", entry.name))
-        .unwrap_or_else(|| plain(&entry.comment));
-    let value = entry.value(s.shader_values());
-    let control = match &entry.kind {
-        OptionKind::Bool { .. } => {
-            let name = entry.name.clone();
-            let on = value == "true";
-            Switch::new(on)
-                .label(label.as_ref())
-                .hide_label()
-                .on_toggle_tx(move |s: &mut App, tx: &mut Tx| {
-                    s.set_shader_option(&name, if on { "false" } else { "true" }, tx);
-                })
-                .build(kit)
-        }
-        OptionKind::Value { allowed, .. } => {
-            if allowed.len() > 1 && options.sliders().contains(&entry.name) {
-                let index = allowed.iter().position(|entry| entry == value);
-                let index = index.expect("the value in effect is allowed");
-                slider(s, kit, options, &entry.name, &label, allowed, index)
-            } else {
-                dropdown(s, kit, options, &entry.name, &label, allowed, value, layers)
-            }
-        }
-    }
-    .description(tooltip.as_ref());
-    let reset = (value != entry.default_value()).then(|| {
-        let name = entry.name.clone();
-        let default = entry.default_value().to_owned();
-        IconButton::new(Icon::Refresh.glyph())
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label(t!("shaders.reset_label", label = &label))
-            .help(t!("shaders.reset_help"))
-            .on_press(move |s: &mut App, tx: &mut Tx| s.set_shader_option(&name, &default, tx))
-            .build(kit)
-            .key("reset")
-    });
-    let control = row()
-        .gap(8.0)
-        .center_y()
-        .child(row().size(20.0, 20.0).children(reset))
-        .child(control);
-    setting(kit, &entry.name, &label, None, control).help(tooltip.as_ref())
-}
-
-fn slider(
-    s: &App,
-    kit: &Kit,
-    options: &Options,
-    name: &str,
-    label: &str,
-    allowed: &[String],
-    index: usize,
-) -> El {
-    let index = match &s.shader_ui.sliding {
-        Some((sliding, index)) if sliding == name => *index,
-        _ => index,
-    };
-    let readout = value_label(options, name, &allowed[index]);
-    let target = name.to_owned();
-    let slider = Slider::new(format!("shader-option-{name}"), index as f32)
-        .range(0.0..=(allowed.len() - 1) as f32)
-        .step(1.0)
-        .label(label)
-        .hide_label()
-        .value_text(readout.as_str())
-        .width(SLIDER_WIDTH)
-        .on_change_tx(move |s: &mut App, index, done, tx: &mut Tx| {
-            s.slide_shader_option(&target, index as usize, done, tx);
-        })
-        .build(kit);
-    with_readout(kit, slider, &readout)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dropdown(
-    s: &App,
-    kit: &Kit,
-    options: &Options,
-    name: &str,
-    label: &str,
-    allowed: &[String],
-    value: &str,
-    layers: &mut Vec<El>,
-) -> El {
-    let choices = allowed
-        .iter()
-        .map(|value| SelectOption::new(value.as_str(), value_label(options, name, value)));
-    let open = s.shader_ui.choosing.as_deref() == Some(name);
-    let (toggled, chosen) = (name.to_owned(), name.to_owned());
-    Select::options(format!("shader-option-{name}"), choices)
-        .label(label)
-        .current(Some(value))
-        .disabled(allowed.len() < 2)
-        .open(open)
-        .on_toggle(move |s: &mut App| {
-            s.shader_ui.choosing = (!open).then(|| toggled.clone());
-        })
-        .on_close(|s: &mut App| s.shader_ui.choosing = None)
-        .on_choose(move |s: &mut App, value: &str, tx: &mut Tx| {
-            s.shader_ui.choosing = None;
-            s.set_shader_option(&chosen, value, tx);
-        })
-        .build(kit, layers)
 }
 
 #[cfg(test)]

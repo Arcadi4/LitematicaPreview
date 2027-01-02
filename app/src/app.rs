@@ -496,6 +496,7 @@ pub(crate) struct App {
     pub(crate) shader_pack: Option<Arc<Pack>>,
     pub(crate) shader_status: ShaderStatus,
     pub(crate) shader_ui: ShaderUi,
+    pub(crate) shader_editor: crate::viewer_ui::shader::Editor,
     /// Time before a drag, so returning to it (including Escape) does not queue a save.
     pub(crate) time_start: Option<u32>,
     pub(crate) choosing: bool,
@@ -641,6 +642,7 @@ impl App {
             shader_pack: None,
             shader_status: ShaderStatus::default(),
             shader_ui: ShaderUi::default(),
+            shader_editor: Default::default(),
             time_start: None,
             choosing: false,
             dropping: false,
@@ -2522,6 +2524,7 @@ impl App {
         self.recording = None;
         self.recording_modifier = None;
         self.reset_confirming = false;
+        self.shader_editor.close();
         self.close_view_menus();
         self.library_menu.close();
         self.row_menu = None;

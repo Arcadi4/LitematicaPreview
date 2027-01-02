@@ -30,7 +30,6 @@ fluent_icons! {
     Settings => "settings",
     FullScreen => "full_screen_maximize",
     Copy => "copy",
-    #[cfg(not(target_arch = "wasm32"))]
     Refresh => "arrow_sync",
     Home => "home",
     Info => "info",

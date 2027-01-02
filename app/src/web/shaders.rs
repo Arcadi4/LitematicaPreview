@@ -332,6 +332,11 @@ impl ShaderCompiler {
         Some(&self.pending.as_ref()?.file)
     }
 
+    pub(crate) fn pending_values(&self, file: &File) -> Option<&Values> {
+        let input = self.pending.as_ref()?;
+        (&input.file == file).then_some(&input.values)
+    }
+
     pub(crate) fn progress(&self) -> Option<(u64, u64)> {
         self.task.as_ref()?.replies.borrow().progress
     }

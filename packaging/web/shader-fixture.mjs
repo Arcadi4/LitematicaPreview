@@ -38,9 +38,11 @@ function zip(files) {
   return Buffer.concat([...contents, ...directory, end]);
 }
 
-export function shaderPack(name, pigment, auxiliarySize) {
+export function shaderPack(name, pigment, { auxiliarySize, greenSwitch } = {}) {
+  const properties = (auxiliarySize ? `size.buffer.colortex1 = ${auxiliarySize}\n` : "") +
+    (greenSwitch ? "profile.Green = GREEN\nprofile.Original = !GREEN\n" : "");
   const buffer = zip({
-    ...(auxiliarySize && { "shaders/shaders.properties": `size.buffer.colortex1 = ${auxiliarySize}\n` }),
+    ...(properties && { "shaders/shaders.properties": properties }),
     "shaders/gbuffers_terrain.vsh": `#version 120
 varying vec2 atlasUV;
 void main() {
@@ -51,11 +53,15 @@ void main() {
     "shaders/gbuffers_terrain.fsh": `#version 120
 uniform sampler2D texture;
 ${auxiliarySize ? "uniform sampler2D colortex1;\nconst bool colortex1Clear = false;" : ""}
+${greenSwitch ? "//#define GREEN" : ""}
 varying vec2 atlasUV;
 void main() {
     vec4 block = texture2D(texture, atlasUV);
     float light = 0.45 + dot(block.rgb, vec3(0.15, 0.25, 0.15));
     vec3 ink = ${pigment};
+${greenSwitch ? `#ifdef GREEN
+    ink = vec3(0.0, 1.0, 0.0);
+#endif` : ""}
     ${auxiliarySize ? "ink += texture2D(colortex1, atlasUV).rgb * 0.001;" : ""}
     gl_FragData[0] = vec4(ink * light, block.a);
 }

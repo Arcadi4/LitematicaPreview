@@ -371,7 +371,7 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   };
   const warning = viewer.getByRole("status", { name: /Shader resolution reduced/ });
   const chooser = await choose();
-  await chooser.setFiles(shaderPack("adaptive.zip", "vec3(1.0, 0.0, 1.0)", "7.0 7.0"));
+  await chooser.setFiles(shaderPack("adaptive.zip", "vec3(1.0, 0.0, 1.0)", { auxiliarySize: "7.0 7.0" }));
   await warning.or(alert(page)).first().waitFor({ state: "attached" });
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
   await frame(page, "Shader stayed active above the native resolution budget", undefined, tinted);
@@ -433,7 +433,7 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   await page.setViewportSize(original);
   await warning.waitFor({ state: "attached" });
   const fixed = await choose();
-  await fixed.setFiles(shaderPack("fixed.zip", "vec3(0.0, 1.0, 0.0)", "8192 8192"));
+  await fixed.setFiles(shaderPack("fixed.zip", "vec3(0.0, 1.0, 0.0)", { auxiliarySize: "8192 8192" }));
   await alert(page).waitFor({ state: "attached" });
   assert.match(await alert(page).ariaSnapshot(), /GPU memory|maxTextureDimension2D/);
   await button(page, "Close").click({ force: true });
@@ -441,6 +441,39 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   await warning.waitFor({ state: "attached" });
   await button(page, "Close").click({ force: true });
   console.log("Adaptive PNG size, toast dismissal and native resolution recovery");
+}
+
+async function shaderOptions(page, viewer, trigger, tinted) {
+  const name = "Shader settings and diagnostics";
+  const dialog = viewer.getByRole("dialog", { name });
+  const green = checked => dialog.getByRole("switch", { name: "GREEN", checked });
+  const open = async () => {
+    await trigger.click({ force: true });
+    await viewer.getByRole("menuitem", { name }).click({ force: true });
+  };
+  // Wait for the edit inside the still-open dialog, then uncover the preview.
+  const close = async checked => {
+    await green(checked).waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+  };
+
+  await open();
+  await green(false).click({ force: true });
+  await close(true);
+  await frame(page, "Enabling GREEN turned the cottage green", undefined, { matches: greenShader });
+
+  await open();
+  await dialog.getByRole("combobox", { name: "Profile" }).click({ force: true });
+  const profiles = viewer.getByRole("listbox");
+  const selected = profiles.getByRole("option", { name: "Green", selected: true });
+  await selected.waitFor();
+  await page.keyboard.press("End");
+  assert.ok(await selected.isVisible(), "keyboard navigation committed a shader profile before Enter");
+  await page.keyboard.press("Enter");
+  await profiles.waitFor({ state: "detached" });
+  await close(false);
+  await frame(page, "Choosing Original by keyboard restored magenta", undefined, tinted);
 }
 
 async function shaders(page) {
@@ -465,10 +498,11 @@ async function shaders(page) {
   assert.deepEqual(compilerRequests, [], "compiler fetched before selecting a shader pack");
   await recommendedShader(page, viewer, trigger);
   const first = await choose();
-  await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)"));
+  await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)", { greenSwitch: true }));
   await active.or(alert(page)).first().waitFor({ state: "attached" });
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
   await frame(page, "Shader turned the cottage magenta", before, tinted);
+  await shaderOptions(page, viewer, trigger, tinted);
   await adaptiveResolution(page, viewer, choose, tinted);
   const shaded = await frame(page, "Scaled shader survived a fixed-size pack failure", undefined, tinted);
 

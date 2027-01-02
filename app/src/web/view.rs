@@ -60,9 +60,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     match &s.modal {
         Some(Modal::Settings { .. }) => settings::dialog(s, &kit, cx, &mut layers),
-        Some(Modal::Shader(profiles)) => {
-            pack_controls::settings_dialog(s, &kit, profiles, &mut layers)
-        }
+        Some(Modal::Shader) => pack_controls::settings_dialog(s, &kit, &mut layers),
         Some(Modal::Recommended { loader, delete }) => {
             recommended::dialog(s, &kit, cx, *loader, *delete, &mut layers);
         }
@@ -525,8 +523,8 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
     } else {
         crate::information::caption(s, kit, info.block_count as u64, width >= 620.0)
     };
-    let mut dimension =
-        (!s.is_world()).then(|| lighting::dimension_menu(s, kit, layers, s.dimension()));
+    let mut dimension = (!s.is_world() && s.active_shader().is_some())
+        .then(|| lighting::dimension_menu(s, kit, layers, s.dimension()));
     let separate_dimension = width < if kit.touch_controls() { 660.0 } else { 520.0 };
     let export = viewport_overlay(kit)
         .key("export-controls")

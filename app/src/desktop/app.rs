@@ -59,10 +59,13 @@ struct StreamView {
     aspect: f32,
     span: f32,
     orthographic: bool,
+    flight: bool,
+    ceiling: Option<i32>,
+    hidden: HiddenLiquids,
 }
 
 impl StreamView {
-    fn new(camera: &Camera, at: f64) -> Self {
+    fn new(camera: &Camera, flight: bool, at: f64) -> Self {
         Self {
             at,
             focus: camera.focus(),
@@ -71,15 +74,9 @@ impl StreamView {
             aspect: camera.aspect(),
             span: camera.span(),
             orthographic: camera.is_orthographic(),
-        }
-    }
-
-    fn request(self, camera: &Camera) -> world::View {
-        world::View {
-            focus: self.focus,
-            eye: self.eye,
-            forward: self.forward,
-            frustum: camera.frustum(),
+            flight,
+            ceiling: ceiling(camera),
+            hidden: camera.hidden_liquids(),
         }
     }
 
@@ -98,6 +95,9 @@ impl StreamView {
             || self.aspect != next.aspect
             || self.span != next.span
             || self.orthographic != next.orthographic
+            || self.flight != next.flight
+            || self.ceiling != next.ceiling
+            || self.hidden != next.hidden
     }
 }
 
@@ -789,7 +789,7 @@ impl App {
             && (tab.loaded || tab.interacted)
         {
             let camera = &tab.camera;
-            let next = StreamView::new(camera, now);
+            let next = StreamView::new(camera, self.spectator, now);
             let due = match self.stream_view {
                 None => true,
                 Some(sent) => {
@@ -805,7 +805,7 @@ impl App {
             };
             if due {
                 if let Some(streamer) = &self.streamer {
-                    streamer.set_view(next.request(camera));
+                    streamer.set_view(world::View::from_camera(camera, self.spectator));
                 }
                 self.stream_view = Some(next);
             }
@@ -2129,9 +2129,8 @@ impl App {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
         if let Some(streamer) = &self.streamer {
-            streamer.set_view(view);
+            streamer.set_view(world::View::from_camera(&tab.camera, self.spectator));
         }
         if let Some((id, source, centre)) = unframed {
             let region = source.clone();
@@ -2204,6 +2203,7 @@ impl App {
         self.gpu.lock().set_scene(Some(Arc::clone(&scene)));
         let radius = self.preferences.world.block_radius();
         self.world_layers = Some(layout.layers);
+        let flight = self.spectator;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -2213,7 +2213,7 @@ impl App {
         }
         tab.world = Some(layout.world.clone());
         tab.set_world_layers(layout.layers);
-        let view = StreamView::new(&tab.camera, 0.0).request(&tab.camera);
+        let view = world::View::from_camera(&tab.camera, flight);
         let start = world::Start {
             load_id,
             layout,
@@ -4087,20 +4087,47 @@ mod tests {
     fn streaming_view_tracks_the_footprint_and_not_only_the_column() {
         let mut camera = Camera::new();
         camera.set_world([8.0, 64.0, 8.0], 384.0, true);
-        let sent = StreamView::new(&camera, 0.0);
-        assert!(!sent.changed(StreamView::new(&camera, 1.0)));
+        let sent = StreamView::new(&camera, false, 0.0);
+        assert!(!sent.changed(StreamView::new(&camera, false, 1.0)));
         camera.zoom(0.88);
-        assert!(sent.changed(StreamView::new(&camera, 1.0)));
+        assert!(sent.changed(StreamView::new(&camera, false, 1.0)));
         camera.fit();
         camera.orbit(0.0, 40.0);
-        assert!(sent.changed(StreamView::new(&camera, 1.0)));
+        assert!(sent.changed(StreamView::new(&camera, false, 1.0)));
         camera.fit();
         camera.enter_flight(70.0);
-        let flying = StreamView::new(&camera, 1.0);
+        let flying = StreamView::new(&camera, true, 1.0);
         assert!(sent.changed(flying));
         for i in [0, 2] {
             assert!((sent.focus[i] - flying.focus[i]).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn switching_navigation_mode_updates_the_stream_even_when_the_picture_stays() {
+        let mut camera = Camera::new();
+        camera.set_world([8.0, 64.0, 8.0], 384.0, false);
+        let orbiting = StreamView::new(&camera, false, 0.0);
+        camera.enter_flight(camera.fov_degrees());
+        assert!(!orbiting.changed(StreamView::new(&camera, false, 1.0)));
+        let flying = StreamView::new(&camera, true, 1.0);
+        assert!(orbiting.changed(flying));
+        assert!(flying.changed(orbiting));
+    }
+
+    #[test]
+    fn a_cut_or_hidden_liquid_updates_the_stream_without_moving_the_camera() {
+        let mut camera = Camera::new();
+        camera.set_world([8.0, 64.0, 8.0], 384.0, false);
+        let open = StreamView::new(&camera, false, 0.0);
+        camera.set_section(Some(LayerRange::new(0, 40)));
+        let cut = StreamView::new(&camera, false, 1.0);
+        assert!(open.changed(cut));
+        camera.set_hidden_liquids(HiddenLiquids {
+            water: true,
+            lava: false,
+        });
+        assert!(cut.changed(StreamView::new(&camera, false, 2.0)));
     }
 
     #[test]

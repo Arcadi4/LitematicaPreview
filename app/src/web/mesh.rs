@@ -2,11 +2,13 @@
 
 use std::cell::RefCell;
 
+use bincode::Options;
 use js_sys::{Function, Uint8Array};
 use litematica_preview_core::{
-    DecodedSchematic, PreviewOptions, decode_with_options, load_decoded_chunks,
-    resource_pack_overlay,
+    BlockRule, DecodedSchematic, MaterialMaps, MeshBatch, MeshStream, PreviewInfo, PreviewOptions,
+    ShaderRules, decode_with_options, load_decoded_chunks, mesh_config, resource_pack_overlay,
 };
+use litematica_shaderpack::ids::IdMap;
 use nucleation::meshing::ResourcePackSource;
 use wasm_bindgen::prelude::*;
 
@@ -20,6 +22,19 @@ pub(crate) const MAX_PACK_BYTES: usize = 128 * 1024 * 1024;
 // Include first-use pixels and draw metadata. The browser can queue every
 // transferred batch while the previous scene is still on the GPU.
 const MAX_SCENE_BYTES: usize = 256 * 1024 * 1024;
+const CHUNK_SIZE: u16 = 16;
+// An 8192² color atlas alone would consume the entire scene budget.
+const MAX_SHADER_ATLAS_SIDE: u32 = 4096;
+
+impl ShaderRules for wire::Shader<IdMap> {
+    fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule {
+        crate::render::pack::block_rule(&self.blocks, name, properties)
+    }
+
+    fn entity(&self, name: &str) -> i32 {
+        self.entities.entity(name).unwrap_or(-1)
+    }
+}
 
 struct Document {
     source: DecodedSchematic,
@@ -67,7 +82,7 @@ fn with_document<T>(
     run: impl FnOnce(&Document, &mut Packs, PreviewOptions) -> Result<T, JsValue>,
 ) -> Result<T, JsValue> {
     let options = PreviewOptions {
-        chunk_size: Some(16),
+        chunk_size: Some(CHUNK_SIZE),
         ..PreviewOptions::default()
     };
     CACHE.with_borrow_mut(|cache| {
@@ -116,6 +131,7 @@ pub fn materials(data: Option<Vec<u8>>, vanilla: Option<Vec<u8>>) -> Result<Uint
 
 /// Omit data to remesh the last completed document. A new base resets its
 /// overlay. Omit the overlay to reuse it or send an empty one to clear it.
+/// Shader rules apply only to this request, even on a reused worker.
 #[wasm_bindgen]
 pub fn mesh(
     data: Option<Vec<u8>>,
@@ -123,6 +139,7 @@ pub fn mesh(
     overlay: Option<Vec<u8>>,
     max_side: u32,
     need_bounds: bool,
+    shader: Option<Vec<u8>>,
     emit: &Function,
 ) -> Result<(), JsValue> {
     with_document(data, vanilla, |document, packs, options| {
@@ -152,15 +169,33 @@ pub fn mesh(
             Some(pack) => (pack, "overlay"),
             None => (base, "model"),
         };
-        stream(
-            document,
-            pack,
-            texture_kind,
-            options,
+        let mut output = Output {
+            remaining: MAX_SCENE_BYTES,
+            atlas_side: mesh_config().atlas_max_size,
             max_side,
-            need_bounds,
+            texture_limit: false,
             emit,
-        )
+        };
+        output
+            .stream(document, pack, options, need_bounds, shader)
+            .map_err(|error| {
+                if error.contains("Atlas building error: Failed to pack ") {
+                    let side = output.atlas_side;
+                    wire::failure(
+                        texture_kind,
+                        &t!("preview.atlas.limit", error = error, side = side),
+                    )
+                } else {
+                    wire::failure(
+                        if output.texture_limit {
+                            texture_kind
+                        } else {
+                            "model"
+                        },
+                        &error,
+                    )
+                }
+            })
     })
 }
 
@@ -173,67 +208,155 @@ fn vanilla_pack(bytes: &[u8]) -> Result<ResourcePackSource, String> {
     Ok(pack)
 }
 
-fn stream(
-    document: &Document,
-    pack: &ResourcePackSource,
-    texture_kind: &str,
-    options: PreviewOptions,
+struct Output<'a> {
+    remaining: usize,
     max_side: u32,
-    need_bounds: bool,
-    emit: &Function,
-) -> Result<(), JsValue> {
-    let model_error = |error: String| wire::failure("model", &error);
-    let mut remaining = MAX_SCENE_BYTES;
-    let mut send = |event| {
-        let bytes = wire::encode(&event, remaining)?;
-        remaining -= bytes.length() as usize;
-        emit.call1(&JsValue::UNDEFINED, &bytes)
+    atlas_side: u32,
+    texture_limit: bool,
+    emit: &'a Function,
+}
+
+impl Output<'_> {
+    fn transfer(&mut self, bytes: Uint8Array) -> Result<(), String> {
+        self.remaining -= bytes.length() as usize;
+        self.emit
+            .call1(&JsValue::UNDEFINED, &bytes)
             .map(|_| ())
             .map_err(|_| t!("web_worker.transfer_failed").to_owned())
-    };
-    let bounds = &document.bounds;
-    if need_bounds {
-        send(Event::Bounds {
-            min: bounds.min,
-            max: bounds.max,
-        })
-        .map_err(model_error)?;
     }
-    let mut failure_kind = "model";
-    let info = load_decoded_chunks(
-        &document.source,
-        pack,
-        options,
-        |batch| {
-            if batch
-                .textures
-                .iter()
-                .any(|texture| texture.width.max(texture.height) > max_side)
-            {
-                failure_kind = texture_kind;
-                return Err(t!("web_worker.pack.gpu_limit", limit = max_side));
-            }
-            send(Event::Batch(batch))
-        },
-        |_, _| Ok(()),
-        || Ok(()),
-    )
-    .map_err(|error| {
-        // The core builds the shared atlas before delivering any batches.
-        if error.contains("Atlas building error: Failed to pack ") {
-            let side = litematica_preview_core::mesh_config().atlas_max_size;
-            wire::failure(
-                texture_kind,
-                &t!("preview.atlas.limit", error = error, side = side),
-            )
-        } else {
-            wire::failure(failure_kind, &error)
+
+    fn send(&mut self, event: Event) -> Result<(), String> {
+        self.transfer(wire::encode(&event, self.remaining)?)
+    }
+
+    fn batch(&mut self, batch: MeshBatch) -> Result<(), String> {
+        if batch
+            .textures
+            .iter()
+            .any(|texture| texture.width.max(texture.height) > self.max_side)
+        {
+            self.texture_limit = true;
+            return Err(t!("web_worker.pack.gpu_limit", limit = self.max_side));
         }
-    })?;
-    send(Event::Done {
-        info,
-        min_layer: bounds.min_layer,
-        max_layer: bounds.max_layer,
-    })
-    .map_err(model_error)
+        if let Some(caps) = &batch.shaded_caps {
+            // The compact rows and a two-sided cut can coexist with queued wire data.
+            let retained = caps
+                .largest_cut()
+                .into_iter()
+                .fold(caps.byte_length(), usize::saturating_add);
+            self.remaining = self
+                .remaining
+                .checked_sub(retained)
+                .ok_or_else(|| t!("web_io.wire.mesh_too_large").to_owned())?;
+        }
+        self.send(Event::Batch(batch))
+    }
+
+    fn materials(&mut self, mut maps: MaterialMaps) -> Result<(), String> {
+        let bytes = maps
+            .normal
+            .iter()
+            .chain(&maps.specular)
+            .map(|texture| texture.pixels.len())
+            .sum::<usize>();
+        if bytes > self.remaining {
+            return Err(t!("web_io.wire.mesh_too_large").into());
+        }
+        if maps.normal.is_some() {
+            self.send(Event::Materials(Box::new(MaterialMaps {
+                normal: maps.normal.take(),
+                specular: None,
+            })))?;
+        }
+        if maps.specular.is_some() {
+            self.send(Event::Materials(Box::new(maps)))?;
+        }
+        Ok(())
+    }
+
+    fn stream(
+        &mut self,
+        document: &Document,
+        pack: &ResourcePackSource,
+        options: PreviewOptions,
+        need_bounds: bool,
+        shader: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let bounds = &document.bounds;
+        if need_bounds {
+            self.send(Event::Bounds {
+                min: bounds.min,
+                max: bounds.max,
+            })?;
+        }
+        let info = if let Some(bytes) = shader {
+            let rules = bincode::DefaultOptions::new()
+                .deserialize(&bytes)
+                .map_err(|error| error.to_string())?;
+            drop(bytes);
+            self.shaded(&document.source, pack, rules)?
+        } else {
+            load_decoded_chunks(
+                &document.source,
+                pack,
+                options,
+                |batch| self.batch(batch),
+                |_, _| Ok(()),
+                || Ok(()),
+            )?
+        };
+        self.send(Event::Done {
+            info,
+            min_layer: bounds.min_layer,
+            max_layer: bounds.max_layer,
+        })
+    }
+
+    fn shaded(
+        &mut self,
+        source: &DecodedSchematic,
+        pack: &ResourcePackSource,
+        rules: wire::Shader<IdMap>,
+    ) -> Result<PreviewInfo, String> {
+        let config = mesh_config().with_atlas_max_size(self.max_side.min(MAX_SHADER_ATLAS_SIDE));
+        self.atlas_side = config.atlas_max_size;
+        let current = || Ok(());
+        let mut stream = MeshStream::with_rules(source, pack, &config, &rules, 1, &current)?;
+        let mut resources = Some(rules.resources);
+        let mut info = PreviewInfo {
+            block_count: source.block_count(),
+            block_entity_count: source.block_entity_count(),
+            min: [f32::INFINITY; 3],
+            max: [f32::NEG_INFINITY; 3],
+            ..PreviewInfo::default()
+        };
+        while let Some(batch) = stream.next(&current)? {
+            if batch.parts.is_empty() && batch.shaded_caps.is_none() {
+                continue;
+            }
+            info.triangle_count += batch.info.triangle_count;
+            info.part_count += batch.info.part_count;
+            info.texture_count = batch.info.texture_count;
+            for axis in 0..3 {
+                info.min[axis] = info.min[axis].min(batch.info.min[axis]);
+                info.max[axis] = info.max[axis].max(batch.info.max[axis]);
+            }
+            self.batch(batch)?;
+            if info.part_count != 0
+                && let Some(paths) = resources.take()
+            {
+                self.transfer(wire::encode_resources(
+                    pack,
+                    paths,
+                    self.max_side,
+                    self.remaining,
+                )?)?;
+                self.materials(stream.material_maps())?;
+            }
+        }
+        if info.part_count == 0 {
+            return Err(t!("web.no_geometry").into());
+        }
+        Ok(info)
+    }
 }

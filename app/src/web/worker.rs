@@ -1,11 +1,13 @@
-//! Each worker owns its reply queue. Replacing a busy mesher cancels synchronous
+//! Each worker owns its replies. Replacing a busy worker cancels synchronous
 //! WASM work and discards even replies already delivered to the browser thread.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use bincode::Options;
 use js_sys::{Array, Object, Reflect, Uint8Array};
+use litematica_shaderpack::pack::Pack as ShaderPack;
 use rune::Waker;
 use wasm_bindgen::prelude::*;
 use web_sys::{Blob, ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
@@ -40,6 +42,7 @@ enum Request<'a> {
         clear_overlay: bool,
         max_side: u32,
         need_bounds: bool,
+        shader: Option<&'a ShaderPack>,
     },
     Materials {
         model: Option<&'a Blob>,
@@ -52,6 +55,7 @@ impl Request<'_> {
         let request = Object::new();
         let set = |key: &str, value: &JsValue| Reflect::set(&request, &key.into(), value);
         let source = |model: Option<&Blob>, vanilla: Option<&Blob>| -> Result<(), JsValue> {
+            set("module", &wasm_bindgen::module())?;
             set("chinese", &crate::i18n::is_chinese().into())?;
             if let Some(file) = model {
                 set("model", file)?;
@@ -77,6 +81,7 @@ impl Request<'_> {
                 clear_overlay,
                 max_side,
                 need_bounds,
+                shader,
             } => {
                 set("kind", &"mesh".into())?;
                 set("maxSide", &max_side.into())?;
@@ -87,24 +92,42 @@ impl Request<'_> {
                 } else if clear_overlay {
                     set("clearOverlay", &JsValue::TRUE)?;
                 }
+                if let Some(pack) = shader {
+                    let rules = wire::Shader {
+                        blocks: &pack.blocks,
+                        entities: &pack.entities,
+                        resources: crate::render::pack::resource_paths(pack),
+                    };
+                    let bytes = bincode::DefaultOptions::new()
+                        .serialize(&rules)
+                        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+                    let rules = Uint8Array::from(bytes.as_slice());
+                    set("shader", &rules)?;
+                    return worker
+                        .post_message_with_transfer(&request, &Array::of1(&rules.buffer()));
+                }
             }
         }
         worker.post_message(&request)
     }
 }
 
-struct Task {
-    worker: Worker,
-    replies: Rc<RefCell<VecDeque<JsValue>>>,
+pub(super) struct Task<T = VecDeque<JsValue>> {
+    pub(super) worker: Worker,
+    pub(super) replies: Rc<RefCell<T>>,
     _receive: Closure<dyn Fn(web_sys::Event)>,
 }
 
-impl Task {
-    fn new(wake: Waker) -> Result<Self, JsValue> {
+impl<T: Default + 'static> Task<T> {
+    pub(super) fn new(
+        script: &str,
+        wake: Waker,
+        on_reply: fn(&mut T, JsValue),
+    ) -> Result<Self, JsValue> {
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
-        let worker = Worker::new_with_options("./worker.js", &options)?;
-        let replies = Rc::new(RefCell::new(VecDeque::new()));
+        let worker = Worker::new_with_options(script, &options)?;
+        let replies = Rc::new(RefCell::new(T::default()));
         let queue = Rc::clone(&replies);
         let receive = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
             let reply = if event.type_() == "message" {
@@ -123,7 +146,7 @@ impl Task {
             } else {
                 t!("web_worker.response_failed").into()
             };
-            queue.borrow_mut().push_back(reply);
+            on_reply(&mut queue.borrow_mut(), reply);
             wake();
         });
         let callback = Some(receive.as_ref().unchecked_ref());
@@ -136,11 +159,13 @@ impl Task {
             _receive: receive,
         })
     }
+}
 
+impl Task {
     fn submit(idle: Option<Self>, wake: &Waker, request: Request<'_>) -> Result<Self, JsValue> {
         let task = match idle {
             Some(task) => task,
-            None => Self::new(wake.clone())?,
+            None => Self::new("./worker.js", wake.clone(), VecDeque::push_back)?,
         };
         request.send(&task.worker)?;
         Ok(task)
@@ -151,7 +176,7 @@ impl Task {
     }
 }
 
-impl Drop for Task {
+impl<T> Drop for Task<T> {
     fn drop(&mut self) {
         self.worker.set_onmessage(None);
         self.worker.set_onerror(None);
@@ -261,6 +286,7 @@ impl Loader {
         opening: bool,
         overlay: Option<&Blob>,
         max_side: u32,
+        shader: Option<&ShaderPack>,
     ) -> Result<(), String> {
         let wake = self.wake.as_ref().expect("viewer installed");
         // A busy worker owns its queue. Drop both, even if a materials reply
@@ -278,6 +304,7 @@ impl Loader {
             clear_overlay: changed && overlay.is_none(),
             max_side,
             need_bounds,
+            shader,
         };
         let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
         self.mesher = Some(Mesher {
@@ -293,12 +320,8 @@ impl Loader {
         if let Pack::Downloading(task) = &self.pack
             && let Some(reply) = task.next()
         {
-            if Array::is_array(&reply) {
-                let progress = reply.unchecked_into::<Array>();
-                return Some(Event::Progress {
-                    received: progress.get(0).as_f64()? as u32,
-                    total: progress.get(1).as_f64()? as u32,
-                });
+            if let Some((received, total)) = progress(&reply) {
+                return Some(Event::Progress { received, total });
             }
             return Some(match reply.dyn_into::<Blob>() {
                 Ok(bytes) => {
@@ -357,7 +380,15 @@ impl Loader {
     }
 }
 
-fn field(value: &JsValue, name: &str) -> Option<String> {
+pub(super) fn progress(value: &JsValue) -> Option<(u32, u32)> {
+    let progress = value.dyn_ref::<Array>()?;
+    let received = progress.get(0).as_f64()?;
+    let total = progress.get(1).as_f64()?;
+    (received >= 0.0 && received <= total && total > 0.0 && total <= f64::from(u32::MAX))
+        .then_some((received as u32, total as u32))
+}
+
+pub(super) fn field(value: &JsValue, name: &str) -> Option<String> {
     Reflect::get(value, &name.into()).ok()?.as_string()
 }
 

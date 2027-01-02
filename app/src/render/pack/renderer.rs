@@ -9,19 +9,22 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f32::consts::{LN_2, TAU};
+#[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{panic, thread};
 
 use litematica_preview_core::{PartClass, SHADER_VERTEX_STRIDE};
 use litematica_shaderpack::expr::{self, CustomUniforms, Inputs};
 use litematica_shaderpack::options::render_stage;
 use litematica_shaderpack::pack::{FullProgram, Pack, SceneSlot, sampler_name};
-use litematica_shaderpack::properties::{BackFaces, BufferObject, Stage};
+use litematica_shaderpack::properties::{BackFaces, Stage};
 use litematica_shaderpack::source::World;
-use litematica_shaderpack::translate;
 use litematica_shaderpack::types::{
     Access, Blend, ComputeModule, DrawModules, Factor, Layout, ProgramSettings, Scalar, Target,
     TextureSlot, UniformType, Viewport, WorkGroups,
@@ -34,19 +37,21 @@ use super::bindings::{
 };
 use super::sky::{self, SkyDraw, SkyFlags, SkyFrame, SkyPart};
 use super::targets::{
-    Buffers, Demand, DepthCopy, FlipState, Resource, Role, Side, Sides, Targets, image_target,
-    own_blend,
+    self, Buffers, Demand, DepthCopy, FlipState, Resource, Role, Side, Sides, Targets,
+    image_target, own_blend,
 };
 use super::uniforms::{self, FrameInput, StandardUniforms, Value};
 use crate::render::camera::{Camera, FrameCamera, Frustum};
 use crate::render::context::TARGET_FORMAT;
 use crate::render::math::{Mat4, Vec3, add3, multiply4};
 use crate::render::scene::{PackDraw, Scene};
-use crate::render::shader;
+use crate::render::upload::{OwnedBuffer, OwnedView};
+use crate::render::{Shared, shader};
 
 /// Frames drawn after the last change, for effects that build up over time.
 const SETTLE_FRAMES: u32 = 60;
 /// Frames drawn before the one a capture keeps.
+#[cfg(not(target_arch = "wasm32"))]
 const WARM_UP_FRAMES: u32 = 48;
 /// Large `frameTime` steps overshoot in packs that interpolate exposure linearly.
 const WARM_UP_SECONDS: f32 = 0.25;
@@ -61,14 +66,13 @@ const GROUND: i32 = 64;
 const WORLD_HORIZON: f32 = 62.5;
 
 /// Colour buffers one program can draw to.
-const MAX_OUTPUTS: usize = 8;
+pub(super) const MAX_OUTPUTS: usize = 8;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The format `final` draws to, like the window it draws to in the game.
-const SCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(super) const SCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const CENTER_DEPTH: &str = "centerDepthSmooth";
-/// Size of a `bufferObject` that programs use but the pack does not define.
-const UNDEFINED_BUFFER_BYTES: u64 = 1 << 16;
 /// Shader compilers recurse over nested code, so threads get what a main thread usually has.
+#[cfg(not(target_arch = "wasm32"))]
 const COMPILER_STACK: usize = 8 << 20;
 
 const fn attribute(
@@ -378,6 +382,13 @@ fn demand(pack: &Pack, steps: &[Step], places: &[Place]) -> (Demand, bool) {
     (demand, water_shadow)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn web_demand(pack: &Pack) -> Demand {
+    let steps = plan(pack);
+    let (places, _) = places(pack, &steps);
+    demand(pack, &steps, &places).0
+}
+
 /// The buffers a geometry program both samples and draws to, which it has to sample from a copy:
 /// a texture cannot be an attachment and a binding of one pass.
 fn feedback(role: Role, settings: &ProgramSettings, sources: &[Source]) -> Vec<Resource> {
@@ -402,7 +413,7 @@ fn feedback(role: Role, settings: &ProgramSettings, sources: &[Source]) -> Vec<R
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dispatch {
+pub(super) enum Dispatch {
     Direct([u32; 3]),
     /// Three counts at an offset of a `bufferObject`.
     Indirect {
@@ -411,7 +422,7 @@ enum Dispatch {
     },
 }
 
-fn dispatch(groups: WorkGroups, local_size: [u32; 3], view: [u32; 2]) -> Dispatch {
+pub(super) fn dispatch(groups: WorkGroups, local_size: [u32; 3], view: [u32; 2]) -> Dispatch {
     match groups {
         WorkGroups::Fixed(groups) => Dispatch::Direct(groups),
         WorkGroups::Indirect { buffer, offset } => Dispatch::Indirect { buffer, offset },
@@ -543,6 +554,7 @@ fn stage(slot: SceneSlot) -> i32 {
 
 /// Runs `work` and fails when the device reports an error on this thread meanwhile. Errors in
 /// passes are only reported once `work` finishes their encoder.
+#[cfg(not(target_arch = "wasm32"))]
 fn guarded<T>(
     device: &wgpu::Device,
     work: impl FnOnce() -> Result<T, String>,
@@ -566,8 +578,18 @@ fn guarded<T>(
     }
 }
 
+// LiveScene owns WebGPU error scopes, whose promises can only settle after returning to JS.
+#[cfg(target_arch = "wasm32")]
+fn guarded<T>(
+    _device: &wgpu::Device,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    work()
+}
+
 /// Calls `work` for every index below `count` on as many threads as the machine runs at once.
 /// Returns the results in order, or the first error.
+#[cfg(not(target_arch = "wasm32"))]
 fn parallel<T: Send>(
     count: usize,
     work: impl Fn(usize) -> Result<T, String> + Sync,
@@ -606,6 +628,11 @@ fn parallel<T: Send>(
     });
     done.sort_unstable_by_key(|(index, _)| *index);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parallel<T>(count: usize, work: impl Fn(usize) -> Result<T, String>) -> Result<Vec<T>, String> {
+    (0..count).map(work).collect()
 }
 
 /// One colour attachment of a program.
@@ -774,7 +801,7 @@ impl Compiler<'_> {
         settings: &ProgramSettings,
         modules: &DrawModules,
     ) -> Vec<Output> {
-        let written = translate::written_outputs(modules);
+        let written = modules.written_outputs;
         let output = |(location, &index): (usize, &u8)| {
             let target = match role {
                 Role::Final => None,
@@ -1005,6 +1032,13 @@ impl Kit {
             unit.uniforms = uniform_bytes.next_multiple_of(alignment);
             uniform_bytes = unit.uniforms + u64::from(layout.uniform_size);
         }
+        let uniform_bytes = uniform_bytes.next_multiple_of(4);
+        #[cfg(target_arch = "wasm32")]
+        if uniform_bytes > device.limits().max_buffer_size.min(isize::MAX as u64) {
+            return Err(format!(
+                "WebGPU: pack uniform buffer too large ({uniform_bytes} bytes)"
+            ));
+        }
 
         let none = ProgramSettings::default();
         let flips = FlipState::new(
@@ -1038,7 +1072,7 @@ impl Kit {
             demand,
             textures,
             per_draw,
-            uniform_bytes: uniform_bytes.next_multiple_of(4),
+            uniform_bytes,
         };
         Ok((kit, targets))
     }
@@ -1133,25 +1167,20 @@ fn allocate(device: &wgpu::Device, pack: &Pack, demand: &Demand) -> Targets {
     Targets::new(device, [1, 1], demand, settings, pack.shadow, images)
 }
 
-fn buffer(
-    device: &wgpu::Device,
-    label: &str,
-    size: u64,
-    usage: wgpu::BufferUsages,
-) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> OwnedBuffer {
+    OwnedBuffer(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
         usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    })
+    }))
 }
 
 /// Writes `bytes`, replacing the buffer first when it is too small. Returns whether it was.
 fn fill(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    target: &mut wgpu::Buffer,
+    target: &mut OwnedBuffer,
     bytes: &[u8],
 ) -> bool {
     let length = bytes.len() as u64;
@@ -1485,8 +1514,8 @@ const READY: u8 = 2;
 /// `centerDepthSmooth`. One pixel is read back at a time, whenever the last one has arrived, so
 /// that no frame waits for the GPU.
 struct CenterDepth {
-    texel: wgpu::TextureView,
-    readback: wgpu::Buffer,
+    texel: OwnedView,
+    readback: OwnedBuffer,
     state: Arc<AtomicU8>,
     source: Option<wgpu::BindGroup>,
     measured: f32,
@@ -1506,7 +1535,7 @@ impl CenterDepth {
             view_formats: &[],
         });
         Self {
-            texel: texel.create_view(&wgpu::TextureViewDescriptor::default()),
+            texel: OwnedView(texel.create_view(&wgpu::TextureViewDescriptor::default())),
             readback: buffer(
                 device,
                 "pack centre depth",
@@ -1522,7 +1551,7 @@ impl CenterDepth {
 
     /// Takes a value that has arrived and moves the smooth one along. `halflife` is in ticks.
     fn advance(&mut self, device: &wgpu::Device, seconds: f32, halflife: f32) {
-        if self.state.load(Ordering::Acquire) == PENDING {
+        if cfg!(not(target_arch = "wasm32")) && self.state.load(Ordering::Acquire) == PENDING {
             // Runs the callbacks of finished work without waiting for more.
             let _ = device.poll(wgpu::PollType::Poll);
         }
@@ -1575,8 +1604,8 @@ impl CenterDepth {
 /// The uploaded [`sky::mesh`].
 struct Sky {
     frame: Option<SkyFrame>,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    vertices: OwnedBuffer,
+    indices: OwnedBuffer,
     draws: Vec<SkyDraw>,
 }
 
@@ -1666,9 +1695,9 @@ struct View {
     is_fresh: bool,
     targets: Targets,
     /// What `final` draws to.
-    screen: Option<wgpu::TextureView>,
+    screen: Option<OwnedView>,
     /// `bufferObject`s by index.
-    storage: BTreeMap<u8, wgpu::Buffer>,
+    storage: BTreeMap<u8, OwnedBuffer>,
     flips: FlipState,
 
     standard: StandardUniforms,
@@ -1679,14 +1708,14 @@ struct View {
     frame: u32,
 
     /// The `HostFrame` block, then the pack uniforms of every unit.
-    uniforms: wgpu::Buffer,
+    uniforms: OwnedBuffer,
     uniform_bytes: Vec<u8>,
     scratch: Vec<u8>,
     /// The `HostDraw` blocks.
-    blocks: wgpu::Buffer,
+    blocks: OwnedBuffer,
 
     sky: Sky,
-    lightmap: wgpu::TextureView,
+    lightmap: OwnedView,
     /// Sine of the sun's altitude that the light map was made for.
     sun_height: Option<f32>,
     /// `None` before the first frame.
@@ -1700,7 +1729,7 @@ struct View {
     /// By unit. Holds an entry per side that uncleared buffers start on and per texture.
     bound: Vec<Vec<Bound>>,
     /// Copies for [`feedback`].
-    copies: Vec<(Resource, wgpu::TextureView)>,
+    copies: Vec<(Resource, OwnedView)>,
     presented: Vec<(Side, wgpu::BindGroup)>,
 }
 
@@ -1783,7 +1812,13 @@ impl View {
             draw_group: bind_blocks(device, kit, &blocks),
             blocks,
             sky: Sky::new(device),
-            lightmap: image(device, queue, "pack light map", [LIGHTMAP_SIDE; 2], &dark),
+            lightmap: OwnedView(image(
+                device,
+                queue,
+                "pack light map",
+                [LIGHTMAP_SIDE; 2],
+                &dark,
+            )),
             sun_height: Some(0.0),
             game: None,
             textures: SceneTextures::default(),
@@ -1801,45 +1836,62 @@ impl View {
         self.center_depth.source = None;
     }
 
-    /// Adapts to the scene and the size of the coming frame.
-    fn follow(&mut self, context: Context<'_>, size: [u32; 2]) {
+    /// A new scene needs fresh history, including fixed-size targets such as shadow maps.
+    fn follow<'a>(
+        slot: &'a mut Option<Self>,
+        context: Context<'_>,
+        size: [u32; 2],
+    ) -> &'a mut Self {
+        let Context {
+            device,
+            queue,
+            kit,
+            frame,
+            ..
+        } = context;
+        if let Some(last) = slot.as_ref().and_then(|view| view.scene)
+            && last != frame.scene
+        {
+            *slot = None;
+        }
+        let view = slot.get_or_insert_with(|| {
+            let targets = allocate(device, &kit.pack, &kit.demand);
+            Self::new(device, queue, kit, targets)
+        });
+        view.scene = Some(frame.scene);
+        view.update(context, size);
+        view
+    }
+
+    fn update(&mut self, context: Context<'_>, size: [u32; 2]) {
         let Context {
             device,
             queue,
             kit,
             scene,
-            frame,
             ..
         } = context;
-        if self.scene.is_some_and(|last| last != frame.scene) {
-            // Nothing of another scene's history may show.
-            let targets = allocate(device, &kit.pack, &kit.demand);
-            *self = Self::new(device, queue, kit, targets);
+        let resized = self.size != size;
+        let pack = scene.resource_pack();
+        let reload = !self.game.as_ref().is_some_and(|game| game.is_from(pack));
+        let rebind = !self.textures.is_of(scene);
+        if resized || reload || rebind {
+            self.forget_bindings();
         }
-        self.scene = Some(frame.scene);
-
-        let mut is_stale = false;
-        if self.size != size {
+        if resized {
+            self.screen = None;
             self.size = size;
             self.targets.resize(device, size);
-            self.screen = draws_screen(&kit.pack).then(|| screen(device, size));
+            self.screen = draws_screen(&kit.pack).then(|| OwnedView(screen(device, size)));
             self.allocate_storage(context);
             self.is_fresh = true;
-            is_stale = true;
         }
-        let pack = scene.resource_pack();
-        if !self.game.as_ref().is_some_and(|game| game.is_from(pack)) {
-            let with_bodies = kit.unit_of(SceneSlot::SkyTextured).is_some();
-            let game = GameTextures::new(device, queue, &kit.pack, with_bodies, pack);
-            self.game = Some(game);
-            is_stale = true;
+        if reload {
+            self.game = None;
+            self.game = Some(GameTextures::new(device, queue, &kit.pack, pack));
         }
-        if !self.textures.is_of(scene) {
+        if rebind {
             self.textures = SceneTextures::of(scene);
-            is_stale = true;
-        }
-        if is_stale {
-            self.forget_bindings();
         }
     }
 
@@ -1862,28 +1914,27 @@ impl View {
         }
         for index in indices {
             let defined = kit.pack.buffers.get(&index);
-            let bytes = match defined.map(|defined| &defined.object) {
-                None => UNDEFINED_BUFFER_BYTES,
-                Some(BufferObject::Fixed { bytes } | BufferObject::File { bytes, .. }) => *bytes,
-                Some(BufferObject::Relative { stride, scale }) => {
-                    let [width, height] =
-                        [0, 1].map(|axis| (self.size[axis] as f32 * scale[axis]) as u64);
-                    stride * width * height
-                }
-            };
-            let bytes = bytes.max(16).next_multiple_of(4);
+            let bytes = targets::storage_bytes(&kit.pack, index, self.size);
             let known = self.storage.get(&index);
             if known.is_some_and(|known| known.size() == bytes) {
                 continue;
             }
+            self.storage.remove(&index);
             let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT;
             let storage = buffer(device, "pack storage", bytes, usage);
             if let Some(defined) = defined
                 && !defined.contents.is_empty()
             {
-                let mut contents = defined.contents.clone();
-                contents.resize(contents.len().next_multiple_of(4), 0);
-                queue.write_buffer(&storage, 0, &contents);
+                let (words, tail) = defined.contents.as_chunks::<4>();
+                let aligned = words.as_flattened();
+                if !aligned.is_empty() {
+                    queue.write_buffer(&storage, 0, aligned);
+                }
+                if !tail.is_empty() {
+                    let mut last = [0; 4];
+                    last[..tail.len()].copy_from_slice(tail);
+                    queue.write_buffer(&storage, aligned.len() as u64, &last);
+                }
             }
             self.storage.insert(index, storage);
         }
@@ -2118,7 +2169,7 @@ impl View {
                     .copies
                     .iter()
                     .find(|(copied, _)| *copied == resource && unit.feedback.contains(&resource));
-                (copy.map_or(view, |(_, copy)| copy.clone()), sampler)
+                (copy.map_or(view, |(_, copy)| copy.0.clone()), sampler)
             }
             Source::Image => own(Side::A),
             Source::Custom(index) => match (&textures.custom[index], &files.files[index]) {
@@ -2144,7 +2195,7 @@ impl View {
 
     fn attachment(&self, output: &Output, sides: Sides) -> &wgpu::TextureView {
         let view = match output.target {
-            None => self.screen.as_ref(),
+            None => self.screen.as_deref(),
             Some(target) => self
                 .targets
                 .attachment(Resource::Target(target), sides.write(target)),
@@ -2365,7 +2416,7 @@ impl View {
                     view_formats: &[],
                 });
                 let view = copy.create_view(&wgpu::TextureViewDescriptor::default());
-                self.copies.push((resource, view));
+                self.copies.push((resource, OwnedView(view)));
                 self.copies.len() - 1
             });
             encoder.copy_texture_to_texture(
@@ -2405,7 +2456,7 @@ impl View {
         let index = known.unwrap_or_else(|| {
             let picture = self
                 .screen
-                .as_ref()
+                .as_deref()
                 .or_else(|| self.targets.attachment(Resource::Target(color), side));
             let picture = picture.expect("the picture is allocated");
             let source = kit.picture.bind(device, picture);
@@ -2456,13 +2507,35 @@ pub(crate) struct PackFrame {
 pub(crate) struct PackRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    kit: Arc<Kit>,
+    kit: Shared<Kit>,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     draws: Draws,
-    view: View,
+    view: Option<View>,
 }
 
 impl PackRenderer {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn validate_web(
+        pack: &Pack,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        scene: &Scene,
+    ) -> Result<(), targets::WebError> {
+        let textures = scene.texture_owners.borrow();
+        let texture_bytes: u64 = textures
+            .iter()
+            .map(|view| &view.0)
+            .chain(scene.pack_materials().into_iter().flatten())
+            .map(|view| {
+                let size = view.texture().size();
+                u64::from(size.width) * u64::from(size.height) * 4
+            })
+            .sum();
+        let game_bytes = super::bindings::game_texture_bytes(pack, scene.resource_pack());
+        let scene_bytes = scene.geometry_bytes() + texture_bytes + game_bytes;
+        targets::validate_web(pack, device, size.into(), scene_bytes)
+    }
+
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2479,10 +2552,22 @@ impl PackRenderer {
                 queue: queue.clone(),
                 pipelines: keys.into_iter().zip(pipelines).collect(),
                 draws: Draws::new(device),
-                view: View::new(device, queue, &kit, targets),
-                kit: Arc::new(kit),
+                view: Some(View::new(device, queue, &kit, targets)),
+                kit: Shared::new(kit),
             })
         })
+    }
+
+    pub(crate) fn is_for(&self, pack: &Arc<Pack>) -> bool {
+        Arc::ptr_eq(&self.kit.pack, pack)
+    }
+
+    /// Discard scene bindings and frame targets, keeping the compiled pack for reuse.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn release_view(&mut self) {
+        if self.view.take().is_some() {
+            self.draws.clear();
+        }
     }
 
     /// The renderer of `pack`, compiled now if `slot` holds none or another pack's.
@@ -2492,8 +2577,7 @@ impl PackRenderer {
         queue: &wgpu::Queue,
         pack: &Arc<Pack>,
     ) -> Result<&'a mut Self, String> {
-        let is_current = |renderer: &Self| Arc::ptr_eq(&renderer.kit.pack, pack);
-        if !slot.as_ref().is_some_and(is_current) {
+        if !slot.as_ref().is_some_and(|renderer| renderer.is_for(pack)) {
             // The old buffers go before new ones are allocated.
             *slot = None;
             *slot = Some(Self::new(device, queue, Arc::clone(pack))?);
@@ -2502,7 +2586,7 @@ impl PackRenderer {
     }
 
     /// Draws one frame in a submission of its own. `target` has [`TARGET_FORMAT`] and `size`, and
-    /// `camera` is in perspective. An error leaves the renderer unusable.
+    /// `camera` is in perspective. Discard the view after a failed draw.
     pub(crate) fn draw(
         &mut self,
         target: &wgpu::TextureView,
@@ -2538,6 +2622,7 @@ impl PackRenderer {
             pipelines,
             draws,
             view,
+            ..
         } = self;
         let kit: &Kit = kit;
         let shown = camera.frame_camera(false);
@@ -2550,7 +2635,7 @@ impl PackRenderer {
             shown: &shown,
             frame,
         };
-        view.follow(context, [width, height]);
+        let view = View::follow(view, context, [width, height]);
         view.advance(context);
         draws.clear();
         draws.gather(context, view);
@@ -2591,6 +2676,7 @@ impl PackRenderer {
 
     /// Draws one picture with settled temporal effects into `target`, without touching the live
     /// view. See [`Self::draw`] for the arguments.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture(
         &self,
         target: &wgpu::TextureView,
@@ -2610,16 +2696,17 @@ impl PackRenderer {
         guarded(device, || {
             let targets = allocate(device, &self.kit.pack, &self.kit.demand);
             let mut view = View::new(device, queue, &self.kit, targets);
-            view.seconds = self.view.seconds;
-            view.center_depth.measured = self.view.center_depth.measured;
-            view.center_depth.smooth = self.view.center_depth.smooth;
+            let live = self.view.as_ref().expect("live view");
+            view.seconds = live.seconds;
+            view.center_depth.measured = live.center_depth.measured;
+            view.center_depth.smooth = live.center_depth.smooth;
             let mut renderer = Self {
                 device: device.clone(),
                 queue: queue.clone(),
-                kit: Arc::clone(&self.kit),
+                kit: Shared::clone(&self.kit),
                 pipelines: self.pipelines.clone(),
                 draws: Draws::new(device),
-                view,
+                view: Some(view),
             };
             for _ in 0..=WARM_UP_FRAMES {
                 renderer.draw(target, size, camera, scene, &frame)?;
@@ -2663,12 +2750,16 @@ pub(crate) struct ScenePack {
 }
 
 impl ScenePack {
-    /// Returns whether the picture changes. Another pack gets a new chance after an error.
-    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, minute: f32) -> bool {
-        let is_same = match (&self.pack, &pack) {
+    pub(crate) fn matches(&self, pack: Option<&Arc<Pack>>) -> bool {
+        match (&self.pack, pack) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
-        };
+        }
+    }
+
+    /// Returns whether the picture changes. Another pack gets a new chance after an error.
+    pub(crate) fn set(&mut self, pack: Option<Arc<Pack>>, minute: f32) -> bool {
+        let is_same = self.matches(pack.as_ref());
         if is_same && (pack.is_none() || self.minute == minute) {
             return false;
         }
@@ -2747,7 +2838,7 @@ impl ScenePack {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::path::Path;
 

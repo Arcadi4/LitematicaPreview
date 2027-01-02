@@ -10,6 +10,7 @@ pub(crate) struct QuadSorter {
     /// By original quad index.
     centers: Vec<[f32; 3]>,
     /// By original quad index.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     visible: Vec<bool>,
     /// The inverted distance bits above the original quad index, so ascending
     /// entries run back to front with ties in emission order.
@@ -73,6 +74,7 @@ impl QuadSorter {
             })
             .collect();
         Some(Self {
+            #[cfg(any(not(target_arch = "wasm32"), test))]
             visible: vec![true; centers.len()],
             order: (0..centers.len() as u64).collect(),
             centers,
@@ -115,6 +117,7 @@ impl QuadSorter {
 
     /// Limits [`Self::indices`] to the quads `visible` accepts by original
     /// quad index. Replaces the previous selection and holds across sorts.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn retain(&mut self, visible: impl Fn(usize) -> bool) {
         for (quad, slot) in self.visible.iter_mut().enumerate() {
             *slot = visible(quad);
@@ -123,11 +126,14 @@ impl QuadSorter {
     }
 
     fn write_indices(&mut self) {
+        let quads = self.order.iter().copied().map(quad_of);
+        #[cfg(any(not(target_arch = "wasm32"), test))]
+        let quads = quads.filter(|quad| self.visible[*quad]);
         // A constant quad size keeps each copy a few moves instead of a call.
         self.sorted_len = if self.index_size == 2 {
-            copy_quads::<12>(&self.order, &self.visible, &self.source, &mut self.sorted)
+            copy_quads::<12>(quads, &self.source, &mut self.sorted)
         } else {
-            copy_quads::<24>(&self.order, &self.visible, &self.source, &mut self.sorted)
+            copy_quads::<24>(quads, &self.source, &mut self.sorted)
         };
     }
 }
@@ -150,16 +156,11 @@ fn quad_of(entry: u64) -> usize {
 
 /// Returns the number of bytes written.
 fn copy_quads<const BYTES: usize>(
-    order: &[u64],
-    visible: &[bool],
+    quads: impl Iterator<Item = usize>,
     source: &[u8],
     target: &mut [u8],
 ) -> usize {
     let source = source.as_chunks::<BYTES>().0;
-    let quads = order
-        .iter()
-        .map(|entry| quad_of(*entry))
-        .filter(|quad| visible[*quad]);
     let mut written = 0;
     for (quad, slot) in quads.zip(target.as_chunks_mut::<BYTES>().0) {
         *slot = source[quad];

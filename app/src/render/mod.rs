@@ -4,7 +4,6 @@ pub mod capture;
 pub mod context;
 pub(crate) mod daylight;
 pub mod math;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pack;
 pub mod pipelines;
 pub mod scene;

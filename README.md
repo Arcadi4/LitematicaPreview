@@ -27,9 +27,11 @@
 
 A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
 
-The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. Your file stays on your device. You can rotate the build while textures download. Blocks use Nucleation's colors until the textures are ready. For world previews and shader packs, use the desktop app.
+The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. You can rotate and zoom as soon as the preview appears, while Minecraft's textures download. Blocks use Nucleation's colors until the textures are ready. Your files stay on your device. To open a world, use the desktop app.
 
 Choose **Textures** to open a local `.zip` texture pack for this session. In the viewer, choose **Textures → Remove texture pack** to switch back to Minecraft’s textures.
+
+With a schematic open, choose **Shaders → Open shader pack…** to use a local `.zip` (up to 128 MiB) for this session. The browser downloads the compiler only when you choose a pack and compiles it locally. Shaders run in perspective view in the Overworld. WebGPU limits can disable some options or prevent a pack from loading. Choose **Shaders → Remove shader pack** to restore the built-in lighting.
 
 Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
@@ -39,7 +41,7 @@ Select the block count to see materials for the whole schematic, even when some 
 
 See your build in the light of an Iris or OptiFine shader pack. The picture above uses Photon. In the Overworld, drag the time slider in the preview to change the lighting. Streamed worlds have their own slider even without a shader pack.
 
-Download Photon, Complementary, BSL and other recommended packs from Modrinth inside the app, or import a ZIP. Select a pack to use it in perspective view.
+In the desktop app, download Photon, Complementary, BSL and other recommended packs from Modrinth, or import a ZIP. Select a pack to use it in perspective view.
 
 Use the dimension menu in the preview to see the same schematic in the Overworld, the Nether or The End. Each tab remembers its own dimension.
 
@@ -133,7 +135,7 @@ On macOS, use <kbd>⌥</kbd> for <kbd>Alt</kbd> and <kbd>⌘</kbd> for <kbd>Ctrl
 
 - The app does not edit or convert builds.
 - Worlds must be from Java Edition. From Bedrock Edition, `.mcstructure` files open.
-- The recommended shader packs were tested on macOS, not yet on Windows or Linux. Other packs may look wrong.
+- The recommended packs in the desktop app were tested on macOS, not yet on Windows or Linux. Other packs may look wrong.
 - Under a shader pack, fog can hide distant blocks, and there is no weather. Colored block light needs Photon on macOS.
 
 ## Build from source
@@ -159,6 +161,16 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
+The web build uses `curl` to download [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2) from the npm registry and `tar` to extract it. The build caches the archive at `target/glslang/glslang-wasm-1.2.2.tgz` and checks it against the pinned SHA-512 digest before each extraction.
+
+To supply the compiler offline, set `LP_GLSLANG_DIR` to a directory containing the original `glslang-wasm-1.2.2.tgz` archive. The same checksum applies. For example, to reuse a copy from a previous build:
+
+```bash
+LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
+```
+
+When upgrading `glslang-wasm`, update the pinned version and SHA-512 digest together. Check the synchronous compiler adapter in [shader-worker.js](packaging/web/shader-worker.js) against the new package and update it if the interface changed.
+
 To run the browser smoke test, build the site first, then use Node.js 24:
 
 ```bash
@@ -169,7 +181,7 @@ node packaging/web/smoke.mjs
 
 ### Deploy the web viewer
 
-[Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) watches `main` on `Arcadi4/LitematicaPreview`. Cloudflare builds and deploys the viewer independently of desktop releases. Pull requests do not deploy. GitHub Actions needs no web deployment credentials.
+[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) watches `main` on `Arcadi4/LitematicaPreview` and deploys the viewer and shader compiler together as one static site. No server compiles shaders. Desktop releases are independent. Pull requests do not deploy. GitHub Actions needs no web deployment credentials.
 
 Use these settings for the `litematica-preview` Worker, with the repository root as the working directory and preview builds disabled:
 

@@ -1,6 +1,7 @@
 mod colors;
 pub(crate) mod io;
 pub(crate) mod mesh;
+pub(crate) mod shaders;
 pub(crate) mod wire;
 pub(crate) mod worker;
 

@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::thread::LocalKey;
 
 use js_sys::{Array, Uint8Array};
 use rune::{El, FileDragId};
@@ -13,12 +14,14 @@ use crate::web::mesh::MAX_PACK_BYTES;
 use crate::{app, formats};
 
 const PICKER: &str = "viewer-file";
+const SHADER_PICKER: &str = "viewer-shader";
 
 thread_local! {
     // Rune queues Send updates, but browser files must stay on the UI thread.
     static NEXT_ID: Cell<u64> = const { Cell::new(0) };
     static SCHEMATIC: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
     static PACK: RefCell<Option<(u64, Blob)>> = const { RefCell::new(None) };
+    static SHADER: RefCell<Option<(u64, File)>> = const { RefCell::new(None) };
     static LAST_DROP: Cell<Option<(FileDragId, bool)>> = const { Cell::new(None) };
 }
 
@@ -28,19 +31,28 @@ pub(crate) fn is_pack(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
-pub(crate) fn stash_file(name: &str, file: Blob) -> u64 {
+type Slot<T> = LocalKey<RefCell<Option<(u64, T)>>>;
+
+fn stash<T: 'static>(slot: &'static Slot<T>, file: T) -> impl FnOnce() -> Option<T> + Send {
     let id = NEXT_ID.get() + 1;
     NEXT_ID.set(id);
-    let slot = if is_pack(name) { &PACK } else { &SCHEMATIC };
     slot.set(Some((id, file)));
-    id
+    move || {
+        slot.with_borrow_mut(|file| file.take_if(|(key, _)| *key == id))
+            .map(|(_, file)| file)
+    }
 }
 
-pub(crate) fn take_file(id: u64) -> Option<Blob> {
-    [&SCHEMATIC, &PACK].into_iter().find_map(|slot| {
-        slot.with_borrow_mut(|file| file.take_if(|(key, _)| *key == id))
-            .map(|(_, blob)| blob)
-    })
+pub(crate) fn stash_file(name: &str, file: Blob) -> impl FnOnce() -> Option<Blob> + Send + use<> {
+    stash(if is_pack(name) { &PACK } else { &SCHEMATIC }, file)
+}
+
+pub(crate) fn stash_shader(file: File) -> impl FnOnce() -> Option<File> + Send {
+    stash(&SHADER, file)
+}
+
+pub(crate) fn cancel_shader() {
+    SHADER.set(None);
 }
 
 pub(crate) fn cancel_open() {
@@ -59,21 +71,31 @@ fn document() -> Result<Document, String> {
 
 pub(crate) fn install() -> Result<(), String> {
     let document = document()?;
+    install_picker(&document, PICKER)?;
+    install_picker(&document, SHADER_PICKER)
+}
+
+fn install_picker(document: &Document, id: &'static str) -> Result<(), String> {
     let input: HtmlInputElement = document
         .create_element("input")
         .map_err(|_| t!("web_io.picker.create"))?
         .unchecked_into();
-    input.set_id(PICKER);
+    input.set_id(id);
     input.set_type("file");
     input.set_hidden(true);
-    set_filter(&input, false);
-    let change = Closure::<dyn FnMut(Event)>::new(|event: Event| {
+    let shader = id == SHADER_PICKER;
+    set_filter(&input, shader);
+    let change = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
         let input: HtmlInputElement = event.current_target().unwrap().unchecked_into();
         if let Some(files) = input.files() {
             if files.length() != 1 {
                 app::error(t!("web_io.file.one").into());
             } else if let Some(file) = files.get(0) {
-                open(file, input.accept() == ".zip", None);
+                if shader {
+                    open_shader(file);
+                } else {
+                    open(file, input.accept() == ".zip", None);
+                }
             }
         }
         // Selecting the same file again must still emit a change event.
@@ -96,11 +118,31 @@ fn set_filter(input: &HtmlInputElement, pack_only: bool) {
     }
 }
 
+fn picker(id: &str) -> Result<HtmlInputElement, String> {
+    document()?
+        .get_element_by_id(id)
+        .map(JsCast::unchecked_into)
+        .ok_or_else(|| t!("web_io.picker.unavailable").to_owned())
+}
+
+pub(crate) fn pick_shader() -> Result<(), String> {
+    picker(SHADER_PICKER)?.click();
+    Ok(())
+}
+
+fn open_shader(file: File) {
+    let name = file.name();
+    if !is_pack(&name) {
+        app::error(t!("web.shaders.zip_only").into());
+    } else if file.size() == 0.0 {
+        app::error(t!("web_io.file.empty", name = name));
+    } else {
+        app::open_shader(file);
+    }
+}
+
 pub(crate) fn pick(pack_only: bool) -> Result<(), String> {
-    let input: HtmlInputElement = document()?
-        .get_element_by_id(PICKER)
-        .ok_or_else(|| t!("web_io.picker.unavailable"))?
-        .unchecked_into();
+    let input = picker(PICKER)?;
     set_filter(&input, pack_only);
     input.click();
     Ok(())

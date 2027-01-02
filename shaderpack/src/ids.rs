@@ -11,6 +11,7 @@ const MACRO_LIMIT: usize = 1024;
 
 /// The pass a pack moves a block to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Layer {
     Solid,
     /// `layer.cutout` and `layer.cutout_mipped`, which Iris does not distinguish.
@@ -26,6 +27,7 @@ pub enum Layer {
 ///   every entry that names the block comes before every tag.
 /// - Layers, items and entities: the last matching entry wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct IdMap {
     blocks: Index<i32>,
     layers: Index<Layer>,
@@ -167,6 +169,7 @@ impl IdMap {
 type Index<T> = FxHashMap<Box<str>, Vec<Matcher<T>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct Matcher<T> {
     /// `property=value,value` tests joined by `:`; empty accepts every state.
     states: Box<str>,

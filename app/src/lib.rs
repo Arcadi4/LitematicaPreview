@@ -211,19 +211,7 @@ pub fn run() -> Result<(), String> {
         })
         // Rune picks the display's GPU otherwise, which on many laptops is the slow one.
         .gpu_power_preference(rune::wgpu::PowerPreference::HighPerformance)
-        .gpu_limits(|adapter, limits| {
-            // OptiFine gives packs 24 texture units, and some store large voxel volumes.
-            limits.max_sampled_textures_per_shader_stage =
-                adapter.max_sampled_textures_per_shader_stage;
-            limits.max_samplers_per_shader_stage = adapter.max_samplers_per_shader_stage;
-            limits.max_storage_textures_per_shader_stage =
-                adapter.max_storage_textures_per_shader_stage;
-            limits.max_storage_buffers_per_shader_stage =
-                adapter.max_storage_buffers_per_shader_stage;
-            limits.max_storage_buffer_binding_size = adapter.max_storage_buffer_binding_size;
-            limits.max_color_attachment_bytes_per_sample =
-                adapter.max_color_attachment_bytes_per_sample;
-        })
+        .gpu_limits(compositor::shader_limits)
         .compositor(ViewerCompositor::default());
     app.try_run()
 }

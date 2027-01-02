@@ -28,6 +28,7 @@ use crate::preferences_ui::{
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
 use crate::viewer_ui::replace;
+use crate::viewer_ui::shader::{label, plain, translation};
 
 /// Seconds without another option change before the pack loads again.
 const OPTION_DELAY: f64 = 0.4;
@@ -928,34 +929,6 @@ fn time_of_day(s: &App, kit: &Kit) -> El {
     )
 }
 
-/// A text of the pack's language file without Minecraft's formatting codes.
-fn translation(options: &Options, key: &str) -> Option<String> {
-    let text = if crate::i18n::is_chinese() {
-        options.label_in("zh_cn", key)
-    } else {
-        options.label(key)
-    };
-    text.map(plain)
-}
-
-fn plain(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        if character == '§' {
-            characters.next();
-        } else {
-            plain.push(character);
-        }
-    }
-    plain
-}
-
-/// `kind` is `option`, `screen` or `profile`.
-fn label(options: &Options, kind: &str, name: &str) -> String {
-    translation(options, &format!("{kind}.{name}")).unwrap_or_else(|| name.to_owned())
-}
-
 fn value_label(options: &Options, name: &str, value: &str) -> String {
     let part = |kind| translation(options, &format!("{kind}.{name}")).unwrap_or_default();
     let text = translation(options, &format!("value.{name}.{value}"));
@@ -1114,9 +1087,9 @@ fn screen_row(kit: &Kit, options: &Options, name: &str) -> El {
         .focusable(true)
         .press_on_return()
         .focus_ring(2.0, -2.0, kit.c.border_focus)
-        .label(label)
-        .description(tooltip.clone())
-        .help(tooltip)
+        .label(label.as_ref())
+        .description(tooltip.as_ref())
+        .help(tooltip.as_ref())
         .on_press(move |s: &mut App, tx: &mut Tx| {
             s.shader_ui.path.push(target.clone());
             s.reset_confirming = false;
@@ -1133,7 +1106,7 @@ fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> O
     let choices = options.profiles().iter().map(|profile| {
         SelectOption::new(
             profile.name.as_str(),
-            label(options, "profile", &profile.name),
+            label(options, "profile", &profile.name).as_ref(),
         )
     });
     let current = options.current_profile(s.shader_values());
@@ -1147,7 +1120,9 @@ fn profile_row(s: &App, kit: &Kit, options: &Options, layers: &mut Vec<El>) -> O
         .on_choose(|s: &mut App, name: &str, tx: &mut Tx| s.apply_shader_profile(name, tx))
         .build(kit, layers);
     let tooltip = translation(options, "profile.comment").unwrap_or_default();
-    Some(setting(kit, "shader-profile", t!("shaders.profile"), None, control).help(tooltip))
+    Some(
+        setting(kit, "shader-profile", t!("shaders.profile"), None, control).help(tooltip.as_ref()),
+    )
 }
 
 fn option_row(
@@ -1166,7 +1141,7 @@ fn option_row(
             let name = entry.name.clone();
             let on = value == "true";
             Switch::new(on)
-                .label(label.as_str())
+                .label(label.as_ref())
                 .hide_label()
                 .on_toggle_tx(move |s: &mut App, tx: &mut Tx| {
                     s.set_shader_option(&name, if on { "false" } else { "true" }, tx);
@@ -1183,7 +1158,7 @@ fn option_row(
             }
         }
     }
-    .description(tooltip.as_str());
+    .description(tooltip.as_ref());
     let reset = (value != entry.default_value()).then(|| {
         let name = entry.name.clone();
         let default = entry.default_value().to_owned();
@@ -1201,7 +1176,7 @@ fn option_row(
         .center_y()
         .child(row().size(20.0, 20.0).children(reset))
         .child(control);
-    setting(kit, &entry.name, &label, None, control).help(tooltip)
+    setting(kit, &entry.name, &label, None, control).help(tooltip.as_ref())
 }
 
 fn slider(

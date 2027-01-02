@@ -124,6 +124,7 @@ pub fn biome_id(name: &str) -> Option<i32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Value {
     Bool(bool),
     Int(i32),

@@ -1,3 +1,5 @@
+mod compiler;
+
 use std::{
     env,
     ffi::OsString,
@@ -18,7 +20,9 @@ const USAGE: &str = "\
 usage: cargo xtask dev-web [--port PORT]   Build and serve on 127.0.0.1:8080 (requires Python 3)
        cargo xtask package-web             Build static assets in target/web
 
-Builds require the wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock.";
+Builds require the wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock.
+The first build downloads glslang-wasm from npm with curl. All builds require tar.
+For offline builds, set LP_GLSLANG_DIR to a directory containing glslang-wasm-1.2.2.tgz.";
 
 fn help(args: &[OsString]) -> bool {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -204,18 +208,24 @@ fn build() -> Result<PathBuf> {
 
     let templates = root.join("packaging/web");
     fs::copy(templates.join("emblem.js"), bundle.join("emblem.js"))?;
+    fs::copy(templates.join("download.js"), bundle.join("download.js"))?;
     let bytes = fs::copy(root.join("assets/pack.zip"), bundle.join("pack.zip"))?;
     let worker = fs::read_to_string(templates.join("worker.js"))?;
     fs::write(
         bundle.join("worker.js"),
         worker.replace("__PACK_ZIP_BYTES__", &bytes.to_string()),
     )?;
+    let (compiler_hash, compiler_bytes) = compiler::package(&target, &assets)?;
+    let shader_worker = fs::read_to_string(templates.join("shader-worker.js"))?;
+    fs::write(
+        bundle.join("shader-worker.js"),
+        shader_worker
+            .replace("__COMPILER_HASH__", &compiler_hash)
+            .replace("__COMPILER_BYTES__", &compiler_bytes.to_string()),
+    )?;
 
     // Keep wasm-bindgen's relative imports, worker URLs and pack fetch in one immutable directory.
-    let mut hash = Sha256::new();
-    hash_assets(&bundle, &bundle, &mut hash)?;
-    let version = URL_SAFE_NO_PAD.encode(hash.finalize());
-    fs::rename(&bundle, assets.join(&version))?;
+    let version = version_assets(&bundle)?;
     let index = fs::read_to_string(templates.join("index.html"))?;
     fs::write(
         staging.path().join("index.html"),
@@ -225,7 +235,9 @@ fn build() -> Result<PathBuf> {
     )?;
     fs::write(
         staging.path().join("_headers"),
-        fs::read_to_string(templates.join("_headers"))?.replace("__ASSET_HASH__", &version),
+        fs::read_to_string(templates.join("_headers"))?
+            .replace("__ASSET_HASH__", &version)
+            .replace("__COMPILER_HASH__", &compiler_hash),
     )?;
 
     let output = target.join("web");
@@ -235,6 +247,14 @@ fn build() -> Result<PathBuf> {
     fs::rename(staging.path(), &output)?;
     println!("Web package: {} (assets/{version})", output.display());
     Ok(output)
+}
+
+fn version_assets(bundle: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash_assets(bundle, bundle, &mut hash)?;
+    let version = URL_SAFE_NO_PAD.encode(hash.finalize());
+    fs::rename(bundle, bundle.with_file_name(&version))?;
+    Ok(version)
 }
 
 fn hash_assets(root: &Path, dir: &Path, hash: &mut Sha256) -> Result<()> {
@@ -255,16 +275,21 @@ fn hash_assets(root: &Path, dir: &Path, hash: &mut Sha256) -> Result<()> {
         hash.update(path.strip_prefix(root)?.as_os_str().as_encoded_bytes());
         hash.update([0]);
         hash.update(size.to_le_bytes());
-        let mut file = BufReader::new(File::open(path)?);
-        loop {
-            let bytes = file.fill_buf()?;
-            if bytes.is_empty() {
-                break;
-            }
-            hash.update(bytes);
-            let len = bytes.len();
-            file.consume(len);
+        hash_file(&path, hash)?;
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path, hash: &mut impl Digest) -> Result<()> {
+    let mut file = BufReader::new(File::open(path)?);
+    loop {
+        let bytes = file.fill_buf()?;
+        if bytes.is_empty() {
+            break;
         }
+        hash.update(bytes);
+        let len = bytes.len();
+        file.consume(len);
     }
     Ok(())
 }

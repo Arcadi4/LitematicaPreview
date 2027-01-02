@@ -11,5 +11,11 @@
 /assets/__ASSET_HASH__/*
   Cache-Control: public, max-age=31536000, immutable
 
+/assets/__COMPILER_HASH__/*
+  Cache-Control: public, max-age=31536000, immutable
+
 /assets/:version/viewer_bg.wasm
+  Content-Type: application/wasm
+
+/assets/:version/glslang.wasm
   Content-Type: application/wasm

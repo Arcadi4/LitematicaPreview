@@ -35,6 +35,7 @@ pub struct RawDescription<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextureOrigin {
     Pixels(PackTexture),
     /// A resource pack file, without the `minecraft:` prefix.
@@ -49,12 +50,14 @@ pub enum TextureOrigin {
 
 /// Tightly packed little-endian texels, rows in file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct PackTexture {
     /// Unused axes are 1.
     pub size: [u32; 3],
     pub dimension: Dimension,
     /// One of the formats [`load`] lists.
     pub format: Format,
+    #[cfg_attr(target_arch = "wasm32", serde(with = "serde_bytes"))]
     pub pixels: Vec<u8>,
     /// Bilinear filtering instead of nearest. Never set for integer formats.
     pub linear: bool,

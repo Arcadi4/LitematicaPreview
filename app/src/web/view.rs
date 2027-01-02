@@ -15,12 +15,14 @@ use crate::materials_ui;
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
 use crate::section;
+use crate::viewer_ui::shader::label;
 use crate::viewer_ui::{
     caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
     welcome_content,
 };
-use crate::viewport::{self, CAPTION_INSET, viewport_overlay};
+use crate::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
 use crate::web::io;
+use crate::web::shaders::Compiled;
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
@@ -273,9 +275,11 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let shortcut = |action: Action| s.preferences.binding(action).label();
     let scene = viewport::stage(s.spectator).mount_whole();
     if s.spectator {
-        let footer = viewport::flight_controls(kit, &s.camera, shortcut, cx.pointer_locked());
+        let footer = toolbar::flight_controls(kit, &s.camera, shortcut, cx.pointer_locked());
         return viewport::preview(scene, col(), None, None, footer);
     }
+    let width = cx.window_width();
+    let narrow = width < 400.0;
     let options = view_options(
         s,
         kit,
@@ -286,22 +290,32 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
             hidden.toggle(liquid);
             s.camera.set_hidden_liquids(hidden);
         },
-        |menu| theme_items(s, menu),
+        |mut menu| {
+            if narrow {
+                menu = menu.item(
+                    MenuItem::new(t!("view.grid.title"))
+                        .key("toggle-grid")
+                        .checked(s.grid)
+                        .close_on_select(false)
+                        .on_select(App::toggle_grid),
+                );
+            }
+            theme_items(s, menu)
+        },
     );
-    let width = cx.window_width();
     let rail = if show_rail(s, width) {
         stage_rail(s, cx, kit)
     } else {
         None
     };
-    let footer = viewport::Toolbar {
+    let footer = toolbar::Toolbar {
         camera: Some(&s.camera),
         loaded: true,
-        compact: width < if kit.touch_controls() { 520.0 } else { 400.0 },
-        grid: Some(s.grid),
+        compact: width < if kit.touch_controls() { 600.0 } else { 480.0 },
+        grid: (!narrow).then_some(s.grid),
         options,
-        textures: texture_menu(s, kit, layers),
-        shaders: None,
+        textures: texture_menu(s, kit, layers, narrow),
+        shaders: Some(shader_menu(s, kit, layers, narrow)),
     }
     .build(s, kit, layers);
     viewport::preview(
@@ -419,19 +433,24 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
     }
 }
 
-fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+fn pack_trigger(kit: &Kit, button: Button, narrow: bool) -> El {
+    let mut button = button
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small);
+    if !narrow {
+        button = button.trailing(icon(kit.glyph.chevron_up, 12.0).color(kit.c.icon_muted));
+    }
+    button.build(kit).px(6.0)
+}
+
+fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> El {
     let title = t!("view.textures.title");
     let pack_name = s.pack_name();
-    let trigger = Button::new(title)
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .trailing(icon(kit.glyph.chevron_up, 12.0).color(kit.c.icon_muted))
+    let button = Button::new(title)
         .help(t!("view.textures.choose"))
         .expanded(s.texture_menu.is_open())
-        .pressed(pack_name.is_some())
-        .build(kit)
-        .px(6.0)
-        .key("toggle-textures");
+        .pressed(pack_name.is_some());
+    let trigger = pack_trigger(kit, button, narrow).key("toggle-textures");
     let mut menu = Menu::new("texture-picker")
         .label(title)
         .placement(Placement::TopEnd)
@@ -458,6 +477,106 @@ fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     menu.build(kit, layers)
 }
 
+fn disabled_shader_options(shader: &Compiled) -> String {
+    let separator = if crate::i18n::is_chinese() {
+        "、"
+    } else {
+        ", "
+    };
+    let mut options = String::new();
+    for key in &shader.disabled {
+        if !options.is_empty() {
+            options.push_str(separator);
+        }
+        let name = label(&shader.options, "option", key);
+        let name = name.trim();
+        options.push_str(name);
+        if name != key {
+            options.push_str(" (");
+            options.push_str(key);
+            options.push(')');
+        }
+    }
+    t!("web.shaders.disabled", options = options)
+}
+
+fn shader_menu(s: &App, kit: &Kit, layers: &mut Vec<El>, narrow: bool) -> toolbar::ShaderControls {
+    let title = t!("view.shaders.title");
+    let active = s.active_shader();
+    let pending = s.shader_pending();
+    let can_start = s.can_start_shader();
+    let button = Button::new(title)
+        .help(t!("view.shaders.choose"))
+        .disabled(!pending && !can_start)
+        .expanded(s.shader_menu.is_open())
+        .pressed(s.shader_drawing());
+    let trigger = pack_trigger(kit, button, narrow).key("toggle-shaders");
+    let mut menu = Menu::new("shader-picker")
+        .label(title)
+        .placement(Placement::TopEnd)
+        .boundary(viewport::VIEWPORT)
+        .max_width(288.0)
+        .trigger(trigger)
+        .open_state(&s.shader_menu, |s: &mut App| &mut s.shader_menu);
+    if s.shader_menu.is_open() {
+        if pending {
+            menu = menu.item(
+                MenuItem::new(t!("view.loading.cancel"))
+                    .key("cancel-shader")
+                    .on_select(App::cancel_shader),
+            );
+        } else {
+            menu = menu.item(
+                MenuItem::new(t!("web.shaders.open"))
+                    .key("open-shader")
+                    .icon(Icon::OpenFiles.glyph())
+                    .aria_disabled(!can_start)
+                    .on_select(|s: &mut App| {
+                        if s.can_start_shader()
+                            && let Err(error) = io::pick_shader()
+                        {
+                            s.show_error(error, false);
+                        }
+                    }),
+            );
+            if let Some(shader) = active {
+                menu = menu.item(
+                    MenuItem::new(t!("web.shaders.remove"))
+                        .key("remove-shader")
+                        .description(shader.file.name())
+                        .aria_disabled(!can_start)
+                        .on_select(App::clear_shader),
+                );
+                if !shader.disabled.is_empty() {
+                    menu = menu.separator().custom(
+                        col()
+                            .key("shader-limits")
+                            .px(12.0)
+                            .py(6.0)
+                            .gap(4.0)
+                            .child(
+                                text(disabled_shader_options(shader))
+                                    .font(kit.ty.ui_medium)
+                                    .color(kit.c.text_base)
+                                    .wrap(),
+                            )
+                            .child(
+                                text(t!("web.shaders.storage_limit"))
+                                    .font(kit.ty.ui)
+                                    .color(kit.c.text_muted)
+                                    .wrap(),
+                            ),
+                    );
+                }
+            }
+        }
+    }
+    toolbar::ShaderControls {
+        control: menu.build(kit, layers),
+        active: active.is_some(),
+    }
+}
+
 fn theme_items(s: &App, mut menu: Menu) -> Menu {
     menu = menu
         .separator()
@@ -475,6 +594,19 @@ fn theme_items(s: &App, mut menu: Menu) -> Menu {
         );
     }
     menu
+}
+
+fn shader_warning(shader: &Compiled, width: f32) -> Option<Toast> {
+    if shader.disabled.is_empty() || shader.warning_dismissed {
+        return None;
+    }
+    Some(
+        Toast::new("shader-limits", disabled_shader_options(shader))
+            .description(t!("web.shaders.storage_limit"))
+            .width(width)
+            .wrap_title(true)
+            .on_close(App::dismiss_shader_warning),
+    )
 }
 
 fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
@@ -496,13 +628,13 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
             .wrap_title(true)
     };
     let spinner = || Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit);
-    if let Some((received, total)) = s.download {
-        let mut toast = Toast::new("pack-download", t!("web.download.title"))
+    let download = |key: &str, title: &str, received: u64, total: Option<u64>| {
+        let toast = Toast::new(key, title)
             .width(width)
             .wrap_title(true)
             .lead(spinner());
         let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
-        toast = match total.filter(|&size| size > 0 && size >= received) {
+        match total.filter(|&size| size > 0 && size >= received) {
             Some(size) => toast
                 .description(t!(
                     "web.download.progress",
@@ -515,8 +647,15 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
                 received = format_args!("{:.1}", mib(received))
             )),
             None => toast,
-        };
-        region = region.toast(entry(toast));
+        }
+    };
+    if let Some((received, total)) = s.download {
+        region = region.toast(entry(download(
+            "pack-download",
+            t!("web.download.title"),
+            received,
+            total,
+        )));
     } else if let Some(message) = &s.download_error {
         region = region.toast(entry(
             alert("pack-download-error", message)
@@ -526,7 +665,26 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
                 }),
         ));
     }
-    if s.loading || s.capturing {
+    if s.shader_pending() {
+        let toast = match s.shaders.progress() {
+            Some((received, total)) => download(
+                "shader-download",
+                t!("web.shaders.download"),
+                received,
+                Some(total),
+            ),
+            None => Toast::new("shader-loading", t!("view.shaders.loading"))
+                .width(width)
+                .wrap_title(true)
+                .lead(spinner()),
+        };
+        region = region.toast(entry(toast.action(
+            kit,
+            t!("view.loading.cancel"),
+            false,
+            |s: &mut App, _| s.cancel_shader(),
+        )));
+    } else if s.loading || s.capturing {
         let status = if s.capturing {
             t!("web.preparing_png")
         } else if s.applying_textures() {
@@ -537,6 +695,13 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
         region = region.toast(entry(
             Toast::new("busy", status).width(width).lead(spinner()),
         ));
+    } else if !s.has_notice()
+        && !s.spectator
+        && !s.shader_menu.is_open()
+        && let Some(shader) = s.active_shader()
+        && let Some(toast) = shader_warning(shader, width)
+    {
+        region = region.toast(entry(toast));
     }
     if let Some(notice) = &s.notice {
         let toast = match notice {
@@ -554,6 +719,8 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
             }
         };
         region = region.toast(entry(toast.on_close(App::dismiss)));
+    } else if let Some(message) = &s.shader_size_warning {
+        region = region.toast(entry(alert("notice", message).on_close(App::dismiss)));
     }
     region.build(kit).instant_changes()
 }

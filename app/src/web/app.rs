@@ -5,13 +5,15 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use litematica_preview_core::{MeshBatch, PreviewInfo};
+use litematica_shaderpack::{options::Values, source::World};
 use rune::{AppHandle, Key, KeyEvent, Tx, Waker, wgpu};
 use rune_kit::MenuState;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::Blob;
+use web_sys::{Blob, File};
 
 use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
@@ -19,11 +21,13 @@ use crate::layer_rail::RailInput;
 use crate::materials::Materials;
 use crate::preferences::{Action, Preferences, Theme};
 use crate::render::camera::Camera;
-use crate::render::context::{LiveScene, RenderError};
+use crate::render::context::LiveScene;
 use crate::resources::Demo;
 use crate::section::{Bounds, LayerRange, Mode, Rail};
 use crate::view;
-use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
+use crate::viewport::flight::FlightKey;
+use crate::viewport::{self, Viewport};
+use crate::web::shaders::{Compiled, ShaderCompiler};
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
 
@@ -53,6 +57,7 @@ pub(crate) fn run() -> Result<(), String> {
             }
         })
         .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
+        .gpu_limits(crate::compositor::shader_limits)
         .compositor(ViewerCompositor::default());
     HANDLE
         .with(|slot| slot.set(app.handle()))
@@ -70,14 +75,23 @@ fn update(f: impl FnOnce(&mut App) + Send + 'static) {
 }
 
 pub(crate) fn open_file(name: String, bytes: Blob) {
-    let id = io::stash_file(&name, bytes);
+    let take = io::stash_file(&name, bytes);
     update(move |s| {
-        if let Some(bytes) = io::take_file(id) {
+        if let Some(bytes) = take() {
             s.open_file(LocalFile {
                 name,
                 bytes,
                 demo: None,
             });
+        }
+    });
+}
+
+pub(crate) fn open_shader(file: File) {
+    let take = io::stash_shader(file);
+    update(move |s| {
+        if let Some(file) = take() {
+            s.start_shader(file, Values::default());
         }
     });
 }
@@ -120,6 +134,8 @@ pub(crate) struct GpuResources {
     factory: LiveScene,
     displayed: Option<LiveScene>,
     building: Option<LiveScene>,
+    validating: Option<Validation>,
+    poll_pack: bool,
     size: Option<(u32, u32)>,
 }
 
@@ -130,12 +146,12 @@ impl GpuResources {
         self.building = Some(scene);
     }
 
-    fn attach(&mut self, batch: &MeshBatch) -> Result<(), RenderError> {
+    fn attach(&mut self, batch: &MeshBatch) -> Result<(), String> {
         if self.building.is_none() {
             self.prepare(batch.info.min, batch.info.max);
         }
         let scene = self.building.as_mut().unwrap();
-        scene.attach_web(batch)
+        scene.attach_web(batch).map_err(|error| error.to_string())
     }
 }
 
@@ -168,6 +184,39 @@ enum Presentation {
     Textures,
 }
 
+struct Completion {
+    info: PreviewInfo,
+    bounds: Bounds,
+    textured: bool,
+}
+
+enum Validation {
+    Uploads(Completion),
+    Frame(Completion),
+}
+
+enum Change<T> {
+    Apply(T),
+    Clear,
+}
+
+impl<T> Change<T> {
+    fn candidate<'a>(change: Option<&'a Self>, active: Option<&'a T>) -> Option<&'a T> {
+        match change {
+            Some(Self::Apply(selection)) => Some(selection),
+            Some(Self::Clear) => None,
+            None => active,
+        }
+    }
+
+    fn selection(self) -> Option<T> {
+        match self {
+            Self::Apply(selection) => Some(selection),
+            Self::Clear => None,
+        }
+    }
+}
+
 // While a replacement streams, the committed file and GPU scene stay in
 // active and displayed. Only the interactive view needs to move aside.
 struct PreviousView {
@@ -191,6 +240,8 @@ pub(crate) struct App {
     pub(crate) camera_menu: MenuState,
     pub(crate) view_menu: MenuState,
     pub(crate) texture_menu: MenuState,
+    pub(crate) shader_menu: MenuState,
+    pub(crate) shaders: ShaderCompiler,
     pub(crate) dropping: bool,
     pub(crate) info: Option<PreviewInfo>,
     pub(crate) materials: Materials,
@@ -200,18 +251,26 @@ pub(crate) struct App {
     pub(crate) movement: HashSet<(Action, FlightKey)>,
     pub(crate) last_poll: Option<f64>,
     pub(crate) loading: bool,
+    defer_uploads: bool,
     pub(crate) download: Option<(u64, Option<u64>)>,
     pub(crate) download_error: Option<String>,
     pub(crate) notice: Option<Notice>,
+    pub(crate) shader_size_warning: Option<String>,
     pub(crate) capturing: bool,
     pub(crate) gpu: GpuSlot,
     loader: Loader,
+    wake: Option<Waker>,
+    active_shader: Option<Box<Compiled>>,
+    queued_shader: Option<Box<Compiled>>,
+    staged_shader: Option<Box<Compiled>>,
+    restoring_shader: bool,
+    replayed_shader: bool,
     active: Option<LocalFile>,
     pending: Option<LocalFile>,
     previous_view: Option<PreviousView>,
     retry_file: Option<LocalFile>,
     overlay: Option<LocalFile>,
-    pending_overlay: Option<LocalFile>,
+    pending_overlay: Option<Change<LocalFile>>,
     presentation: Presentation,
     bounds: Option<Bounds>,
     drag_previous: [f32; 2],
@@ -235,6 +294,8 @@ impl App {
             camera_menu: MenuState::new(),
             view_menu: MenuState::new(),
             texture_menu: MenuState::new(),
+            shader_menu: MenuState::new(),
+            shaders: ShaderCompiler::default(),
             dropping: false,
             info: None,
             materials: Materials::default(),
@@ -244,12 +305,20 @@ impl App {
             movement: HashSet::new(),
             last_poll: None,
             loading: false,
+            defer_uploads: false,
             download: None,
             download_error: None,
             notice: None,
+            shader_size_warning: None,
             capturing: false,
             gpu: GpuSlot::default(),
             loader: Loader::new(),
+            wake: None,
+            active_shader: None,
+            queued_shader: None,
+            staged_shader: None,
+            restoring_shader: false,
+            replayed_shader: false,
             active: None,
             pending: None,
             previous_view: None,
@@ -264,6 +333,8 @@ impl App {
     }
 
     fn setup(&mut self, wake: Waker) {
+        self.wake = Some(wake.clone());
+        self.shaders.set_waker(wake.clone());
         self.loader.set_waker(wake);
         self.retry_download();
     }
@@ -298,15 +369,60 @@ impl App {
     }
 
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // Device limits affect compilation. Retain only the latest ZIP and requested settings.
+        let pending = self.shaders.cancel();
+        // Rune releases the GPU slot before restoring the device, even during validation.
+        let exposed = pending.is_none()
+            && self.queued_shader.is_none()
+            && (self.staged_shader.is_some()
+                || self.active_shader.is_some()
+                    && self.previous_view.is_none()
+                    && !self.camera.is_orthographic()
+                    && self.shader_size_warning.is_none());
+        let active = self.active_shader.take();
+        let candidate = self.queued_shader.take().or(self.staged_shader.take());
+        let replay = if pending.is_some() {
+            pending
+        } else {
+            let selection = if candidate.is_some() {
+                candidate
+            } else if self.pending.is_some() && !self.restoring_shader {
+                None
+            } else {
+                self.restoring_shader = active.is_some();
+                active
+            };
+            selection.map(|shader| (shader.file, shader.values))
+        };
+        let replay = if exposed && self.replayed_shader {
+            self.restoring_shader = false;
+            self.show_error(t!("web.shaders.device_lost").into(), false);
+            None
+        } else {
+            self.replayed_shader |= exposed;
+            replay
+        };
+        self.shader_size_warning = None;
+        self.shaders
+            .set_workgroup_limit(device.limits().max_compute_workgroup_storage_size);
         self.gpu.replace(Some(GpuResources {
             factory: LiveScene::new(device, queue),
             displayed: None,
             building: None,
+            validating: None,
+            poll_pack: false,
             size: None,
         }));
         if self.active.is_some() {
             self.presentation = Presentation::Interrupted;
         }
+        if let Some((file, values)) = replay
+            && let Err(message) = self.shaders.start(file, values)
+        {
+            self.restoring_shader = false;
+            self.show_error(message, false);
+        }
+        // Commit a usable unshaded scene before attempting the device-specific candidate.
         self.rebuild();
     }
 
@@ -334,24 +450,44 @@ impl App {
     fn open_file(&mut self, file: LocalFile) {
         self.dismiss();
         if io::is_pack(&file.name) {
-            self.pending_overlay = Some(file);
+            self.pending_overlay = Some(Change::Apply(file));
             if self.loader.has_textures() {
                 self.rebuild();
             } else {
                 self.retry_download();
             }
         } else {
-            self.pending = Some(file);
-            self.rebuild();
+            self.open_model(file);
         }
+        self.defer_uploads = self.loading;
+    }
+
+    fn open_model(&mut self, file: LocalFile) {
+        if self.restoring_shader {
+            // A second open can interrupt the remesh or a device-specific recompile.
+            io::cancel_shader();
+        } else {
+            self.reset_shader_request();
+            self.restoring_shader = self.active_shader.is_some();
+        }
+        self.pending = Some(file);
+        self.rebuild();
     }
 
     pub(crate) fn home(&mut self) {
         io::cancel_open();
+        io::cancel_pack();
+        self.reset_shader_request();
+        self.shaders.shutdown();
+        if self.active.is_some() {
+            self.pending_overlay = None;
+        }
+        self.active_shader = None;
+        self.replayed_shader = false;
         self.loader.cancel();
         self.stop_flying();
         self.reset_camera();
-        self.close_menus();
+        self.close_view_menus();
         self.info = None;
         self.materials = Materials::default();
         self.active = None;
@@ -363,6 +499,8 @@ impl App {
         if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
             gpu.displayed = None;
             gpu.building = None;
+            gpu.validating = None;
+            gpu.poll_pack = false;
             gpu.factory.release_targets();
         }
         if let Some(root) = document_root() {
@@ -385,19 +523,155 @@ impl App {
     }
 
     pub(crate) fn pack_name(&self) -> Option<&str> {
-        self.pending_overlay
-            .as_ref()
-            .or(self.overlay.as_ref())
+        Change::candidate(self.pending_overlay.as_ref(), self.overlay.as_ref())
             .map(|pack| pack.name.as_str())
     }
 
     pub(crate) fn clear_pack(&mut self) {
         self.dismiss();
-        self.pending_overlay = None;
-        self.overlay = None;
-        if self.loader.has_textures() {
+        if self.active.is_none() && self.pending.is_none() {
+            self.pending_overlay = None;
+            self.overlay = None;
+        } else {
+            self.pending_overlay = Some(Change::Clear);
             self.rebuild();
         }
+    }
+
+    pub(crate) fn active_shader(&self) -> Option<&Compiled> {
+        self.active_shader.as_deref()
+    }
+
+    pub(crate) fn dismiss_shader_warning(&mut self) {
+        if let Some(shader) = &mut self.active_shader {
+            shader.warning_dismissed = true;
+        }
+    }
+
+    pub(crate) fn can_start_shader(&self) -> bool {
+        self.active.is_some()
+            && self.pending.is_none()
+            && self.presentation != Presentation::Interrupted
+            && self.gpu.borrow().is_some()
+    }
+
+    pub(crate) fn shader_pending(&self) -> bool {
+        self.shaders.busy()
+            || self.queued_shader.is_some()
+            || self.staged_shader.is_some()
+            || self.pending.is_some() && self.restoring_shader
+    }
+
+    pub(crate) fn shader_drawing(&self) -> bool {
+        self.active_shader.is_some()
+            && !self.camera.is_orthographic()
+            && self.previous_view.is_none()
+            && self.gpu.borrow().as_ref().is_some_and(|gpu| {
+                gpu.validating.is_none()
+                    && gpu
+                        .displayed
+                        .as_ref()
+                        .is_some_and(LiveScene::pack_validated)
+            })
+    }
+
+    pub(crate) fn start_shader(&mut self, file: File, values: Values) {
+        if !self.can_start_shader() {
+            return;
+        }
+        self.cancel_shader();
+        self.replayed_shader = false;
+        self.dismiss();
+        if !self.loader.has_textures() {
+            self.retry_download();
+            if self.download_error.is_some() {
+                return;
+            }
+        }
+        if let Err(message) = self.shaders.start(file, values) {
+            self.show_error(message, false);
+        }
+    }
+
+    fn reset_shader_request(&mut self) {
+        io::cancel_shader();
+        let _ = self.shaders.cancel();
+        self.restoring_shader = false;
+        self.queued_shader = None;
+        self.staged_shader = None;
+    }
+
+    pub(crate) fn cancel_shader(&mut self) {
+        let pending = self.shader_pending();
+        let building = self.staged_shader.is_some();
+        self.reset_shader_request();
+        if building {
+            self.loader.cancel();
+            self.discard_build();
+            self.loading = false;
+        }
+        if pending {
+            self.release_unused_shader();
+            self.upgrade();
+            self.request_materials();
+        }
+    }
+
+    pub(crate) fn clear_shader(&mut self) {
+        if self.pending.is_some() {
+            self.cancel_shader();
+            return;
+        }
+        if !self.can_start_shader() {
+            return;
+        }
+        self.cancel_shader();
+        self.dismiss();
+        self.shaders.shutdown();
+        self.replayed_shader = false;
+        self.active_shader = None;
+        self.release_unused_shader();
+        self.rebuild();
+    }
+
+    fn release_unused_shader(&mut self) {
+        if self.active_shader.is_none()
+            && self.queued_shader.is_none()
+            && self.staged_shader.is_none()
+            && let Some(gpu) = self.gpu.borrow_mut().as_mut()
+        {
+            if let Some(scene) = &mut gpu.displayed {
+                scene.set_shader_pack(None, World::Overworld, 720.0);
+            }
+            gpu.poll_pack = false;
+            self.shader_size_warning = None;
+        }
+    }
+
+    fn begin_shader_change(&mut self) {
+        // Independent model and texture transactions must finish before a cancellable remesh.
+        if self.loading
+            || self.active.is_none()
+            || matches!(
+                self.presentation,
+                Presentation::Interrupted | Presentation::FirstFrame { .. }
+            )
+            || self.queued_shader.is_none()
+            || !self.loader.has_textures()
+        {
+            return;
+        }
+        self.staged_shader = self.queued_shader.take();
+        self.build();
+    }
+
+    fn build_shader(&self) -> Option<&Compiled> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.staged_shader
+            .as_deref()
+            .or(self.active_shader.as_deref())
     }
 
     pub(crate) fn dismiss_download_error(&mut self) {
@@ -418,19 +692,35 @@ impl App {
     }
 
     pub(crate) fn retry(&mut self) {
-        self.pending = self.retry_file.take();
+        let file = self.retry_file.take();
         self.dismiss();
-        self.rebuild();
+        if let Some(file) = file {
+            self.open_model(file);
+        } else {
+            self.rebuild();
+        }
     }
 
     fn upgrade(&mut self) {
-        if self.presentation == Presentation::Colors && !self.loading && self.loader.has_textures()
+        self.begin_shader_change();
+        if self.presentation == Presentation::Colors
+            && !self.loading
+            && self.queued_shader.is_none()
+            && self.staged_shader.is_none()
+            && self.loader.has_textures()
         {
             self.rebuild();
         }
     }
 
     fn rebuild(&mut self) {
+        if let Some(change) = self.staged_shader.take() {
+            self.queued_shader = Some(change);
+        }
+        self.build();
+    }
+
+    fn build(&mut self) {
         self.discard_build();
         let file = self.pending.as_ref().or(self.active.as_ref());
         let Some(file) = file else { return };
@@ -445,15 +735,15 @@ impl App {
             self.loader.cancel();
             return;
         };
-        let overlay = self
-            .pending_overlay
-            .as_ref()
-            .or(self.overlay.as_ref())
-            .map(|pack| &pack.bytes);
-        if let Err(error) =
-            self.loader
-                .build(&file.bytes, self.pending.is_some(), overlay, max_side)
-        {
+        let overlay = Change::candidate(self.pending_overlay.as_ref(), self.overlay.as_ref());
+        let shader = self.build_shader().map(|shader| Arc::clone(&shader.pack));
+        if let Err(error) = self.loader.build(
+            &file.bytes,
+            self.pending.is_some(),
+            overlay.map(|pack| &pack.bytes),
+            max_side,
+            shader.as_deref(),
+        ) {
             self.fail(Failure::Worker, error);
         }
     }
@@ -461,9 +751,10 @@ impl App {
     fn discard_build(&mut self) {
         if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
             gpu.building = None;
+            gpu.validating = None;
         }
         if let Some(view) = self.previous_view.take() {
-            self.close_menus();
+            self.close_view_menus();
             self.stop_flying();
             self.rail_input.reset();
             self.camera = view.camera;
@@ -474,8 +765,13 @@ impl App {
         }
     }
 
+    pub(crate) fn has_notice(&self) -> bool {
+        self.notice.is_some() || self.shader_size_warning.is_some()
+    }
+
     pub(crate) fn dismiss(&mut self) {
         self.notice = None;
+        self.shader_size_warning = None;
         self.retry_file = None;
     }
 
@@ -496,32 +792,56 @@ impl App {
         self.loader.cancel();
         self.discard_build();
         self.loading = false;
-        let recover = if kind == Failure::Vanilla {
-            self.materials.interrupt();
-            self.download_error = Some(message);
-            true
-        } else if kind == Failure::Overlay {
-            if self.pending_overlay.take().is_none() {
-                self.overlay = None;
+        let recover = match kind {
+            Failure::Vanilla => {
+                self.materials.interrupt();
+                self.download_error = Some(message);
+                true
             }
-            self.show_error(message, false);
-            true
-        } else {
-            let failed = self.pending.take();
-            let replacing = failed.is_some() && self.active.is_some();
-            if kind == Failure::Worker {
-                self.retry_file = failed;
+            // A shaded remesh can overflow an atlas that fits the same overlay unshaded.
+            Failure::Overlay if self.pending_overlay.is_some() || self.staged_shader.is_none() => {
+                if self.pending_overlay.take().is_none() {
+                    self.pending_overlay = Some(Change::Clear);
+                }
+                self.show_error(message, false);
+                true
             }
-            self.show_error(message, kind == Failure::Worker);
-            replacing
+            Failure::Model | Failure::Worker | Failure::Overlay => {
+                let replacing = self.pending.is_some();
+                let shader_change = !replacing && self.staged_shader.take().is_some();
+                let overlay_change =
+                    !replacing && !shader_change && self.pending_overlay.take().is_some();
+                let retry = kind == Failure::Worker && !shader_change && !overlay_change;
+                if replacing {
+                    io::cancel_shader();
+                    let failed = self.pending.take();
+                    if retry {
+                        self.retry_file = failed;
+                    }
+                }
+                if shader_change || replacing && self.active_shader.is_some() {
+                    self.restoring_shader = false;
+                }
+                self.show_error(message, retry);
+                replacing && self.active.is_some() || shader_change || overlay_change
+            }
         };
         if recover {
-            if self.pending.is_some() || self.presentation == Presentation::Interrupted {
+            if self.pending.is_some()
+                || self.presentation == Presentation::Interrupted
+                || self.pending_overlay.is_some() && self.loader.has_textures()
+            {
                 self.rebuild();
             } else {
+                if let Some(shader) = self.staged_shader.take() {
+                    self.queued_shader = Some(shader);
+                }
                 self.upgrade();
             }
+        } else if self.presentation == Presentation::Interrupted {
+            self.reset_shader_request();
         }
+        self.release_unused_shader();
         self.request_materials();
     }
 
@@ -562,6 +882,91 @@ impl App {
         if self.gpu.borrow().is_none() {
             return changed;
         }
+        // Give the loading indicator and camera one turn before draining worker replies.
+        if std::mem::take(&mut self.defer_uploads) {
+            tx.wake_after(Duration::ZERO);
+            return true;
+        }
+        if self.shaders.busy() {
+            if let Some(result) = self.shaders.poll() {
+                match result {
+                    Ok(shader) => self.queued_shader = Some(Box::new(shader)),
+                    Err(message) => {
+                        self.restoring_shader = false;
+                        self.show_error(message, false);
+                        self.upgrade();
+                    }
+                }
+            }
+            changed = true;
+        }
+        changed |= self.poll_shader_frame(dt as f32, tx);
+        changed |= self.poll_loader(tx);
+        self.begin_shader_change();
+        changed
+    }
+
+    fn poll_shader_frame(&mut self, dt: f32, tx: &mut Tx) -> bool {
+        let mut slot = self.gpu.borrow_mut();
+        let gpu = slot.as_mut().unwrap();
+        let uploading = matches!(gpu.validating, Some(Validation::Uploads(_)));
+        let validating = gpu.validating.is_some();
+        if !validating && self.active_shader.is_none() {
+            return false;
+        }
+        let scene = if validating {
+            gpu.building.as_mut()
+        } else {
+            gpu.displayed.as_mut()
+        };
+        let Some(scene) = scene else { return false };
+        scene.advance_pack(dt);
+        if !uploading && !gpu.poll_pack {
+            return false;
+        }
+        if let Some(message) = scene.pack_error().map(str::to_owned) {
+            gpu.poll_pack = false;
+            if validating {
+                drop(slot);
+                self.fail(Failure::Model, message);
+            } else {
+                scene.set_shader_pack(None, World::Overworld, 720.0);
+                drop(slot);
+                self.active_shader = None;
+                self.shader_size_warning = None;
+                self.show_error(message, false);
+                if self.loading && self.pending.is_none() && self.staged_shader.is_none() {
+                    self.rebuild();
+                }
+            }
+            return true;
+        }
+        if scene.pack_pending() {
+            tx.wake_after(FRAME);
+            return false;
+        }
+        gpu.poll_pack = false;
+        match gpu.validating.take() {
+            Some(Validation::Uploads(completion)) => {
+                drop(slot);
+                self.validate_shader(completion);
+            }
+            Some(Validation::Frame(completion)) => {
+                let valid = scene.pack_validated() || scene.pack_size_error().is_some();
+                drop(slot);
+                if valid {
+                    self.commit_scene(completion);
+                } else {
+                    self.fail(Failure::Model, t!("web_worker.response_failed").into());
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    fn poll_loader(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
         // Bound upload work per turn so orbiting the previous scene stays responsive.
         let mut uploaded = 0;
         let mut batches = 0;
@@ -572,16 +977,44 @@ impl App {
                     ..
                 } => self.gpu.borrow_mut().as_mut().unwrap().prepare(min, max),
                 Event::Mesh {
+                    data: wire::Event::Resources(resources),
+                    ..
+                } => {
+                    self.upload_resource(tx, |scene| {
+                        scene.set_resource_pack(resources.into_pack()?);
+                        Ok(())
+                    });
+                    return true;
+                }
+                Event::Mesh {
+                    data: wire::Event::Materials(maps),
+                    ..
+                } => {
+                    self.upload_resource(tx, |scene| {
+                        scene
+                            .upload_materials(&maps)
+                            .map_err(|error| error.to_string())
+                    });
+                    return true;
+                }
+                Event::Mesh {
                     data: wire::Event::Batch(batch),
                     ..
                 } => {
                     let was_home = self.info.is_none();
-                    if let Err(error) = self.attach(&batch) {
-                        self.fail(Failure::Model, error.to_string());
-                        return true;
-                    }
-                    if was_home && self.info.is_some() {
-                        tx.animated();
+                    match self.attach(&batch) {
+                        Err(error) => {
+                            self.fail(Failure::Model, error);
+                            return true;
+                        }
+                        Ok(true) => {
+                            if was_home {
+                                tx.animated();
+                            }
+                            tx.wake_after(Duration::ZERO);
+                            return true;
+                        }
+                        Ok(false) => {}
                     }
                     changed = true;
                     uploaded += batch.geometry.len();
@@ -628,6 +1061,7 @@ impl App {
                 }
                 Event::DownloadFailed(message) => {
                     self.set_download(None);
+                    self.cancel_shader();
                     self.download_error = Some(message);
                     changed = true;
                 }
@@ -640,52 +1074,151 @@ impl App {
         changed
     }
 
-    fn attach(&mut self, batch: &MeshBatch) -> Result<(), RenderError> {
+    fn upload_resource(
+        &mut self,
+        tx: &mut Tx,
+        upload: impl FnOnce(&mut LiveScene) -> Result<(), String>,
+    ) {
+        let result = self
+            .gpu
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .building
+            .as_mut()
+            .ok_or_else(|| t!("capture.batch_before_load").to_owned())
+            .and_then(upload);
+        if let Err(error) = result {
+            self.fail(Failure::Model, error);
+        } else {
+            tx.wake_after(Duration::ZERO);
+        }
+    }
+
+    /// Returns true for the first frame that can be orbited.
+    fn attach(&mut self, batch: &MeshBatch) -> Result<bool, String> {
         let mut slot = self.gpu.borrow_mut();
         let gpu = slot.as_mut().unwrap();
         gpu.attach(batch)?;
         if self.pending.is_some() && !batch.parts.is_empty() && self.previous_view.is_none() {
             let (min, max) = gpu.building.as_ref().unwrap().model_bounds().unwrap();
             drop(slot);
-            self.close_menus();
-            self.stop_flying();
-            self.rail_input.reset();
-            self.previous_view = Some(PreviousView {
-                camera: std::mem::take(&mut self.camera),
-                info: self.info.take(),
-                bounds: self.bounds.take(),
-                materials: std::mem::take(&mut self.materials),
-            });
-            self.camera
-                .set_orthographic(self.preferences.schematic_orthographic);
-            self.camera.set_grid(self.grid);
-            self.camera.set_model_bounds(min, max);
-            self.info = Some(PreviewInfo {
+            self.preview_model(PreviewInfo {
                 min,
                 max,
                 ..batch.info
             });
-        } else if self.previous_view.is_some()
+            return Ok(true);
+        }
+        if self.previous_view.is_some()
             && let Some(info) = &mut self.info
         {
             info.triangle_count += batch.info.triangle_count;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn preview_model(&mut self, info: PreviewInfo) {
+        self.close_view_menus();
+        self.stop_flying();
+        self.rail_input.reset();
+        self.previous_view = Some(PreviousView {
+            camera: std::mem::take(&mut self.camera),
+            info: self.info.take(),
+            bounds: self.bounds.take(),
+            materials: std::mem::take(&mut self.materials),
+        });
+        self.camera
+            .set_orthographic(self.preferences.schematic_orthographic);
+        self.camera.set_grid(self.grid);
+        self.camera.set_model_bounds(info.min, info.max);
+        self.info = Some(info);
     }
 
     fn finish(&mut self, info: PreviewInfo, bounds: Bounds, textured: bool) {
+        let mut slot = self.gpu.borrow_mut();
+        let gpu = slot.as_mut().unwrap();
+        let Some(scene) = gpu
+            .building
+            .as_mut()
+            .filter(|scene| scene.has_visible_batch())
+        else {
+            drop(slot);
+            self.fail(Failure::Model, t!("web.no_geometry").into());
+            return;
+        };
+        scene.finish(&info);
+        let completion = Completion {
+            info,
+            bounds,
+            textured,
+        };
+        if self.build_shader().is_some() || scene.pack_pending() || scene.pack_error().is_some() {
+            gpu.validating = Some(Validation::Uploads(completion));
+            gpu.poll_pack = false;
+            self.wake.as_ref().expect("viewer installed")();
+            return;
+        }
+        drop(slot);
+        self.commit_scene(completion);
+    }
+
+    fn validate_shader(&mut self, completion: Completion) {
+        let mut slot = self.gpu.borrow_mut();
+        let gpu = slot.as_mut().unwrap();
+        let scene = gpu.building.as_mut().unwrap();
+        if let Some(shader) = self.build_shader() {
+            scene.set_shader_pack(Some(Arc::clone(&shader.pack)), World::Overworld, 720.0);
+            if !self.camera.is_orthographic()
+                || self.staged_shader.is_some() && !self.restoring_shader
+            {
+                gpu.validating = Some(Validation::Frame(completion));
+                return;
+            }
+        }
+        drop(slot);
+        self.commit_scene(completion);
+    }
+
+    fn commit_scene(
+        &mut self,
+        Completion {
+            info,
+            bounds,
+            textured,
+        }: Completion,
+    ) {
         {
             let mut slot = self.gpu.borrow_mut();
             let gpu = slot.as_mut().unwrap();
-            let Some(mut scene) = gpu.building.take().filter(LiveScene::has_visible_batch) else {
-                drop(slot);
-                self.fail(Failure::Model, t!("web.no_geometry").into());
-                return;
-            };
-            scene.finish(&info);
-            gpu.displayed = Some(scene);
+            gpu.building
+                .as_mut()
+                .expect("completed scene")
+                .commit_shader();
+            gpu.displayed = gpu.building.take();
+            self.shader_size_warning = gpu
+                .displayed
+                .as_ref()
+                .and_then(LiveScene::pack_size_error)
+                .map(str::to_owned);
+            gpu.poll_pack = false;
+        }
+        if let Some(shader) = self.staged_shader.take() {
+            self.active_shader = Some(shader);
+            if !self.restoring_shader {
+                self.camera.set_orthographic(false);
+            }
+            self.restoring_shader = false;
         }
         if let Some(file) = self.pending.take() {
+            io::cancel_shader();
+            if let Some(shader) = self.active_shader.take() {
+                if self.restoring_shader {
+                    self.queued_shader = Some(shader);
+                } else {
+                    self.release_unused_shader();
+                }
+            }
             self.active = Some(file);
             self.previous_view = None;
         }
@@ -699,11 +1232,15 @@ impl App {
         self.apply_section(self.camera.section());
         self.info = Some(info);
         self.loading = false;
-        if textured && let Some(pack) = self.pending_overlay.take() {
-            self.overlay = Some(pack);
+        if (textured || matches!(self.pending_overlay, Some(Change::Clear)))
+            && let Some(change) = self.pending_overlay.take()
+        {
+            self.overlay = change.selection();
         }
         self.presentation = Presentation::FirstFrame { textured };
-        self.request_materials();
+        if self.queued_shader.is_none() {
+            self.request_materials();
+        }
     }
 
     pub(crate) fn render_preview(
@@ -715,17 +1252,46 @@ impl App {
     ) -> Option<(wgpu::TextureView, bool)> {
         let mut slot = self.gpu.borrow_mut();
         let gpu = slot.as_mut()?;
-        let scene = if self.previous_view.is_some() {
+        let validating = matches!(gpu.validating, Some(Validation::Frame(_)));
+        let scene = if self.previous_view.is_some() || validating {
             gpu.building.as_mut()
+        } else if self.build_shader().is_some() {
+            gpu.displayed.as_mut()
         } else {
             gpu.displayed.as_mut().or(gpu.building.as_mut())
         }?;
         self.camera.resize(width, height);
         gpu.size = Some(size);
-        match scene.encode(encoder, size, &self.camera) {
-            Ok(frame) => Some(frame),
+        let orthographic = validating && self.camera.is_orthographic();
+        if orthographic {
+            self.camera.set_orthographic(false);
+        }
+        let was_limited = scene.pack_size_error().is_some();
+        let rendered = scene.encode(encoder, size, &self.camera);
+        if orthographic {
+            self.camera.set_orthographic(true);
+        }
+        match rendered {
+            Ok(frame) => {
+                let limited = scene.pack_size_error().is_some();
+                if !validating && limited != was_limited {
+                    self.shader_size_warning = scene.pack_size_error().map(str::to_owned);
+                }
+                if !gpu.poll_pack
+                    && (validating
+                        || self.active_shader.is_some()
+                            && (limited != was_limited
+                                || scene.pack_pending()
+                                || !limited && scene.pack_settling()
+                                || scene.pack_error().is_some()))
+                {
+                    gpu.poll_pack = true;
+                    self.wake.as_ref().expect("viewer installed")();
+                }
+                Some(frame)
+            }
             Err(error) => {
-                if self.previous_view.is_some() {
+                if self.previous_view.is_some() || validating {
                     drop(slot);
                     self.fail(Failure::Model, error.to_string());
                     return None;
@@ -750,7 +1316,13 @@ impl App {
     }
 
     pub(crate) fn preview_drawn(&mut self) {
-        if self.previous_view.is_some() {
+        if self.previous_view.is_some()
+            || self
+                .gpu
+                .borrow()
+                .as_ref()
+                .is_some_and(|gpu| gpu.validating.is_some())
+        {
             return;
         }
         let Presentation::FirstFrame { textured } = self.presentation else {
@@ -764,8 +1336,8 @@ impl App {
         } else {
             Presentation::Colors
         };
-        if !textured && self.loader.has_textures() {
-            // Start the upgrade on the next UI turn, after the color frame was composed.
+        if self.queued_shader.is_some() || !textured && self.loader.has_textures() {
+            // Keep the first frame interactive before starting a second mesh pass.
             update(Self::upgrade);
         }
     }
@@ -774,11 +1346,12 @@ impl App {
         !self.capturing
             && !self.loading
             && self.previous_view.is_none()
-            && self
-                .gpu
-                .borrow()
-                .as_ref()
-                .is_some_and(|gpu| gpu.displayed.is_some())
+            && self.gpu.borrow().as_ref().is_some_and(|gpu| {
+                gpu.displayed.as_ref().is_some_and(|scene| {
+                    gpu.size
+                        .is_some_and(|size| scene.can_capture(size, &self.camera))
+                })
+            })
     }
 
     pub(crate) fn capture(&mut self) {
@@ -844,35 +1417,6 @@ impl App {
         self.camera.set_grid(self.grid);
     }
 
-    fn close_menus(&mut self) {
-        self.camera_menu.close();
-        self.view_menu.close();
-        self.texture_menu.close();
-        self.demo_menu.close();
-        self.language_menu.close();
-    }
-
-    pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
-        if self.spectator {
-            self.release_flight(tx);
-        } else if self.info.is_some() {
-            self.close_materials(tx);
-            self.camera.set_sensitivity(self.preferences.sensitivity);
-            self.camera.enter_flight(self.preferences.fov);
-            self.spectator = true;
-            self.close_menus();
-            tx.focus(VIEWPORT, false);
-        }
-    }
-
-    pub(crate) fn stop_flying(&mut self) {
-        if self.spectator {
-            self.camera.leave_flight(|_, _| None);
-            self.spectator = false;
-            self.movement.clear();
-        }
-    }
-
     fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.flight_key(event, tx) {
             return true;
@@ -889,7 +1433,7 @@ impl App {
             }
             return true;
         }
-        if matches!(event.key, Key::Escape) && self.notice.is_some() {
+        if matches!(event.key, Key::Escape) && self.has_notice() {
             self.dismiss();
             return true;
         }
@@ -898,6 +1442,26 @@ impl App {
 }
 
 impl Viewport for App {
+    fn flight_camera(&mut self) -> Option<&mut Camera> {
+        self.info.as_ref()?;
+        Some(&mut self.camera)
+    }
+
+    fn leave_flight(&mut self) {
+        self.camera.leave_flight(|_, _| None);
+    }
+
+    fn view_menus(&mut self) -> impl IntoIterator<Item = &mut MenuState> {
+        [
+            &mut self.camera_menu,
+            &mut self.view_menu,
+            &mut self.texture_menu,
+            &mut self.shader_menu,
+            &mut self.demo_menu,
+            &mut self.language_menu,
+        ]
+    }
+
     fn camera_mut(&mut self) -> Option<&mut Camera> {
         self.camera.has_bounds().then_some(&mut self.camera)
     }

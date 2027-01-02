@@ -162,7 +162,6 @@ impl Camera {
 
     /// Distance from `point` to the farthest model corner, or in worlds to the edge of the
     /// terrain in view. At least 1, even before any bounds are set.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reach_from(&self, point: Point) -> f32 {
         let reach = if let Some(radius) = self.ground_reach() {
             let focus = self.focus();
@@ -179,7 +178,6 @@ impl Camera {
         reach.max(1.0)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn aspect(&self) -> f32 {
         self.aspect
     }

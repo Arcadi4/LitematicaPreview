@@ -928,11 +928,11 @@ async function collections(page) {
   };
   const choose = async (name, count) => {
     await press("Switch preview");
-    const menu = viewer.getByRole("listbox");
-    const items = menu.getByRole("option");
+    const menu = viewer.getByRole("menu", { name: "Switch preview" });
+    const items = menu.getByRole("menuitemradio");
     await items.nth(count - 1).waitFor();
     assert.equal(await items.count(), count);
-    await click(menu.getByRole("option", { name }));
+    await click(menu.getByRole("menuitemradio", { name }));
   };
   const toggle = async () => {
     await press("View options");

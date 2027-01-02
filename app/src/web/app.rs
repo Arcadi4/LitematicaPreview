@@ -289,7 +289,7 @@ pub(crate) struct App {
     pub(crate) demo_menu: MenuState,
     pub(crate) language_menu: MenuState,
     pub(crate) theme_menu: MenuState,
-    pub(crate) picker: crate::web::picker::Picker,
+    pub(crate) collection_menu: MenuState,
     pub(crate) dimension_menu: MenuState,
     pub(crate) time_start: Option<u32>,
     pub(crate) export_menu: MenuState,
@@ -357,7 +357,7 @@ impl App {
             demo_menu: MenuState::new(),
             language_menu: MenuState::new(),
             theme_menu: MenuState::new(),
-            picker: Default::default(),
+            collection_menu: MenuState::new(),
             dimension_menu: MenuState::new(),
             time_start: None,
             export_menu: MenuState::new(),
@@ -523,7 +523,7 @@ impl App {
         match io::blob(demo.info().bytes) {
             Ok(bytes) => {
                 self.navigation = Default::default();
-                self.picker.close();
+                self.collection_menu.close();
                 self.dismiss();
                 self.open_model(LocalFile {
                     demo: Some(demo),
@@ -565,7 +565,7 @@ impl App {
         io::cancel_open();
         io::cancel_pack();
         self.close_modal();
-        self.picker.close();
+        self.collection_menu.close();
         self.navigation = Default::default();
         self.reset_capture();
         self.keep_shader_selection();
@@ -1697,6 +1697,7 @@ impl Viewport for App {
             &mut self.demo_menu,
             &mut self.language_menu,
             &mut self.theme_menu,
+            &mut self.collection_menu,
             &mut self.dimension_menu,
             &mut self.export_menu,
         ]

@@ -244,6 +244,7 @@ pub(crate) struct Navigation {
     target: Option<Selection>,
     read: Option<oneshot::Receiver<Result<LocalFile, String>>>,
     incomplete: bool,
+    pub(crate) page: Option<usize>,
     pub(super) window: Option<([f32; 3], u32)>,
     next_read: f64,
     pub(super) restored: bool,
@@ -302,7 +303,8 @@ impl App {
     pub(crate) fn cancel_open(&mut self) {
         io::cancel_open();
         if self.navigation.read.take().is_some() {
-            self.picker.close();
+            self.navigation.page = None;
+            self.collection_menu.close();
             self.navigation.incomplete = false;
             self.navigation.target = self.active.as_ref().and_then(|file| file.source.clone());
         }
@@ -310,7 +312,8 @@ impl App {
 
     fn navigate(&mut self, target: Selection) {
         self.dismiss();
-        self.picker.close();
+        self.navigation.page = None;
+        self.collection_menu.close();
         if self.pending.take().is_some() {
             self.loader.cancel();
             self.discard_build();
@@ -590,7 +593,8 @@ impl App {
         if grouped != enabled
             && let Some(target) = &self.navigation.target
         {
-            self.picker.close();
+            self.navigation.page = None;
+            self.collection_menu.close();
             let item = target.catalog.list.item(target.index, enabled);
             if item != target.item {
                 self.navigate(Selection {

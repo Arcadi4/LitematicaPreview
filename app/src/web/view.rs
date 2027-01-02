@@ -25,7 +25,7 @@ use crate::viewer_ui::{
 };
 use crate::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
 use crate::web::shaders::Compiled;
-use crate::web::{io, picker, settings};
+use crate::web::{io, settings};
 
 pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.reduced_motion.set(cx.is_reduced_motion());
@@ -87,6 +87,81 @@ fn pick_folder(s: &mut App) {
     if let Err(error) = io::pick_folder() {
         s.show_error(error, false);
     }
+}
+
+fn collection(s: &App, kit: &Kit, layers: &mut Vec<El>) -> Option<El> {
+    let (current, count) = s.position()?;
+    let title = t!("web.collection");
+    let position = format!("{} / {count}", current + 1);
+    let trigger = Button::new(&position)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(s.collection_menu.is_open())
+        .trailing(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted))
+        .help(title)
+        .build(kit)
+        .label(title)
+        .a11y_value(position);
+    let mut menu = Menu::new("collection")
+        .label(title)
+        .placement(Placement::BottomStart)
+        .max_width(320.0)
+        .trigger(trigger)
+        .open_state(&s.collection_menu, |s: &mut App| &mut s.collection_menu);
+    if s.collection_menu.is_open() {
+        const PAGE: usize = 64;
+        let page = s.navigation.page.unwrap_or(current / PAGE);
+        let start = page * PAGE;
+        let end = (start + PAGE).min(count);
+        let jump = |page: usize, glyph| {
+            MenuItem::new(format!(
+                "{} – {}",
+                1 + page * PAGE,
+                ((page + 1) * PAGE).min(count)
+            ))
+            .key(format!("page-{page}"))
+            .icon(glyph)
+            .close_on_select(false)
+            .on_select(move |s: &mut App| s.navigation.page = Some(page))
+        };
+        if page > 0 {
+            menu = menu.item(jump(page - 1, Icon::Back.glyph()));
+        }
+        if end < count {
+            menu = menu.item(jump(page + 1, Icon::Forward.glyph()));
+        }
+        for index in start..end {
+            let (name, path) = s.row_label(index);
+            let mut item = MenuItem::new(name)
+                .key(format!("entry-{index}"))
+                .radio(current == index)
+                .on_select(move |s: &mut App| s.select_row(index));
+            if !path.is_empty() {
+                item = item.description(path);
+            }
+            menu = menu.item(item);
+        }
+    }
+    let arrow = |glyph, action: Action, delta| {
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(action.title())
+            .help(action.title())
+            .shortcut(s.preferences.binding(action).label())
+            .on_press(move |s: &mut App| {
+                s.step_file(delta);
+            })
+            .build(kit)
+            .key(format!("step-{delta}"))
+    };
+    Some(
+        viewport_overlay(kit)
+            .key("navigation")
+            .child(arrow(Icon::Back.glyph(), Action::PreviousFile, -1))
+            .child(menu.build(kit, layers))
+            .child(arrow(Icon::Forward.glyph(), Action::NextFile, 1)),
+    )
 }
 
 fn appearance(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -246,7 +321,7 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .w_full()
         .items_center()
         .gap(12.0)
-        .children(picker::collection(s, kit, layers))
+        .children(collection(s, kit, layers))
         .children(s.pack_name().map(|name| {
             row()
                 .center_y()
@@ -380,45 +455,19 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
 }
 
 fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
-    let compact = width < 520.0;
-    let (glyph, label, help) = if compact {
-        (Icon::OpenFiles, t!("web.open_menu"), t!("web.open_menu"))
-    } else {
-        (
-            Icon::BoxMultiple,
-            t!("web.examples.title"),
-            t!("web.examples.open"),
-        )
-    };
-    let trigger = IconButton::new(glyph.glyph())
+    let trigger = IconButton::new(Icon::BoxMultiple.glyph())
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .label(label)
-        .help(help)
+        .label(t!("web.examples.title"))
+        .help(t!("web.examples.open"))
         .expanded(s.demo_menu.is_open())
         .build(kit);
     let mut demos = Menu::new("examples")
-        .label(label)
+        .label(t!("web.examples.title"))
         .placement(Placement::BottomStart)
         .trigger(trigger)
         .open_state(&s.demo_menu, |s: &mut App| &mut s.demo_menu);
     if s.demo_menu.is_open() {
-        if compact {
-            demos = demos
-                .item(
-                    MenuItem::new(t!("web.open"))
-                        .key("open-file")
-                        .icon(Icon::OpenFiles.glyph())
-                        .on_select(pick(false)),
-                )
-                .item(
-                    MenuItem::new(t!("view.welcome.open_folder"))
-                        .key("open-folder")
-                        .icon(Icon::OpenFolder.glyph())
-                        .on_select(pick_folder),
-                )
-                .separator();
-        }
         for demo in Demo::ALL {
             let info = demo.info();
             demos = demos.item(
@@ -442,7 +491,7 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("home"),
         )
-        .children((!compact).then(|| {
+        .child(
             IconButton::new(Icon::OpenFiles.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -450,9 +499,9 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .help(t!("web.open_help"))
                 .on_press(pick(false))
                 .build(kit)
-                .key("open-file")
-        }))
-        .children((!compact).then(|| {
+                .key("open-file"),
+        )
+        .children((width >= 520.0).then(|| {
             IconButton::new(Icon::OpenFolder.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -462,7 +511,7 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("open-folder")
         }))
-        .child(demos.build(kit, layers));
+        .children((width >= 440.0).then(|| demos.build(kit, layers)));
     let info = s.info.as_ref().expect("preview is open");
     let metadata = if s.is_world() && width < 480.0 {
         viewport_overlay(kit).shrink().min_w(0.0).child(
@@ -494,7 +543,7 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
             layers,
             width < 480.0 || kit.touch_controls(),
         ));
-    let navigation = picker::collection(s, kit, layers);
+    let navigation = collection(s, kit, layers);
     let actions = row().w_full().center_y().gap(6.0).child(files);
     let spacer = el().grow(1.0).inert();
     if separate_dimension || navigation.is_some() && width < 800.0 {

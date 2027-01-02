@@ -406,7 +406,11 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   assert.equal(await warning.count(), 0, "fallback reset the dismissed resolution warning");
   assert.deepEqual(await save(), scaled);
   const small = { width: 480, height: 330 };
-  await shrink(small);
+  // Rune lays out the toolbar before the resized frame invalidates capture.
+  await Promise.all([
+    viewer.getByRole("button", { name: "Save PNG", disabled: true }).waitFor(),
+    shrink(small),
+  ]);
   assert.deepEqual(await save(), small, "shader did not return to native resolution");
   await page.setViewportSize(original);
   await warning.waitFor({ state: "attached" });

@@ -10,13 +10,13 @@ use litematica_preview_core::{
     CapRange, CutGroup, CutSide, Liquid, MaterialMaps, MeshBatch, MeshPart, PartClass, PreviewInfo,
     ShadedCaps, Texture,
 };
+use litematica_viewer::Details;
 use nucleation::meshing::ResourcePackSource;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wasm_bindgen::JsValue;
 
 use crate::formats::decode_limits;
-use crate::information::Details;
-use crate::material_assets::THUMBNAIL_BYTES;
+use crate::ui::material_assets::THUMBNAIL_BYTES;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Shader<I> {

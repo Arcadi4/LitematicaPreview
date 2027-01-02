@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use litematica_preview::preview::{self, MAX_ATLAS_SIDE, PackCache, PreviewRequest};
-use litematica_preview::source::Source;
+use litematica_preview::desktop::preview::{self, MAX_ATLAS_SIDE, PackCache, PreviewRequest};
+use litematica_preview::desktop::source::Source;
 use litematica_preview_core::PreviewOptions;
 
 const DEFAULT_CHUNK_SIZE: u16 = 32;

@@ -9,12 +9,13 @@ use litematica_shaderpack::source::World;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{App, LocalFile, update};
-use crate::preferences::{Preferences, WorldSettings};
+use crate::preferences::Preferences;
 use crate::region::{Dimension, REGION_BLOCKS, region_focus};
-use crate::render::camera::Camera;
 use crate::web::collection::{Collection, Item, compare_paths};
 use crate::web::io::{self, Entry};
 use crate::web::worker::WorldRequest;
+use litematica_render::camera::Camera;
+use litematica_render::settings::WorldSettings;
 
 pub(crate) fn open_collection(entries: Vec<Entry>, incomplete: bool) {
     let take = io::stash_collection(entries);
@@ -503,7 +504,7 @@ impl App {
         let mut slot = self.gpu.borrow_mut();
         let Some(gpu) = slot.as_mut() else { return };
         let prefs = &self.preferences.world;
-        let configure = |scene: &mut crate::render::context::LiveScene,
+        let configure = |scene: &mut litematica_render::context::LiveScene,
                          file: Option<&LocalFile>| {
             let world = file.is_some_and(|file| file.world.is_some());
             let sun = world.then_some(prefs.sun_minute as f32);

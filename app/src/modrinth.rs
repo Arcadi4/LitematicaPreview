@@ -12,9 +12,9 @@ use sha2::Digest;
 use sha2::Sha512;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::download::{MAX_METADATA_BYTES, fetch, fetch_with_progress};
+use crate::desktop::download::{MAX_METADATA_BYTES, fetch, fetch_with_progress};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::preview::MAX_TEXTURE_PACK_BYTES;
+use crate::desktop::preview::MAX_TEXTURE_PACK_BYTES;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
@@ -433,9 +433,11 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", project.title));
             match loader {
                 Loader::Minecraft => {
-                    crate::preview::validate_texture_pack(&archive.name, &archive.bytes)
+                    crate::desktop::preview::validate_texture_pack(&archive.name, &archive.bytes)
                 }
-                Loader::Iris => crate::shader_packs_ui::validate(&archive.name, &archive.bytes),
+                Loader::Iris => {
+                    crate::desktop::shader_packs_ui::validate(&archive.name, &archive.bytes)
+                }
             }
             .unwrap();
         }

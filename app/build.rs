@@ -4,9 +4,6 @@ use std::path::Path;
 
 use nucleation::meshing::ResourcePackSource;
 
-#[path = "src/pack_archive.rs"]
-pub mod pack_archive;
-
 fn block_names(pack: &Path) -> Vec<u8> {
     let file = fs::File::open(pack).expect("open the vanilla pack");
     let mut zip = zip::ZipArchive::new(file).expect("read the vanilla pack");
@@ -24,10 +21,6 @@ fn block_names(pack: &Path) -> Vec<u8> {
 
 fn main() {
     let out = std::env::var_os("OUT_DIR").unwrap();
-    // Both the browser UI and its mesh worker need translations before their first frame.
-    let options = rune_i18n::codegen::Options::new().with_later(false);
-    rune_i18n::codegen::generate_with(Path::new("i18n"), Path::new(&out), options)
-        .expect("embed the interface translations");
     let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
     println!("cargo:rerun-if-changed={}", pack.display());
     fs::write(Path::new(&out).join("block_names.bin"), block_names(&pack))
@@ -46,7 +39,7 @@ fn main() {
     }
 
     let source = ResourcePackSource::from_file(pack).expect("load the vanilla pack");
-    let bytes = pack_archive::encode(source.pack()).expect("encode the vanilla pack");
+    let bytes = litematica_pack_archive::encode(source.pack()).expect("encode the vanilla pack");
     fs::write(Path::new(&out).join("vanilla.bin"), bytes).expect("write the vanilla pack");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

@@ -186,24 +186,6 @@ node packaging/web/smoke.mjs
 node packaging/web/archive.test.mjs
 ```
 
-### 部署网页版
-
-[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) 监听 `Arcadi4/LitematicaPreview` 的 `main` 分支，将查看器和光影编译器一起部署为一个静态网站。服务器不编译光影包。桌面版独立发布。拉取请求不会触发部署，GitHub Actions 无需配置网站部署凭据。
-
-将 `litematica-preview` Worker 的工作目录设为仓库根目录，关闭预览构建，并使用以下设置：
-
-| 设置 | 命令 |
-| --- | --- |
-| 构建 | `bash packaging/web/build.sh` |
-| 部署 | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
-
-[Worker 配置](packaging/web/cloudflare.config.ts) 指定的自定义域名为 `litematica.arcadia.moe`。如需在本地检查静态资源而不发布，运行：
-
-```bash
-just package-web
-(cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web --dry-run)
-```
-
 ## 致谢
 
 - [@Nano112](https://github.com/Nano112) 的 [Nucleation](https://github.com/Schem-at/Nucleation) 负责读取文件并生成模型，非常感谢！

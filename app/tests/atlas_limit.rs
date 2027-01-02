@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use litematica_preview::preview::{
+use litematica_preview::desktop::preview::{
     MAX_ATLAS_SIDE, PackCache, PreviewRequest, decode, decode_limits,
 };
-use litematica_preview::source::Source;
+use litematica_preview::desktop::source::Source;
 use litematica_preview_core::{MeshBatch, PreviewOptions};
 
 #[test]

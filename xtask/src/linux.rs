@@ -261,7 +261,7 @@ fn stage_and_build_deb(
         0o644,
     )?;
     install_file(
-        &root.join("shaderpack/licenses/glslang.txt"),
+        &root.join("crates/shaderpack/licenses/glslang.txt"),
         &doc_dir.join("glslang-LICENSE"),
         0o644,
     )?;
@@ -616,7 +616,7 @@ fn build_appimage(
         0o644,
     )?;
     install_file(
-        &root.join("shaderpack/licenses/glslang.txt"),
+        &root.join("crates/shaderpack/licenses/glslang.txt"),
         &appdir
             .join("usr/share/doc")
             .join(PACKAGE)

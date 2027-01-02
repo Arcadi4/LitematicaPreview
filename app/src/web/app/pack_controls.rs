@@ -11,7 +11,7 @@ use web_sys::File;
 
 use super::{App, Change, LocalFile, Modal};
 use crate::modrinth::{Loader, Project};
-use crate::viewer_ui::shader::{self, label};
+use crate::ui::viewer_ui::shader::{self, label};
 use crate::web::io;
 use crate::web::shaders::Compiled;
 

@@ -15,8 +15,8 @@ use web_sys::Blob;
 
 use super::{CACHE, CHUNK_SIZE, Event, MAX_ATLAS_SIDE, MAX_SCENE_BYTES, Output, preview_options};
 use crate::formats::{MAX_SCHEMATIC_BYTES, decode_limits};
-use crate::preferences::WorldSettings;
 use crate::region::{REGION_CHUNKS as WIDTH, saved_focus};
+use litematica_render::settings::WorldSettings;
 
 const SECTOR: usize = 4096;
 const HEADER: usize = 2 * SECTOR;

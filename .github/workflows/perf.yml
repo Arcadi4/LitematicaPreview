@@ -2,7 +2,29 @@ name: Performance
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - '.github/workflows/perf.yml'
+      - 'perf/**'
+      - 'strobe.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'app/Cargo.toml'
+      - 'app/build.rs'
+      - 'app/src/bin/perf-load.rs'
+      - 'app/src/desktop/browse_thumbnail.rs'
+      - 'app/src/desktop/memory.rs'
+      - 'app/src/desktop/preview.rs'
+      - 'app/src/desktop/preview/**'
+      - 'app/src/desktop/source.rs'
+      - 'app/src/formats.rs'
+      - 'app/src/resources.rs'
+      - 'crates/pack-archive/**'
+      - 'crates/render/src/context.rs'
+      - 'crates/viewer/src/details.rs'
+      - 'assets/pack.zip'
+      - 'fixtures/pressure/**'
+      - 'fixtures/demos/中世纪小屋 by Linvin_.litematic'
 
 concurrency:
   group: perf-${{ github.event.pull_request.number }}
@@ -10,16 +32,11 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   load:
     name: Load performance
-    if: >
-      contains(github.event.pull_request.labels.*.name, 'perf') &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
-    runs-on: [self-hosted, perf]
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -30,33 +47,27 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      # Strobe does not build the variants of a command-line target.
+      - name: Build base and head
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          base="$RUNNER_TEMP/base"
+          git worktree add --detach "$base" "$BASE"
+          (cd "$base" && cargo build --release --locked -p litematica-preview --bin perf-load)
+          mkdir -p "$base/target/release"
+          cp target/release/perf-load "$base/target/release/"
+          cargo build --release --locked -p litematica-preview --bin perf-load
+
+      # Strobe refuses timing verdicts on shared runners, so this only reports medians.
       - name: Compare
         shell: bash
         run: |
-          mkdir -p perf/.out
-          set +e
-          bunx @hona/strobe bench perf/load.bench.ts \
-            --base "${{ github.event.pull_request.base.sha }}" --head . \
-            --pairs 8 --require-verdict --json > perf/.out/result.json
-          status=$?
-          set -e
-          test -s perf/.out/result.json || exit "$status"
-
-      - name: Render comment
-        shell: bash
-        run: |
-          id=$(bun -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).id)' \
-            < perf/.out/result.json)
-          bun perf/comment.ts perf/.out/result.json > perf/.out/comment.md
-          if bunx @hona/strobe report experiment "$id" --format pr --out perf/.out/full.md; then
-            {
-              printf '\n<details>\n<summary>Full report</summary>\n\n'
-              cat perf/.out/full.md
-              printf '\n</details>\n'
-            } >> perf/.out/comment.md
-          fi
-
-      - uses: marocchino/sticky-pull-request-comment@v4
-        with:
-          header: strobe-load
-          path: perf/.out/comment.md
+          {
+            echo '```'
+            bunx @hona/strobe bench perf/load.bench.ts \
+              --base "$RUNNER_TEMP/base" --head . --check --repeat 5
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

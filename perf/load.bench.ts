@@ -4,7 +4,7 @@ const exe = process.platform === "win32" ? ".exe" : ""
 const load = (fixture: string) => ({
   primary: "cpu.work",
   metrics: ["memory.peak", "metric.first_batch_us"],
-  run: (ctx: Context<unknown>) => ctx.exec(`target/release/perf-load${exe} "${fixture}"`),
+  run: (ctx: Context<unknown>) => ctx.exec(`target/release/perf-load${exe} "${fixture}" --threads 2`),
 })
 
 export default bench({

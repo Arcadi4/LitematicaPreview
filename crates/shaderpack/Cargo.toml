@@ -1,0 +1,34 @@
+[package]
+name = "litematica-shaderpack"
+version = "0.0.0"
+description = "Loads Iris and OptiFine shader packs and translates them for Litematica Preview's renderer."
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+image.workspace = true
+naga = { version = "31.0.1", features = ["spv-in", "wgsl-out"] }
+rustc-hash = "2"
+serde_json.workspace = true
+spirv-webgpu-transform = "0.1.7"
+zip.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+rune-wgsl.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_bytes = "0.11"
+wasm-bindgen.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native GLSL compiler and its process exit handler.
+glslang = "0.9.1"
+libc.workspace = true
+rune-wgsl = { workspace = true, default-features = true }
+
+[dev-dependencies]
+tempfile.workspace = true

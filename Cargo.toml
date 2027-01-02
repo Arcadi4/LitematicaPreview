@@ -1,11 +1,49 @@
 [workspace]
-members = ["app", "shaderpack", "xtask"]
+members = ["app", "crates/*", "xtask"]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
 publish = false
+
+[workspace.dependencies]
+litematica-i18n = { path = "crates/i18n" }
+litematica-pack-archive = { path = "crates/pack-archive" }
+litematica-preview-core = "0.5.9"
+litematica-render = { path = "crates/render" }
+litematica-shaderpack = { path = "crates/shaderpack" }
+litematica-viewer = { path = "crates/viewer" }
+
+futures-channel = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+js-sys = "0.3"
+libc = "0.2"
+lz4_flex = { version = "1", default-features = false, features = ["std"] }
+nucleation = { version = "0.22", features = ["meshing"] }
+parking_lot = "0.13"
+pollster = "1"
+rayon = "1"
+schematic-mesher = "0.2.2"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
+tempfile = "3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+wincode = { version = "0.6", features = ["derive"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Dynamic popovers: https://github.com/anomalyco/rune/pull/11981
+rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
+rune-font = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
+rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
+rune-light = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
 
 # Debug info is the most expensive part of an unoptimized build. Line tables
 # keep the host's panic locations readable; dependency debug info is never

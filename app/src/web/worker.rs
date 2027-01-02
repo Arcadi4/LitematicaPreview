@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bincode::Options;
-use js_sys::{Array, Object, Reflect, Uint8Array};
+use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array};
 use litematica_shaderpack::pack::Pack as ShaderPack;
 use rune::Waker;
 use wasm_bindgen::prelude::*;
@@ -31,12 +31,26 @@ pub(crate) enum Failure {
     Worker,
 }
 
+pub(crate) struct WorldRequest {
+    /// Region coordinates and immutable sources, nearest first.
+    pub(crate) regions: Vec<((i32, i32), Blob)>,
+    pub(crate) focus: Option<[f32; 3]>,
+    /// Radius in 16-block columns.
+    pub(crate) distance: u32,
+}
+
+enum Input<'a> {
+    Document(&'a Blob),
+    World(&'a WorldRequest),
+}
+
 enum Request<'a> {
+    Focus(&'a WorldRequest),
     Download {
         reload: bool,
     },
     Mesh {
-        model: Option<&'a Blob>,
+        input: Input<'a>,
         vanilla: Option<&'a Blob>,
         overlay: Option<&'a Blob>,
         clear_overlay: bool,
@@ -65,7 +79,23 @@ impl Request<'_> {
             }
             Ok(())
         };
+        let set_world = |world: &WorldRequest| -> Result<(), JsValue> {
+            let regions = Array::new();
+            for ((x, z), file) in &world.regions {
+                regions.push(&Array::of3(&(*x).into(), &(*z).into(), file));
+            }
+            set("regions", &regions)?;
+            set("distance", &world.distance.into())?;
+            if let Some(focus) = world.focus {
+                set("focus", &Float32Array::from(focus.as_slice()))?;
+            }
+            Ok(())
+        };
         match self {
+            Self::Focus(world) => {
+                set("kind", &"focus".into())?;
+                set_world(world)?;
+            }
             Self::Download { reload } => {
                 set("kind", &"download".into())?;
                 set("reload", &reload.into())?;
@@ -75,7 +105,7 @@ impl Request<'_> {
                 source(model, vanilla)?;
             }
             Self::Mesh {
-                model,
+                input,
                 vanilla,
                 overlay,
                 clear_overlay,
@@ -86,7 +116,13 @@ impl Request<'_> {
                 set("kind", &"mesh".into())?;
                 set("maxSide", &max_side.into())?;
                 set("needBounds", &need_bounds.into())?;
-                source(model, vanilla)?;
+                match input {
+                    Input::Document(file) => source(need_bounds.then_some(file), vanilla)?,
+                    Input::World(world) => {
+                        source(None, vanilla)?;
+                        set_world(world)?;
+                    }
+                }
                 if let Some(pack) = overlay {
                     set("overlay", pack)?;
                 } else if clear_overlay {
@@ -189,12 +225,14 @@ impl<T> Drop for Task<T> {
 enum Job {
     Idle,
     Mesh,
+    World,
     Materials,
 }
 
 struct Mesher {
     task: Task,
     job: Job,
+    document: Option<Blob>,
     textured: bool,
     overlay: Option<Blob>,
 }
@@ -266,7 +304,7 @@ impl Loader {
         let mut idle = self.mesher.take();
         // A failed replacement can leave the previous scene without a worker.
         let request = Request::Materials {
-            model: idle.is_none().then_some(file),
+            model: (idle.as_ref().and_then(|m| m.document.as_ref()) != Some(file)).then_some(file),
             vanilla: self.vanilla(idle.as_ref()),
         };
         let overlay = idle.as_mut().and_then(|m| m.overlay.take());
@@ -274,6 +312,7 @@ impl Loader {
         self.mesher = Some(Mesher {
             task,
             job: Job::Materials,
+            document: Some(file.clone()),
             textured: self.has_textures(),
             overlay,
         });
@@ -288,17 +327,53 @@ impl Loader {
         max_side: u32,
         shader: Option<&ShaderPack>,
     ) -> Result<(), String> {
+        self.submit(Input::Document(file), opening, overlay, max_side, shader)
+    }
+
+    pub(crate) fn build_world(
+        &mut self,
+        world: &WorldRequest,
+        overlay: Option<&Blob>,
+        max_side: u32,
+        shader: Option<&ShaderPack>,
+    ) -> Result<(), String> {
+        self.submit(Input::World(world), true, overlay, max_side, shader)
+    }
+
+    pub(crate) fn focus_world(&self, world: &WorldRequest) -> Result<(), String> {
+        let mesher = self
+            .mesher
+            .as_ref()
+            .filter(|m| m.job == Job::World)
+            .ok_or_else(|| t!("web_worker.response_failed").to_owned())?;
+        Request::Focus(world)
+            .send(&mesher.task.worker)
+            .map_err(message)
+    }
+
+    fn submit(
+        &mut self,
+        input: Input<'_>,
+        opening: bool,
+        overlay: Option<&Blob>,
+        max_side: u32,
+        shader: Option<&ShaderPack>,
+    ) -> Result<(), String> {
         let wake = self.wake.as_ref().expect("viewer installed");
         // A busy worker owns its queue. Drop both, even if a materials reply
         // has arrived but hasn't been polled yet.
         let idle = self.mesher.take().filter(|m| m.job == Job::Idle);
         let cached = idle.as_ref();
-        let need_bounds = opening || cached.is_none();
+        let document = match &input {
+            Input::Document(file) => Some(*file),
+            Input::World(_) => None,
+        };
+        let need_bounds = opening || cached.and_then(|m| m.document.as_ref()) != document;
         let textured = self.has_textures();
         let overlay = overlay.filter(|_| textured);
         let changed = cached.and_then(|m| m.overlay.as_ref()) != overlay;
         let request = Request::Mesh {
-            model: need_bounds.then_some(file),
+            input,
             vanilla: self.vanilla(cached),
             overlay: overlay.filter(|_| changed),
             clear_overlay: changed && overlay.is_none(),
@@ -309,7 +384,12 @@ impl Loader {
         let task = Task::submit(idle.map(|m| m.task), wake, request).map_err(message)?;
         self.mesher = Some(Mesher {
             task,
-            job: Job::Mesh,
+            job: if document.is_none() {
+                Job::World
+            } else {
+                Job::Mesh
+            },
+            document: document.cloned(),
             textured,
             overlay: overlay.cloned(),
         });
@@ -367,7 +447,7 @@ impl Loader {
             reply.and_then(|bytes| wire::decode(&bytes).map_err(|error| (Failure::Worker, error)));
         Some(match result {
             Ok(data) => {
-                if matches!(data, wire::Event::Done { .. }) {
+                if mesher.job == Job::Mesh && matches!(data, wire::Event::Done { .. }) {
                     mesher.job = Job::Idle;
                 }
                 Event::Mesh {

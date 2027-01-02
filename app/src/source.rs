@@ -1,15 +1,15 @@
 //! Where a preview comes from: a file, or a demo embedded in the executable.
 
 use std::borrow::Cow;
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use litematica_shaderpack::source::World as ShaderWorld;
 
 use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::preview;
+use crate::region::{Dimension, region, region_coord, region_folder};
 use crate::resources::{self, Demo};
 
 /// One previewable schematic or region.
@@ -59,16 +59,15 @@ impl Source {
     /// none and previews on its own.
     pub(crate) fn region(&self) -> Option<(i32, i32)> {
         match self {
-            Self::File(path) => region_directory(path).and_then(|_| region_coord(path)),
+            Self::File(path) => region(path).map(|(_, coord)| coord),
             Self::Demo(_) => None,
             Self::Woodlands(_, region) => Some(*region),
         }
     }
 
     pub(crate) fn world(&self) -> Option<World> {
-        self.region()?;
         match self {
-            Self::File(path) => region_directory(path).map(|path| World::Folder(path.to_owned())),
+            Self::File(path) => region_folder(path).map(|path| World::Folder(path.to_owned())),
             Self::Demo(_) => None,
             Self::Woodlands(dimension, _) => Some(World::Woodlands(*dimension)),
         }
@@ -150,18 +149,7 @@ impl World {
                 Self::Woodlands(dimension) => resources::dimension_name(*dimension).into(),
             };
         };
-        let save = dimension.save.file_name().map(OsStr::to_string_lossy);
-        match save {
-            Some(save) if dimension.name == DimensionName::Vanilla(ShaderWorld::Overworld) => {
-                save.into_owned()
-            }
-            Some(save) => t!(
-                "library.source.save_title",
-                dimension = dimension.name.display(),
-                save = save
-            ),
-            None => dimension.name.display().into_owned(),
-        }
+        dimension.title()
     }
 
     /// Where the region folder sits in its save, for a world on disk.
@@ -169,41 +157,7 @@ impl World {
         let Self::Folder(regions) = self else {
             return None;
         };
-        let folder = regions.parent()?;
-        let in_save = |save, name| {
-            Some(Dimension {
-                save,
-                name,
-                region: regions.strip_prefix(save).ok()?,
-            })
-        };
-        let id = folder.file_name();
-        let parent = folder.parent();
-        match (parent, id.and_then(OsStr::to_str)) {
-            (Some(save), Some("DIM-1")) => {
-                return in_save(save, DimensionName::Vanilla(ShaderWorld::Nether));
-            }
-            (Some(save), Some("DIM1")) => {
-                return in_save(save, DimensionName::Vanilla(ShaderWorld::End));
-            }
-            _ => {}
-        }
-        // `<save>/dimensions/<namespace>/<dimension>/region`
-        if let Some(dimensions) = parent.and_then(Path::parent)
-            && dimensions.file_name() == Some(OsStr::new("dimensions"))
-            && let Some(save) = dimensions.parent()
-        {
-            let id = id?;
-            let vanilla = parent.and_then(Path::file_name) == Some(OsStr::new("minecraft"));
-            let name = match id.to_str() {
-                Some("overworld") if vanilla => DimensionName::Vanilla(ShaderWorld::Overworld),
-                Some("the_nether") if vanilla => DimensionName::Vanilla(ShaderWorld::Nether),
-                Some("the_end") if vanilla => DimensionName::Vanilla(ShaderWorld::End),
-                _ => DimensionName::Custom(id),
-            };
-            return in_save(save, name);
-        }
-        in_save(folder, DimensionName::Vanilla(ShaderWorld::Overworld))
+        Dimension::from_regions(regions)
     }
 
     pub(crate) fn location(&self) -> String {
@@ -237,64 +191,6 @@ impl World {
         }
         Ok(version)
     }
-}
-
-/// Only Minecraft's own dimensions have translated names and dedicated shader programs.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum DimensionName<'a> {
-    Vanilla(ShaderWorld),
-    Custom(&'a OsStr),
-}
-
-impl<'a> DimensionName<'a> {
-    pub(crate) fn display(self) -> Cow<'a, str> {
-        match self {
-            Self::Vanilla(world) => resources::dimension_name(world).into(),
-            Self::Custom(id) => id.to_string_lossy(),
-        }
-    }
-
-    fn shader_world(self) -> ShaderWorld {
-        match self {
-            Self::Vanilla(world) => world,
-            Self::Custom(_) => ShaderWorld::Overworld,
-        }
-    }
-}
-
-pub(crate) struct Dimension<'a> {
-    pub(crate) save: &'a Path,
-    pub(crate) name: DimensionName<'a>,
-    /// The region folder, relative to the save.
-    pub(crate) region: &'a Path,
-}
-
-/// The `region` folder that `path` is a region of.
-pub(crate) fn region_folder(path: &Path) -> Option<&Path> {
-    region_directory(path).filter(|_| region_coord(path).is_some())
-}
-
-fn region_directory(path: &Path) -> Option<&Path> {
-    path.parent().filter(|parent| {
-        parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("region"))
-    })
-}
-
-/// The coordinates in an `r.<x>.<z>.mca` file name, in any case.
-pub(crate) fn region_coord(path: &Path) -> Option<(i32, i32)> {
-    let mut parts = path.file_name()?.to_str()?.split('.');
-    if !parts.next()?.eq_ignore_ascii_case("r") {
-        return None;
-    }
-    let x = parts.next()?.parse().ok()?;
-    let z = parts.next()?.parse().ok()?;
-    if !parts.next()?.eq_ignore_ascii_case("mca") || parts.next().is_some() {
-        return None;
-    }
-    Some((x, z))
 }
 
 #[cfg(test)]

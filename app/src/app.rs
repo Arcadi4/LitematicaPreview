@@ -496,13 +496,16 @@ pub(crate) struct App {
     pub(crate) shader_pack: Option<Arc<Pack>>,
     pub(crate) shader_status: ShaderStatus,
     pub(crate) shader_ui: ShaderUi,
+    pub(crate) shader_editor: crate::viewer_ui::shader::Editor,
+    /// Time before a drag, so returning to it (including Escape) does not queue a save.
+    pub(crate) time_start: Option<u32>,
     pub(crate) choosing: bool,
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
     pub(crate) grid: bool,
     pub(crate) rail_input: RailInput,
     drag_previous: [f32; 2],
-    drag_height: f64,
+    pub(crate) drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) diorama: Diorama,
     pub(crate) thumbnails: Thumbnails,
@@ -639,6 +642,8 @@ impl App {
             shader_pack: None,
             shader_status: ShaderStatus::default(),
             shader_ui: ShaderUi::default(),
+            shader_editor: Default::default(),
+            time_start: None,
             choosing: false,
             dropping: false,
             spectator: false,
@@ -933,6 +938,10 @@ impl Viewport for App {
         }
     }
 
+    fn camera(&self) -> Option<&Camera> {
+        self.active_tab().map(|tab| &tab.camera)
+    }
+
     fn camera_mut(&mut self) -> Option<&mut Camera> {
         let tab = self.active_tab_mut()?;
         if !tab.camera.has_bounds() {
@@ -940,51 +949,6 @@ impl Viewport for App {
         }
         tab.interacted = true;
         Some(&mut tab.camera)
-    }
-
-    fn start_drag(&mut self, point: [f32; 2], panning: bool) {
-        self.drag_previous = point;
-        if self.spectator || self.streamer.is_none() {
-            return;
-        }
-        let Some(tab) = self.active_tab() else { return };
-        let center = tab.camera.viewport_center();
-        self.drag_height = tab.camera.focus()[1];
-        if panning {
-            if let Some(hit) = self.pick(point) {
-                self.drag_height = hit[1];
-            }
-        } else if let Some(hit) = self.pick(center)
-            && let Some(camera) = self.camera_mut()
-        {
-            camera.anchor_orbit(hit);
-        }
-    }
-
-    fn pan_camera(&mut self, dx: f32, dy: f32) {
-        let from = self.drag_previous;
-        let height = self.drag_height;
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if camera.is_world() {
-            camera.pan_ground(from, [from[0] + dx, from[1] + dy], height);
-            self.ground_pivot(height);
-        } else {
-            camera.pan(dx, dy);
-        }
-    }
-
-    fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
-        let hit = self.pick(point);
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        let height = hit.map_or(camera.focus()[1], |hit| hit[1]);
-        camera.zoom_at(factor, point, hit);
-        if camera.is_world() {
-            self.ground_pivot(height);
-        }
     }
 
     fn reduced_motion(&self) -> bool {
@@ -1000,20 +964,11 @@ impl Viewport for App {
 }
 
 impl App {
-    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
+    pub(crate) fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
         let stream = self.streamer.as_ref()?;
         let camera = &self.active_tab()?.camera;
         let (origin, ray) = camera.ray(point);
         stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
-    }
-
-    /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
-    fn ground_pivot(&mut self, height: f64) {
-        let Some(tab) = self.active_tab() else { return };
-        let hit = self.pick(tab.camera.viewport_center());
-        if let Some(camera) = self.camera_mut() {
-            camera.ground_pivot(hit, height);
-        }
     }
 
     /// Moves the pivot along the view to the terrain that a cut or hidden liquid leaves in
@@ -2150,7 +2105,7 @@ impl App {
         if !tab.camera.is_world()
             && let Some(region) = tab.source.region()
         {
-            let focus = world::region_focus(region);
+            let focus = crate::region::region_focus(region);
             tab.interacted = false;
             tab.enter_world(focus, radius);
             unframed = Some((tab.id, tab.source.clone(), focus));
@@ -2519,9 +2474,9 @@ impl App {
         self.reground();
     }
 
-    pub(crate) fn toggle_highlight_cut(&mut self) {
-        self.preferences.world.highlight_cut ^= true;
-        self.save_preferences();
+    /// The compositor reads the live clock from preferences on the next frame.
+    pub(crate) fn refresh_lighting(&self) {
+        self.request_frame();
     }
 
     pub(crate) fn set_save_previews(&mut self, enabled: bool) {
@@ -2530,7 +2485,6 @@ impl App {
         }
         self.preferences.set_world_enabled(enabled);
         self.save_preferences();
-        self.request_frame();
     }
 
     pub(crate) fn rail(&self) -> Option<Rail> {
@@ -2570,6 +2524,7 @@ impl App {
         self.recording = None;
         self.recording_modifier = None;
         self.reset_confirming = false;
+        self.shader_editor.close();
         self.close_view_menus();
         self.library_menu.close();
         self.row_menu = None;
@@ -2629,6 +2584,7 @@ impl App {
             if self.streamer.is_some() || active.is_some() {
                 self.begin_preview();
             }
+            self.request_frame();
         }
     }
 
@@ -2641,6 +2597,17 @@ impl App {
             let first = |world: &World| worlds.insert(world.clone());
             Some(tab.id) == active || tab.world.as_ref().is_none_or(first)
         });
+    }
+
+    pub(crate) fn edit_preferences(&mut self, done: bool, edit: impl FnOnce(&mut Preferences)) {
+        let language = self.preferences.language;
+        edit(&mut self.preferences);
+        if self.preferences.language != language {
+            self.apply_language();
+        }
+        if done {
+            self.save_preferences();
+        }
     }
 
     pub(crate) fn save_preferences(&mut self) {
@@ -3360,7 +3327,7 @@ mod tests {
         let [near, far] = ["world/region/r.0.0.mca", "world/region/r.9.0.mca"].map(file);
         let id = app.open_region_or_tab(near.clone(), world.clone());
         assert_eq!(app.open_region_or_tab(far.clone(), world), id);
-        let there = world::region_focus((9, 0));
+        let there = crate::region::region_focus((9, 0));
         app.tabs[1].camera.set_world(there, 64.0, false);
         let before = app.tabs[1].camera.look_target();
 

@@ -2,7 +2,7 @@
 //!
 //! Pipeline families selected by `scene.rs`:
 //! * `grid` — depth-tested, no blending;
-//! * `terrain` (desktop) — instanced opaque greedy quads with back-face culling;
+//! * `terrain` — instanced opaque greedy quads with back-face culling;
 //! * one [`MeshPipelines`] per [`MeshLayout`] — opaque with back-face culling,
 //!   cutout without culling, transparent with back-face culling, blending and
 //!   no depth writes. Every translucent face is wound outward — two-sided
@@ -32,12 +32,7 @@ pub(super) const GROUND_COLUMNS: u32 = 2 * (WorldSettings::MAX_DISTANCE + 2) + 1
 /// One texel per block row, arranged as a square to fit downlevel texture limits.
 pub(super) const GROUND_TILE: u32 = 4;
 const _: () = assert!(GROUND_TILE * GROUND_TILE == WorldSettings::COLUMN_BLOCKS);
-// Web binds the same layout but never uploads or samples streamed ground.
-pub(super) const GROUND_SIDE: u32 = if cfg!(target_arch = "wasm32") {
-    1
-} else {
-    GROUND_COLUMNS * GROUND_TILE
-};
+pub(super) const GROUND_SIDE: u32 = GROUND_COLUMNS * GROUND_TILE;
 
 /// 24-byte compact vertex: UNORM16x4 position, float2 uv, SNORM8x4 normal,
 /// UNORM8x4 color — the attribute offsets from core's `MeshPart` packing.
@@ -181,7 +176,6 @@ const GRID_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffer
 
 /// 24-byte terrain instance: chunk XZ, local XZ and layer, width/height,
 /// normal and tint. See `Patch::pack`.
-#[cfg(not(target_arch = "wasm32"))]
 const TERRAIN_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 24,
     step_mode: wgpu::VertexStepMode::Instance,
@@ -192,29 +186,25 @@ const TERRAIN_INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexB
             shader_location: 0,
         },
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Uint8x2,
+            // Local XZ and signed layer share one word, avoiding a scalar 16-bit attribute.
+            format: wgpu::VertexFormat::Uint32,
             offset: 8,
             shader_location: 1,
         },
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Sint16,
-            offset: 10,
-            shader_location: 2,
-        },
-        wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Uint16x2,
             offset: 12,
-            shader_location: 3,
+            shader_location: 2,
         },
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Snorm8x4,
             offset: 16,
-            shader_location: 4,
+            shader_location: 3,
         },
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Unorm8x4,
             offset: 20,
-            shader_location: 5,
+            shader_location: 4,
         },
     ],
 };
@@ -487,16 +477,16 @@ fn multisample(samples: u32) -> wgpu::MultisampleState {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) struct TerrainPipelines {
     pub(super) opaque: wgpu::RenderPipeline,
     pub(super) interior: wgpu::RenderPipeline,
     pub(super) shadow: wgpu::RenderPipeline,
     pub(super) part: wgpu::BindGroup,
+    #[cfg(target_arch = "wasm32")]
+    _part_buffer: Shared<OwnedBuffer>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl TerrainPipelines {
     fn new(
         compiler: &SceneCompiler,
@@ -540,6 +530,8 @@ impl TerrainPipelines {
                 0,
             ),
             part,
+            #[cfg(target_arch = "wasm32")]
+            _part_buffer: Shared::new(OwnedBuffer(buffer)),
         }
     }
 }
@@ -555,7 +547,6 @@ pub struct Pipelines {
     shadow_sampler: wgpu::Sampler,
     part_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
-    #[cfg(not(target_arch = "wasm32"))]
     motion_layout: wgpu::BindGroupLayout,
     pub(super) settled: wgpu::BindGroup,
     #[cfg(target_arch = "wasm32")]
@@ -563,7 +554,6 @@ pub struct Pipelines {
     clamp_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     grid_pipeline: wgpu::RenderPipeline,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) terrain: TerrainPipelines,
     compiler: SceneCompiler,
     compact: Shared<MeshPipelines>,
@@ -779,11 +769,9 @@ impl Pipelines {
             shadow_sampler,
             views: Shared::new(views),
             daylight: Shared::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             terrain: TerrainPipelines::new(&compiler, device, queue, &part_layout),
             part_layout,
             texture_layout,
-            #[cfg(not(target_arch = "wasm32"))]
             motion_layout,
             settled,
             #[cfg(target_arch = "wasm32")]
@@ -825,7 +813,6 @@ impl Pipelines {
             .sibling(device)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn column_motion(
         &self,
         device: &wgpu::Device,
@@ -841,7 +828,6 @@ impl Pipelines {
     }
 
     /// Uploads the blocks that a cut goes through, laid out by `Scene::ground`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn write_ground(&self, queue: &wgpu::Queue, texels: &[u8]) {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {

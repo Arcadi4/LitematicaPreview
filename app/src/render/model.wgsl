@@ -297,12 +297,13 @@ const TERRAIN_UV = array<vec2<f32>, 6>(
 fn vertex_terrain(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) chunk: vec2<i32>,
-    @location(1) corner_xz: vec2<u32>,
-    @location(2) layer: i32,
-    @location(3) size: vec2<u32>,
-    @location(4) normal: vec4<f32>,
-    @location(5) tint: vec4<f32>,
+    @location(1) corner: u32,
+    @location(2) size: vec2<u32>,
+    @location(3) normal: vec4<f32>,
+    @location(4) tint: vec4<f32>,
 ) -> VertexOutput {
+    let corner_xz = vec2<u32>(corner & 255u, (corner >> 8u) & 255u);
+    let layer = bitcast<i32>(corner) >> 16u;
     let span = vec2<f32>(size);
     let uv = TERRAIN_UV[vertex_index % 6u] * span;
     let flipped = span - uv;

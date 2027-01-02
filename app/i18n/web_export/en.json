@@ -1,0 +1,11 @@
+{
+  "web_export.menu": "Export image",
+  "web_export.jpeg": "Save JPEG",
+  "web_export.jpeg_failed": "Could not encode the preview as JPEG.",
+  "web_export.copy_unavailable": "This browser can’t copy images. Use Save PNG instead.",
+  "web_export.copy_failed": "Could not copy the image. Allow clipboard access or use Save PNG.",
+  "web_export.share": "Share image…",
+  "web_export.ready": "Image ready to share",
+  "web_export.wait": "Wait for the preview to finish rendering before exporting.",
+  "web_export.share_failed": "Could not share the image. Use Save PNG and share the downloaded file."
+}

@@ -5,9 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use litematica_preview_core::PreviewInfo;
 use litematica_preview_core::{
-    CutGroup, CutSide, MeshBatch, MeshPart, PartClass, PreviewInfo, SHADER_VERTEX_STRIDE,
-    VERTEX_STRIDE,
+    CutGroup, CutSide, MeshBatch, MeshPart, PartClass, SHADER_VERTEX_STRIDE, VERTEX_STRIDE,
 };
 
 use super::{Coord, WIDTH, WORLD_LAYERS};
@@ -49,6 +50,7 @@ pub(super) struct Terrain {
 }
 
 impl Terrain {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn resident_bytes(&self, core: usize) -> usize {
         core - self.replaced.bytes
             + self.retained
@@ -56,6 +58,7 @@ impl Terrain {
             + self.scratch.capacity() * size_of::<Quad>()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn geometry_bytes(&self, coord: Coord, core: usize) -> usize {
         let Some(chunk) = self.chunks.get(&coord) else {
             return core;
@@ -65,6 +68,7 @@ impl Terrain {
         core - chunk.replaced.bytes + chunk.bytes()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn info(&self, mut info: PreviewInfo) -> PreviewInfo {
         info.triangle_count =
             info.triangle_count - 2 * self.replaced.quads as u64 + 2 * self.rendered.quads as u64;
@@ -853,5 +857,6 @@ impl Patch {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "terrain/tests.rs"]
 pub(crate) mod tests;

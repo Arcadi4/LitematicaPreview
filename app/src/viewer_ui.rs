@@ -1,3 +1,5 @@
+pub(crate) mod confirm;
+pub(crate) mod lighting;
 pub(crate) mod recommendations;
 pub(crate) mod shader;
 

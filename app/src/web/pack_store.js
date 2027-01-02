@@ -33,3 +33,7 @@ export async function loadPacks() {
 export async function savePack(id, file, signal) {
   await transaction("readwrite", store => store.put({ id, file }), signal);
 }
+
+export async function deletePack(id) {
+  await transaction("readwrite", store => store.delete(id));
+}

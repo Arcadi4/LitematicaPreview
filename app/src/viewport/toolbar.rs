@@ -137,7 +137,7 @@ fn camera_controls(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label(if world {
-                    t!("view.camera.home")
+                    t!("view.camera.home_help")
                 } else {
                     t!("view.camera.fit")
                 })

@@ -1,7 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Cursor, Read};
 
-#[cfg(not(target_arch = "wasm32"))]
 use litematica_shaderpack::source::World as ShaderWorld;
 
 /// Embeds a repository asset independently of the source file's location.
@@ -27,14 +26,12 @@ pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
 pub(crate) const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.png"));
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const DIMENSIONS: [ShaderWorld; 3] = [
     ShaderWorld::Overworld,
     ShaderWorld::Nether,
     ShaderWorld::End,
 ];
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dimension_name(dimension: ShaderWorld) -> &'static str {
     match dimension {
         ShaderWorld::Overworld => t!("library.dimension.overworld"),

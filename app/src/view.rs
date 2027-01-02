@@ -1,14 +1,13 @@
 use std::hash::Hash;
 
-use litematica_shaderpack::source::World as ShaderWorld;
-use rune::{Cx, El, Tx, col, el, icon, row, text};
+use rune::{Cx, El, Tx, col, el, row, text};
 use rune_kit::shell::{
     Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation,
     TabOverflow, TabStrip, Toolbar, toolbar_height,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonMetrics,
-    IconButtonVariant, Kit, Menu, MenuItem, Placement, Spinner, Toast, ToastRegion,
+    IconButtonVariant, Kit, Spinner, Toast, ToastRegion,
 };
 
 use crate::app::{App, Page, Preview};
@@ -17,14 +16,14 @@ use crate::materials::number;
 use crate::materials_ui;
 use crate::packs_ui::PackKind;
 use crate::preferences::Action;
-use crate::resources::{DIMENSIONS, dimension_name};
 use crate::shader_packs_ui::ShaderStatus;
 use crate::source::Source;
+use crate::viewer_ui::lighting::{dimension_menu, preview_time, world_options};
 use crate::viewer_ui::{
     caption, drop_overlay, overlay_fade, page_transition, stage_rail, toast_entry, toast_right,
     view_options, welcome_content,
 };
-use crate::viewport::{self, toolbar, viewport_overlay};
+use crate::viewport::{self, Viewport, toolbar, viewport_overlay};
 use crate::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update};
 
 /// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
@@ -514,7 +513,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     } else {
         None
     };
-    let mut controls = col().child(
+    let controls = col().child(
         row()
             .key("preview-header")
             .w_full()
@@ -524,14 +523,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
             .child(el().grow(1.0).inert())
             .child(export_controls(s, kit, layers)),
     );
-    if let Some(time) = shader_packs_ui::preview_time(s, kit, 144.0) {
-        controls = controls.child(
-            viewport_overlay(kit)
-                .key("time-controls")
-                .self_start()
-                .child(time),
-        );
-    }
+    let controls = controls.children(time_controls(s, kit));
     viewport::preview(
         scene,
         controls,
@@ -539,6 +531,13 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
         materials_ui::panel(s, kit).or_else(|| crate::information_ui::panel(s, kit)),
         view_controls(s, kit, layers),
     )
+}
+
+pub(crate) fn time_controls(s: &App, kit: &Kit) -> Option<El> {
+    if !matches!(s.preview, Preview::Ready(_)) {
+        return None;
+    }
+    preview_time(s, kit, 144.0, s.shader_world())
 }
 
 /// The cached thumbnail shown dimmed until the first geometry of a cold load draws.
@@ -668,32 +667,6 @@ fn caption_detail(kit: &Kit, label: String) -> El {
         .inert()
 }
 
-/// Keep appearance options open for multiple changes. Switching preview mode reloads the tab.
-fn world_options(s: &App, mut menu: Menu) -> Menu {
-    let highlights =
-        s.active_tab().is_some_and(|tab| tab.camera.is_world()) && !s.pack_lights_view();
-    if highlights {
-        menu = menu.separator().item(
-            MenuItem::new(t!("view.options.highlight_cut"))
-                .key("highlight-cut")
-                .checked(s.preferences.world.highlight_cut)
-                .close_on_select(false)
-                .on_select(App::toggle_highlight_cut),
-        );
-    }
-    if s.active_tab()
-        .is_some_and(|tab| tab.source.region().is_some())
-    {
-        menu = menu.separator().item(
-            MenuItem::new(t!("view.options.save_previews"))
-                .key("save-previews")
-                .checked(s.preferences.world.enabled)
-                .on_select(|s: &mut App| s.set_save_previews(!s.preferences.world.enabled)),
-        );
-    }
-    menu
-}
-
 fn texture_toggle(s: &App, kit: &Kit) -> El {
     let button = Button::new(t!("view.textures.title"))
         .variant(ButtonVariant::GhostMuted)
@@ -745,7 +718,7 @@ fn shader_toggle(s: &App, kit: &Kit) -> El {
 fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     let shortcut = |action: Action| s.preferences.binding(action).label();
-    let active = s.active_tab().map(|tab| &tab.camera);
+    let active = s.camera();
     if s.spectator
         && let Some(camera) = active
     {
@@ -757,7 +730,12 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         layers,
         s.hidden_liquids(),
         App::toggle_liquid,
-        |menu| world_options(s, menu),
+        |menu| {
+            let region = s
+                .active_tab()
+                .is_some_and(|tab| tab.source.region().is_some());
+            world_options(s, menu, region)
+        },
     );
     let textures = row().child(texture_toggle(s, kit)).child(packs_ui::picker(
         s,
@@ -786,38 +764,6 @@ fn view_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     .build(s, kit, layers)
 }
 
-fn dimension_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
-    let current = s.shader_world();
-    let trigger = Button::new(dimension_name(current))
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .trailing(icon(kit.glyph.chevron_down, 12.0).color(kit.c.icon_muted))
-        .help(t!("view.dimension.choose"))
-        .expanded(s.dimension_menu.is_open())
-        .build(kit);
-    let mut menu = Menu::new("dimension-menu")
-        .label(t!("view.dimension.title"))
-        .placement(Placement::BottomEnd)
-        .trigger(trigger)
-        .open_state(&s.dimension_menu, |s: &mut App| &mut s.dimension_menu);
-    if s.dimension_menu.is_open() {
-        for dimension in DIMENSIONS {
-            let key = match dimension {
-                ShaderWorld::Overworld => "dimension-overworld",
-                ShaderWorld::Nether => "dimension-nether",
-                ShaderWorld::End => "dimension-end",
-            };
-            menu = menu.item(
-                MenuItem::new(dimension_name(dimension))
-                    .key(key)
-                    .radio(dimension == current)
-                    .on_select_tx(move |s: &mut App, tx| s.select_dimension(dimension, tx)),
-            );
-        }
-    }
-    menu.build(kit, layers)
-}
-
 fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
     let loaded = matches!(s.preview, Preview::Ready(_));
     viewport_overlay(kit)
@@ -825,7 +771,7 @@ fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
         .gap(2.0)
         .children(
             s.can_select_dimension()
-                .then(|| dimension_menu(s, kit, layers)),
+                .then(|| dimension_menu(s, kit, layers, s.shader_world())),
         )
         .child(
             CopyButton::on_press_tx(|s: &mut App, _| s.copy_image())

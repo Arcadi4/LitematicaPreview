@@ -41,6 +41,7 @@
   "view.loading.mesh": "Building geometry",
   "view.loading.upload": "Uploading geometry",
   "view.loading.progress": "{{status}} {{done}}/{{total}}",
+  "view.close": "Close",
   "view.loading.cancel": "Cancel",
   "view.loading.retry": "Retry",
   "view.loading.preparing": "Preparing preview…",

@@ -139,7 +139,7 @@ impl Tile {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn flat(surfaces: &[(f32, bool)]) -> Box<Self> {
         let mut tile = Self::default();
         for &(y, cap) in surfaces {
@@ -251,10 +251,12 @@ impl Heightfield {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn tile_bytes(&self, (x, _, z): Coord) -> usize {
         self.tiles.get(&(x, z)).map_or(0, |tile| tile.bytes())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn bytes(&self) -> usize {
         self.retained + self.tiles.capacity() * size_of::<(Column, Box<Tile>)>()
     }
@@ -402,7 +404,7 @@ impl Axis {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use litematica_preview_core::{

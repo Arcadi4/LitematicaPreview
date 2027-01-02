@@ -41,6 +41,7 @@
   "view.loading.mesh": "正在构建几何模型",
   "view.loading.upload": "正在上传几何模型",
   "view.loading.progress": "{{status}} {{done}}/{{total}}",
+  "view.close": "关闭",
   "view.loading.cancel": "取消",
   "view.loading.retry": "重试",
   "view.loading.preparing": "正在准备预览…",

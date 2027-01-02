@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs";
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -88,8 +91,9 @@ function different(a, b) {
   return count;
 }
 
+const renderTimeout = 90_000;
 async function frame(page, description, previous, { region = clip, matches } = {}) {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + renderTimeout;
   do {
     const { data } = PNG.sync.read(await page.screenshot({ clip: region }));
     // A blank canvas or a smooth sky has no sharp edges. After an orbit or
@@ -123,7 +127,7 @@ function monitor(page) {
       errors.push(message.text());
     }
   });
-  page.setDefaultTimeout(90_000);
+  page.setDefaultTimeout(renderTimeout);
   return { errors, fonts };
 }
 
@@ -308,6 +312,7 @@ async function recommendedShader(page, viewer, trigger) {
 }
 
 async function savedShader(page) {
+  const { errors } = monitor(page);
   const before = requests;
   packMode = "complete";
   const downloads = [];
@@ -324,10 +329,29 @@ async function savedShader(page) {
   await button(viewer, "Shaders").click({ force: true });
   await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
   await button(viewer, "Use Complementary Reimagined").click({ force: true });
-  await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
+  const shaded = await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
     matches: greenShader,
   });
+  await button(viewer, "Home").click({ force: true });
+  const home = viewer.getByRole("heading", { name: "Litematica Preview" });
+  await home.waitFor();
+  await frame(page, "Home replaced the saved shader", shaded);
+  await button(viewer, "Shaders").click({ force: true });
+  await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
+  const remove = button(viewer, "Remove Complementary Reimagined");
+  await remove.click({ force: true });
+  const confirm = button(viewer, "Remove");
+  await confirm.waitFor();
+  await page.keyboard.press("Escape");
+  await confirm.waitFor({ state: "detached" });
+  await remove.click({ force: true });
+  await confirm.click({ force: true });
+  await button(viewer, "Download Complementary Reimagined").waitFor();
+  await page.keyboard.press("Escape");
+  await home.waitFor();
+  console.log("Removed a saved shader from Home after cancelling once");
   assert.deepEqual(downloads, []);
+  assert.deepEqual(errors, []);
   assert.equal(requests - before, 1, "expected only the startup texture download");
 }
 
@@ -353,7 +377,7 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   };
   const warning = viewer.getByRole("status", { name: /Shader resolution reduced/ });
   const chooser = await choose();
-  await chooser.setFiles(shaderPack("adaptive.zip", "vec3(1.0, 0.0, 1.0)", "7.0 7.0"));
+  await chooser.setFiles(shaderPack("adaptive.zip", "vec3(1.0, 0.0, 1.0)", { auxiliarySize: "7.0 7.0" }));
   await warning.or(alert(page)).first().waitFor({ state: "attached" });
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
   await frame(page, "Shader stayed active above the native resolution budget", undefined, tinted);
@@ -387,15 +411,15 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   const shrink = async size => {
     await page.setViewportSize(size);
     await page.waitForFunction(() => {
-      const save = document.querySelector('[role="document"] [aria-label="Save PNG"]');
-      return save && save.getBoundingClientRect().right <= innerWidth;
+      const last = document.querySelector('[role="document"] [aria-label="Export image"]');
+      return last && last.getBoundingClientRect().right <= innerWidth;
     });
   };
   await shrink({ width: 1000, height: 700 });
   await frame(page, "Reduced shader survived a layer drag and resize", undefined, tinted);
   assert.equal(await interrupted.evaluate(stop => stop()), false, "resolution toast disappeared");
   await interrupted.dispose();
-  await button(page, "Close").click({ force: true });
+  await warning.getByRole("button", { name: "Close" }).click({ force: true });
   await warning.waitFor({ state: "detached" });
   // Even a quarter-size viewport now exceeds the shader budget.
   await page.setViewportSize({ width: 3584, height: 3200 });
@@ -415,7 +439,7 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   await page.setViewportSize(original);
   await warning.waitFor({ state: "attached" });
   const fixed = await choose();
-  await fixed.setFiles(shaderPack("fixed.zip", "vec3(0.0, 1.0, 0.0)", "8192 8192"));
+  await fixed.setFiles(shaderPack("fixed.zip", "vec3(0.0, 1.0, 0.0)", { auxiliarySize: "8192 8192" }));
   await alert(page).waitFor({ state: "attached" });
   assert.match(await alert(page).ariaSnapshot(), /GPU memory|maxTextureDimension2D/);
   await button(page, "Close").click({ force: true });
@@ -423,6 +447,39 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   await warning.waitFor({ state: "attached" });
   await button(page, "Close").click({ force: true });
   console.log("Adaptive PNG size, toast dismissal and native resolution recovery");
+}
+
+async function shaderOptions(page, viewer, trigger, tinted) {
+  const name = "Shader settings and diagnostics";
+  const dialog = viewer.getByRole("dialog", { name });
+  const green = checked => dialog.getByRole("switch", { name: "GREEN", checked });
+  const open = async () => {
+    await trigger.click({ force: true });
+    await viewer.getByRole("menuitem", { name }).click({ force: true });
+  };
+  // Wait for the edit inside the still-open dialog, then uncover the preview.
+  const close = async checked => {
+    await green(checked).waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+  };
+
+  await open();
+  await green(false).click({ force: true });
+  await close(true);
+  await frame(page, "Enabling GREEN turned the cottage green", undefined, { matches: greenShader });
+
+  await open();
+  await dialog.getByRole("combobox", { name: "Profile" }).click({ force: true });
+  const profiles = viewer.getByRole("listbox");
+  const selected = profiles.getByRole("option", { name: "Green", selected: true });
+  await selected.waitFor();
+  await page.keyboard.press("End");
+  assert.ok(await selected.isVisible(), "keyboard navigation committed a shader profile before Enter");
+  await page.keyboard.press("Enter");
+  await profiles.waitFor({ state: "detached" });
+  await close(false);
+  await frame(page, "Choosing Original by keyboard restored magenta", undefined, tinted);
 }
 
 async function shaders(page) {
@@ -447,10 +504,11 @@ async function shaders(page) {
   assert.deepEqual(compilerRequests, [], "compiler fetched before selecting a shader pack");
   await recommendedShader(page, viewer, trigger);
   const first = await choose();
-  await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)"));
+  await first.setFiles(shaderPack("magenta.zip", "vec3(1.0, 0.0, 1.0)", { greenSwitch: true }));
   await active.or(alert(page)).first().waitFor({ state: "attached" });
   if (await alert(page).count()) assert.fail(await alert(page).ariaSnapshot());
   await frame(page, "Shader turned the cottage magenta", before, tinted);
+  await shaderOptions(page, viewer, trigger, tinted);
   await adaptiveResolution(page, viewer, choose, tinted);
   const shaded = await frame(page, "Scaled shader survived a fixed-size pack failure", undefined, tinted);
 
@@ -691,13 +749,13 @@ async function smoke(page) {
   await caption.waitFor({ state: "detached" });
   await failedStream(page);
   await picker.setInputFiles("assets/pack.zip");
-  await button(page, "Remove pack").waitFor();
+  await button(page, "Remove texture pack").waitFor();
   await picker.setInputFiles({ name: "broken.schematic", mimeType: "application/octet-stream",
     buffer: Buffer.from("not a schematic") });
   await alert(page).waitFor({ state: "attached" });
-  assert.equal(await button(page, "Remove pack").count(), 1, "decode failure lost pending pack");
+  assert.equal(await button(page, "Remove texture pack").count(), 1, "decode failure lost pending pack");
   await button(page, "Close").click({ force: true });
-  await button(page, "Remove pack").click({ force: true });
+  await button(page, "Remove texture pack").click({ force: true });
 
   // Rune can request these fonts before or after exposing the Unicode caption.
   await picker.setInputFiles(`fixtures/demos/${cottage}`);
@@ -842,7 +900,7 @@ async function language(page) {
   assert.ok(download.x >= 0 && download.x + download.width <= 320 &&
     download.height >= 44 && download.width >= 2 * download.height,
     "download action must fit a phone at touch size");
-  await button(viewer, "关闭推荐列表").tap({ force: true });
+  await button(viewer, "关闭").tap({ force: true });
   await select("语言", "跟随系统", "English");
   await home("Open File…", "Medieval Cottage");
   await button(viewer, "Language").waitFor();
@@ -886,6 +944,163 @@ async function language(page) {
   console.log("Chinese browser startup, live language switching and saved English override");
 }
 
+async function travel(page, open) {
+  const stream = await page.evaluateHandle(() => {
+    const send = Worker.prototype.postMessage;
+    const stats = { windows: [], workers: 0, atlases: 0 };
+    let worker, atlas, outside, columns = 0, bytes = 0;
+    const receive = ({ data }) => {
+      if (data[4] === 2) { // Batch: the first payload starts with the atlas pixels.
+        const start = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
+        atlas ??= data.slice(start, start + 64);
+        if (atlas.every((byte, i) => data[start + i] === byte)) stats.atlases++;
+        columns++;
+        bytes += data.byteLength;
+      } else if (data[4] === 4) { // Done
+        stats.windows.push({ outside, columns, bytes });
+        columns = bytes = 0;
+      }
+    };
+    Worker.prototype.postMessage = function(request, ...args) {
+      if (request.regions) {
+        if (this !== worker) {
+          worker = this;
+          stats.workers++;
+          stats.distance = request.distance;
+          worker.addEventListener("message", receive);
+        }
+        const [x, , z] = request.focus ?? [0, 0, 0];
+        const reach = (request.distance + 1) * 16;
+        outside = x < -reach || x > 512 + reach || Math.abs(z) > 512 + reach;
+      }
+      send.call(this, request, ...args);
+    };
+    stats.stop = () => {
+      Worker.prototype.postMessage = send;
+      worker.removeEventListener("message", receive);
+    };
+    return stats;
+  });
+  await open();
+  const pan = async (x, y) => {
+    await page.mouse.move(128, 128);
+    await page.mouse.down({ button: "right" });
+    await page.mouse.move(x, y);
+    await page.mouse.up({ button: "right" });
+  };
+  const exportDisabled = await page.evaluateHandle(() => {
+    let disabled = false;
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[aria-label="Save PNG"]:not([aria-disabled="true"])')) disabled = true;
+    });
+    observer.observe(document.body, { attributes: true, childList: true, subtree: true });
+    return () => { observer.disconnect(); return disabled; };
+  });
+  await pan(296, 224);
+  await page.waitForFunction(s => s.windows.length >= 2, stream);
+  assert.equal(await exportDisabled.evaluate(stop => stop()), false, "pan interrupted export");
+  const [initial, moved] = await stream.evaluate(s => s.windows);
+  for (const key of ["columns", "bytes"]) {
+    console.log(`World pan: ${moved[key]} ${key} vs ${initial[key]} initially`);
+    assert.ok(moved[key] > 0 && moved[key] < initial[key] / 2,
+      `pan transferred ${moved[key]} of ${initial[key]} initial ${key}`);
+  }
+  for (let i = 0; i < 6; i++) await pan(912, 584);
+  await page.waitForFunction(s => s.windows.at(-1).outside, stream);
+  const away = PNG.sync.read(await page.screenshot({ clip })).data;
+  await page.keyboard.press("f");
+  await page.waitForFunction(s => !s.windows.at(-1).outside && s.windows.at(-1).columns, stream);
+  await frame(page, "Fit restored Woodlands after panning beyond saved terrain", away);
+  assert.equal(await alert(page).count(), 0);
+  const { workers, atlases, distance } = await stream.evaluate(s => { s.stop(); return s; });
+  assert.equal(distance, 4);
+  assert.equal(workers, 1);
+  assert.equal(atlases, 1, "world atlas sent again");
+}
+
+async function collections(page) {
+  const { errors } = monitor(page);
+  const viewer = page.locator('[role="document"]');
+  const click = locator => locator.click({ force: true });
+  const press = name => click(button(viewer, name));
+  const dir = await mkdtemp(join(tmpdir(), "preview-"));
+  const folder = join(dir, "Collection");
+  const world = "Woodlands 1.20.4";
+  const save = join(folder, world);
+  const regions = join(save, "region");
+  const cdp = await page.context().newCDPSession(page);
+  const drop = async file => {
+    for (const type of ["dragEnter", "dragOver", "drop"]) {
+      await cdp.send("Input.dispatchDragEvent", {
+        type, x: 400, y: 300, data: { items: [], files: [file], dragOperationsMask: 1 },
+      });
+    }
+  };
+  const ready = async name => {
+    await viewer.getByText(name, { exact: true }).waitFor({ state: "attached" });
+    await viewer.getByRole("button", { name: "Save PNG", disabled: false }).waitFor();
+  };
+  const choose = async (name, count) => {
+    await press("Switch preview");
+    const menu = viewer.getByRole("menu", { name: "Switch preview" });
+    const items = menu.getByRole("menuitemradio");
+    await items.nth(count - 1).waitFor();
+    assert.equal(await items.count(), count);
+    await click(menu.getByRole("menuitemradio", { name }));
+  };
+  const toggle = async () => {
+    await press("View options");
+    await click(viewer.getByRole("menuitemcheckbox", { name: "Enable Save Previews" }));
+  };
+  try {
+    await mkdir(regions, { recursive: true });
+    await copyFile(`fixtures/formats/${classic}`, join(folder, classic));
+    execFileSync("unzip", ["-q", "fixtures/demos/Woodlands.zip", "r.0.*", "-d", regions]);
+    const archive = join(dir, "collection.zip");
+    execFileSync("zip", ["-qr", archive, classic, world], { cwd: folder });
+    await page.addInitScript(() => {
+      localStorage.setItem("litematica-preview.preferences", JSON.stringify({ world: { renderDistance: 4 } }));
+    });
+    await startViewer(page, "Downloading viewer… 50%");
+    await button(viewer, "Open Folder…").waitFor();
+    await drop(folder);
+    await scene(page, "textures");
+    await travel(page, async () => {
+      await choose(world, 2);
+      await ready(world);
+    });
+    const image = page.waitForEvent("download");
+    await press("Save PNG");
+    assert.equal((await image).suggestedFilename(), `${world}.png`);
+    await toggle();
+    await ready("r.0.-1.mca");
+    await choose("r.0.0.mca", 3);
+    await ready("r.0.0.mca");
+    await toggle();
+    await ready(world);
+    await press("Home");
+    await button(viewer, "Open Folder…").waitFor();
+    await drop(archive);
+    await ready(classic);
+    await press("Next file");
+    await ready(world);
+    await press("Previous file");
+    await ready(classic);
+    await press("Preferences");
+    await viewer.getByRole("dialog", { name: "Preferences" }).waitFor();
+    await page.keyboard.press("Escape");
+    await press("Export image");
+    const download = page.waitForEvent("download");
+    await click(viewer.getByRole("menuitem", { name: "Save JPEG" }));
+    const jpeg = await buffer(await (await download).createReadStream());
+    assert.equal(jpeg.readUInt16BE(0), 0xffd8);
+    assert.deepEqual(errors, []);
+    console.log("Folder and ZIP drops, grouped worlds, selection after regrouping, JPEG export");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 const linux = process.platform === "linux";
 const browser = await chromium.launch({
   channel: "chromium",
@@ -911,6 +1126,9 @@ try {
   await page.close();
   await savedShader(await context.newPage());
   await context.close();
+  const collection = await browser.newPage({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  await collections(collection);
+  await collection.close();
   const short = await browser.newPage({
     locale: "en-US",
     viewport: { width: 800, height: 320 },

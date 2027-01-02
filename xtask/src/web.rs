@@ -1,4 +1,5 @@
 mod compiler;
+mod npm;
 
 use std::{
     env,
@@ -21,8 +22,9 @@ usage: cargo xtask dev-web [--port PORT]   Build and serve on 127.0.0.1:8080 (re
        cargo xtask package-web             Build static assets in target/web
 
 Builds require the wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock.
-The first build downloads glslang-wasm from npm with curl. All builds require tar.
-For offline builds, set LP_GLSLANG_DIR to a directory containing glslang-wasm-1.2.2.tgz.";
+All builds require tar. The first build uses curl to cache npm packages in target/npm.
+For offline builds, set LP_NPM_DIR to a directory containing glslang-wasm-1.2.2.tgz,
+zip.js-2.39.0.tgz and streamarchive-0.2.0.tgz.";
 
 fn help(args: &[OsString]) -> bool {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -174,6 +176,39 @@ fn copy_rune_assets(root: &Path, bundle: &Path) -> Result<()> {
     Ok(())
 }
 
+fn package_archives(target: &Path, templates: &Path, bundle: &Path) -> Result<()> {
+    let dir = bundle.join("archive");
+    npm::Package {
+        name: "@zip.js/zip.js",
+        tarball: "zip.js-2.39.0.tgz",
+        integrity: "sha512-tcgVtPLoZRVNPQJO+K8/123x2Kbx62/AaqLlS/r765jthiwMwflrQNMykvXNGZ1aYhOmdepGi189yAfqGXt0Gw==",
+    }
+    .extract(
+        target,
+        &dir.join("zip"),
+        &["package/index-native.min.js", "package/LICENSE"],
+    )?;
+    npm::Package {
+        name: "streamarchive",
+        tarball: "streamarchive-0.2.0.tgz",
+        integrity: "sha512-k+/Yt36bAavcI7aGhNcamAmKBKWz4Ic9uqEep1lAjM7QjsqlHIY/Iw8wOy/X8F8shZLe5t/1zUpMVbVJhXWVIQ==",
+    }
+    .extract(
+        target,
+        &dir,
+        &[
+            "package/lib/wasm/streamarchive.js",
+            "package/lib/wasm/streamarchive.wasm",
+            "package/LICENSE",
+            "package/THIRD-PARTY-LICENSES.md",
+        ],
+    )?;
+    for name in ["archive.js", "archive-worker.js"] {
+        fs::copy(templates.join(name), dir.join(name))?;
+    }
+    Ok(())
+}
+
 fn build() -> Result<PathBuf> {
     let root = crate::root();
     let wasm = compile(&root)?;
@@ -207,6 +242,7 @@ fn build() -> Result<PathBuf> {
     let wasm_bytes = fs::metadata(bundle.join("viewer_bg.wasm"))?.len();
 
     let templates = root.join("packaging/web");
+    package_archives(&target, &templates, &bundle)?;
     fs::copy(templates.join("emblem.js"), bundle.join("emblem.js"))?;
     fs::copy(templates.join("download.js"), bundle.join("download.js"))?;
     let bytes = fs::copy(root.join("assets/pack.zip"), bundle.join("pack.zip"))?;

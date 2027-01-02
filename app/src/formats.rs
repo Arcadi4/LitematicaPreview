@@ -77,7 +77,6 @@ pub const EXTENSIONS: &[&str] = &[
     ".nbt",
     ".snbt",
     ".mcstructure",
-    #[cfg(not(target_arch = "wasm32"))]
     ".mca",
     ".nusn",
 ];

@@ -26,12 +26,13 @@ use parking_lot::{Mutex, RwLock};
 use crate::browse_thumbnail::FileVersion;
 use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer, PackRules};
+use crate::region::{REGION_CHUNKS, region_coord, region_focus, saved_focus};
 use crate::render::camera::Frustum;
 use crate::render::context::LiveScene;
 use crate::render::upload::UploadWindow;
 use crate::resources;
 use crate::section::HiddenLiquids;
-use crate::source::{Source, World, region_coord};
+use crate::source::{Source, World};
 use crate::terrain::{Coord, TerrainUpdate, WIDTH, WORLD_LAYERS};
 use surface::Heightfield;
 use terrain::Terrain;
@@ -50,10 +51,6 @@ pub(crate) struct Layout {
     pub focus: [f32; 3],
 }
 
-pub(crate) fn region_focus((x, z): (i32, i32)) -> [f32; 3] {
-    [x as f32 * 512.0 + 256.0, 64.0, z as f32 * 512.0 + 256.0]
-}
-
 /// A region starts with one location per chunk, zeroed for chunks that were never saved.
 const LOCATIONS: usize = 4096;
 
@@ -65,26 +62,21 @@ pub(crate) fn start_focus(source: &Source) -> Option<[f32; 3]> {
         .open()
         .is_ok_and(|mut reader| reader.read_exact(&mut locations).is_ok());
     Some(if read {
-        saved_focus(region, &locations)
+        location_focus(region, &locations)
     } else {
         region_focus(region)
     })
 }
 
-fn saved_focus(region: (i32, i32), locations: &[u8]) -> [f32; 3] {
-    let [x, y, z] = region_focus(region);
-    let nearest = locations
+fn location_focus(region: (i32, i32), locations: &[u8]) -> [f32; 3] {
+    let saved = locations
         .as_chunks::<4>()
         .0
         .iter()
         .enumerate()
         .filter(|(_, location)| **location != [0; 4])
-        .map(|(index, _)| [index % 32, index / 32].map(|chunk| chunk as f32 * WIDTH as f32 - 248.0))
-        .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])));
-    match nearest {
-        Some([dx, dz]) if dx.abs().max(dz.abs()) > WIDTH as f32 * 0.5 => [x + dx, y, z + dz],
-        _ => [x, y, z],
-    }
+        .map(|(index, _)| (index as i32 % REGION_CHUNKS, index as i32 / REGION_CHUNKS));
+    saved_focus(region, saved).unwrap_or_else(|| region_focus(region))
 }
 
 /// The world `source` belongs to, or None for a source that previews on its own: anything but
@@ -104,7 +96,7 @@ pub(crate) fn detect(source: &Source) -> Result<Option<Layout>, String> {
                     if region == *start
                         && let Some(locations) = bytes.get(..LOCATIONS)
                     {
-                        focus = saved_focus(region, locations);
+                        focus = location_focus(region, locations);
                     }
                     Ok(RegionSource::Memory {
                         region,

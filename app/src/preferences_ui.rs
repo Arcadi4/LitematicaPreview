@@ -11,36 +11,32 @@
 use std::borrow::Cow;
 
 use rune::{
-    Align, Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput,
-    PhysicalKeyCode, PointerEvent, Shape, Spring, SpringPair, TextStyle, Transition, Tx,
-    canvas_with, col, el, icon, row, text,
+    Anim, Cursor, Drag, El, Key, KeyEvent, LiveRegion, Mods, Phase, PhysicalInput, PhysicalKeyCode,
+    PointerEvent, Shape, Spring, SpringPair, TextStyle, Transition, Tx, canvas_with, col, el, icon,
+    row, text,
 };
 use rune_kit::headless::{RadioGroup, RadioItem};
 use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, SegmentedControl, Slider, Switch,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
 use crate::app::App;
 use crate::i18n::Language;
 use crate::icons::Icon;
+use crate::preference_controls::{
+    TIME_DRAG_STEP, TIME_KEY_STEP, camera, choice, copy, group, note, render_distance_setting,
+    setting, setting_row, time_label, toggle_setting, world_time_description,
+};
 use crate::preferences::{
-    Action, Conflict, KeyChord, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY,
-    Mode, Theme, WorldBackground, WorldSettings, key_chord, key_chord_from_physical,
+    Action, Conflict, KeyChord, Mode, Preferences, Theme, WorldBackground, WorldSettings,
+    key_chord, key_chord_from_physical,
 };
 use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
+use crate::viewer_ui::confirm::Confirm;
 use crate::viewer_ui::replace;
 
 /// The widest a section's column grows, its side padding included.
 const CONTENT_WIDTH: f32 = 680.0;
-/// Points from a group's edge to its rows' text. Group titles and notes share it, so every
-/// line of copy in a section starts at the same x.
-const ROW_INSET: f32 = 14.0;
-/// A single-line row's height; rows with an explanation grow past it.
-const ROW_HEIGHT: f32 = 44.0;
-/// A slider's track length, knob included.
-pub(crate) const SLIDER_WIDTH: f32 = 168.0;
 
 /// A focused area of the preferences page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,35 +130,6 @@ pub fn sidebar(s: &App, k: &Kit, footer: El) -> El {
     sidebar.footer(reset).footer(footer).build(k)
 }
 
-fn reset_dialog(k: &Kit, layers: &mut Vec<El>) {
-    let cancel = |s: &mut App| s.reset_confirming = false;
-    let actions = row()
-        .gap(8.0)
-        .child(
-            Button::new(t!("preferences.reset.cancel"))
-                .on_press(cancel)
-                .build(k)
-                .key("cancel-reset-settings")
-                .autofocus(),
-        )
-        .child(
-            Button::new(t!("preferences.reset.confirm"))
-                .variant(ButtonVariant::Danger)
-                .on_press(reset_all)
-                .build(k)
-                .key("confirm-reset-settings"),
-        );
-    Dialog::alert("reset-all", t!("preferences.reset.title"))
-        .open(true)
-        .description(t!("preferences.reset.description"))
-        .fit()
-        .close_button(false)
-        .focus_return("reset-settings")
-        .on_close(cancel)
-        .footer(actions)
-        .build(k, layers);
-}
-
 fn reset_all(s: &mut App) {
     s.preferences.reset();
     s.apply_language();
@@ -178,7 +145,12 @@ fn reset_all(s: &mut App) {
 pub fn view(s: &App, k: &Kit) -> El {
     let mut layers = Vec::new();
     if s.reset_confirming {
-        reset_dialog(k, &mut layers);
+        Confirm::reset(t!("preferences.reset.description")).show(
+            k,
+            &mut layers,
+            |s| s.reset_confirming = false,
+            reset_all,
+        );
     }
     rune_kit::root(section(s, k), layers).key("preferences-body")
 }
@@ -216,192 +188,12 @@ fn section(s: &App, k: &Kit) -> El {
     )
 }
 
-/// Rows on one outlined surface, ruled apart, under an optional title and over an optional
-/// note.
-pub(crate) fn group(
-    k: &Kit,
-    key: &str,
-    title: Option<&str>,
-    rows: Vec<El>,
-    note: Option<El>,
-) -> El {
-    let mut surface = col()
-        .key("rows")
-        .w_full()
-        .radius(k.radius.lg)
-        .border(1.0, k.c.border_base);
-    for (index, entry) in rows.into_iter().enumerate() {
-        if index > 0 {
-            surface = surface.child(
-                el().key(format!("rule-{index}"))
-                    .w_full()
-                    .px(ROW_INSET)
-                    .child(Divider::horizontal().build(k)),
-            );
-        }
-        surface = surface.child(entry);
-    }
-    let mut group = col().key(key).role("group").w_full().gap(8.0);
-    if let Some(title) = title {
-        group = group.label(title).child(
-            text(title)
-                .key("title")
-                .role("heading")
-                .level(2)
-                .px(ROW_INSET)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
-    }
-    group.child(surface).children(note)
-}
-
-/// Muted copy under a group: what its rows share, or how to use them.
-pub(crate) fn note(k: &Kit, copy: &str) -> El {
-    text(copy)
-        .key("note")
-        .w_full()
-        .px(ROW_INSET)
-        .font(k.ty.caption())
-        .color(k.c.text_muted)
-        .wrap()
-}
-
-fn copy(k: &Kit, label: &str, description: Option<&str>) -> El {
-    let mut copy = col().key("copy").gap(2.0).child(
-        text(label)
-            .key("label")
-            .font(k.ty.ui)
-            .color(k.c.text_base)
-            .wrap(),
-    );
-    if let Some(description) = description {
-        copy = copy.child(
-            text(description)
-                .key("description")
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .wrap(),
-        );
-    }
-    copy
-}
-
-fn setting_row(key: &str, copy: El, control: Option<El>) -> El {
-    row()
-        .key(format!("setting-{key}"))
-        .w_full()
-        .min_h(ROW_HEIGHT)
-        .px(ROW_INSET)
-        .py(8.0)
-        .flex_wrap()
-        .gaps(8.0, 24.0)
-        .center_y()
-        .child(copy.grow(1.0).flex_basis(184.0).min_w(0.0))
-        .children(control)
-}
-
-/// One setting. The copy is hidden from accessibility because the control owns its name and
-/// description.
-pub(crate) fn setting(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    description: Option<&str>,
-    control: El,
-) -> El {
-    setting_row(
-        key,
-        copy(k, label, description).a11y_hidden(),
-        Some(control),
-    )
-}
-
-fn toggle_setting(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    description: &str,
-    checked: bool,
-    toggle: impl Fn(&mut App) + 'static,
-) -> El {
-    // Rune's compact switch uses layer_04 for the off track. In the neutral light
-    // theme it is white, just like the knob and the settings surface.
-    let mut switch_kit;
-    let track = if !checked && !k.dark {
-        switch_kit = k.clone();
-        switch_kit.c.layer_04 = k.c.icon_muted;
-        &switch_kit
-    } else {
-        k
-    };
-    let control = Switch::new(checked)
-        .label(label)
-        .hide_label()
-        .on_toggle(toggle)
-        .build(track)
-        .description(description);
-    setting(k, key, label, Some(description), control)
-}
-
 pub(crate) const SKY_EFFECT: u32 = 2;
 pub(crate) const SKY_LIGHT_EFFECT: u32 = 3;
 pub(crate) const SKY: &str = "overworld-sky";
 pub(crate) const THEME_DOCK: &str = "theme-dock";
 
 fn appearance(s: &App, k: &Kit) -> El {
-    let selected = match s.preferences.theme {
-        Theme::System => 0,
-        Theme::Light => 1,
-        Theme::Dark => 2,
-    };
-    let system = t!("preferences.appearance.system");
-    let theme_label = t!("preferences.appearance.theme");
-    let themes = [
-        system,
-        t!("preferences.appearance.light"),
-        t!("preferences.appearance.dark"),
-    ];
-    let theme = SegmentedControl::new(&themes, Some(selected))
-        .key("theme")
-        .label(theme_label)
-        .width(Some(264.0))
-        .on_pick(|s: &mut App, index, _| {
-            s.preferences.set_theme(match index {
-                1 => Theme::Light,
-                2 => Theme::Dark,
-                _ => Theme::System,
-            });
-            s.save_preferences();
-        })
-        .build(k)
-        .description(t!("preferences.appearance.theme_description"));
-
-    let languages = [
-        Language::System,
-        Language::English,
-        Language::SimplifiedChinese,
-    ];
-    let selected = languages
-        .iter()
-        .position(|&lang| lang == s.preferences.language);
-    let language_label = t!("preferences.appearance.language");
-    let names = [
-        system,
-        t!("preferences.appearance.english"),
-        t!("preferences.appearance.simplified_chinese"),
-    ];
-    let language = SegmentedControl::new(&names, selected)
-        .key("language")
-        .label(language_label)
-        .width(Some(264.0))
-        .on_pick(move |s: &mut App, index, _| {
-            s.preferences.language = languages[index];
-            s.apply_language();
-            s.save_preferences();
-        })
-        .build(k);
-
     let choice = |label: &str, control: El| {
         row()
             .center_y()
@@ -421,8 +213,11 @@ fn appearance(s: &App, k: &Kit) -> El {
         .gap(8.0)
         .radius(10.0)
         .fill(k.c.bg_base)
-        .child(choice(theme_label, theme))
-        .child(choice(language_label, language));
+        .child(choice(t!("preferences.appearance.theme"), theme(s, k)))
+        .child(choice(
+            t!("preferences.appearance.language"),
+            language(s, k),
+        ));
     col()
         .w_full()
         .h_full()
@@ -445,6 +240,40 @@ fn appearance(s: &App, k: &Kit) -> El {
                 .items_center()
                 .child(footer),
         )
+}
+
+fn theme(s: &App, k: &Kit) -> El {
+    choice(
+        k,
+        "theme",
+        t!("preferences.appearance.theme"),
+        s.preferences.theme,
+        [
+            (t!("preferences.appearance.system"), Theme::System),
+            (t!("preferences.appearance.light"), Theme::Light),
+            (t!("preferences.appearance.dark"), Theme::Dark),
+        ],
+        Preferences::set_theme,
+    )
+    .description(t!("preferences.appearance.theme_description"))
+}
+
+fn language(s: &App, k: &Kit) -> El {
+    choice(
+        k,
+        "language",
+        t!("preferences.appearance.language"),
+        s.preferences.language,
+        [
+            (t!("preferences.appearance.system"), Language::System),
+            (t!("preferences.appearance.english"), Language::English),
+            (
+                t!("preferences.appearance.simplified_chinese"),
+                Language::SimplifiedChinese,
+            ),
+        ],
+        |p, language| p.language = language,
+    )
 }
 
 fn library(s: &App, k: &Kit) -> El {
@@ -720,67 +549,6 @@ fn world_streaming(s: &App, k: &Kit) -> El {
     )
 }
 
-fn render_distance_setting(k: &Kit, world: &WorldSettings) -> El {
-    const MIN: f32 = WorldSettings::MIN_DISTANCE as f32;
-    const MAX: f32 = WorldSettings::MAX_DISTANCE as f32;
-    const RATIO: f32 = MAX / MIN;
-    let label = t!("preferences.world.distance");
-    let distance = world.render_distance;
-    let position = (distance as f32 / MIN).ln() / RATIO.ln();
-    let readout = t!("preferences.world.chunks", distance = distance);
-    let description = t!(
-        "preferences.world.distance_description",
-        blocks = distance * WorldSettings::COLUMN_BLOCKS
-    );
-    let track = Slider::new("slider-world-render-distance", position)
-        .label(label)
-        .hide_label()
-        .value_text(readout.as_str())
-        .width(SLIDER_WIDTH)
-        .on_change(|s: &mut App, position, done| {
-            let chunks = (MIN * RATIO.powf(position)).round() as u32;
-            s.preferences.set_world_distance(chunks);
-            if done {
-                s.save_preferences();
-            }
-        })
-        .build(k)
-        .description(description.as_str())
-        .range_value(f64::from(distance), f64::from(MIN), f64::from(MAX))
-        .range_step(1.0)
-        .on_step(|s: &mut App, steps, _| {
-            let distance = s.preferences.world.render_distance;
-            set_render_distance(s, distance.saturating_add_signed(steps));
-        })
-        .on_set_value(|s: &mut App, value, _| set_render_distance(s, value.round() as u32));
-    setting(
-        k,
-        "world-render-distance",
-        label,
-        Some(&description),
-        with_readout_width(k, track, &readout, 88.0),
-    )
-}
-
-fn set_render_distance(s: &mut App, distance: u32) {
-    let previous = s.preferences.world.render_distance;
-    s.preferences.set_world_distance(distance);
-    if s.preferences.world.render_distance != previous {
-        s.save_preferences();
-    }
-}
-
-pub(crate) fn time_label() -> &'static str {
-    t!("preferences.world.time")
-}
-
-pub(crate) fn world_time_description() -> &'static str {
-    t!("preferences.world.time_description")
-}
-
-pub(crate) const TIME_KEY_STEP: i32 = 15;
-pub(crate) const TIME_DRAG_STEP: u32 = 5;
-
 fn set_sun(s: &mut App, minute: u32) {
     let minute = minute.clamp(WorldSettings::MIN_SUN_MINUTE, WorldSettings::MAX_SUN_MINUTE);
     if minute != s.preferences.world.sun_minute {
@@ -1001,7 +769,7 @@ fn controls(s: &App, k: &Kit) -> Vec<El> {
         t!("preferences.controls.tabs")
     };
     vec![
-        camera(s, k),
+        camera(s, k, t!("preferences.controls.camera")),
         projection(
             s,
             k,
@@ -1016,60 +784,6 @@ fn controls(s: &App, k: &Kit) -> Vec<El> {
             Some(note(k, t!("preferences.controls.flight_speed"))),
         ),
     ]
-}
-
-fn camera(s: &App, k: &Kit) -> El {
-    let sensitivity = s.preferences.sensitivity;
-    let fov = s.preferences.fov;
-    let invert_mouse = toggle_setting(
-        k,
-        "invert-mouse",
-        t!("preferences.controls.invert_mouse"),
-        t!("preferences.controls.invert_mouse_description"),
-        s.preferences.invert_mouse,
-        |s: &mut App| {
-            let enabled = !s.preferences.invert_mouse;
-            s.preferences.set_invert_mouse(enabled);
-            s.save_preferences();
-        },
-    );
-    let invert_scroll = toggle_setting(
-        k,
-        "invert-scroll",
-        t!("preferences.controls.invert_scroll"),
-        t!("preferences.controls.invert_scroll_description"),
-        s.preferences.invert_scroll,
-        |s: &mut App| {
-            let enabled = !s.preferences.invert_scroll;
-            s.preferences.set_invert_scroll(enabled);
-            s.save_preferences();
-        },
-    );
-    group(
-        k,
-        "controls-camera",
-        Some(t!("preferences.controls.camera")),
-        vec![
-            invert_mouse,
-            invert_scroll,
-            sensitivity_setting(k, sensitivity),
-            slider_setting(
-                k,
-                SliderSetting {
-                    key: "fov",
-                    label: t!("preferences.controls.fov"),
-                    description: t!("preferences.controls.fov_description"),
-                    readout: format!("{fov:.0}°"),
-                    value: fov,
-                    range: MIN_FOV_DEGREES..=MAX_FOV_DEGREES,
-                    step: 1.0,
-                    disabled: false,
-                    set: |s, value| s.preferences.set_fov(value),
-                },
-            ),
-        ],
-        None,
-    )
 }
 
 fn bindings(s: &App, k: &Kit, mode: Mode, note: Option<El>) -> El {
@@ -1535,133 +1249,11 @@ fn update_status(s: &App, k: &Kit) -> Option<El> {
     )
 }
 
-/// A slider row with a linear scale. The same increment applies to drags and arrow keys.
-struct SliderSetting<'a> {
-    key: &'a str,
-    label: &'a str,
-    description: &'a str,
-    readout: String,
-    value: f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f32,
-    disabled: bool,
-    set: fn(&mut App, f32),
-}
-
-fn slider_setting(k: &Kit, slider: SliderSetting<'_>) -> El {
-    let SliderSetting {
-        key,
-        label,
-        description,
-        readout,
-        value,
-        range,
-        step,
-        disabled,
-        set,
-    } = slider;
-    let track = Slider::new(format!("slider-{key}"), value)
-        .range(range)
-        .step(step)
-        .keyboard_step(step)
-        .label(label)
-        .hide_label()
-        .value_text(readout.as_str())
-        .width(SLIDER_WIDTH)
-        .disabled(disabled)
-        // Kit reports the release position or, on cancellation, the pre-drag value.
-        .on_change(move |s: &mut App, value, done| {
-            set(s, value);
-            if done {
-                s.save_preferences();
-            }
-        })
-        .build(k)
-        .description(description);
-    setting(
-        k,
-        key,
-        label,
-        Some(description),
-        with_readout(k, track, &readout),
-    )
-}
-
-/// Equal travel doubles the multiplier. Keyboard and accessibility actions still operate in
-/// multiplier units, not fractions of the logarithmic track.
-fn sensitivity_setting(k: &Kit, value: f32) -> El {
-    const STEP: f32 = 0.05;
-    const RATIO: f32 = MAX_SENSITIVITY / MIN_SENSITIVITY;
-    let label = t!("preferences.controls.sensitivity");
-    let description = t!("preferences.controls.sensitivity_description");
-    let position = (value / MIN_SENSITIVITY).ln() / RATIO.ln();
-    let readout = format!("{:.0}%", value * 100.0);
-    let track = Slider::new("slider-sensitivity", position)
-        .label(label)
-        .hide_label()
-        .value_text(readout.as_str())
-        .width(SLIDER_WIDTH)
-        .on_change(|s: &mut App, position, done| {
-            let multiplier = MIN_SENSITIVITY * RATIO.powf(position);
-            s.preferences
-                .set_sensitivity((multiplier * 100.0).round() / 100.0);
-            if done {
-                s.save_preferences();
-            }
-        })
-        .build(k)
-        .description(description)
-        .range_value(
-            f64::from(value),
-            f64::from(MIN_SENSITIVITY),
-            f64::from(MAX_SENSITIVITY),
-        )
-        .range_step(f64::from(STEP))
-        .on_step(|s: &mut App, steps, _| {
-            set_sensitivity(s, s.preferences.sensitivity + steps as f32 * STEP);
-        })
-        .on_set_value(|s: &mut App, value, _| set_sensitivity(s, value as f32));
-    setting(
-        k,
-        "sensitivity",
-        label,
-        Some(description),
-        with_readout(k, track, &readout),
-    )
-}
-
-fn set_sensitivity(s: &mut App, value: f32) {
-    let previous = s.preferences.sensitivity;
-    s.preferences
-        .set_sensitivity((value * 100.0).round() / 100.0);
-    if s.preferences.sensitivity != previous {
-        s.save_preferences();
-    }
-}
-
-pub(crate) fn with_readout(kit: &Kit, slider: El, readout: &str) -> El {
-    with_readout_width(kit, slider, readout, 72.0)
-}
-
-fn with_readout_width(kit: &Kit, slider: El, readout: &str, min_width: f32) -> El {
-    row().gap(12.0).center_y().child(slider).child(
-        text(readout)
-            .key("readout")
-            // Reserve the widest value so the track stays still while dragging.
-            .min_w(min_width)
-            .max_w(120.0)
-            .truncate()
-            .align(Align::End)
-            .font(kit.ty.ui.features("'tnum' 1"))
-            .color(kit.c.text_muted)
-            .a11y_hidden(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preferences::{HoldKey, Preferences};
+    use crate::preference_controls::SLIDER_WIDTH;
+    use crate::preferences::{HoldKey, MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_SENSITIVITY};
 
     fn test_app() -> App {
         let mut app = App::new();
@@ -2035,7 +1627,7 @@ mod tests {
             assert_eq!(saved(&runtime), background);
         }
 
-        for key in ["reset-settings", "confirm-reset-settings"] {
+        for key in ["reset-settings", "confirm-action"] {
             let (x, y) = runtime.find(key).expect("reset action is in view");
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);

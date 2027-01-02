@@ -1,0 +1,6 @@
+{
+  "web_settings.reset_description": "This restores the defaults and keeps your texture packs and shader packs.",
+  "web_settings.highlight_cut": "Outline the ground exposed by a layer cut.",
+  "web_settings.background": "Sky adds clouds above the world. Islands also adds clouds below it. Shader packs draw their own sky.",
+  "web_settings.islands": "Islands"
+}

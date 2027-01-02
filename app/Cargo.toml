@@ -57,7 +57,7 @@ image = { version = "0.25", default-features = false, features = [
   "jpeg",
 ] }
 parking_lot = "0.13"
-litematica-preview-core = "0.5.8"
+litematica-preview-core = "0.5.9"
 litematica-shaderpack = { path = "../shaderpack" }
 nucleation = { version = "0.22", features = ["meshing"] }
 schematic-mesher = "0.2.2"
@@ -67,7 +67,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bincode = "1"
-litematica-preview-core = { version = "0.5.6", features = ["serde"] }
+litematica-preview-core = { version = "0.5.9", features = ["serde"] }
 serde = { version = "1", features = ["rc"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false, features = [
   "a11y-tree",
@@ -84,19 +84,26 @@ web-sys = { version = "0.3", features = [
   "AbortController",
   "AbortSignal",
   "Blob",
+  "Clipboard",
+  "ClipboardItem",
+  "UserActivation",
   "Document",
+  "DomException",
   "Element",
   "ErrorEvent",
   "Event",
   "EventTarget",
   "File",
   "FileList",
+  "FilePropertyBag",
   "Headers",
   "HtmlAnchorElement",
   "HtmlElement",
   "HtmlInputElement",
   "ImageData",
+  "ImageEncodeOptions",
   "MessageEvent",
+  "Navigator",
   "Node",
   "OffscreenCanvas",
   "OffscreenCanvasRenderingContext2d",
@@ -108,6 +115,7 @@ web-sys = { version = "0.3", features = [
   "RequestMode",
   "RequestRedirect",
   "Response",
+  "ShareData",
   "Storage",
   "Url",
   "Window",

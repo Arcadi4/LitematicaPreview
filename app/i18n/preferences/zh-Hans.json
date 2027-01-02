@@ -8,7 +8,6 @@
   "preferences.reset.all": "重置所有设置",
   "preferences.reset.title": "要重置所有设置吗？",
   "preferences.reset.description": "所有偏好设置（包括键盘快捷键）都将恢复为默认值。",
-  "preferences.reset.cancel": "取消",
   "preferences.reset.confirm": "确认",
   "preferences.reset.done": "已恢复默认设置。",
   "preferences.appearance.theme": "主题",

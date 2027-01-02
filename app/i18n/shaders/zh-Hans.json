@@ -16,7 +16,6 @@
   "shaders.pack": "光影包",
   "shaders.copy_path": "复制路径",
   "shaders.copy_path_label": "复制已安装的 ZIP 文件路径",
-  "shaders.cancel": "取消",
   "shaders.remove": "移除",
   "shaders.remove_download": "将删除下载的 ZIP 文件及其已保存的设置。如需保留副本，请先备份 ZIP 文件。",
   "shaders.remove_copy": "将删除已安装的 ZIP 文件副本及其已保存的设置。原始 ZIP 文件不受影响。",

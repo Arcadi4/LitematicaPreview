@@ -21,9 +21,6 @@ use crate::loader::Loader;
 use crate::packs_ui::PackUi;
 use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
-use crate::render::camera::Camera;
-use crate::render::capture::CaptureJob;
-use crate::render::context::LiveScene;
 use crate::resources::Demo;
 use crate::section::{self, Mode, Rail};
 use crate::shader_packs::{ShaderPackLibrary, ShaderPackState};
@@ -36,6 +33,9 @@ use crate::viewport::{self, VIEWPORT, Viewport};
 use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
+use litematica_render::camera::Camera;
+use litematica_render::capture::CaptureJob;
+use litematica_render::context::LiveScene;
 
 mod preference_writer;
 
@@ -92,7 +92,8 @@ impl StreamView {
                 .iter()
                 .zip(next.eye)
                 .any(|(a, b)| (a - b).abs() >= STREAM_VIEW_BLOCKS)
-            || crate::render::math::dot3(self.forward, next.forward) < 5.0_f32.to_radians().cos()
+            || litematica_render::math::dot3(self.forward, next.forward)
+                < 5.0_f32.to_radians().cos()
             || self.aspect != next.aspect
             || self.span != next.span
             || self.orthographic != next.orthographic
@@ -873,7 +874,8 @@ impl App {
     }
 
     pub(crate) fn set_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let factory = LiveScene::new(device, queue);
+        let factory =
+            LiveScene::with_resource_pack_fallback(device, queue, || preview::vanilla_pack().ok());
         self.gpu.lock().install(device, queue, factory);
         self.thumbnails.gpu_changed();
         self.reap_loader();
@@ -1935,7 +1937,7 @@ impl App {
                         .fold(batch.geometry.len(), |size, texture| {
                             size.saturating_add(texture.pixels.len())
                         });
-                    admit(bytes.saturating_add(preview::cap_bytes(&batch)))?;
+                    admit(bytes.saturating_add(litematica_render::context::cap_bytes(&batch)))?;
                     let permit = upload.acquire(bytes, &check)?;
                     check()?;
                     scene()?.lock().attach_file(&batch, permit, limit)?;
@@ -4895,7 +4897,7 @@ mod tests {
         let height = |app: &App| app.tabs[0].camera.focus()[1];
         app.tabs[0]
             .camera
-            .preset(crate::render::camera::Preset::Top);
+            .preset(litematica_render::camera::Preset::Top);
         app.set_section(LayerRange::new(-64, -50));
         assert!((height(&app) + 49.5).abs() < 1e-3, "hit under the cut");
         app.reset_section();
@@ -4923,7 +4925,7 @@ mod tests {
 
     #[test]
     fn a_deep_cut_in_a_zoomed_view_keeps_the_shadows_below_it() {
-        use crate::render::context::tests::{SIDE, capture, column, load};
+        use litematica_render::test_support::{SIDE, capture, column, load};
 
         let Some(gpu) = rune::Gpu::test_headless() else {
             return;
@@ -4935,7 +4937,7 @@ mod tests {
         let camera = &mut app.tabs[0].camera;
         camera.resize(SIDE as f32, SIDE as f32);
         camera.set_world([7.5, 254.0, 7.5], 384.0, true);
-        camera.preset(crate::render::camera::Preset::Top);
+        camera.preset(litematica_render::camera::Preset::Top);
         camera.zoom_at(8.0 / camera.span(), camera.viewport_center(), None);
         app.set_section(LayerRange::new(-64, 5));
         let image = capture(&mut scene, &app.tabs[0].camera);
@@ -4975,7 +4977,7 @@ mod tests {
         click(rt, "copy-image");
         assert!(matches!(rt.state.capture.take(), Some(Capture::Copy)));
         assert_eq!(copy_label(rt), "Copy image");
-        let image = preview_image::PreviewImage::new(1, 1, vec![255; 4]).unwrap();
+        let image = litematica_render::capture::PreviewImage::new(1, 1, vec![255; 4]).unwrap();
         rt.update(|s, tx| s.copy_png(image.png_bytes().unwrap(), tx));
         rt.take_copy_request().unwrap().id().unwrap()
     }
@@ -5300,7 +5302,7 @@ mod tests {
             rt.set_system_reduced_motion(false);
             draw(&mut rt);
             let mut expected = rt.state.tabs[0].camera.clone();
-            expected.preset(crate::render::camera::Preset::Top);
+            expected.preset(litematica_render::camera::Preset::Top);
             expected.zoom(ZOOM_STEP);
             click(&mut rt, "camera-menu-trigger");
             click(&mut rt, "view-Top");

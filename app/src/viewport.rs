@@ -9,8 +9,8 @@ use rune_kit::{Divider, Kit, MenuState};
 use crate::app::App;
 use crate::layer_rail::RAIL_INSET;
 use crate::preferences::{Action, Preferences};
-use crate::render::camera::Camera;
 use crate::section;
+use litematica_render::camera::Camera;
 
 pub(crate) const SCENE_EFFECT: u32 = 1;
 pub(crate) const VIEWPORT: &str = "schematic-viewport";

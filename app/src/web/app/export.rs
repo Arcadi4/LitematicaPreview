@@ -14,9 +14,9 @@ use web_sys::{ClipboardItem, DomException, File, FilePropertyBag, Navigator, Sha
 
 use super::{App, Modal, update};
 use crate::icons::Icon;
-use crate::preview_image::ImageFormat;
-use crate::render::capture::CaptureJob;
 use crate::web::io;
+use litematica_render::capture::CaptureJob;
+use litematica_render::capture::ImageFormat;
 
 #[derive(Clone, Copy)]
 enum Action {

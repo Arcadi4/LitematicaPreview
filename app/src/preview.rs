@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::browse_thumbnail::{FileVersion, file_version};
 use crate::resources;
 use crate::source::Source;
+use litematica_render::context::cap_bytes;
 
 pub(crate) mod cache;
 
@@ -144,7 +145,7 @@ pub struct PackRules(pub Arc<Pack>);
 
 impl ShaderRules for PackRules {
     fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule {
-        crate::render::pack::block_rule(&self.0.blocks, name, properties)
+        litematica_render::pack::block_rule(&self.0.blocks, name, properties)
     }
 
     fn entity(&self, name: &str) -> i32 {
@@ -296,13 +297,6 @@ impl PackCache {
         });
         Ok(pack)
     }
-}
-
-/// Bytes a batch keeps for cuts through it, including the faces of the largest one.
-pub(crate) fn cap_bytes(batch: &MeshBatch) -> usize {
-    batch.shaded_caps.as_ref().map_or(0, |caps| {
-        caps.byte_length() + caps.largest_cut().into_iter().sum::<usize>()
-    })
 }
 
 /// Bytes of the PBR atlases a shader pack samples.

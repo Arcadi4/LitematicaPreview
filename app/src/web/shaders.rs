@@ -16,7 +16,7 @@ use web_sys::{File, Window};
 
 use super::mesh::MAX_PACK_BYTES;
 use super::worker::{Task, field, progress};
-use crate::render::pack::shader_host;
+use litematica_render::pack::shader_host;
 
 const MAX_VALUES_BYTES: usize = 1 << 20;
 const MAX_COMPILED_BYTES: usize = 128 << 20;

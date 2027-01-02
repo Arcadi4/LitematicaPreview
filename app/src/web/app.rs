@@ -21,8 +21,6 @@ use crate::layer_rail::RailInput;
 use crate::materials::Materials;
 use crate::modrinth::{Loader as PackLoader, Project};
 use crate::preferences::{Action, Preferences, Theme};
-use crate::render::camera::Camera;
-use crate::render::context::LiveScene;
 use crate::resources::Demo;
 use crate::section::{Mode, Rail};
 use crate::view;
@@ -32,6 +30,8 @@ use crate::web::recommendations::Recommendations;
 use crate::web::shaders::{Compiled, ShaderCompiler};
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
+use litematica_render::camera::Camera;
+use litematica_render::context::LiveScene;
 
 #[path = "app/export.rs"]
 pub(crate) mod export;

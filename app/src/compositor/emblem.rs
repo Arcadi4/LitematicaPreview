@@ -5,8 +5,8 @@ use rune_kit::Kit;
 use rune_light::{Glass, GlassLight, GlassRenderer, GlassSettings};
 
 use crate::app::App;
-use crate::render::upload::OwnedView;
 use crate::resources::APP_ICON;
+use litematica_render::upload::OwnedView;
 
 // Two texels per logical point, including the clear space around the 56-point icon.
 const SIDE: usize = 176;

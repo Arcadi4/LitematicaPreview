@@ -5,8 +5,8 @@ use std::path::Path;
 
 use litematica_shaderpack::source::World as ShaderWorld;
 
-use crate::preferences::WorldSettings;
 use crate::resources;
+use litematica_render::settings::WorldSettings;
 
 /// Only Minecraft's own dimensions have translated names and dedicated shader programs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

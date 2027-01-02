@@ -31,7 +31,7 @@ const MAX_ATLAS_SIDE: u32 = 4096;
 
 impl ShaderRules for wire::Shader<IdMap> {
     fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule {
-        crate::render::pack::block_rule(&self.blocks, name, properties)
+        litematica_render::pack::block_rule(&self.blocks, name, properties)
     }
 
     fn entity(&self, name: &str) -> i32 {

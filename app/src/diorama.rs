@@ -5,12 +5,12 @@ use std::f32::consts::{PI, TAU};
 use litematica_viewer::HiddenLiquids;
 use rune::{Drag, Phase};
 
-use crate::preferences::WorldSettings;
-use crate::render::camera::Camera;
-use crate::render::daylight::{DaylightFrame, DaylightView};
-use crate::render::math::{Vec3, add3, mul3};
-use crate::render::sun;
 use crate::world::demo::Sample;
+use litematica_render::camera::Camera;
+use litematica_render::daylight::{DaylightFrame, DaylightView};
+use litematica_render::math::{Vec3, add3, mul3};
+use litematica_render::settings::WorldSettings;
+use litematica_render::sun;
 
 /// Blocks from the island's centre to the sun.
 const ORBIT: f32 = 54.0;
@@ -407,8 +407,8 @@ mod tests {
 
     #[test]
     fn the_sun_is_drawn_where_the_pointer_can_take_it() {
-        use crate::render::context::{LiveScene, request_headless_device};
-        use crate::world::terrain::tests::animated_frame;
+        use litematica_render::context::{LiveScene, request_headless_device};
+        use litematica_render::test_support::animated_frame;
 
         let Ok((device, queue, _)) = request_headless_device() else {
             eprintln!("No headless adapter for the sun test");

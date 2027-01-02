@@ -18,11 +18,11 @@ use uuid::Uuid;
 use crate::app::{App, Page};
 use crate::packs_ui::{self, PackKind, PackUi};
 use crate::preference_controls::{group, note, setting, time_label};
-use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
 use crate::viewer_ui::lighting::Clock;
 use crate::viewer_ui::replace;
 use crate::viewer_ui::shader::{self, OPTION_DELAY};
+use litematica_render::pack::shader_host;
 
 const PAGE: &str = "shader-packs";
 
@@ -725,9 +725,9 @@ mod tests {
     use super::*;
     use crate::app::{Preview, Tab};
     use crate::preview::Metadata;
-    use crate::render::camera::Camera;
     use crate::source::Source;
     use crate::viewport::Viewport;
+    use litematica_render::camera::Camera;
 
     const VERTEX: &str = "#version 120\nvoid main() {\n    gl_Position = ftransform();\n}\n";
     const FRAGMENT: &str = "#version 120\n\

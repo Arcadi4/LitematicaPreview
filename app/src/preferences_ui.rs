@@ -27,13 +27,13 @@ use crate::preference_controls::{
     setting, setting_row, time_label, toggle_setting, world_time_description,
 };
 use crate::preferences::{
-    Action, Conflict, KeyChord, Mode, Preferences, Theme, WorldBackground, WorldSettings,
-    key_chord, key_chord_from_physical,
+    Action, Conflict, KeyChord, Mode, Preferences, Theme, key_chord, key_chord_from_physical,
 };
-use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
 use crate::viewer_ui::confirm::Confirm;
 use crate::viewer_ui::replace;
+use litematica_render::scene::ColumnTransition;
+use litematica_render::settings::{WorldBackground, WorldSettings};
 
 /// The widest a section's column grows, its side padding included.
 const CONTENT_WIDTH: f32 = 680.0;

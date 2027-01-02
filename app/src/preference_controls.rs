@@ -5,8 +5,9 @@ use rune_kit::{ControlSize, Divider, Kit, SegmentedControl, Slider, Switch};
 
 use crate::app::App;
 use crate::preferences::{
-    MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY, Preferences, WorldSettings,
+    MAX_FOV_DEGREES, MAX_SENSITIVITY, MIN_FOV_DEGREES, MIN_SENSITIVITY, Preferences,
 };
+use litematica_render::settings::WorldSettings;
 
 /// Group titles and notes share the rows' text inset.
 const ROW_INSET: f32 = 14.0;

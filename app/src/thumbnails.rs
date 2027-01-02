@@ -20,8 +20,8 @@ use crate::browse_thumbnail::{
     FileVersion, THUMBNAIL_SIDE, ThumbnailCache, ThumbnailSource, store_source_thumbnail_checked,
 };
 use crate::preview::{self, PackCache, PreviewRequest};
-use crate::render::context::{RenderError, ThumbnailRenderer};
 use crate::source::Source;
+use litematica_render::context::{RenderError, ThumbnailRenderer};
 
 /// Sources asked for at once, and answers kept before the ones out of sight the longest are
 /// dropped.

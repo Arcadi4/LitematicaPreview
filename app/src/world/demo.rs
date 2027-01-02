@@ -11,19 +11,19 @@ use litematica_shaderpack::source::World as ShaderWorld;
 use litematica_viewer::HiddenLiquids;
 use rune::wgpu;
 
-use super::surface::{Heightfield, Tile};
-use super::terrain::Terrain;
 use super::{Coord, WIDTH, focus_column};
 use crate::diorama::Diorama;
-use crate::preferences::WorldBackground;
 use crate::preferences_ui::{PreviewChoice, PreviewPane};
 use crate::preview;
 use crate::region::region_focus;
-use crate::render::camera::Camera;
-use crate::render::context::LiveScene;
-use crate::render::upload::UploadWindow;
 use crate::resources::{self, Demo};
 use crate::source::Source;
+use litematica_render::camera::Camera;
+use litematica_render::context::LiveScene;
+use litematica_render::settings::WorldBackground;
+use litematica_render::terrain::Terrain;
+use litematica_render::terrain::{Heightfield, Tile};
+use litematica_render::upload::UploadWindow;
 
 const RADIUS: i32 = 2;
 /// The central 3×3 columns come first in the ring order.
@@ -444,8 +444,8 @@ impl<'a> Preview<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::context::request_headless_device;
-    use crate::world::terrain::tests::read_frame;
+    use litematica_render::context::request_headless_device;
+    use litematica_render::test_support::read_frame;
 
     #[test]
     fn the_region_card_shows_the_same_terrain_without_the_surrounding_world() {

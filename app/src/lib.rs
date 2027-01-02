@@ -12,7 +12,6 @@ pub mod preferences;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod preview_image;
-pub mod render;
 pub mod resources;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shader_packs;
@@ -55,7 +54,6 @@ mod region;
 mod section;
 #[cfg(not(target_arch = "wasm32"))]
 mod shader_packs_ui;
-mod terrain;
 #[cfg(not(target_arch = "wasm32"))]
 mod texture_packs_ui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,7 +69,7 @@ mod web;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "web/collection.rs"]
 mod web_collection;
-#[cfg_attr(target_arch = "wasm32", path = "web/world.rs")]
+#[cfg(not(target_arch = "wasm32"))]
 mod world;
 
 #[cfg(target_arch = "wasm32")]

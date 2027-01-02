@@ -9,9 +9,10 @@ use crate::preference_controls::{
     TIME_DRAG_STEP, TIME_KEY_STEP, camera, choice, group, note, render_distance_setting, setting,
     slide, slider, time_label, toggle_setting, with_readout, world_time_description,
 };
-use crate::preferences::{Preferences, WorldBackground, WorldSettings};
-use crate::render::scene::ColumnTransition;
+use crate::preferences::Preferences;
 use crate::viewer_ui::confirm::Confirm;
+use litematica_render::scene::ColumnTransition;
+use litematica_render::settings::{WorldBackground, WorldSettings};
 
 fn open(s: &mut App) {
     s.modal = Some(Modal::Settings {

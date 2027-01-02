@@ -8,12 +8,14 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
-litematica-viewer = { path = "crates/viewer" }
 litematica-i18n = { path = "crates/i18n" }
 litematica-pack-archive = { path = "crates/pack-archive" }
 litematica-preview-core = "0.5.9"
+litematica-render = { path = "crates/render" }
 litematica-shaderpack = { path = "crates/shaderpack" }
+litematica-viewer = { path = "crates/viewer" }
 
+futures-channel = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 js-sys = "0.3"
 libc = "0.2"

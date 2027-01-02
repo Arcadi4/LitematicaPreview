@@ -3,8 +3,6 @@
 pub(crate) mod demo;
 mod height;
 mod planner;
-pub(crate) mod surface;
-pub(crate) mod terrain;
 
 use std::collections::HashSet;
 use std::fs;
@@ -25,17 +23,17 @@ use litematica_viewer::HiddenLiquids;
 use parking_lot::{Mutex, RwLock};
 
 use crate::browse_thumbnail::FileVersion;
-use crate::preferences::WorldSettings;
 use crate::preview::{self, PackLayer, PackRules};
 use crate::region::{REGION_CHUNKS, region_coord, region_focus, saved_focus};
-use crate::render::camera::Frustum;
-use crate::render::context::LiveScene;
-use crate::render::upload::UploadWindow;
 use crate::resources;
 use crate::source::{Source, World};
-use crate::terrain::{Coord, TerrainUpdate, WIDTH, WORLD_LAYERS};
-use surface::Heightfield;
-use terrain::Terrain;
+use litematica_render::camera::Frustum;
+use litematica_render::context::LiveScene;
+use litematica_render::settings::WorldSettings;
+use litematica_render::terrain::{
+    Coord, Heightfield, Terrain, TerrainUpdate, Tile, WIDTH, WORLD_LAYERS,
+};
+use litematica_render::upload::UploadWindow;
 
 const STEP_BUDGET: Duration = Duration::from_millis(6);
 const INFO_INTERVAL: Duration = Duration::from_millis(50);
@@ -278,7 +276,7 @@ impl Streamer {
     pub(crate) fn idle(load_id: u64, surfaces: &[(f32, bool)]) -> Self {
         let mut heights = Heightfield::default();
         heights.set_bounds([0.0; 3], 384.0);
-        heights.insert((0, 0, 0), surface::Tile::flat(surfaces));
+        heights.insert((0, 0, 0), Tile::flat(surfaces));
         Self {
             load_id,
             commands: mpsc::channel().0,
@@ -560,7 +558,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     admission.loaded(coord);
                     // Terrain batching consumes the packed vertices. Decode outside
                     // the shared lock and publish only after the upload succeeds.
-                    let surface = surface::Tile::extract(coord, &batch);
+                    let surface = Tile::extract(coord, &batch);
                     let mut update = session.terrain.insert(coord, &mut batch);
                     if let Some(surface) = &surface {
                         update.ground = surface.ground();
@@ -673,18 +671,7 @@ fn upload(
     update: &mut TerrainUpdate,
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut bytes: usize = update
-        .patches
-        .iter()
-        .map(|patch| patch.instances.len())
-        .sum();
-    bytes += update.caps.instances.len();
-    bytes += update
-        .cuts
-        .iter()
-        .flat_map(|update| &update.parts)
-        .map(|part| part.indices.len())
-        .sum::<usize>();
+    let mut bytes = update.upload_bytes();
     if let Some(batch) = batch {
         bytes += batch.geometry.len();
         bytes += batch.textures.iter().map(|t| t.pixels.len()).sum::<usize>();

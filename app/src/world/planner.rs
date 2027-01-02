@@ -102,7 +102,7 @@ pub(super) fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::camera::Camera;
+    use litematica_render::camera::Camera;
 
     fn spectator(yaw: f32) -> View {
         let mut camera = Camera::new();

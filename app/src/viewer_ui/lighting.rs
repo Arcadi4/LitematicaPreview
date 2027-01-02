@@ -8,9 +8,10 @@ use crate::app::App;
 use crate::preference_controls::{
     TIME_DRAG_STEP, TIME_KEY_STEP, slider, time_label, with_readout, world_time_description,
 };
-use crate::preferences::{MAX_SHADER_TIME, WorldSettings};
+use crate::preferences::MAX_SHADER_TIME;
 use crate::resources::{DIMENSIONS, dimension_name};
 use crate::viewport::{Viewport, viewport_overlay};
+use litematica_render::settings::WorldSettings;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Clock {

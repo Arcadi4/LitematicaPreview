@@ -1,8 +1,7 @@
 //! CPU preview snapshots, encoded as PNG or baseline JPEG.
 //!
 //! Pixels are tightly packed straight-alpha RGBA8 in sRGB. Snapshots are
-//! produced by [`crate::render::capture`]; this module owns file encoding and
-//! the clipboard-format bytes.
+//! produced by [`litematica_render::capture`].
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -13,67 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
-
-/// Quality used for JPEG exports.
-pub(crate) const JPEG_QUALITY: u8 = 90;
-
-/// JPEG has no alpha channel; transparent pixels flatten to this backdrop.
-pub(crate) const JPEG_BACKDROP: [u8; 3] = [11, 16, 22];
-
-/// One preview stage image with four bytes per pixel of straight sRGBA.
-pub struct PreviewImage {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-}
-
-impl PreviewImage {
-    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, String> {
-        let expected = usize::try_from(width)
-            .ok()
-            .zip(usize::try_from(height).ok())
-            .and_then(|(width, height)| width.checked_mul(height))
-            .and_then(|pixels| pixels.checked_mul(4));
-        if width == 0 || height == 0 || expected != Some(rgba.len()) {
-            return Err(t!("capture.invalid_dimensions").into());
-        }
-        Ok(Self {
-            width,
-            height,
-            rgba,
-        })
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn rgba(&self) -> &[u8] {
-        &self.rgba
-    }
-
-    pub fn into_rgba(self) -> Vec<u8> {
-        self.rgba
-    }
-
-    /// PNG bytes for clipboards that accept an `image/png`-style format.
-    pub fn png_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        PngEncoder::new(&mut bytes)
-            .write_image(
-                &self.rgba,
-                self.width,
-                self.height,
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(|error| t!("capture.clipboard_png", error = error))?;
-        Ok(bytes)
-    }
-}
+use litematica_render::capture::{ImageFormat, JPEG_BACKDROP, JPEG_QUALITY, PreviewImage};
 
 /// A missing extension selects PNG but never authorizes replacing the inferred file.
 /// An explicitly chosen file is replaced only after the image has been encoded.
@@ -126,15 +65,15 @@ fn write_file(
     match format {
         ImageFormat::Png => PngEncoder::new(&mut writer)
             .write_image(
-                &image.rgba,
-                image.width,
-                image.height,
+                image.rgba(),
+                image.width(),
+                image.height(),
                 ExtendedColorType::Rgba8,
             )
             .map_err(|error| t!("capture.export.encode_png", error = error))?,
         ImageFormat::Jpeg => {
             let rgb: Vec<u8> = image
-                .rgba
+                .rgba()
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -149,7 +88,7 @@ fn write_file(
                 })
                 .collect();
             JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY)
-                .write_image(&rgb, image.width, image.height, ExtendedColorType::Rgb8)
+                .write_image(&rgb, image.width(), image.height(), ExtendedColorType::Rgb8)
                 .map_err(|error| t!("capture.export.encode_jpeg", error = error))?;
         }
     }
@@ -160,12 +99,6 @@ fn write_file(
             error = error
         )
     })
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ImageFormat {
-    Png,
-    Jpeg,
 }
 
 fn image_format(mut path: PathBuf) -> Result<(PathBuf, ImageFormat, bool), String> {

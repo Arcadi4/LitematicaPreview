@@ -132,7 +132,7 @@ impl Request<'_> {
                     let rules = wire::Shader {
                         blocks: &pack.blocks,
                         entities: &pack.entities,
-                        resources: crate::render::pack::resource_paths(pack),
+                        resources: litematica_render::pack::resource_paths(pack),
                     };
                     let bytes = bincode::DefaultOptions::new()
                         .serialize(&rules)

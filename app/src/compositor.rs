@@ -18,9 +18,9 @@ use crate::app::App;
 use crate::app::GpuResources;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::preferences_ui::SKY;
-use crate::render::upload::OwnedBuffer;
 use crate::viewer_ui::WELCOME_EMBLEM;
 use crate::viewport::{SCENE_EFFECT, VIEWPORT};
+use litematica_render::upload::OwnedBuffer;
 
 pub(crate) fn shader_limits(adapter: &wgpu::Limits, limits: &mut wgpu::Limits) {
     // OptiFine gives packs 24 texture units, and some store large voxel volumes.
@@ -471,7 +471,7 @@ impl SlotPipeline {
     ) -> Self {
         Self {
             label,
-            shader: crate::render::shader(device, label, wgsl),
+            shader: litematica_render::shader(device, label, wgsl),
             layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(bindings)],
@@ -557,7 +557,7 @@ impl SlotPipeline {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::render::context::LiveScene;
+    use litematica_render::context::LiveScene;
 
     #[test]
     fn release_gpu_clears_the_shared_device_resources() {

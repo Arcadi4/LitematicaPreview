@@ -8,7 +8,7 @@ use super::{VIEWPORT, Viewport, ZOOM_STEP, control_divider, viewport_overlay};
 use crate::app::App;
 use crate::icons::Icon;
 use crate::preferences::Action;
-use crate::render::camera::{Camera, Preset};
+use litematica_render::camera::{Camera, Preset};
 
 pub(crate) struct ShaderControls {
     pub control: El,

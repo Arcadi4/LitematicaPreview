@@ -161,33 +161,15 @@ just dev-web
 
 打开 <http://127.0.0.1:8080/>。WebGPU 需要安全上下文，请使用 localhost 或 HTTPS，不要直接打开 `file:` 地址。`just package-web` 只在 `target/web` 中生成静态网站，不启动服务器。
 
-构建网页版时，构建工具会根据 [SHA256SUMS](packaging/glslang/SHA256SUMS) 从项目的 Cloudflare R2 存储桶获取编译器文件。文件缺失或损坏时，`curl` 会从 `https://download.arcadia.moe/litematica-preview/glslang/<sha256>/<name>` 下载对应文件，缓存到 `target/glslang/<sha256>/`。每次构建都会校验文件，通过 `LP_GLSLANG_DIR` 指定的本地文件也不例外。
+构建网页版时，构建工具用 `curl` 从 npm 仓库下载 [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2)，用 `tar` 解压。压缩包缓存在 `target/glslang/glslang-wasm-1.2.2.tgz`。每次解压前，构建工具都会用预先指定的 SHA-512 校验值核对压缩包。
 
-如需从源码构建 glslang，先激活 emsdk 4.0.23，再运行：
+如需离线使用编译器，请将 `LP_GLSLANG_DIR` 设为存放原始压缩包 `glslang-wasm-1.2.2.tgz` 的目录。本地压缩包也要通过相同的校验。例如，要复用上次构建的缓存，请运行：
 
 ```bash
-bash packaging/glslang/build.sh "$PWD/target/glslang"
 LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
 ```
 
-升级 `glslang-sys` 时，将 `Cargo.lock` 中的版本和校验值同步到[构建脚本](packaging/glslang/build.sh)。修改构建配方后，在**打包前**重新构建编译器并更新校验值。按各文件的哈希值分别上传，并保留旧文件，确保旧提交仍能构建。
-
-两个 Cloudflare 账户都有名为 `apps-download` 的存储桶，请上传到 `arcadia.moe` 所属的账户，因为构建服务器无法通过 `download.tanh.moe` 的浏览器验证。
-
-```bash
-bash packaging/glslang/build.sh "$PWD/target/glslang"
-(cd target/glslang && shasum -a 256 glslang.js glslang.wasm LICENSE) > packaging/glslang/SHA256SUMS
-while read -r sha256 name; do
-  case "$name" in
-    glslang.js) type='text/javascript; charset=utf-8' ;;
-    glslang.wasm) type='application/wasm' ;;
-    LICENSE) type='text/plain; charset=utf-8' ;;
-  esac
-  CLOUDFLARE_ACCOUNT_ID=f4e323f273bab9cb104cbe7b945c58d3 \
-  cf r2 objects put "litematica-preview/glslang/$sha256/$name" \
-    --bucket-name apps-download --content-type "$type" --file "target/glslang/$name"
-done < packaging/glslang/SHA256SUMS
-```
+升级 `glslang-wasm` 时，请同时更新版本号和 SHA-512 校验值，并检查 [shader-worker.js](packaging/web/shader-worker.js) 中的同步编译适配器。如果新版接口有变动，请一并更新适配器。
 
 如需在浏览器中做冒烟测试，先构建网站，再用 Node.js 24 运行：
 

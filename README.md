@@ -161,33 +161,15 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
-The web build uses [SHA256SUMS](packaging/glslang/SHA256SUMS) to fetch each compiler file from the project’s Cloudflare R2 bucket. `curl` downloads missing or corrupt files from `https://download.arcadia.moe/litematica-preview/glslang/<sha256>/<name>` and caches them in `target/glslang/<sha256>/`. Every build checks the files, including local copies supplied through `LP_GLSLANG_DIR`.
+The web build uses `curl` to download [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2) from the npm registry and `tar` to extract it. The build caches the archive at `target/glslang/glslang-wasm-1.2.2.tgz` and checks it against the pinned SHA-512 digest before each extraction.
 
-To build glslang from source, activate emsdk 4.0.23 and run:
+To supply the compiler offline, set `LP_GLSLANG_DIR` to a directory containing the original `glslang-wasm-1.2.2.tgz` archive. The same checksum applies. For example, to reuse a copy from a previous build:
 
 ```bash
-bash packaging/glslang/build.sh "$PWD/target/glslang"
 LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
 ```
 
-When upgrading `glslang-sys`, copy its version and checksum from `Cargo.lock` into the [build script](packaging/glslang/build.sh). After a recipe change, rebuild the compiler and update the checksums **before** packaging. Upload each file under its own digest and keep old keys so earlier commits still build.
-
-Both Cloudflare accounts have an `apps-download` bucket, so upload to the account that owns `arcadia.moe`: build servers cannot complete the browser challenge on `download.tanh.moe`.
-
-```bash
-bash packaging/glslang/build.sh "$PWD/target/glslang"
-(cd target/glslang && shasum -a 256 glslang.js glslang.wasm LICENSE) > packaging/glslang/SHA256SUMS
-while read -r sha256 name; do
-  case "$name" in
-    glslang.js) type='text/javascript; charset=utf-8' ;;
-    glslang.wasm) type='application/wasm' ;;
-    LICENSE) type='text/plain; charset=utf-8' ;;
-  esac
-  CLOUDFLARE_ACCOUNT_ID=f4e323f273bab9cb104cbe7b945c58d3 \
-  cf r2 objects put "litematica-preview/glslang/$sha256/$name" \
-    --bucket-name apps-download --content-type "$type" --file "target/glslang/$name"
-done < packaging/glslang/SHA256SUMS
-```
+When upgrading `glslang-wasm`, update the pinned version and SHA-512 digest together. Check the synchronous compiler adapter in [shader-worker.js](packaging/web/shader-worker.js) against the new package and update it if the interface changed.
 
 To run the browser smoke test, build the site first, then use Node.js 24:
 

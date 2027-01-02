@@ -21,8 +21,8 @@ usage: cargo xtask dev-web [--port PORT]   Build and serve on 127.0.0.1:8080 (re
        cargo xtask package-web             Build static assets in target/web
 
 Builds require the wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock.
-The first build downloads the pinned shader compiler with curl. Set LP_GLSLANG_DIR to a
-directory containing the same glslang.js, glslang.wasm and LICENSE to build offline.";
+The first build downloads glslang-wasm from npm with curl. All builds require tar.
+For offline builds, set LP_GLSLANG_DIR to a directory containing glslang-wasm-1.2.2.tgz.";
 
 fn help(args: &[OsString]) -> bool {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -280,7 +280,7 @@ fn hash_assets(root: &Path, dir: &Path, hash: &mut Sha256) -> Result<()> {
     Ok(())
 }
 
-fn hash_file(path: &Path, hash: &mut Sha256) -> Result<()> {
+fn hash_file(path: &Path, hash: &mut impl Digest) -> Result<()> {
     let mut file = BufReader::new(File::open(path)?);
     loop {
         let bytes = file.fill_buf()?;

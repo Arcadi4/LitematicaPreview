@@ -608,7 +608,7 @@ fn create_bundle(root: &Path, version: &Version, binary: &Path, app: &Path) -> R
     )
     .context("could not copy the Fluent UI System Icons license")?;
     fs::copy(
-        root.join("shaderpack/licenses/glslang.txt"),
+        root.join("crates/shaderpack/licenses/glslang.txt"),
         resources.join("glslang-LICENSE.txt"),
     )
     .context("could not copy the glslang license")?;

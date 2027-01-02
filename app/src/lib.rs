@@ -145,7 +145,7 @@ pub fn run() -> Result<(), String> {
         println!(
             "Fluent UI System Icons\n\n{}\n\nglslang\n\n{}\n\nNoto Sans SC\n\n{}",
             include_str!("../icons/LICENSE").trim_end(),
-            include_str!("../../shaderpack/licenses/glslang.txt").trim_end(),
+            include_str!("../../crates/shaderpack/licenses/glslang.txt").trim_end(),
             include_str!("../fonts/OFL.txt").trim_end()
         );
         return Ok(());

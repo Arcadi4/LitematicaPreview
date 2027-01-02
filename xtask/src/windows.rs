@@ -138,7 +138,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     )
     .context("stage the Fluent UI System Icons license")?;
     fs::copy(
-        root.join("shaderpack/licenses/glslang.txt"),
+        root.join("crates/shaderpack/licenses/glslang.txt"),
         stage.join("glslang-LICENSE.txt"),
     )
     .context("stage the glslang license")?;

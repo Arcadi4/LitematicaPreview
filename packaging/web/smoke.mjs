@@ -311,6 +311,7 @@ async function recommendedShader(page, viewer, trigger) {
 }
 
 async function savedShader(page) {
+  const { errors } = monitor(page);
   const before = requests;
   packMode = "complete";
   const downloads = [];
@@ -327,12 +328,13 @@ async function savedShader(page) {
   await button(viewer, "Shaders").click({ force: true });
   await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
   await button(viewer, "Use Complementary Reimagined").click({ force: true });
-  await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
+  const shaded = await frame(page, "Saved shader works in a new tab without Modrinth", undefined, {
     matches: greenShader,
   });
   await button(viewer, "Home").click({ force: true });
   const home = viewer.getByRole("heading", { name: "Litematica Preview" });
   await home.waitFor();
+  await frame(page, "Home replaced the saved shader", shaded);
   await button(viewer, "Shaders").click({ force: true });
   await viewer.getByRole("menuitem", { name: "Recommended" }).click({ force: true });
   const remove = button(viewer, "Remove Complementary Reimagined");
@@ -348,6 +350,7 @@ async function savedShader(page) {
   await home.waitFor();
   console.log("Removed a saved shader from Home after cancelling once");
   assert.deepEqual(downloads, []);
+  assert.deepEqual(errors, []);
   assert.equal(requests - before, 1, "expected only the startup texture download");
 }
 

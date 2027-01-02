@@ -24,13 +24,27 @@ fn block_names(pack: &Path) -> Vec<u8> {
 
 fn main() {
     let out = std::env::var_os("OUT_DIR").unwrap();
-    rune_i18n::codegen::generate(Path::new("i18n"), Path::new(&out))
+    // Both the browser UI and its mesh worker need translations before their first frame.
+    let options = rune_i18n::codegen::Options::new().with_later(false);
+    rune_i18n::codegen::generate_with(Path::new("i18n"), Path::new(&out), options)
         .expect("embed the interface translations");
-
     let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pack.zip");
     println!("cargo:rerun-if-changed={}", pack.display());
     fs::write(Path::new(&out).join("block_names.bin"), block_names(&pack))
         .expect("write block names");
+    let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/icon.png");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    image::open(icon)
+        .expect("load the app icon")
+        .resize(112, 112, image::imageops::FilterType::Lanczos3)
+        .save(Path::new(&out).join("icon.png"))
+        .expect("write the welcome icon");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        // The browser fetches pack.zip separately after the viewer starts.
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
+
     let source = ResourcePackSource::from_file(pack).expect("load the vanilla pack");
     let bytes = pack_archive::encode(source.pack()).expect("encode the vanilla pack");
     fs::write(Path::new(&out).join("vanilla.bin"), bytes).expect("write the vanilla pack");

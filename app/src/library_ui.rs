@@ -13,7 +13,8 @@ use crate::icons::Icon;
 use crate::library::{self, Entry, Item, Place, TREE};
 use crate::resources::DemoInfo;
 use crate::source::Source;
-use crate::view::{self, OPEN_FOLDER_SHORTCUT, OPEN_SHORTCUT, SETTINGS_SHORTCUT};
+use crate::view::{OPEN_FOLDER_SHORTCUT, OPEN_SHORTCUT, SETTINGS_SHORTCUT};
+use crate::viewport;
 
 pub(crate) const FILTER: &str = "library-filter";
 const ROW_HEIGHT: f32 = 28.0;
@@ -417,7 +418,7 @@ fn tree(s: &App, kit: &Kit) -> El {
                 return built;
             };
             let glyph = match s.thumbnails.get(source) {
-                Some(image) => view::thumbnail(image),
+                Some(image) => viewport::thumbnail(image, GLYPH),
                 None => icon(Icon::Cube.glyph(), GLYPH).color(muted),
             };
             let thumbnail = el()
@@ -492,7 +493,7 @@ fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {
                 .key(format!("demo-credit-{}", demo.name)),
         );
     row = match s.thumbnails.get(source) {
-        Some(image) => row.avatar(view::thumbnail(image)),
+        Some(image) => row.avatar(viewport::thumbnail(image, GLYPH)),
         None => row.icon(Icon::Cube.glyph()),
     };
     watched(row.build(kit), demo.name).key(format!("demo-{}", demo.name))
@@ -517,6 +518,7 @@ mod tests {
 
     use super::*;
     use crate::preferences::{Action, Preferences, key_chord};
+    use crate::view;
 
     struct Files(PathBuf);
 

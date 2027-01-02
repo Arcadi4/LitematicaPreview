@@ -399,22 +399,8 @@ fn decode_stream<const LIVE: bool, T>(
         progress("decode", 0, 0);
         let mut source = decode_source(source, &limits, options, &current)?;
         let pack = packs.resolve(layers, &current)?;
-        if source.block_count() == 0 {
-            return Err(t!("preview.schematic.no_blocks").into());
-        }
-        let origin = source.content_origin();
-        let dimensions = source.content_dimensions();
-        let min = [
-            origin.0 as f32 - 0.5,
-            origin.1 as f32 - 0.5,
-            origin.2 as f32 - 0.5,
-        ];
-        let max = [
-            min[0] + dimensions.0 as f32,
-            min[1] + dimensions.1 as f32,
-            min[2] + dimensions.2 as f32,
-        ];
-        prepared(min, max)?;
+        let bounds = crate::formats::occupied_bounds(&source)?;
+        prepared(bounds.min, bounds.max)?;
         if LIVE && options.chunk_size == Some(32) {
             source.adapt_for_preview(&current)?;
         }
@@ -449,8 +435,8 @@ fn decode_stream<const LIVE: bool, T>(
             triangle_count: 0,
             min: [f32::INFINITY; 3],
             max: [f32::NEG_INFINITY; 3],
-            min_layer: origin.1,
-            max_layer: origin.1 + dimensions.1.max(1) - 1,
+            min_layer: bounds.min_layer,
+            max_layer: bounds.max_layer,
             geometry_byte_length: 0,
             byte_length: 0,
             texture_count: 0,
@@ -524,23 +510,7 @@ fn decode_source(
         .map_err(|error| error.to_string())
 }
 
-/// Foreground previews keep the historical representation limits.
-pub fn decode_limits() -> DecodeLimits {
-    DecodeLimits {
-        max_input_bytes: isize::MAX as usize,
-        max_decompressed_bytes: isize::MAX as usize,
-        max_dimension: i32::MAX as usize,
-        max_volume: isize::MAX as usize / std::mem::size_of::<usize>(),
-        max_regions: usize::MAX,
-        max_palette_entries: usize::MAX,
-        max_entities: usize::MAX,
-        max_block_entities: usize::MAX,
-        max_nbt_depth: 64,
-        max_nbt_string_bytes: isize::MAX as usize,
-        max_nbt_collection_items: usize::MAX,
-        max_nbt_nodes: usize::MAX,
-    }
-}
+pub use crate::formats::decode_limits;
 
 /// Region records are at most 255 sectors each; a single chunk's NBT is
 /// expected to stay well below this cap even with block entities.

@@ -581,6 +581,7 @@ impl WorldSettings {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum TabShortcut {
     Close,
     Previous,
@@ -589,6 +590,7 @@ pub(crate) enum TabShortcut {
     Index(usize),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TabShortcut {
     fn find(platform: KeyPlatform, matches: impl Fn(Chord) -> bool) -> Option<Self> {
         let primary = |key| Chord::new(ChordKey::Char(key)).with(ChordMod::Primary);
@@ -642,7 +644,9 @@ pub struct Preferences {
     pub invert_mouse: bool,
     /// Reverses the wheel for zoom, layer steps, and spectator flight speed.
     pub invert_scroll: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub auto_update: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub update_source: crate::update::Source,
     #[serde(default)]
     pub world: WorldSettings,
@@ -651,6 +655,7 @@ pub struct Preferences {
     pub shader_time: u32,
     /// The folder that opens in the sidebar at launch.
     pub library_folder: Option<PathBuf>,
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     bindings: BTreeMap<String, Binding>,
     #[serde(default)]
     bindings_version: u8,
@@ -671,7 +676,9 @@ impl Default for Preferences {
             world_orthographic: true,
             invert_mouse: false,
             invert_scroll: false,
+            #[cfg(not(target_arch = "wasm32"))]
             auto_update: true,
+            #[cfg(not(target_arch = "wasm32"))]
             update_source: crate::update::Source::default(),
             world: WorldSettings::default(),
             shader_time: DEFAULT_SHADER_TIME,
@@ -761,6 +768,7 @@ impl Preferences {
             .find(|&action| self.keys(action).contains(&KeyChord::Hold(hold)))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn tab_shortcut(&self, event: &KeyEvent, tx: &Tx) -> Option<TabShortcut> {
         let shortcut = TabShortcut::find(tx.key_platform(), |chord| chord.matches_tx(event, tx))?;
         // Explicit bindings saved before tab shortcuts existed take precedence.
@@ -825,6 +833,7 @@ impl Preferences {
         if self.keys(action).iter().any(|bound| bound.conflicts(key)) {
             return Ok(());
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if action.mode() == Mode::Preview
             && let KeyChord::Chord(chord) = key
         {
@@ -889,10 +898,12 @@ impl Preferences {
         self.invert_scroll = enabled;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_auto_update(&mut self, enabled: bool) {
         self.auto_update = enabled;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_update_source(&mut self, source: crate::update::Source) {
         self.update_source = source;
     }

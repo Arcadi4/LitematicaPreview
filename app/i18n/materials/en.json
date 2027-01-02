@@ -1,0 +1,23 @@
+{
+  "materials.title": "Materials",
+  "materials.one_type": "{{count}} type",
+  "materials.types": "{{count}} types",
+  "materials.close": "Close materials",
+  "materials.search": "Search materials",
+  "materials.search_placeholder": "Search materials…",
+  "materials.material": "Material",
+  "materials.count": "Count",
+  "materials.stacks": "Stacks",
+  "materials.descending": "Descending",
+  "materials.ascending": "Ascending",
+  "materials.counting": "Counting materials…",
+  "materials.empty": "No materials",
+  "materials.no_matches": "No matching materials",
+  "materials.one_block": "{{count}} block",
+  "materials.copy": "Copy list",
+  "materials.copy_help": "Copy the visible materials as tab-separated text",
+  "materials.copied": "Materials copied.",
+  "materials.copy_failed": "Could not copy materials: {{error}}",
+  "materials.source_changed": "The file changed. Reload the preview to see its materials.",
+  "materials.start_failed": "Could not start the material count."
+}

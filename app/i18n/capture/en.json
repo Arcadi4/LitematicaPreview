@@ -1,5 +1,9 @@
 {
   "capture.map": "The preview image could not be mapped: {{error}}",
+  "capture.cancelled": "The preview image readback was cancelled.",
+  "capture.canvas": "Could not open a canvas for the preview image.",
+  "capture.pixels": "Could not draw the preview pixels.",
+  "capture.png": "Could not encode the preview as PNG.",
   "capture.readback_timeout": "The preview image could not be read back in time.",
   "capture.readback": "The preview image could not be read back: {{error}}",
   "capture.dimensions_overflow": "The preview image dimensions overflowed.",

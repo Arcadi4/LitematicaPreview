@@ -1,0 +1,23 @@
+{
+  "materials.title": "方块清单",
+  "materials.one_type": "{{count}} 种",
+  "materials.types": "{{count}} 种",
+  "materials.close": "关闭方块清单",
+  "materials.search": "搜索方块",
+  "materials.search_placeholder": "搜索方块…",
+  "materials.material": "方块",
+  "materials.count": "数量",
+  "materials.stacks": "组数",
+  "materials.descending": "降序",
+  "materials.ascending": "升序",
+  "materials.counting": "正在统计方块…",
+  "materials.empty": "没有方块",
+  "materials.no_matches": "没有匹配的方块",
+  "materials.one_block": "{{count}} 个方块",
+  "materials.copy": "复制清单",
+  "materials.copy_help": "复制当前显示的方块清单，各列以制表符分隔",
+  "materials.copied": "已复制方块清单。",
+  "materials.copy_failed": "无法复制方块清单：{{error}}",
+  "materials.source_changed": "文件已更改。请重新加载预览以查看方块清单。",
+  "materials.start_failed": "无法开始统计方块。"
+}

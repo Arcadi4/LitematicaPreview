@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Arcadi4/LitematicaPreview?style=flat-square&label=Release)](https://github.com/Arcadi4/LitematicaPreview/releases)
 
-**[Download for Windows, macOS and Linux](https://github.com/Arcadi4/LitematicaPreview/releases)**
+**[Download for Windows, macOS and Linux](https://github.com/Arcadi4/LitematicaPreview/releases)** · **[Open in your browser](https://litematica.arcadia.moe/)**
 
 [Features](#features) · [Install](#install) · [Controls](#controls) · [Limits](#limits)
 
@@ -26,6 +26,12 @@
 </p>
 
 A free desktop app that works offline, with Minecraft's textures included. It opens `.litematic`, `.schem`, `.schematic`, `.nbt`, `.snbt`, `.mcstructure` and `.nusn` files, and Java Edition worlds (`.mca`).
+
+The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or open a schematic. Your file stays on your device. You can rotate the build while textures download. Blocks use Nucleation's colors until the textures are ready. For world previews and shader packs, use the desktop app.
+
+Choose **Textures** to open a local `.zip` texture pack for this session. In the viewer, choose **Textures → Remove texture pack** to switch back to Minecraft’s textures.
+
+Select the block count to see materials for the whole schematic, even when some layers are hidden. Search by name or block ID, then choose **Copy list** to paste the visible rows into a spreadsheet. Select **Home** to return to the examples. The **Language** menu there follows your browser by default, or you can choose English or 简体中文.
 
 ## Features
 
@@ -125,7 +131,7 @@ On macOS, use <kbd>⌥</kbd> for <kbd>Alt</kbd> and <kbd>⌘</kbd> for <kbd>Ctrl
 
 ## Limits
 
-- The app does not edit or convert builds, and it has no material list.
+- The app does not edit or convert builds.
 - Worlds must be from Java Edition. From Bedrock Edition, `.mcstructure` files open.
 - The recommended shader packs were tested on macOS, not yet on Windows or Linux. Other packs may look wrong.
 - Under a shader pack, fog can hide distant blocks, and there is no weather. Colored block light needs Photon on macOS.
@@ -138,6 +144,45 @@ You need [Rust](https://rustup.rs), [just](https://github.com/casey/just) and a 
 just dev      # run the app
 just preview  # optimized build
 just check    # formatting, lints and tests
+```
+
+### Web viewer
+
+Add the WebAssembly target and install the `wasm-bindgen` CLI version that matches `Cargo.lock`. The local server uses Python 3.
+
+```bash
+rustup target add wasm32-unknown-unknown
+version=$(awk -F '"' '/^name = "wasm-bindgen"$/ { getline; print $2; exit }' Cargo.lock)
+cargo install wasm-bindgen-cli --locked --version "=$version"
+just dev-web
+```
+
+Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
+
+To run the browser smoke test, build the site first, then use Node.js 24:
+
+```bash
+npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
+npx playwright install --no-shell chromium
+node packaging/web/smoke.mjs
+```
+
+### Deploy the web viewer
+
+[Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) watches `main` on `Arcadi4/LitematicaPreview`. Cloudflare builds and deploys the viewer independently of desktop releases. Pull requests do not deploy. GitHub Actions needs no web deployment credentials.
+
+Use these settings for the `litematica-preview` Worker, with the repository root as the working directory and preview builds disabled:
+
+| Setting | Command |
+| --- | --- |
+| Build | `bash packaging/web/build.sh` |
+| Deploy | `cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web` |
+
+The [Worker configuration](packaging/web/cloudflare.config.ts) sets the custom domain to `litematica.arcadia.moe`. To check the static assets locally without publishing:
+
+```bash
+just package-web
+(cd packaging/web && npx --yes cf@1.4.0 deploy ../../target/web --dry-run)
 ```
 
 ## Credits

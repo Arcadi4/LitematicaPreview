@@ -1,0 +1,559 @@
+//! Browser shell for the shared Rune schematic viewport.
+
+use rune::{Cx, El, Tx, col, el, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Placement, Spinner, Toast, ToastRegion,
+};
+
+use crate::app::{App, Notice};
+use crate::i18n::Language;
+use crate::icons::Icon;
+use crate::layer_rail::RAIL_INSET;
+use crate::materials::number;
+use crate::materials_ui;
+use crate::preferences::{Action, Theme};
+use crate::resources::Demo;
+use crate::section;
+use crate::viewer_ui::{
+    caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
+    welcome_content,
+};
+use crate::viewport::{self, CAPTION_INSET, viewport_overlay};
+use crate::web::io;
+
+pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
+    s.reduced_motion.set(cx.is_reduced_motion());
+    let mut kit = Kit::neutral(s.preferences.theme.is_dark(cx.system_dark()));
+    if cx.touch_controls() {
+        kit = kit.with_touch_controls(true);
+    }
+    let mut layers = vec![toasts(s, cx, &kit)];
+    let content = if s.info.is_some() {
+        stage(s, cx, &kit, &mut layers).transition(rune::Transition::none())
+    } else {
+        welcome(s, &kit, cx).transition(page_transition())
+    };
+    let mut viewer = col()
+        .key("viewer")
+        .w_full()
+        .h_full()
+        .fill(kit.c.bg_base)
+        .on_key_up(App::key_up)
+        .child(content);
+    if !s.presented {
+        viewer = viewer.on_mount_any(|tx| {
+            tx.after_presented(|s: &mut App, _, tx| {
+                s.presented = true;
+                tx.animated();
+            });
+        });
+    }
+    if s.info.is_none() {
+        viewer = viewer.child(language_menu(s, &kit, &mut layers).pin(
+            None,
+            Some(12.0),
+            Some(12.0),
+            None,
+        ));
+    }
+    if s.dropping {
+        layers.push(drop_overlay(&kit, t!("web.drop"), None));
+    }
+    rune_kit::root(io::drop_target(viewer), layers)
+}
+
+fn pick(pack_only: bool) -> impl Fn(&mut App) {
+    move |s| {
+        if let Err(error) = io::pick(pack_only) {
+            s.show_error(error, false);
+        }
+    }
+}
+
+fn language_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let label = t!("preferences.appearance.language");
+    let trigger = IconButton::new(Icon::Globe.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(if s.info.is_some() {
+            ControlSize::Small
+        } else {
+            ControlSize::Large
+        })
+        .label(label)
+        .help(label)
+        .expanded(s.language_menu.is_open())
+        .build(kit);
+    let mut menu = Menu::new("language")
+        .label(label)
+        .placement(Placement::BottomEnd)
+        .trigger(trigger)
+        .open_state(&s.language_menu, |s: &mut App| &mut s.language_menu);
+    if s.language_menu.is_open() {
+        for (key, label, language) in [
+            (
+                "system",
+                t!("preferences.appearance.system"),
+                Language::System,
+            ),
+            (
+                "en",
+                t!("preferences.appearance.english"),
+                Language::English,
+            ),
+            (
+                "zh-Hans",
+                t!("preferences.appearance.simplified_chinese"),
+                Language::SimplifiedChinese,
+            ),
+        ] {
+            menu = menu.item(
+                MenuItem::new(label)
+                    .key(key)
+                    .radio(s.preferences.language == language)
+                    .on_select(move |s: &mut App| s.set_language(language)),
+            );
+        }
+    }
+    menu.build(kit, layers)
+}
+
+fn clear_pack(s: &mut App) {
+    io::cancel_pack();
+    s.clear_pack();
+}
+
+fn welcome(s: &App, kit: &Kit, cx: &Cx<App>) -> El {
+    let mut demos = col()
+        .key("demos")
+        .w_full()
+        .max_w(360.0)
+        .gap(2.0)
+        .padding(6.0)
+        .radius(kit.radius.lg)
+        .border(1.0, kit.c.border_base);
+    for demo in Demo::ALL {
+        let info = demo.info();
+        let label = demo.label();
+        demos = demos.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    Button::new(label)
+                        .variant(ButtonVariant::Ghost)
+                        .icon(Icon::Cube.glyph())
+                        .on_press(move |s: &mut App| s.open_demo(demo))
+                        .build(kit)
+                        .key(format!("demo-{}", info.name)),
+                )
+                .child(el().grow(1.0).inert())
+                .child(
+                    text(info.author)
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    IconButton::new(Icon::Open.glyph())
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(t!("web.examples.credits", name = label))
+                        .help(info.url)
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            if let Err(error) = tx.open_url(info.url) {
+                                s.show_error(error.to_string(), false);
+                            }
+                        })
+                        .build(kit)
+                        .key(format!("demo-credit-{}", info.name)),
+                ),
+        );
+    }
+    let actions = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(t!("web.open"))
+                .icon(Icon::OpenFiles.glyph())
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Large)
+                .on_press(pick(false))
+                .build(kit)
+                .key("open-file"),
+        )
+        .child(
+            Button::new(t!("view.textures.title"))
+                .icon(Icon::BoxMultiple.glyph())
+                .control_size(ControlSize::Large)
+                .help(t!("web.options.open_pack"))
+                .on_press(pick(true))
+                .build(kit)
+                .key("open-textures"),
+        );
+    let examples = col()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .children(s.pack_name().map(|name| {
+            row()
+                .center_y()
+                .max_w(280.0)
+                .gap(6.0)
+                .child(
+                    text(name)
+                        .font(kit.ty.small)
+                        .color(kit.c.text_base)
+                        .min_w(0.0)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    Button::new(t!("web.welcome.remove_pack"))
+                        .control_size(ControlSize::Small)
+                        .on_press(clear_pack)
+                        .build(kit)
+                        .key("remove-pack"),
+                )
+        }))
+        .child(
+            text(t!("web.examples.title"))
+                .role("heading")
+                .level(2)
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_muted),
+        )
+        .child(demos)
+        .child(
+            text(t!("web.welcome.privacy"))
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        );
+    let ready = s.presented || s.reduced_motion.get();
+    let height = cx.window_height();
+    // Let the last example scroll clear of notifications without recentering on progress.
+    let clearance = match (
+        cx.layout_with("welcome-content", |r| r[1] + r[3]),
+        cx.layout_with("demos", |r| r[1] + r[3]),
+        cx.layout_with("toast-region", |r| r[1]),
+    ) {
+        (Some(end), Some(bottom), Some(toast)) => (height - toast + 16.0 - (end - bottom)).max(0.0),
+        _ => 0.0,
+    };
+    let content = welcome_content(s, kit, t!("web.welcome.drop"), actions, examples, ready)
+        .key("welcome-content")
+        .max_w(560.0)
+        .min_h(height)
+        .padding(16.0)
+        .center();
+    kit.scroll_bar(
+        col()
+            .key("welcome")
+            .w_full()
+            .h_full()
+            .items_center()
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .children((clearance > 0.0).then(|| el().h(clearance).inert())),
+    )
+}
+
+fn show_rail(s: &App, width: f32) -> bool {
+    let side_by_side =
+        2.0 * CAPTION_INSET + materials_ui::PANEL_WIDTH + section::RAIL_WIDTH + RAIL_INSET;
+    !s.spectator && (!s.materials.open || width >= side_by_side)
+}
+
+fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let shortcut = |action: Action| s.preferences.binding(action).label();
+    let scene = viewport::stage(s.spectator).mount_whole();
+    if s.spectator {
+        let footer = viewport::flight_controls(kit, &s.camera, shortcut, cx.pointer_locked());
+        return viewport::preview(scene, col(), None, None, footer);
+    }
+    let options = view_options(
+        s,
+        kit,
+        layers,
+        s.camera.hidden_liquids(),
+        |s, liquid| {
+            let mut hidden = s.camera.hidden_liquids();
+            hidden.toggle(liquid);
+            s.camera.set_hidden_liquids(hidden);
+        },
+        |menu| theme_items(s, menu),
+    );
+    let width = cx.window_width();
+    let rail = if show_rail(s, width) {
+        stage_rail(s, cx, kit)
+    } else {
+        None
+    };
+    let footer = viewport::Toolbar {
+        camera: Some(&s.camera),
+        loaded: true,
+        compact: width < if kit.touch_controls() { 520.0 } else { 400.0 },
+        grid: Some(s.grid),
+        options,
+        textures: texture_menu(s, kit, layers),
+        shaders: None,
+    }
+    .build(s, kit, layers);
+    viewport::preview(
+        scene,
+        col()
+            .transition(page_transition())
+            .child(header(s, kit, width, layers)),
+        rail,
+        materials_ui::panel(s, kit),
+        footer,
+    )
+}
+
+fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
+    let trigger = IconButton::new(Icon::BoxMultiple.glyph())
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(t!("web.examples.title"))
+        .help(t!("web.examples.open"))
+        .expanded(s.demo_menu.is_open())
+        .build(kit);
+    let mut demos = Menu::new("examples")
+        .label(t!("web.examples.title"))
+        .placement(Placement::BottomStart)
+        .trigger(trigger)
+        .open_state(&s.demo_menu, |s: &mut App| &mut s.demo_menu);
+    if s.demo_menu.is_open() {
+        for demo in Demo::ALL {
+            let info = demo.info();
+            demos = demos.item(
+                MenuItem::new(demo.label())
+                    .key(info.name)
+                    .description(info.author)
+                    .on_select(move |s: &mut App| s.open_demo(demo)),
+            );
+        }
+    }
+    let files = viewport_overlay(kit)
+        .key("files")
+        .gap(2.0)
+        .child(
+            IconButton::new(Icon::Home.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(t!("web.home"))
+                .help(t!("web.home_help"))
+                .on_press(App::home)
+                .build(kit)
+                .key("home"),
+        )
+        .child(
+            IconButton::new(Icon::OpenFiles.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(t!("web.open"))
+                .help(t!("web.open_help"))
+                .on_press(pick(false))
+                .build(kit)
+                .key("open-file"),
+        )
+        .child(demos.build(kit, layers));
+    let mut metadata = viewport_overlay(kit)
+        .key("preview-metadata")
+        .gap(8.0)
+        .child(
+            text(s.name().unwrap_or_default())
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+    if let Some(info) = &s.info {
+        let blocks = t!("view.blocks", count = number(info.block_count as u64));
+        metadata = metadata.child(materials_ui::block_count(s, kit, blocks));
+        if width >= 620.0 {
+            metadata = metadata.child(
+                text(t!("view.triangles", count = number(info.triangle_count)))
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .inert(),
+            );
+        }
+    }
+    let export = viewport_overlay(kit)
+        .key("export-controls")
+        .gap(2.0)
+        .child(language_menu(s, kit, layers))
+        .child(
+            IconButton::new(Icon::Save.glyph())
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(t!("web.save_png"))
+                .help(t!("web.save_png_help"))
+                .disabled(!s.can_capture())
+                .on_press(App::capture)
+                .build(kit)
+                .key("save-image"),
+        );
+    let actions = row().w_full().center_y().gap(6.0).child(files);
+    let spacer = el().grow(1.0).inert();
+    if kit.touch_controls() && width < 440.0 {
+        col()
+            .key("preview-header")
+            .w_full()
+            .items_start()
+            .child(actions.child(spacer).child(export))
+            .child(caption(metadata).max_w_full())
+    } else {
+        actions
+            .key("preview-header")
+            .child(caption(metadata))
+            .child(spacer)
+            .child(export)
+    }
+}
+
+fn texture_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let title = t!("view.textures.title");
+    let pack_name = s.pack_name();
+    let trigger = Button::new(title)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .trailing(icon(kit.glyph.chevron_up, 12.0).color(kit.c.icon_muted))
+        .help(t!("view.textures.choose"))
+        .expanded(s.texture_menu.is_open())
+        .pressed(pack_name.is_some())
+        .build(kit)
+        .px(6.0)
+        .key("toggle-textures");
+    let mut menu = Menu::new("texture-picker")
+        .label(title)
+        .placement(Placement::TopEnd)
+        .boundary(viewport::VIEWPORT)
+        .max_width(288.0)
+        .trigger(trigger)
+        .open_state(&s.texture_menu, |s: &mut App| &mut s.texture_menu);
+    if s.texture_menu.is_open() {
+        menu = menu.item(
+            MenuItem::new(t!("web.options.open_pack"))
+                .key("import-pack")
+                .icon(Icon::OpenFiles.glyph())
+                .on_select(pick(true)),
+        );
+        if let Some(name) = pack_name {
+            menu = menu.item(
+                MenuItem::new(t!("web.options.remove_pack"))
+                    .key("remove-pack")
+                    .description(name)
+                    .on_select(clear_pack),
+            );
+        }
+    }
+    menu.build(kit, layers)
+}
+
+fn theme_items(s: &App, mut menu: Menu) -> Menu {
+    menu = menu
+        .separator()
+        .group_label(t!("preferences.appearance.theme"));
+    for (key, label, theme) in [
+        ("System", t!("preferences.appearance.system"), Theme::System),
+        ("Light", t!("preferences.appearance.light"), Theme::Light),
+        ("Dark", t!("preferences.appearance.dark"), Theme::Dark),
+    ] {
+        menu = menu.item(
+            MenuItem::new(label)
+                .key(key)
+                .radio(s.preferences.theme == theme)
+                .on_select(move |s: &mut App| s.set_theme(theme)),
+        );
+    }
+    menu
+}
+
+fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
+    let right = toast_right(cx, 16.0);
+    let width = (cx.window_width() - right - 16.0).min(320.0);
+    let bottom = if s.info.is_none() {
+        16.0
+    } else if cx.touch_controls() {
+        68.0
+    } else {
+        56.0
+    };
+    let mut region = ToastRegion::new().pin(None, None, Some(right), Some(bottom));
+    let entry = |toast: Toast| toast_entry(toast.build(kit));
+    let alert = |key: &str, message: &str| {
+        Toast::new(key, message)
+            .role("alert")
+            .width(width)
+            .wrap_title(true)
+    };
+    let spinner = || Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit);
+    if let Some((received, total)) = s.download {
+        let mut toast = Toast::new("pack-download", t!("web.download.title"))
+            .width(width)
+            .wrap_title(true)
+            .lead(spinner());
+        let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+        toast = match total.filter(|&size| size > 0 && size >= received) {
+            Some(size) => toast
+                .description(t!(
+                    "web.download.progress",
+                    received = format_args!("{:.1}", mib(received)),
+                    total = format_args!("{:.1}", mib(size))
+                ))
+                .progress(received as f32 / size as f32),
+            None if received > 0 => toast.description(t!(
+                "web.download.received",
+                received = format_args!("{:.1}", mib(received))
+            )),
+            None => toast,
+        };
+        region = region.toast(entry(toast));
+    } else if let Some(message) = &s.download_error {
+        region = region.toast(entry(
+            alert("pack-download-error", message)
+                .on_close(App::dismiss_download_error)
+                .action(kit, t!("view.loading.retry"), true, |s: &mut App, _| {
+                    s.retry_download()
+                }),
+        ));
+    }
+    if s.loading || s.capturing {
+        let status = if s.capturing {
+            t!("web.preparing_png")
+        } else if s.applying_textures() {
+            t!("web.applying_textures")
+        } else {
+            t!("web.building_preview")
+        };
+        region = region.toast(entry(
+            Toast::new("busy", status).width(width).lead(spinner()),
+        ));
+    }
+    if let Some(notice) = &s.notice {
+        let toast = match notice {
+            Notice::MaterialsCopied { .. } => Toast::new("notice", t!("materials.copied"))
+                .width(width)
+                .wrap_title(true),
+            Notice::Error { message, retry } => {
+                let mut toast = alert("notice", message);
+                if *retry {
+                    toast = toast.action(kit, t!("view.loading.retry"), true, |s: &mut App, _| {
+                        s.retry()
+                    });
+                }
+                toast
+            }
+        };
+        region = region.toast(entry(toast.on_close(App::dismiss)));
+    }
+    region.build(kit).instant_changes()
+}

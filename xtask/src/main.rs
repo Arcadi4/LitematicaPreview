@@ -3,6 +3,7 @@ mod homebrew;
 mod linux;
 mod macos;
 mod release;
+mod web;
 mod windows;
 
 use std::env;
@@ -18,9 +19,11 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [options]
 
 commands:
+  dev-web [--port PORT]
   package-windows [--allow-unsigned] [--binary PATH]
   package-linux [--apt]
   package-macos <aarch64|x86_64> [--allow-unsigned] [--binary PATH]
+  package-web
   publish-homebrew vX.Y.Z [--repair]
   apt-publish --deb FILE [--dry-run]
   release-check vX.Y.Z[-pre]
@@ -50,9 +53,11 @@ fn run() -> Result<()> {
     let rest: Vec<OsString> = args.collect();
 
     match command {
+        "dev-web" => web::dev(&rest),
         "package-windows" => windows::run(&rest),
         "package-linux" => linux::run(&rest),
         "package-macos" => macos::run(&rest),
+        "package-web" => web::package(&rest),
         "publish-homebrew" => homebrew::run(&rest),
         "apt-publish" => apt::run(&rest),
         "release-check" => release::check(&rest),

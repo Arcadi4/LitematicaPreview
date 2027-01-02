@@ -1,14 +1,15 @@
 use rune::{Align, El, GrowthSpec, Key, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, Spinner,
-    TextInput,
+    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonMetrics, IconButtonVariant,
+    Kit, Spinner, TextInput,
 };
 
 use crate::app::App;
 use crate::icons::Icon;
 use crate::materials::{Column, Material, Materials, number, stacks};
-use crate::view;
+use crate::viewport;
 
+pub(crate) const PANEL_WIDTH: f32 = 332.0;
 const SCROLL: &str = "materials-scroll";
 const ROW_HEIGHT: f32 = 32.0;
 const THUMBNAIL: f32 = 20.0;
@@ -32,17 +33,54 @@ fn column_widths(total: u64) -> Widths {
     }
 }
 
-pub(crate) fn panel(s: &App, kit: &Kit) -> El {
+fn control_height(kit: &Kit, desktop: f32) -> f32 {
+    if kit.touch_controls() { 44.0 } else { desktop }
+}
+
+pub(crate) fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
+    if !s.materials_available() {
+        return row()
+            .center_y()
+            .px(6.0)
+            .h(control_height(kit, IconButtonMetrics::kit(kit).small.size))
+            .child(text(blocks).font(kit.ty.small).color(kit.c.text_base))
+            .inert();
+    }
+    let open = s.materials.open;
+    let chevron = if open {
+        kit.glyph.chevron_up
+    } else {
+        kit.glyph.chevron_down
+    };
+    Button::new(blocks.as_str())
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .trailing_with(move |ink| icon(chevron, 12.0).color(ink))
+        .help(t!("view.materials"))
+        .expanded(open)
+        .press_on_return(true)
+        .on_press(App::toggle_materials)
+        .build(kit)
+        .key("toggle-materials")
+        .label(t!("view.materials"))
+        .a11y_value(blocks)
+        .px(6.0)
+}
+
+pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
+    if !s.materials.open || !s.materials_available() {
+        return None;
+    }
     let materials = &s.materials;
     let widths = column_widths(materials.total());
     let ready = !materials.loading() && materials.error().is_none();
-    let mut panel = col()
+    let panel = col()
         .key("materials-panel")
         .role("region")
-        .label("Materials")
-        .w(332.0)
+        .label(t!("materials.title"))
+        .w(PANEL_WIDTH)
         .max_w_full()
-        .max_h_full()
+        .max_h(352.0)
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
@@ -53,18 +91,31 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> El {
         .on_key_preview(|s: &mut App, event, tx| {
             matches!(event.key, Key::Escape) && s.close_materials(tx)
         })
-        .child(header(ready.then_some(materials.types()), kit))
-        .child(search(materials, kit));
-    if ready {
-        panel = panel
-            .child(headings(materials, widths, kit))
-            .child(divider(kit));
-    }
-    panel = panel.child(list(materials, widths, kit));
-    if ready {
-        panel = panel.child(divider(kit)).child(footer(materials, kit));
-    }
-    panel
+        .child(header(ready.then_some(materials.types()), kit));
+    let touch = kit.touch_controls();
+    let body = |body: El| {
+        let mut body = body.child(search(materials, kit));
+        if ready {
+            body = body
+                .child(headings(materials, widths, kit))
+                .child(divider(kit));
+        }
+        let rows = list(materials, widths, kit);
+        body = body.child(if touch {
+            rows
+        } else {
+            kit.scroll_bar(viewport().child(rows))
+        });
+        if ready {
+            body = body.child(divider(kit)).child(footer(materials, kit));
+        }
+        body
+    };
+    Some(if touch {
+        panel.child(kit.scroll_bar(body(viewport())))
+    } else {
+        body(panel)
+    })
 }
 
 fn divider(kit: &Kit) -> El {
@@ -79,25 +130,29 @@ fn header(types: Option<usize>, kit: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .child(
-            text("Materials")
+            text(t!("materials.title"))
                 .role("heading")
                 .level(2)
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base),
         )
         .children(types.map(|n| {
-            let unit = if n == 1 { "type" } else { "types" };
-            text(format!("{} {unit}", number(n as u64)))
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
+            let count = number(n as u64);
+            text(if n == 1 {
+                t!("materials.one_type", count = count)
+            } else {
+                t!("materials.types", count = count)
+            })
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
         }))
         .child(el().grow(1.0))
         .child(
             IconButton::new(Icon::Dismiss.glyph())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .label("Close materials")
-                .help("Close materials")
+                .label(t!("materials.close"))
+                .help(t!("materials.close"))
                 .on_press(|s: &mut App, tx: &mut Tx| {
                     s.close_materials(tx);
                 })
@@ -110,11 +165,12 @@ fn search(materials: &Materials, kit: &Kit) -> El {
     col().px(14.0).child(
         TextInput::new(&materials.search)
             .width(None)
-            .height(30.0)
-            .label("Search materials")
-            .placeholder("Search materials…")
+            .height(control_height(kit, 30.0))
+            .label(t!("materials.search"))
+            .placeholder(t!("materials.search_placeholder"))
             .leading_icon(Icon::Search.glyph())
             .clear_button()
+            .clear_button_label(t!("browser.clear_filter"))
             .on_edit(|s: &mut App| &mut s.materials.search)
             .on_change(|s: &mut App, tx| {
                 s.materials.filter();
@@ -151,9 +207,9 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
         );
         if active {
             let (arrow, direction) = if materials.descending {
-                (kit.glyph.chevron_down, "Descending")
+                (kit.glyph.chevron_down, t!("materials.descending"))
             } else {
-                (kit.glyph.chevron_up, "Ascending")
+                (kit.glyph.chevron_up, t!("materials.ascending"))
             };
             cell = cell
                 .description(direction)
@@ -161,7 +217,7 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
         }
         kit.interactive(cell.radius(kit.radius.md))
             .key(key)
-            .h(24.0)
+            .h(control_height(kit, 24.0))
             .center_y()
             .gap(2.0)
             .role("button")
@@ -175,80 +231,97 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
             })
     };
     columns()
-        .h(32.0)
-        .child(heading(Column::Material, "materials-sort-name", "Material"))
-        .child(heading(Column::Count, "materials-sort-count", "Count"))
-        .child(heading(Column::Stacks, "materials-sort-stacks", "Stacks"))
+        .h(control_height(kit, 32.0))
+        .child(heading(
+            Column::Material,
+            "materials-sort-name",
+            t!("materials.material"),
+        ))
+        .child(heading(
+            Column::Count,
+            "materials-sort-count",
+            t!("materials.count"),
+        ))
+        .child(heading(
+            Column::Stacks,
+            "materials-sort-stacks",
+            t!("materials.stacks"),
+        ))
 }
 
-fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
-    let mut viewport = col()
+fn viewport() -> El {
+    col()
         .key(SCROLL)
+        // A plain hit region passes primary drags through to the camera.
+        .focusable(true)
+        .hit()
         .w_full()
         .shrink()
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+}
+
+fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
     let count = materials.rows().len();
     if count == 0 {
-        viewport = viewport.child(status(materials, kit));
-    } else {
-        let (ui, small, colors) = (kit.ty.ui, kit.ty.small, kit.c);
-        let rows = col()
-            .key("rows")
-            .role("list")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                ROW_HEIGHT,
-                |s: &App, i| material_at(s, i).id.as_str().into(),
-                move |s: &App, i| {
-                    let material = material_at(s, i);
-                    let thumbnail = match &material.icon {
-                        Some(image) => view::thumbnail(image).size(THUMBNAIL, THUMBNAIL),
-                        None => icon(Icon::Cube.glyph(), THUMBNAIL).color(colors.icon_muted),
-                    };
-                    columns()
-                        .role("listitem")
-                        .h(ROW_HEIGHT)
-                        .hit()
-                        .hover(colors.hover)
-                        .help_when_descendant_truncated(
-                            "name",
-                            material.name.as_str(),
-                            Some(&material.id),
-                        )
-                        .child(thumbnail.a11y_hidden())
-                        .child(
-                            text(material.name.as_str())
-                                .key("name")
-                                .ml(4.0)
-                                .grow(1.0)
-                                .truncate()
-                                .font(ui)
-                                .color(colors.text_base),
-                        )
-                        .child(
-                            text(number(material.count))
-                                .w(widths.count)
-                                .align(Align::End)
-                                .font(ui.features("'tnum' 1"))
-                                .color(colors.text_base),
-                        )
-                        .child(
-                            text(stacks(material.count))
-                                .w(widths.stacks)
-                                .align(Align::End)
-                                .font(small.features("'tnum' 1"))
-                                .color(colors.text_muted),
-                        )
-                },
-            );
-        viewport = viewport.h(count as f32 * ROW_HEIGHT).child(rows);
+        return status(materials, kit);
     }
-    kit.scroll_bar(viewport)
+    let (ui, small, colors) = (kit.ty.ui, kit.ty.small, kit.c);
+    col()
+        .h(count as f32 * ROW_HEIGHT)
+        .key("rows")
+        .role("list")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            ROW_HEIGHT,
+            |s: &App, i| material_at(s, i).id.as_str().into(),
+            move |s: &App, i| {
+                let material = material_at(s, i);
+                let thumbnail = match &material.icon {
+                    Some(image) => viewport::thumbnail(image, THUMBNAIL),
+                    None => icon(Icon::Cube.glyph(), THUMBNAIL).color(colors.icon_muted),
+                };
+                columns()
+                    .role("listitem")
+                    .h(ROW_HEIGHT)
+                    .hit()
+                    .hover(colors.hover)
+                    .help_when_descendant_truncated(
+                        "name",
+                        material.name.as_str(),
+                        Some(&material.id),
+                    )
+                    .child(thumbnail.a11y_hidden())
+                    .child(
+                        text(material.name.as_str())
+                            .key("name")
+                            .ml(4.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(ui)
+                            .color(colors.text_base),
+                    )
+                    .child(
+                        text(number(material.count))
+                            .w(widths.count)
+                            .align(Align::End)
+                            .font(ui.features("'tnum' 1"))
+                            .color(colors.text_base),
+                    )
+                    .child(
+                        text(stacks(material.count))
+                            .w(widths.stacks)
+                            .align(Align::End)
+                            .font(small.features("'tnum' 1"))
+                            .color(colors.text_muted),
+                    )
+            },
+        )
 }
 
 fn material_at(s: &App, index: usize) -> &Material {
@@ -259,13 +332,13 @@ fn status(materials: &Materials, kit: &Kit) -> El {
     let mut status = row().role("status").padding(16.0).gap(8.0).center();
     let message = if materials.loading() {
         status = status.child(Spinner::new().size(14.0).build(kit));
-        "Counting materials…"
+        t!("materials.counting")
     } else if let Some(error) = materials.error() {
         error
     } else if materials.types() == 0 {
-        "No materials"
+        t!("materials.empty")
     } else {
-        "No matching materials"
+        t!("materials.no_matches")
     };
     status.child(
         text(message)
@@ -278,31 +351,40 @@ fn status(materials: &Materials, kit: &Kit) -> El {
 
 fn footer(materials: &Materials, kit: &Kit) -> El {
     let total = materials.total();
-    let unit = if total == 1 { "block" } else { "blocks" };
+    let blocks = if total == 1 {
+        t!("materials.one_block", count = total)
+    } else {
+        t!("view.blocks", count = number(total))
+    };
     row()
         .h(46.0)
         .pl(16.0)
         .pr(14.0)
         .center_y()
         .child(
-            text(format!("{} {unit}", number(total)))
+            text(blocks)
                 .grow(1.0)
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
         )
         .child(
-            Button::new("Copy list")
+            Button::new(t!("materials.copy"))
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .icon(Icon::Copy.glyph())
-                .help("Copy the visible materials as tab-separated text")
+                .help(t!("materials.copy_help"))
                 .disabled(materials.rows().len() == 0)
                 .on_press(|s: &mut App, tx: &mut Tx| {
                     tx.copy_then(s.materials.tsv(), |s: &mut App, result, _| {
-                        s.notice = Some(match result {
-                            Ok(()) => "Materials copied.".into(),
-                            Err(error) => format!("Could not copy materials: {error}"),
-                        });
+                        let error = result
+                            .err()
+                            .map(|error| t!("materials.copy_failed", error = error));
+                        #[cfg(target_arch = "wasm32")]
+                        s.materials_copy_result(error);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            s.notice = Some(error.unwrap_or_else(|| t!("materials.copied").into()));
+                        }
                     });
                 })
                 .build(kit)

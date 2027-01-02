@@ -10,36 +10,33 @@ use litematica_shaderpack::options::Options;
 use litematica_shaderpack::pack::Pack;
 use litematica_shaderpack::source::World as ShaderWorld;
 use parking_lot::Mutex;
-use rune::{
-    Drag, Key, KeyEvent, Live, Phase, PhysicalInput, PhysicalKeyCode, PointerPress, TextEdit, Tx,
-    Waker, WheelEvent, wgpu,
-};
+use rune::{Key, KeyEvent, PointerPress, TextEdit, Tx, Waker, wgpu};
 
 use crate::browse_thumbnail::FileVersion;
 use crate::diorama::Diorama;
+use crate::layer_rail::RailInput;
 use crate::library::{self, Item, Library, Request};
 use crate::loader::Loader;
 use crate::packs_ui::PackUi;
-use crate::preferences::{Action, HoldKey, Preferences};
+use crate::preferences::{Action, Preferences};
 use crate::preview::{self, Metadata, PreviewRequest};
 use crate::render::camera::Camera;
 use crate::render::capture::CaptureJob;
 use crate::render::context::LiveScene;
 use crate::resources::Demo;
-use crate::section::{self, Bounds, Edge, HiddenLiquids, LayerRange, Mode, Rail};
+use crate::section::{self, Bounds, HiddenLiquids, LayerRange, Mode, Rail};
 use crate::shader_packs::{ShaderPackLibrary, ShaderPackState};
 use crate::shader_packs_ui::{ShaderStatus, ShaderUi};
 use crate::source::{Source, World};
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::thumbnails::Thumbnails;
+use crate::viewport::{self, FlightKey, VIEWPORT, Viewport};
 use crate::watch::{Changes, FileWatch};
 use crate::world::{self, Event};
 use crate::{formats, library_ui, preferences_ui, preview_image, resources, update};
 
 mod preference_writer;
 
-pub(crate) const VIEWPORT: &str = "schematic-viewport";
-pub(crate) const SECTION_ENTRY: &str = "section-entry";
 /// Rows above and below the ones on screen that get thumbnails too.
 const THUMBNAIL_ROWS_BEYOND: usize = 12;
 /// Seconds a notice toast stays up before it dismisses itself.
@@ -47,7 +44,6 @@ const NOTICE_SECONDS: f64 = 5.0;
 /// Minimum interval between camera updates sent to the region worker.
 const STREAM_VIEW_INTERVAL: f64 = 1.0 / 30.0;
 const STREAM_VIEW_BLOCKS: f64 = 8.0;
-pub(crate) const ZOOM_STEP: f32 = 0.88;
 
 type Handler = Box<dyn FnOnce(&mut App, &mut Tx) -> bool + Send>;
 
@@ -427,19 +423,6 @@ impl Notice {
     }
 }
 
-/// A layer being typed into the rail's readout.
-pub(crate) struct SectionEntry {
-    pub edge: Edge,
-    pub edit: TextEdit,
-    pub invalid: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum FlightKey {
-    Key(Option<PhysicalKeyCode>),
-    Modifier(HoldKey),
-}
-
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) preferences_path: PathBuf,
@@ -514,13 +497,8 @@ pub(crate) struct App {
     pub(crate) dropping: bool,
     pub(crate) spectator: bool,
     pub(crate) grid: bool,
-    pub(crate) section_drag: Option<section::Drag>,
-    pub(crate) section_hover: bool,
-    pub(crate) section_entry: Option<SectionEntry>,
-    /// The rail's drawn rect, read by drag handlers for a stable y mapping.
-    pub(crate) section_rail: Live<[f32; 4]>,
-    section_wheel_accum: f32,
-    pub(crate) drag_previous: [f32; 2],
+    pub(crate) rail_input: RailInput,
+    drag_previous: [f32; 2],
     drag_height: f64,
     pub(crate) look_previous: Option<[f32; 2]>,
     pub(crate) diorama: Diorama,
@@ -536,7 +514,6 @@ pub(crate) struct App {
     /// Sources whose scenes outgrew the parked budget, so they are not preloaded again.
     oversized: HashMap<Source, FileVersion>,
     pub(crate) images: Option<rune::ImageCache>,
-    pub(crate) logo: Option<rune::Image>,
     cache_dir: PathBuf,
     file_watch: FileWatch,
     pub(crate) pack_library: TexturePackLibrary,
@@ -549,8 +526,8 @@ pub(crate) struct App {
     load_id: u64,
     load_started: Option<Instant>,
     load_cost: Duration,
-    last_poll: Option<f64>,
-    movement: HashSet<(Action, FlightKey)>,
+    pub(crate) last_poll: Option<f64>,
+    pub(crate) movement: HashSet<(Action, FlightKey)>,
     pub(crate) started: bool,
     auto_check_pending: bool,
     update_choice: (bool, update::Source),
@@ -661,11 +638,7 @@ impl App {
             dropping: false,
             spectator: false,
             grid: false,
-            section_drag: None,
-            section_hover: false,
-            section_entry: None,
-            section_rail: Live::new([0.0; 4]),
-            section_wheel_accum: 0.0,
+            rail_input: RailInput::new(),
             drag_previous: [0.0; 2],
             drag_height: 0.0,
             look_previous: None,
@@ -678,7 +651,6 @@ impl App {
             oversized: HashMap::new(),
             parsed_packs,
             images: None,
-            logo: None,
             cache_dir,
             file_watch: FileWatch::default(),
             pack_library,
@@ -713,9 +685,7 @@ impl App {
     }
 
     pub(crate) fn setup(&mut self, wake: Waker) {
-        let images = rune::ImageCache::new(wake.clone());
-        self.logo = Some(images.load(resources::APP_ICON));
-        self.images = Some(images);
+        self.images = Some(rune::ImageCache::new(wake.clone()));
         let dispatch = Dispatch {
             send: self.send.clone(),
             wake,
@@ -785,37 +755,7 @@ impl App {
             .last_poll
             .replace(now)
             .map_or(0.0, |last| (now - last).clamp(0.0, 0.1));
-        tx.set_pointer_mode(if self.spectator {
-            rune::PointerMode::locked()
-        } else {
-            rune::PointerMode::FREE
-        });
-        if self.spectator {
-            let [dx, dy] = tx.take_raw_pointer_motion();
-            if dx != 0.0 || dy != 0.0 {
-                self.look_camera(dx, dy);
-                changed = true;
-            }
-            let _ = tx.take_raw_pointer_buttons();
-        }
-        if self.spectator
-            && (!self.movement.is_empty()
-                || self.active_tab().is_some_and(|tab| tab.camera.coasting()))
-        {
-            use Action::*;
-            let held = |action| self.movement.iter().any(|(key, _)| *key == action);
-            let axis = |plus, minus| f32::from(held(plus)) - f32::from(held(minus));
-            let (forward, right, up) = (
-                axis(FlyForward, FlyBackward),
-                axis(FlyRight, FlyLeft),
-                axis(FlyUp, FlyDown),
-            );
-            if let Some(camera) = self.camera_mut() {
-                camera.fly_move(forward, right, up, dt as f32);
-                changed = true;
-            }
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
+        changed |= self.poll_flight(dt, tx);
         let mut arrived = false;
         if let Some(camera) = self.active_tab_mut().map(|tab| &mut tab.camera) {
             arrived = camera.is_animating();
@@ -945,8 +885,24 @@ impl App {
     pub(crate) fn active_tab_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
     }
+}
 
-    pub(crate) fn camera_mut(&mut self) -> Option<&mut Camera> {
+impl Viewport for App {
+    fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+
+    fn drag_previous(&mut self) -> &mut [f32; 2] {
+        &mut self.drag_previous
+    }
+
+    fn set_projection(&mut self, orthographic: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.camera.set_orthographic(orthographic);
+        }
+    }
+
+    fn camera_mut(&mut self) -> Option<&mut Camera> {
         let tab = self.active_tab_mut()?;
         if !tab.camera.has_bounds() {
             return None;
@@ -955,14 +911,7 @@ impl App {
         Some(&mut tab.camera)
     }
 
-    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
-        let stream = self.streamer.as_ref()?;
-        let camera = &self.active_tab()?.camera;
-        let (origin, ray) = camera.ray(point);
-        stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
-    }
-
-    pub(crate) fn start_drag(&mut self, point: [f32; 2], panning: bool) {
+    fn start_drag(&mut self, point: [f32; 2], panning: bool) {
         self.drag_previous = point;
         if self.spectator || self.streamer.is_none() {
             return;
@@ -981,33 +930,21 @@ impl App {
         }
     }
 
-    /// Drag the active camera by a mouse delta; `panning` moves the model instead of orbiting.
-    pub(crate) fn drag_camera(&mut self, dx: f32, dy: f32, panning: bool) {
-        let sign = self.mouse_sign();
+    fn pan_camera(&mut self, dx: f32, dy: f32) {
         let from = self.drag_previous;
         let height = self.drag_height;
         let Some(camera) = self.camera_mut() else {
             return;
         };
-        if panning && camera.is_world() {
-            camera.pan_ground(from, [from[0] + dx * sign, from[1] + dy * sign], height);
+        if camera.is_world() {
+            camera.pan_ground(from, [from[0] + dx, from[1] + dy], height);
             self.ground_pivot(height);
-        } else if panning {
-            camera.pan(dx * sign, dy * sign);
         } else {
-            camera.orbit(dx * sign, dy * sign);
+            camera.pan(dx, dy);
         }
     }
 
-    /// Turn the active spectator camera by a mouse-look delta in pixels.
-    pub(crate) fn look_camera(&mut self, dx: f32, dy: f32) {
-        let sign = self.mouse_sign();
-        if let Some(camera) = self.camera_mut() {
-            camera.fly_look(dx * sign, dy * sign);
-        }
-    }
-
-    pub(crate) fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
+    fn zoom_at(&mut self, point: [f32; 2], factor: f32) {
         let hit = self.pick(point);
         let Some(camera) = self.camera_mut() else {
             return;
@@ -1017,6 +954,26 @@ impl App {
         if camera.is_world() {
             self.ground_pivot(height);
         }
+    }
+
+    fn reduced_motion(&self) -> bool {
+        self.reduced_motion.get()
+    }
+
+    fn prepare_orbit(&mut self, fitting: bool) {
+        self.stop_flying();
+        if fitting {
+            self.resolve_home(false);
+        }
+    }
+}
+
+impl App {
+    fn pick(&self, point: [f32; 2]) -> Option<[f64; 3]> {
+        let stream = self.streamer.as_ref()?;
+        let camera = &self.active_tab()?.camera;
+        let (origin, ray) = camera.ray(point);
+        stream.pick(origin, ray, ceiling(camera), camera.hidden_liquids())
     }
 
     /// Keeps the pivot on the terrain at the view centre, where loading and shadows are centred.
@@ -1047,69 +1004,6 @@ impl App {
         let height = tab.camera.focus()[1];
         let height = ceiling(&tab.camera).map_or(height, |top| height.min(f64::from(top) + 0.5));
         self.ground_pivot(height);
-    }
-
-    pub(crate) fn wheel_camera(&mut self, wheel: &WheelEvent) {
-        let sign = self.scroll_sign() as f32;
-        if self.spectator {
-            if !wheel.momentum
-                && let Some(camera) = self.camera_mut()
-            {
-                let steps = wheel
-                    .ticks
-                    .unwrap_or_else(|| wheel.unrouted_dy.unwrap_or(wheel.dy) / 48.0);
-                camera.adjust_speed(steps * sign);
-            }
-        } else {
-            self.zoom_at([wheel.x, wheel.y], Camera::wheel_factor(-wheel.dy * sign));
-        }
-    }
-
-    /// Wheel direction multiplier. Rune reports wheel-up as a positive delta, matching
-    /// Windows scrolling: zooming in and stepping layers up.
-    fn scroll_sign(&self) -> i32 {
-        if self.preferences.invert_scroll {
-            -1
-        } else {
-            1
-        }
-    }
-
-    fn mouse_sign(&self) -> f32 {
-        if self.preferences.invert_mouse {
-            -1.0
-        } else {
-            1.0
-        }
-    }
-
-    pub(crate) fn fit_camera(&mut self, tx: &mut Tx) {
-        self.stop_flying();
-        self.resolve_home(false);
-        let reduced = self.reduced_motion.get();
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if reduced {
-            camera.fit();
-        } else {
-            camera.animate_fit(tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
-    }
-
-    pub(crate) fn zoom_camera(&mut self, factor: f32, tx: &mut Tx) {
-        self.stop_flying();
-        let reduced = self.reduced_motion.get();
-        let Some(camera) = self.camera_mut() else {
-            return;
-        };
-        if reduced {
-            camera.zoom(factor);
-        } else {
-            camera.animate_zoom(factor, tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
-        }
     }
 
     pub(crate) fn open_dialog(&mut self, tx: &mut Tx) {
@@ -1561,7 +1455,7 @@ impl App {
         }
     }
 
-    fn browse_step(&mut self, delta: isize, tx: &mut Tx) -> bool {
+    pub(crate) fn browse_step(&mut self, delta: isize, tx: &mut Tx) -> bool {
         self.browse_direction = delta.signum();
         let Some(tab) = self.active_tab() else {
             return false;
@@ -1719,10 +1613,7 @@ impl App {
         self.capture = None;
         self.reset_copy();
         self.materials = Default::default();
-        self.section_drag = None;
-        self.section_hover = false;
-        self.section_wheel_accum = 0.0;
-        self.section_entry = None;
+        self.rail_input.reset();
         self.close_view_menus();
     }
 
@@ -2630,7 +2521,10 @@ impl App {
         let (min, max) = tab.layers?;
         let mode = if tab.camera.is_world() {
             Mode::Ceiling {
-                marker: self.section_drag.map_or(tab.highest, section::Drag::marker),
+                marker: self
+                    .rail_input
+                    .drag
+                    .map_or(tab.highest, section::Drag::marker),
             }
         } else {
             Mode::Range
@@ -2641,176 +2535,15 @@ impl App {
         })
     }
 
-    fn section_bounds(&self) -> Option<Bounds> {
-        self.rail().map(|rail| rail.bounds)
-    }
-
     pub(crate) fn section(&self) -> Option<LayerRange> {
         self.active_tab()?.camera.section()
     }
 
-    fn apply_section(&mut self, section: Option<LayerRange>) {
+    pub(crate) fn apply_section(&mut self, section: Option<LayerRange>) {
         if let Some(tab) = self.active_tab_mut() {
             tab.camera.set_section(section);
         }
         self.reground();
-    }
-
-    pub(crate) fn set_section(&mut self, range: LayerRange) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        self.apply_section(bounds.section(range));
-    }
-
-    pub(crate) fn reset_section(&mut self) {
-        self.apply_section(None);
-        self.section_drag = None;
-    }
-
-    pub(crate) fn adjust_section_edge(&mut self, edge: Edge, delta: i32) {
-        if self.rail().is_some_and(Rail::is_ceiling) {
-            self.step_section(delta);
-        } else {
-            self.move_section_edge(edge, |current, _| current.edge(edge) + delta);
-        }
-    }
-
-    pub(crate) fn limit_section_edge(&mut self, edge: Edge, to_max: bool) {
-        self.move_section_edge(edge, |current, bounds| match (edge, to_max) {
-            (Edge::High, true) => bounds.max,
-            (Edge::High, false) => current.low,
-            (Edge::Low, true) => current.high,
-            (Edge::Low, false) => bounds.min,
-        });
-    }
-
-    pub(crate) fn set_section_edge(&mut self, edge: Edge, value: i32) {
-        self.move_section_edge(edge, |_, _| value);
-    }
-
-    fn move_section_edge(&mut self, edge: Edge, target: impl FnOnce(LayerRange, Bounds) -> i32) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let current = self.section().unwrap_or_else(|| bounds.all());
-        self.set_section(current.with_edge(edge, target(current, bounds), bounds));
-    }
-
-    pub(crate) fn edit_section_edge(&mut self, edge: Edge, tx: &mut Tx) {
-        let Some(bounds) = self.section_bounds() else {
-            return;
-        };
-        let range = self.section().unwrap_or_else(|| bounds.all());
-        self.section_entry = Some(SectionEntry {
-            edge,
-            edit: TextEdit::new(range.edge(edge).to_string()),
-            invalid: false,
-        });
-        tx.focus_when_shown(SECTION_ENTRY, false);
-    }
-
-    pub(crate) fn submit_section_entry(&mut self, tx: &mut Tx) {
-        let Some(entry) = &mut self.section_entry else {
-            return;
-        };
-        let Some(layer) = section::parse_layer(&entry.edit.text) else {
-            entry.invalid = true;
-            return;
-        };
-        let edge = entry.edge;
-        self.set_section_edge(edge, layer);
-        self.close_section_entry(tx);
-    }
-
-    pub(crate) fn close_section_entry(&mut self, tx: &mut Tx) {
-        self.section_entry = None;
-        tx.focus(VIEWPORT, false);
-    }
-
-    pub(crate) fn step_section(&mut self, delta: i32) {
-        if delta == 0 {
-            return;
-        }
-        let Some(rail) = self.rail() else {
-            return;
-        };
-        self.apply_section(rail.step(self.section(), delta));
-    }
-
-    pub(crate) fn section_drag(&mut self, drag: &mut Drag, tx: &mut Tx) {
-        let Some(rail) = self.rail() else {
-            return;
-        };
-        let [_, rail_y, _, rail_h] = self.section_rail.get();
-        if rail_h <= 0.0 {
-            return;
-        }
-        let y = drag.window_point()[1] - rail_y;
-        match drag.phase {
-            Phase::Down => {
-                if drag.clicks == 2 {
-                    self.reset_section();
-                } else {
-                    let mut state = rail.drag(self.section(), y, rail_h);
-                    if let Some(edge) = state.edge() {
-                        tx.focus(
-                            match edge {
-                                Edge::High => "section-high",
-                                Edge::Low => "section-low",
-                            },
-                            false,
-                        );
-                    }
-                    if rail.is_ceiling() {
-                        let precise = tx.mods().shift;
-                        self.set_section(state.follow(y, precise, rail.bounds));
-                    }
-                    self.section_drag = Some(state);
-                }
-            }
-            Phase::Move => {
-                if let Some(state) = &mut self.section_drag {
-                    let range = state.follow(y, tx.mods().shift, rail.bounds);
-                    self.set_section(range);
-                }
-            }
-            Phase::Up => {
-                let cancelled = drag.cancelled();
-                let restored = self.section_drag.and_then(section::Drag::from);
-                self.section_drag = None;
-                if cancelled {
-                    self.apply_section(restored);
-                }
-            }
-        }
-        tx.instant();
-    }
-
-    pub(crate) fn section_wheel(&mut self, wheel: &WheelEvent) -> bool {
-        if self.section_bounds().is_none() {
-            return false;
-        }
-        if wheel.momentum {
-            return true;
-        }
-        let dy = wheel.unrouted_dy.unwrap_or(wheel.dy);
-        if dy == 0.0 {
-            return false;
-        }
-        let sign = self.scroll_sign();
-        let steps = if let Some(ticks) = wheel.ticks {
-            (ticks * sign as f32).round() as i32
-        } else {
-            self.section_wheel_accum += dy;
-            let steps = (self.section_wheel_accum / 24.0).trunc() as i32;
-            self.section_wheel_accum -= steps as f32 * 24.0;
-            steps * sign
-        };
-        if steps != 0 {
-            self.step_section(steps * if wheel.mods.shift { 8 } else { 1 });
-        }
-        true
     }
 
     pub(crate) fn toggle_flying(&mut self, tx: &mut Tx) {
@@ -2830,13 +2563,6 @@ impl App {
             self.close_view_menus();
             self.look_previous = None;
             tx.focus(VIEWPORT, false);
-        }
-    }
-
-    fn release_flight(&mut self, tx: &mut Tx) {
-        if self.spectator {
-            self.stop_flying();
-            tx.set_pointer_mode(rune::PointerMode::FREE);
         }
     }
 
@@ -3055,115 +2781,7 @@ impl App {
         true
     }
 
-    fn press_flight_key(&mut self, action: Action, key: FlightKey, tx: &mut Tx) {
-        if action == Action::FlyExit {
-            self.release_flight(tx);
-        } else if !tx.key_repeat() {
-            if self.movement.is_empty() {
-                self.last_poll = Some(tx.clock());
-            }
-            self.movement.insert((action, key));
-        }
-    }
-
-    fn flight_chord(
-        &mut self,
-        event: &KeyEvent,
-        physical: Option<PhysicalKeyCode>,
-        tx: &mut Tx,
-    ) -> bool {
-        let Some(action) = self.preferences.flight_action(event, tx) else {
-            return false;
-        };
-        self.press_flight_key(action, FlightKey::Key(physical), tx);
-        true
-    }
-
-    fn flight_modifier(&mut self, hold: HoldKey, down: bool, tx: &mut Tx) -> bool {
-        let Some(action) = self.preferences.flight_modifier(hold) else {
-            return false;
-        };
-        let key = FlightKey::Modifier(hold);
-        if down {
-            self.press_flight_key(action, key, tx);
-            true
-        } else {
-            self.movement.remove(&(action, key))
-        }
-    }
-
-    pub(crate) fn flight_input(&mut self, input: &PhysicalInput, tx: &mut Tx) -> bool {
-        if !self.spectator {
-            return false;
-        }
-        match input {
-            PhysicalInput::FocusLost => {
-                self.release_flight(tx);
-                true
-            }
-            PhysicalInput::Modifiers(mods) => {
-                // A flags-only change need not have a corresponding modifier key press.
-                let mut changed = false;
-                for hold in [
-                    HoldKey::Control,
-                    HoldKey::Shift,
-                    HoldKey::Alt,
-                    HoldKey::Super,
-                ] {
-                    let down = hold.held(*mods);
-                    let held = self
-                        .movement
-                        .iter()
-                        .any(|&(_, key)| key == FlightKey::Modifier(hold));
-                    if held != down {
-                        changed |= self.flight_modifier(hold, down, tx);
-                        if !self.spectator {
-                            break;
-                        }
-                    }
-                }
-                changed
-            }
-            PhysicalInput::Key {
-                key,
-                pressed: false,
-                ..
-            } => {
-                let before = self.movement.len();
-                self.movement
-                    .retain(|&(_, held)| held != FlightKey::Key(Some(*key)));
-                self.movement.len() != before
-            }
-            PhysicalInput::Key {
-                key: PhysicalKeyCode::Space,
-                mods,
-                text: None,
-                ..
-            } => {
-                let event = KeyEvent {
-                    key: Key::Text(" ".into()),
-                    mods: *mods,
-                };
-                self.flight_chord(&event, Some(PhysicalKeyCode::Space), tx)
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn flight_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.spectator {
-            return false;
-        }
-        if let Key::Modifier { modifier, pressed } = event.key {
-            return HoldKey::from_modifier(modifier).is_some_and(|hold| {
-                self.flight_modifier(hold, pressed || hold.held(event.mods), tx)
-            });
-        }
-        self.flight_chord(event, tx.physical_key(), tx)
-    }
-
     pub(crate) fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        use Action::*;
         if self.flight_key(event, tx) {
             return true;
         }
@@ -3220,78 +2838,18 @@ impl App {
         if self.spectator || self.active.is_none() || tx.text_focused() {
             return false;
         }
-        let bound = |action| self.preferences.matches_binding(action, event, tx);
-        if bound(ToggleSpectator) {
-            self.toggle_flying(tx);
-            return true;
-        }
-        if matches!(event.key, Key::Escape) && matches!(self.preview, Preview::Loading(..)) {
+        if matches!(event.key, Key::Escape)
+            && matches!(self.preview, Preview::Loading(..))
+            && !self
+                .preferences
+                .matches_binding(Action::ToggleSpectator, event, tx)
+        {
             if let Some(id) = self.active {
                 self.close_tab(id, tx);
             }
             return true;
         }
-        if bound(Fit) {
-            self.fit_camera(tx);
-            return true;
-        }
-        if bound(ZoomIn) || bound(ZoomOut) {
-            let factor = if bound(ZoomIn) {
-                ZOOM_STEP
-            } else {
-                ZOOM_STEP.recip()
-            };
-            self.zoom_camera(factor, tx);
-            return true;
-        }
-        if tx.focused().is_some_and(|key| key != VIEWPORT) {
-            return false;
-        }
-        if bound(LayerUp) || bound(LayerDown) {
-            let step = if event.mods.shift { 8 } else { 1 };
-            self.step_section(if bound(LayerUp) { step } else { -step });
-            return true;
-        }
-        if bound(PreviousFile) {
-            return self.browse_step(-1, tx);
-        }
-        if bound(NextFile) {
-            return self.browse_step(1, tx);
-        }
-        for (action, dx, dy) in [
-            (OrbitLeft, -18.0, 0.0),
-            (OrbitRight, 18.0, 0.0),
-            (OrbitUp, 0.0, -18.0),
-            (OrbitDown, 0.0, 18.0),
-        ] {
-            if bound(action) {
-                if let Some(camera) = self.camera_mut() {
-                    camera.arrow(dx, dy, event.mods.shift);
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn key_up(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if let Key::Modifier {
-            modifier,
-            pressed: false,
-        } = event.key
-        {
-            return HoldKey::from_modifier(modifier).is_some_and(|hold| {
-                !hold.held(event.mods) && self.flight_modifier(hold, false, tx)
-            });
-        }
-        let before = self.movement.len();
-        self.movement
-            .retain(|&(action, held)| match (held, tx.physical_key()) {
-                (FlightKey::Modifier(_), _) => true,
-                (FlightKey::Key(Some(down)), Some(up)) => down != up,
-                (FlightKey::Key(_), _) => !self.preferences.matches_release(action, event),
-            });
-        self.movement.len() != before
+        viewport::key(self, event, tx)
     }
 }
 
@@ -3306,8 +2864,11 @@ fn highest_loaded(metadata: &Metadata) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::section::Edge;
     use crate::texture_packs::test_pack;
-    use rune::{Env, Mods, Runtime};
+    use crate::viewport::ZOOM_STEP;
+    use rune::WheelEvent;
+    use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 
     include!("app/materials_tests.rs");
 
@@ -4826,6 +4387,20 @@ mod tests {
     }
 
     #[test]
+    fn a_keyboard_focused_handle_offers_neighbours_and_exact_entry_without_hover() {
+        let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
+        draw(&mut rt);
+        rt.update(|_, tx| tx.focus("section-high", true));
+        draw(&mut rt);
+        assert!(rt.presented("section-pick-35").is_some());
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Text("40".into()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.section(), Some(LayerRange::new(37, 40)));
+        assert!(rt.presented("section-readout").is_none());
+    }
+
+    #[test]
     fn a_single_layer_hover_picker_selects_another_layer() {
         let mut rt = runtime(ready_app(Some(LayerRange::new(37, 37))));
         rt.frame(0.0);
@@ -5111,17 +4686,17 @@ mod tests {
         let mut rt = typing(world_app(Some(150)));
         type_layer(&mut rt, "section-high-number", "40");
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
-        assert!(rt.state.section_entry.is_none());
+        assert!(rt.state.rail_input.entry.is_none());
 
         type_layer(&mut rt, "section-high-number", "fv");
         press(&mut rt, Key::PageDown);
-        let entry = rt.state.section_entry.as_ref().expect("still typing");
+        let entry = rt.state.rail_input.entry.as_ref().expect("still typing");
         assert!(entry.invalid);
         assert_eq!(entry.edit.text, "fv");
         assert!(!rt.state.spectator, "shortcuts stay off while typing");
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
         press(&mut rt, Key::Escape);
-        assert!(rt.state.section_entry.is_none());
+        assert!(rt.state.rail_input.entry.is_none());
         assert_eq!(rt.state.section(), Some(LayerRange::new(-64, 40)));
 
         type_layer(&mut rt, "section-high-number", "-9999");
@@ -5173,7 +4748,7 @@ mod tests {
             );
             assert!(readout[1] >= rail[1] && readout[1] + readout[3] <= rail[1] + rail[3]);
             click(&mut rt, "section-high-number");
-            assert!(rt.state.section_entry.is_some());
+            assert!(rt.state.rail_input.entry.is_some());
             assert_eq!(shown(&rt), [rail, ruler, readout], "editing moves nothing");
         }
     }

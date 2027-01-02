@@ -7,10 +7,9 @@ use litematica_preview_core::{Liquid, MeshBatch, SHADER_VERTEX_STRIDE, VERTEX_ST
 
 use super::{Column, Coord, WIDTH, WORLD_LAYERS};
 use crate::section::HiddenLiquids;
+use crate::terrain::Cells;
 
 const SIDE: usize = WIDTH as usize;
-const SECTION: usize = 16;
-const SECTIONS: usize = (WORLD_LAYERS.1 - WORLD_LAYERS.0 + 1) as usize / SECTION;
 // Quantising to 1/64 block removes UNORM16 error at layer boundaries.
 const SCALE: f32 = 64.0;
 
@@ -36,59 +35,6 @@ impl Surface {
             && below.top == Top::Full
             && self.height == below.height + SCALE as i16
             && below.height.rem_euclid(SCALE as i16) == SCALE as i16 / 2
-    }
-}
-
-/// Blocks of a column, by layer.
-#[derive(Clone)]
-pub(crate) struct Cells {
-    indices: [u8; SECTIONS],
-    masks: Vec<[[u16; SIDE]; SECTION]>,
-}
-
-impl Default for Cells {
-    fn default() -> Self {
-        Self {
-            indices: [u8::MAX; SECTIONS],
-            masks: Vec::new(),
-        }
-    }
-}
-
-impl Cells {
-    fn add(&mut self, layer: usize, xs: Range<usize>, zs: Range<usize>) {
-        let index = &mut self.indices[layer / SECTION];
-        if *index == u8::MAX {
-            *index = self.masks.len() as u8;
-            self.masks.push([[0; SIDE]; SECTION]);
-        }
-        let bits = ((1u32 << xs.end) - (1u32 << xs.start)) as u16;
-        for row in &mut self.masks[*index as usize][layer % SECTION][zs] {
-            *row |= bits;
-        }
-    }
-
-    /// One row of bits along x for every z of the layer at `y`.
-    pub(crate) fn rows(&self, y: i32) -> [u16; SIDE] {
-        if !(WORLD_LAYERS.0..=WORLD_LAYERS.1).contains(&y) {
-            return [0; SIDE];
-        }
-        let layer = (y - WORLD_LAYERS.0) as usize;
-        match self.indices[layer / SECTION] {
-            u8::MAX => [0; SIDE],
-            index => self.masks[index as usize][layer % SECTION],
-        }
-    }
-
-    fn contains(&self, y: i32, x: usize, z: usize) -> bool {
-        self.rows(y)[z] & (1 << x) != 0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn flat(y: i32, xs: Range<usize>, zs: Range<usize>) -> Self {
-        let mut cells = Self::default();
-        cells.add((y - WORLD_LAYERS.0) as usize, xs, zs);
-        cells
     }
 }
 
@@ -215,9 +161,9 @@ impl Tile {
             }
         }
         for cells in [ground, &mut self.loose, &mut self.water, &mut self.lava] {
-            cells.masks.shrink_to_fit();
+            cells.shrink_to_fit();
         }
-        (!self.surfaces.is_empty() || self.cells().any(|cells| !cells.masks.is_empty()))
+        (!self.surfaces.is_empty() || self.cells().any(|cells| !cells.is_empty()))
             .then(|| Box::new(self))
     }
 
@@ -226,11 +172,10 @@ impl Tile {
     }
 
     fn bytes(&self) -> usize {
-        let masks: usize = self.cells().map(|cells| cells.masks.capacity()).sum();
         size_of::<Self>()
             + size_of::<Cells>()
             + self.surfaces.capacity() * size_of::<Surface>()
-            + masks * size_of::<[[u16; SIDE]; SECTION]>()
+            + self.cells().map(Cells::heap_bytes).sum::<usize>()
     }
 
     fn height(

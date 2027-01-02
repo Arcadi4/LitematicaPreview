@@ -58,6 +58,39 @@ jobs:
       - name: Check
         run: just check
 
+  web:
+    name: Web viewer (WASM and Chromium)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Lint the web viewer
+        run: cargo clippy --locked -p litematica-preview --target wasm32-unknown-unknown --bin LitematicaPreview -- -D warnings
+
+      - name: Package the web viewer
+        run: bash packaging/web/build.sh
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install Chromium and WebGPU dependencies
+        run: |
+          npm install --no-save --no-package-lock playwright@1.60.0 pngjs@7.0.0
+          npx playwright install --with-deps --no-shell chromium
+          sudo apt-get install --yes --no-install-recommends libvulkan1 xauth
+
+      - name: Smoke test the packaged viewer with SwiftShader
+        run: xvfb-run --auto-servernum node packaging/web/smoke.mjs
+
   workflow-lint:
     name: Lint workflows
     runs-on: ubuntu-latest

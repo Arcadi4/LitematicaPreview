@@ -1,51 +1,91 @@
 #[macro_use]
 pub mod i18n;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod browse_thumbnail;
 pub mod formats;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
 pub mod preferences;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod preview_image;
 pub mod render;
 pub mod resources;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod shader_packs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod source;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod texture_packs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod update;
 
+#[cfg_attr(target_arch = "wasm32", path = "web/app.rs")]
 mod app;
 mod compositor;
+#[cfg(not(target_arch = "wasm32"))]
 mod diorama;
+#[cfg(not(target_arch = "wasm32"))]
 mod download;
 mod icons;
+mod layer_rail;
+#[cfg(not(target_arch = "wasm32"))]
 mod library;
+#[cfg(not(target_arch = "wasm32"))]
 mod library_ui;
 mod material_assets;
+#[cfg(not(target_arch = "wasm32"))]
 mod material_counts;
 mod materials;
 mod materials_ui;
+#[cfg(not(target_arch = "wasm32"))]
 mod memory;
+#[cfg(not(target_arch = "wasm32"))]
 mod modrinth;
+#[cfg(not(target_arch = "wasm32"))]
 mod packs_ui;
+#[cfg(not(target_arch = "wasm32"))]
 mod preferences_ui;
 mod section;
+#[cfg(not(target_arch = "wasm32"))]
 mod shader_packs_ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod terrain;
+#[cfg(not(target_arch = "wasm32"))]
 mod texture_packs_ui;
+#[cfg(not(target_arch = "wasm32"))]
 mod thumbnails;
+#[cfg_attr(target_arch = "wasm32", path = "web/view.rs")]
 mod view;
+mod viewer_ui;
+pub(crate) mod viewport;
+#[cfg(not(target_arch = "wasm32"))]
 mod watch;
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(not(target_arch = "wasm32"))]
 mod world;
 
+#[cfg(target_arch = "wasm32")]
+pub use web::run;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
+#[cfg(not(target_arch = "wasm32"))]
 use app::App;
+#[cfg(not(target_arch = "wasm32"))]
 use compositor::ViewerCompositor;
 
+#[cfg(not(target_arch = "wasm32"))]
 static NON_UNICODE_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 const APP_ID: &str = "dev.litematica.preview";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn path_argument(arg: &str) -> Option<PathBuf> {
     if arg.starts_with("file://") {
         url::Url::parse(arg).ok()?.to_file_path().ok()
@@ -56,6 +96,7 @@ fn path_argument(arg: &str) -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn initial_paths() -> Vec<PathBuf> {
     rune::extra_args()
         .iter()
@@ -65,7 +106,7 @@ fn initial_paths() -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
 fn forward_documents(paths: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let urls = paths
@@ -92,6 +133,7 @@ fn forward_documents(paths: impl Iterator<Item = std::ffi::OsString>) -> Result<
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> Result<(), String> {
     let mut argv = std::env::args_os().skip(1).peekable();
     if argv.peek().is_some_and(|arg| arg == "--licenses") {

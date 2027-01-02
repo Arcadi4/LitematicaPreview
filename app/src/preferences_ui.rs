@@ -30,7 +30,7 @@ use crate::preferences::{
 };
 use crate::render::scene::ColumnTransition;
 use crate::update::{Source, State as UpdateState};
-use crate::view::replace;
+use crate::viewer_ui::replace;
 
 /// The widest a section's column grows, its side padding included.
 const CONTENT_WIDTH: f32 = 680.0;

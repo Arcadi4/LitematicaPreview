@@ -1,5 +1,7 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Cursor, Read};
 
+#[cfg(not(target_arch = "wasm32"))]
 use litematica_shaderpack::source::World as ShaderWorld;
 
 /// Embeds a repository asset independently of the source file's location.
@@ -11,23 +13,28 @@ macro_rules! asset {
 
 /// The vanilla block resource pack embedded in the executable. Previews never
 /// read an adjacent pack path, so relocatable and self-updated installs work.
+#[cfg(not(target_arch = "wasm32"))]
 pub const VANILLA_PACK: &[u8] = asset!("assets/pack.zip");
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const VANILLA_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vanilla.bin"));
 
 /// Mojang sun and full moon, cropped to their luminous discs from the Minecraft Wiki
 /// [sun](https://minecraft.wiki/w/File:EnvSprite_sun.png) and
 /// [moon](https://minecraft.wiki/w/File:EnvSprite_full-moon.png) sprites.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SKY_BODIES: &[u8] = asset!("assets/sky-bodies.png");
 
-pub(crate) const APP_ICON: &[u8] = asset!("assets/icon.png");
+pub(crate) const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.png"));
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const DIMENSIONS: [ShaderWorld; 3] = [
     ShaderWorld::Overworld,
     ShaderWorld::Nether,
     ShaderWorld::End,
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dimension_name(dimension: ShaderWorld) -> &'static str {
     match dimension {
         ShaderWorld::Overworld => t!("library.dimension.overworld"),
@@ -36,6 +43,7 @@ pub(crate) fn dimension_name(dimension: ShaderWorld) -> &'static str {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Original tree paths for the built-in world, independent of its display language.
 pub(crate) fn dimension_key(dimension: ShaderWorld) -> &'static str {
     match dimension {
@@ -99,6 +107,7 @@ impl Demo {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn woodlands_regions(dimension: ShaderWorld) -> &'static [(i32, i32)] {
     match dimension {
         ShaderWorld::Overworld => &[(0, -1), (0, 0), (1, -1), (1, 0), (2, -1), (2, 0)],
@@ -106,6 +115,7 @@ pub(crate) fn woodlands_regions(dimension: ShaderWorld) -> &'static [(i32, i32)]
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn woodlands_start(dimension: ShaderWorld) -> (i32, i32) {
     match dimension {
         ShaderWorld::Overworld => (1, 0),
@@ -113,6 +123,7 @@ pub(crate) fn woodlands_start(dimension: ShaderWorld) -> (i32, i32) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn woodlands(dimension: ShaderWorld, (x, z): (i32, i32)) -> Result<Vec<u8>, String> {
     let unpack = || -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let archive: &[u8] = match dimension {
@@ -137,7 +148,7 @@ pub(crate) fn woodlands(dimension: ShaderWorld, (x, z): (i32, i32)) -> Result<Ve
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

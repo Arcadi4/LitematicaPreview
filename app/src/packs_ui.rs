@@ -8,12 +8,13 @@ use rune_kit::{
     MenuState, Placement, Popover, ProgressCircle, Spinner,
 };
 
-use crate::app::{App, Page, VIEWPORT};
+use crate::app::{App, Page};
 use crate::icons::Icon;
 use crate::modrinth::{self, DownloadError, Loader, Project};
 use crate::shader_packs::ShaderPackLibrary;
 use crate::texture_packs::{TexturePack, TexturePackLibrary};
-use crate::view::{drop_overlay, replace};
+use crate::viewer_ui::{drop_overlay, replace};
+use crate::viewport::VIEWPORT;
 use crate::{shader_packs_ui, texture_packs_ui};
 
 const MENU_WIDTH: f32 = 500.0;
@@ -393,7 +394,7 @@ pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce
         .child(kit.scroll_bar(wrap(scroll)))
         .children(
             s.dropping
-                .then(|| drop_overlay(kit, t!("packs.drop.title"), t!("packs.drop.help"))),
+                .then(|| drop_overlay(kit, t!("packs.drop.title"), Some(t!("packs.drop.help")))),
         )
 }
 

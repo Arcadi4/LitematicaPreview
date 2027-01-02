@@ -27,7 +27,7 @@ use crate::preferences_ui::{
 };
 use crate::render::pack::shader_host;
 use crate::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
-use crate::view::replace;
+use crate::viewer_ui::replace;
 
 /// Seconds without another option change before the pack loads again.
 const OPTION_DELAY: f64 = 0.4;
@@ -1279,6 +1279,7 @@ mod tests {
     use crate::preview::Metadata;
     use crate::render::camera::Camera;
     use crate::source::Source;
+    use crate::viewport::Viewport;
 
     const VERTEX: &str = "#version 120\nvoid main() {\n    gl_Position = ftransform();\n}\n";
     const FRAGMENT: &str = "#version 120\n\

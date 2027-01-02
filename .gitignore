@@ -3,6 +3,7 @@ node_modules/
 /xtask/target/
 /dist/
 artifacts/
+/packaging/web/.cloudflare/
 /perf/.out/
 /result
 .idea/

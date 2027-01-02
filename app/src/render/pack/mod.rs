@@ -1,15 +1,22 @@
-//! Draws a scene with a shader pack instead of the built-in lighting.
+//! Quad ordering for scene geometry, plus desktop shader pack rendering.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod bindings;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod renderer;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod sky;
 pub(crate) mod sort;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod targets;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod uniforms;
 
+#[cfg(not(target_arch = "wasm32"))]
 use litematica_shaderpack::options::{Host, Os};
 
 /// The Iris feature flags that the renderer implements everywhere.
+#[cfg(not(target_arch = "wasm32"))]
 const FEATURES: [&str; 9] = [
     "SSBO",
     "COMPUTE_SHADERS",
@@ -23,6 +30,7 @@ const FEATURES: [&str; 9] = [
 ];
 
 /// What every pack is told about the app.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shader_host() -> Host {
     Host {
         minecraft: 260_400,

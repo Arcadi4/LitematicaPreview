@@ -1,29 +1,48 @@
+mod emblem;
+#[cfg(not(target_arch = "wasm32"))]
 mod sky;
+#[cfg(not(target_arch = "wasm32"))]
 mod transitions;
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 use parking_lot::Mutex;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::wgpu;
 
-use crate::app::{App, GpuResources, VIEWPORT};
+use crate::app::App;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app::GpuResources;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::preferences_ui::SKY;
-use crate::view::SCENE_EFFECT;
+use crate::render::upload::OwnedBuffer;
+use crate::viewer_ui::WELCOME_EMBLEM;
+use crate::viewport::{SCENE_EFFECT, VIEWPORT};
 
 #[derive(Default)]
 pub(crate) struct ViewerCompositor {
     device: Option<DeviceKey>,
     blit: Option<Blit>,
+    #[cfg(target_arch = "wasm32")]
+    gpu: Option<crate::app::GpuSlot>,
+    emblem: Option<emblem::Emblem>,
+    #[cfg(not(target_arch = "wasm32"))]
     sky: Option<sky::Sky>,
+    #[cfg(not(target_arch = "wasm32"))]
     previews: Option<transitions::PreviewStage>,
+    #[cfg(not(target_arch = "wasm32"))]
     gpu: Option<Arc<Mutex<GpuResources>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     terrain_moving: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pack_settling: bool,
 }
 
 impl Compositor<App> for ViewerCompositor {
+    #[cfg(not(target_arch = "wasm32"))]
     fn features(&self) -> wgpu::Features {
         // Shader packs use these when the adapter has them and fall back otherwise.
         wgpu::Features::FLOAT32_FILTERABLE
@@ -32,48 +51,44 @@ impl Compositor<App> for ViewerCompositor {
     }
 
     fn render(&mut self, frame: &mut Frame<'_, App>) {
-        self.terrain_moving = false;
-        self.pack_settling = false;
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|slot| !Arc::ptr_eq(slot, &frame.rt.state.gpu))
-        {
-            self.gpu = Some(frame.rt.state.gpu.clone());
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.begin_frame(frame);
         let device_key = frame.device_key();
         if self.device != Some(device_key) {
             self.device = Some(device_key);
             self.blit = None;
-            self.sky = None;
-            self.previews = None;
+            self.emblem = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.sky = None;
+                self.previews = None;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.gpu = Some(frame.rt.state.gpu.clone());
+            }
             frame.rt.state.set_gpu(frame.device, frame.queue);
         }
-        if let Some((rect, _)) = frame.rt.presented(SKY) {
-            self.blit = None;
-            self.previews = None;
-            self.sky
-                .get_or_insert_with(|| sky::Sky::new(frame.device, frame.queue))
-                .draw(frame, rect);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.draw_preferences(frame) {
             return;
         }
-        self.sky = None;
-        let section = frame.rt.state.preferences_section;
-        if !section.panes().is_empty()
-            && let Some((rect, _)) = frame.rt.presented("preferences-scroll")
-        {
-            self.blit = None;
-            self.previews
-                .get_or_insert_with(|| transitions::PreviewStage::new(frame.device, section))
-                .draw(frame, rect);
-            return;
-        }
-        self.previews = None;
         let Some((rect, _)) = frame.rt.presented(VIEWPORT) else {
+            if let Some((rect, _)) = frame.rt.presented(WELCOME_EMBLEM) {
+                let emblem = self
+                    .emblem
+                    .get_or_insert_with(|| emblem::Emblem::new(frame));
+                let texture = emblem.draw(frame, rect);
+                let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
+                blit.bind(frame.device, 0, texture);
+                blit.draw_scene(frame);
+                return;
+            }
             self.blit = None;
             frame.draw_ui();
             return;
         };
+        self.emblem = None;
         let [_, _, width, height] = rect;
         let scale = frame.rt.env().scale;
         if width < 1.0 || height < 1.0 {
@@ -84,13 +99,112 @@ impl Compositor<App> for ViewerCompositor {
             (width * scale).round() as u32,
             (height * scale).round() as u32,
         );
-        let reduced_motion = frame.rt.reduced_motion();
-        let s = &mut frame.rt.state;
-        let Some(scene) = s.gpu.lock().scene() else {
+        #[cfg(not(target_arch = "wasm32"))]
+        let rendered = self.render_preview(frame, width, height, size);
+        #[cfg(target_arch = "wasm32")]
+        let rendered = frame
+            .rt
+            .state
+            .render_preview(frame.encoder, width, height, size);
+        let Some((texture, changed)) = rendered else {
             self.blit = None;
             frame.draw_ui();
             return;
         };
+        let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
+        blit.bind(frame.device, 0, &texture);
+        if !changed {
+            frame.effects_unchanged();
+        }
+        blit.draw_scene(frame);
+        #[cfg(target_arch = "wasm32")]
+        frame.rt.state.preview_drawn();
+    }
+
+    fn partial_frames(&self) -> bool {
+        true
+    }
+
+    fn release_gpu(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                *gpu.lock() = GpuResources::default();
+            }
+            #[cfg(target_arch = "wasm32")]
+            gpu.take();
+        }
+        *self = Self::default();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn animating(&self) -> bool {
+        self.terrain_moving
+            || self.pack_settling
+            || self
+                .previews
+                .as_ref()
+                .is_some_and(|previews| previews.moving)
+            || self.sky.as_ref().is_some_and(|sky| sky.moving)
+    }
+
+    fn draws_own(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sky.is_some() || self.previews.is_some() {
+            return true;
+        }
+        self.blit.is_some()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ViewerCompositor {
+    fn begin_frame(&mut self, frame: &Frame<'_, App>) {
+        self.terrain_moving = false;
+        self.pack_settling = false;
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|slot| !Arc::ptr_eq(slot, &frame.rt.state.gpu))
+        {
+            self.gpu = Some(frame.rt.state.gpu.clone());
+        }
+    }
+
+    fn draw_preferences(&mut self, frame: &mut Frame<'_, App>) -> bool {
+        if let Some((rect, _)) = frame.rt.presented(SKY) {
+            self.blit = None;
+            self.previews = None;
+            self.sky
+                .get_or_insert_with(|| sky::Sky::new(frame.device, frame.queue))
+                .draw(frame, rect);
+            return true;
+        }
+        self.sky = None;
+        let section = frame.rt.state.preferences_section;
+        if !section.panes().is_empty()
+            && let Some((rect, _)) = frame.rt.presented("preferences-scroll")
+        {
+            self.blit = None;
+            self.previews
+                .get_or_insert_with(|| transitions::PreviewStage::new(frame.device, section))
+                .draw(frame, rect);
+            return true;
+        }
+        self.previews = None;
+        false
+    }
+
+    fn render_preview(
+        &mut self,
+        frame: &mut Frame<'_, App>,
+        width: f32,
+        height: f32,
+        size: (u32, u32),
+    ) -> Option<(wgpu::TextureView, bool)> {
+        let reduced_motion = frame.rt.reduced_motion();
+        let s = &mut frame.rt.state;
+        let scene = s.gpu.lock().scene()?;
         let resized = s.scene_size.replace(size) != Some(size);
         let capture = s.capture.take();
         let fog = s.world_fog();
@@ -102,10 +216,7 @@ impl Compositor<App> for ViewerCompositor {
         let pack_paused = s.shader_ui.paused;
         let pack_world = s.shader_world();
         let pack_minute = sun.unwrap_or(s.preferences.shader_time as f32);
-        let Some(tab) = s.active_tab_mut() else {
-            frame.draw_ui();
-            return;
-        };
+        let tab = s.active_tab_mut()?;
         if resized {
             tab.camera.resize(width, height);
         }
@@ -128,14 +239,11 @@ impl Compositor<App> for ViewerCompositor {
                 s.gpu.lock().set_scene(None);
                 s.fail_preview(error.to_string());
                 s.request_frame();
-                frame.draw_ui();
-                return;
+                return None;
             }
         };
         self.pack_settling = scene.pack_settling();
         let pack_error = scene.pack_error().map(str::to_owned);
-        let blit = self.blit.get_or_insert_with(|| Blit::new(frame.device));
-        blit.bind(frame.device, 0, &texture);
         drop(scene);
         if let Some(error) = pack_error {
             s.fail_shader_pack(error);
@@ -150,40 +258,7 @@ impl Compositor<App> for ViewerCompositor {
                 }
             }
         }
-        if !changed {
-            frame.effects_unchanged();
-        }
-        blit.draw_scene(frame);
-    }
-
-    fn partial_frames(&self) -> bool {
-        true
-    }
-
-    fn release_gpu(&mut self) {
-        self.terrain_moving = false;
-        self.pack_settling = false;
-        self.device = None;
-        self.blit = None;
-        self.sky = None;
-        self.previews = None;
-        if let Some(gpu) = &self.gpu {
-            *gpu.lock() = GpuResources::default();
-        }
-    }
-
-    fn animating(&self) -> bool {
-        self.terrain_moving
-            || self.pack_settling
-            || self
-                .previews
-                .as_ref()
-                .is_some_and(|previews| previews.moving)
-            || self.sky.as_ref().is_some_and(|sky| sky.moving)
-    }
-
-    fn draws_own(&self) -> bool {
-        self.blit.is_some() || self.sky.is_some() || self.previews.is_some()
+        Some((texture, changed))
     }
 }
 
@@ -210,7 +285,7 @@ struct Blit {
     slot: SlotPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    scene: wgpu::Buffer,
+    scene: OwnedBuffer,
     inputs: SceneUniform,
     bindings: Vec<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
@@ -270,7 +345,7 @@ impl Blit {
             slot,
             layout,
             sampler,
-            scene,
+            scene: OwnedBuffer(scene),
             inputs: Default::default(),
             bindings: Vec::new(),
         }
@@ -326,7 +401,7 @@ impl Blit {
                 self.inputs = inputs;
             }
         }
-        let (_, binding) = self.bindings[0].as_ref().expect("bound preview texture");
+        let (_, binding) = self.bindings[0].as_ref().expect("bound scene texture");
         self.slot.draw_prepared(frame, |mark, _| {
             (mark == SCENE_EFFECT).then_some((binding, 0))
         });
@@ -389,6 +464,7 @@ impl SlotPipeline {
 
     /// Draws the UI, filling each effect slot whose mark `layer` maps to a bind group and
     /// instance index.
+    #[cfg(not(target_arch = "wasm32"))]
     fn draw<'b>(
         &mut self,
         frame: &mut Frame<'_, App>,
@@ -459,7 +535,7 @@ impl SlotPipeline {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::render::context::LiveScene;

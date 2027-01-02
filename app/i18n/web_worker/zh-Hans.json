@@ -1,0 +1,23 @@
+{
+  "web_worker.start_failed": "无法启动预览线程。",
+  "web_worker.failed": "预览线程出错：{{detail}}",
+  "web_worker.wasm_trap": "预览线程意外停止。请尝试使用较小的投影或分辨率较低的材质包。",
+  "web_worker.response_failed": "无法读取预览线程的响应。",
+  "web_worker.busy": "预览线程正忙。",
+  "web_worker.unknown_request": "预览线程收到未知请求。",
+  "web_worker.transfer_failed": "无法将预览数据传送到查看器。",
+  "web_worker.model.none": "尚未打开投影。",
+  "web_worker.model.read_failed": "无法读取投影。请重新选择文件。",
+  "web_worker.model.decode_failed": "无法解析投影：{{error}}",
+  "web_worker.pack.read_failed": "无法读取材质包。请重新选择文件。",
+  "web_worker.pack.invalid": "无法应用材质包：{{error}}",
+  "web_worker.pack.too_large": "请选择不超过 {{limit}} MiB 的材质包。",
+  "web_worker.pack.vanilla_read_failed": "无法读取 pack.zip：{{error}}",
+  "web_worker.pack.no_textures": "pack.zip 中没有方块材质。",
+  "web_worker.pack.gpu_limit": "有一张材质的尺寸超过了 GPU 支持的 {{limit}} 像素上限。",
+  "web_worker.download.http": "无法下载材质（HTTP {{status}}）。",
+  "web_worker.download.oversized": "材质压缩包比预期大。",
+  "web_worker.download.incomplete": "材质下载不完整。",
+  "web_worker.download.timeout": "材质下载超时。",
+  "web_worker.download.failed": "材质下载失败：{{error}}"
+}

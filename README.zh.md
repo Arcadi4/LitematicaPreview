@@ -125,7 +125,7 @@ brew install --cask Arcadi4/tap/litematica-preview
 
 ## 限制
 
-- 不能编辑或转换投影，也没有材料列表。
+- 不能编辑或转换投影。
 - 世界必须来自 Java 版。基岩版支持 `.mcstructure` 文件。
 - 推荐的光影包目前只在 macOS 上测试过。其他光影包的画面可能不正常。
 - 使用光影包时，远处的方块可能隐入雾中，也没有天气效果。彩色方块光需要在 macOS 上使用 Photon。

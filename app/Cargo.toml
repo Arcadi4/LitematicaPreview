@@ -18,6 +18,7 @@ path = "src/bin/perf-load.rs"
 managed-install = []
 
 [build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 lz4_flex = { version = "1", default-features = false, features = ["std"] }
 nucleation = { version = "0.22", features = ["meshing"] }
 rayon = "1"
@@ -32,26 +33,16 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [dependencies]
 # Until this is merged, for popovers that change while open: https://github.com/anomalyco/rune/pull/11981
 rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false, features = [
-  "aat",
-  "accessibility",
-  "autohint",
   "cpu-boot",
   "embedded-fonts",
   "layer-effects",
-  "macos-standard-menus",
-  "metal-backend",
-  "metal-wgsl-compiler",
-  "native-file-dialog",
   "partial-damage",
   "png",
   "retained-paint",
   "text-edit",
-  "tt-hinting",
   "virtual-list",
   "webp",
-  "wgsl-compiler",
 ] }
-rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
 rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false, features = [
   "extra-widgets",
@@ -59,28 +50,85 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcd
   "shell-layout",
   "sortable",
 ] }
-semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.11"
 image = { version = "0.25", default-features = false, features = [
   "png",
   "jpeg",
 ] }
-pollster = "1"
 parking_lot = "0.13"
-uuid = { version = "1", features = ["v4"] }
 litematica-preview-core = "0.5.7"
-litematica-shaderpack = { path = "../shaderpack" }
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+nucleation = { version = "0.22", features = ["meshing"] }
+schematic-mesher = "0.2.2"
 wincode = { version = "0.6", features = ["derive"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bincode = "1"
+rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false, features = [
+  "a11y-tree",
+  "web-browser",
+] }
+rune-light = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false }
+futures-channel = "0.3"
+# Use browser entropy for Nucleation's rand 0.8 dependency.
+getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "Blob",
+  "Document",
+  "Element",
+  "ErrorEvent",
+  "Event",
+  "EventTarget",
+  "File",
+  "FileList",
+  "Headers",
+  "HtmlAnchorElement",
+  "HtmlElement",
+  "HtmlInputElement",
+  "ImageData",
+  "MessageEvent",
+  "Node",
+  "OffscreenCanvas",
+  "OffscreenCanvasRenderingContext2d",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "Response",
+  "Storage",
+  "Url",
+  "Window",
+  "Worker",
+  "WorkerOptions",
+  "WorkerType",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+litematica-shaderpack = { path = "../shaderpack" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a", default-features = false, features = [
+  "aat",
+  "accessibility",
+  "autohint",
+  "macos-standard-menus",
+  "metal-backend",
+  "metal-wgsl-compiler",
+  "native-file-dialog",
+  "tt-hinting",
+  "wgsl-compiler",
+] }
+rune-fs-watch = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
+rune-light = { git = "https://github.com/anomalyco/rune", rev = "7efc092a56c992dcdfa98f5ada73a3240993dc9a" }
+semver = "1"
+sha2 = "0.11"
+pollster = "1"
+uuid = { version = "1", features = ["v4"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "1", default-features = false, features = ["std"] }
 rayon = "1"
-schematic-mesher = "0.2.2"
-nucleation = { version = "0.22", features = ["meshing"] }
 directories = "6"
 url = "2"
-zip = { version = "9", default-features = false, features = ["deflate"] }
 self_update = { version = "1.3", default-features = false, features = [
   "ureq",
   "rustls",

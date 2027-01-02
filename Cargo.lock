@@ -1350,9 +1350,13 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 name = "litematica-preview"
 version = "1.0.0-rc.4"
 dependencies = [
+ "bincode",
  "directories",
  "flate2",
+ "futures-channel",
+ "getrandom 0.2.17",
  "image",
+ "js-sys",
  "libc",
  "litematica-preview-core",
  "litematica-shaderpack",
@@ -1366,6 +1370,7 @@ dependencies = [
  "rune-fs-watch",
  "rune-i18n",
  "rune-kit",
+ "rune-light",
  "schematic-mesher",
  "self_update",
  "semver",
@@ -1375,6 +1380,9 @@ dependencies = [
  "tempfile",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wincode",
  "windows-sys 0.101.0",
  "winresource",
@@ -2407,6 +2415,7 @@ name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=7efc092a56c992dcdfa98f5ada73a3240993dc9a#7efc092a56c992dcdfa98f5ada73a3240993dc9a"
 dependencies = [
+ "js-sys",
  "procwatch",
  "rune-codecs",
  "rune-core",
@@ -2415,6 +2424,7 @@ dependencies = [
  "rune-vector",
  "rune-webp",
  "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2452,6 +2462,16 @@ dependencies = [
 name = "rune-layout"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=7efc092a56c992dcdfa98f5ada73a3240993dc9a#7efc092a56c992dcdfa98f5ada73a3240993dc9a"
+
+[[package]]
+name = "rune-light"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=7efc092a56c992dcdfa98f5ada73a3240993dc9a#7efc092a56c992dcdfa98f5ada73a3240993dc9a"
+dependencies = [
+ "bytemuck",
+ "rune-gpu",
+ "rune-staging",
+]
 
 [[package]]
 name = "rune-media-av"
@@ -2689,6 +2709,7 @@ dependencies = [
  "rune-text-types",
  "rune-unicode",
  "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2705,6 +2726,7 @@ dependencies = [
  "rune-text-types",
  "rune-unicode",
  "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2713,6 +2735,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=7efc092a56c992dcdfa98f5ada73a3240993dc9a#7efc092a56c992dcdfa98f5ada73a3240993dc9a"
 dependencies = [
  "bytemuck",
+ "js-sys",
  "libc",
  "procwatch",
  "rune-core",
@@ -2726,6 +2749,8 @@ dependencies = [
  "rune-text-fonts",
  "rune-text-types",
  "rune-win32",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -2733,10 +2758,12 @@ name = "rune-text-types"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=7efc092a56c992dcdfa98f5ada73a3240993dc9a#7efc092a56c992dcdfa98f5ada73a3240993dc9a"
 dependencies = [
+ "js-sys",
  "rune-core",
  "rune-motion",
  "rune-objc",
  "rune-unicode",
+ "wasm-bindgen",
 ]
 
 [[package]]

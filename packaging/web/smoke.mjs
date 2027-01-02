@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile } from "node:fs";
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -387,15 +390,15 @@ async function adaptiveResolution(page, viewer, choose, tinted) {
   const shrink = async size => {
     await page.setViewportSize(size);
     await page.waitForFunction(() => {
-      const save = document.querySelector('[role="document"] [aria-label="Save PNG"]');
-      return save && save.getBoundingClientRect().right <= innerWidth;
+      const last = document.querySelector('[role="document"] [aria-label="Export image"]');
+      return last && last.getBoundingClientRect().right <= innerWidth;
     });
   };
   await shrink({ width: 1000, height: 700 });
   await frame(page, "Reduced shader survived a layer drag and resize", undefined, tinted);
   assert.equal(await interrupted.evaluate(stop => stop()), false, "resolution toast disappeared");
   await interrupted.dispose();
-  await button(page, "Close").click({ force: true });
+  await warning.getByRole("button", { name: "Close" }).click({ force: true });
   await warning.waitFor({ state: "detached" });
   // Even a quarter-size viewport now exceeds the shader budget.
   await page.setViewportSize({ width: 3584, height: 3200 });
@@ -886,6 +889,84 @@ async function language(page) {
   console.log("Chinese browser startup, live language switching and saved English override");
 }
 
+async function collections(page) {
+  const { errors } = monitor(page);
+  const viewer = page.locator('[role="document"]');
+  const click = locator => locator.click({ force: true });
+  const press = name => click(button(viewer, name));
+  const dir = await mkdtemp(join(tmpdir(), "preview-"));
+  const folder = join(dir, "Collection");
+  const save = join(folder, "Woodlands");
+  const regions = join(save, "region");
+  const cdp = await page.context().newCDPSession(page);
+  const drop = async file => {
+    for (const type of ["dragEnter", "dragOver", "drop"]) {
+      await cdp.send("Input.dispatchDragEvent", {
+        type, x: 400, y: 300, data: { items: [], files: [file], dragOperationsMask: 1 },
+      });
+    }
+  };
+  const ready = async name => {
+    await viewer.getByText(name, { exact: true }).waitFor({ state: "attached" });
+    await viewer.getByRole("button", { name: "Save PNG", disabled: false }).waitFor();
+  };
+  const choose = async (name, count) => {
+    await press("Switch preview");
+    const menu = viewer.getByRole("menu", { name: "Switch preview" });
+    const items = menu.getByRole("menuitemradio");
+    await items.nth(count - 1).waitFor();
+    assert.equal(await items.count(), count);
+    await click(menu.getByRole("menuitemradio", { name }));
+  };
+  const toggle = async () => {
+    await press("View options");
+    await click(viewer.getByRole("menuitemcheckbox", { name: "Enable Save Previews" }));
+  };
+  try {
+    await mkdir(regions, { recursive: true });
+    await copyFile(`fixtures/formats/${classic}`, join(folder, classic));
+    execFileSync("unzip", ["-q", "fixtures/demos/Woodlands.zip", "r.0.*", "-d", regions]);
+    const archive = join(dir, "collection.zip");
+    execFileSync("zip", ["-qr", archive, classic, "Woodlands"], { cwd: folder });
+    await startViewer(page, "Downloading viewer… 50%");
+    await button(viewer, "Open Folder…").waitFor();
+    await drop(folder);
+    await scene(page, "textures");
+    await choose("Woodlands", 2);
+    await ready("Woodlands");
+    await toggle();
+    await ready("r.0.-1.mca");
+    await choose("r.0.0.mca", 3);
+    await ready("r.0.0.mca");
+    await toggle();
+    await ready("Woodlands");
+    await toggle();
+    await ready("r.0.0.mca");
+    await toggle();
+    await ready("Woodlands");
+    await press("Home");
+    await button(viewer, "Open Folder…").waitFor();
+    await drop(archive);
+    await ready(classic);
+    await press("Next file");
+    await ready("Woodlands");
+    await press("Previous file");
+    await ready(classic);
+    await press("Preferences");
+    await viewer.getByRole("dialog", { name: "Preferences" }).waitFor();
+    await page.keyboard.press("Escape");
+    await press("Export image");
+    const download = page.waitForEvent("download");
+    await click(viewer.getByRole("menuitem", { name: "Save JPEG" }));
+    const jpeg = await buffer(await (await download).createReadStream());
+    assert.equal(jpeg.readUInt16BE(0), 0xffd8);
+    assert.deepEqual(errors, []);
+    console.log("Folder and ZIP drops, grouped worlds, selection after regrouping, JPEG export");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 const linux = process.platform === "linux";
 const browser = await chromium.launch({
   channel: "chromium",
@@ -911,6 +992,9 @@ try {
   await page.close();
   await savedShader(await context.newPage());
   await context.close();
+  const collection = await browser.newPage({ locale: "en-US", viewport: { width: 1024, height: 704 } });
+  await collections(collection);
+  await collection.close();
   const short = await browser.newPage({
     locale: "en-US",
     viewport: { width: 800, height: 320 },

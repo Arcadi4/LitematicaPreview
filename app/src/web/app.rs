@@ -16,30 +16,26 @@ use web_sys::{Blob, File};
 
 use crate::compositor::ViewerCompositor;
 use crate::i18n::{self, Language};
-use crate::information::Information;
-use crate::layer_rail::RailInput;
-use crate::materials::Materials;
 use crate::modrinth::{Loader as PackLoader, Project};
 use crate::preferences::{Action, Preferences, Theme};
 use crate::resources::Demo;
-use crate::section::{Mode, Rail};
-use crate::view;
-use crate::viewport::flight::FlightKey;
-use crate::viewport::{self, Viewport};
+use crate::ui::information::Information;
+use crate::ui::layer_rail::RailInput;
+use crate::ui::materials::Materials;
+use crate::ui::section::{Mode, Rail};
+use crate::ui::viewport::flight::FlightKey;
+use crate::ui::viewport::{self, Viewport};
 use crate::web::recommendations::Recommendations;
 use crate::web::shaders::{Compiled, ShaderCompiler};
+use crate::web::view;
 use crate::web::worker::{Event, Failure, Loader};
 use crate::web::{io, wire};
 use litematica_render::camera::Camera;
 use litematica_render::context::LiveScene;
 
-#[path = "app/export.rs"]
 pub(crate) mod export;
-#[path = "app/navigation.rs"]
 pub(crate) mod navigation;
-#[path = "app/pack_controls.rs"]
 pub(crate) mod pack_controls;
-#[path = "app/recommended.rs"]
 pub(crate) mod recommended;
 
 pub(crate) use navigation::open_collection;
@@ -52,7 +48,7 @@ thread_local! {
     static HANDLE: OnceCell<AppHandle<App>> = const { OnceCell::new() };
 }
 
-pub(crate) fn run() -> Result<(), String> {
+pub fn run() -> Result<(), String> {
     rune::text::add_static_font(include_bytes!("../../fonts/NotoSansSC.ttf"));
     let spec = rune::AppSpec {
         setup: Some(App::setup),
@@ -293,7 +289,7 @@ pub(crate) struct App {
     pub(crate) export_menu: MenuState,
     pub(crate) modal: Option<Modal>,
     pub(crate) packs: pack_controls::State,
-    pub(crate) shader_editor: crate::viewer_ui::shader::Editor,
+    pub(crate) shader_editor: crate::ui::viewer_ui::shader::Editor,
     pub(crate) navigation: navigation::Navigation,
     pub(crate) camera_menu: MenuState,
     pub(crate) view_menu: MenuState,
@@ -1656,7 +1652,7 @@ impl App {
                 Mode::Ceiling {
                     marker: self.rail_input.drag.map_or_else(
                         || self.info.map(|info| info.max[1].ceil() as i32 - 1),
-                        crate::section::Drag::marker,
+                        crate::ui::section::Drag::marker,
                     ),
                 }
             } else {

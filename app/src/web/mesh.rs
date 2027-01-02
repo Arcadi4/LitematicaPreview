@@ -19,7 +19,7 @@ use super::colors;
 use super::wire::{self, Event};
 use crate::formats::{OccupiedBounds, decode_limits, occupied_bounds};
 use crate::i18n::Language;
-use crate::material_assets::thumbnail_pixels;
+use crate::ui::material_assets::thumbnail_pixels;
 
 pub(crate) const MAX_PACK_BYTES: usize = 128 * 1024 * 1024;
 // Include first-use pixels and draw metadata. The browser can queue every

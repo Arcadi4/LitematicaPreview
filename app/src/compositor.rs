@@ -17,9 +17,9 @@ use crate::app::App;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::app::GpuResources;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::preferences_ui::SKY;
-use crate::viewer_ui::WELCOME_EMBLEM;
-use crate::viewport::{SCENE_EFFECT, VIEWPORT};
+use crate::desktop::preferences_ui::SKY;
+use crate::ui::viewer_ui::WELCOME_EMBLEM;
+use crate::ui::viewport::{SCENE_EFFECT, VIEWPORT};
 use litematica_render::upload::OwnedBuffer;
 
 pub(crate) fn shader_limits(adapter: &wgpu::Limits, limits: &mut wgpu::Limits) {

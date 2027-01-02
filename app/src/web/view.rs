@@ -8,22 +8,22 @@ use rune_kit::{
 
 use crate::app::{App, Modal, Notice, export, pack_controls, recommended};
 use crate::i18n::Language;
-use crate::icons::Icon;
-use crate::information_ui;
-use crate::layer_rail::RAIL_INSET;
-use crate::materials_ui;
 use crate::modrinth::Loader;
 use crate::preferences::{Action, Theme};
 use crate::resources::Demo;
-use crate::section;
-use crate::viewer_ui::lighting;
-use crate::viewer_ui::recommendations;
-use crate::viewer_ui::shader::label;
-use crate::viewer_ui::{
+use crate::ui::icons::Icon;
+use crate::ui::information_ui;
+use crate::ui::layer_rail::RAIL_INSET;
+use crate::ui::materials_ui;
+use crate::ui::section;
+use crate::ui::viewer_ui::lighting;
+use crate::ui::viewer_ui::recommendations;
+use crate::ui::viewer_ui::shader::label;
+use crate::ui::viewer_ui::{
     caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
     welcome_content,
 };
-use crate::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
+use crate::ui::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
 use crate::web::shaders::Compiled;
 use crate::web::{io, settings};
 
@@ -521,7 +521,7 @@ fn header(s: &App, kit: &Kit, width: f32, layers: &mut Vec<El>) -> El {
                 .shrink(),
         )
     } else {
-        crate::information::caption(s, kit, info.block_count as u64, width >= 620.0)
+        crate::ui::information::caption(s, kit, info.block_count as u64, width >= 620.0)
     };
     let mut dimension = (!s.is_world() && s.active_shader().is_some())
         .then(|| lighting::dimension_menu(s, kit, layers, s.dimension()));

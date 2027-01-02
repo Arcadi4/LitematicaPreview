@@ -3,7 +3,7 @@ use rune::wgpu;
 
 use super::SlotPipeline;
 use crate::app::App;
-use crate::preferences_ui::{SKY_EFFECT, SKY_LIGHT_EFFECT, THEME_DOCK};
+use crate::desktop::preferences_ui::{SKY_EFFECT, SKY_LIGHT_EFFECT, THEME_DOCK};
 
 pub(super) struct Sky {
     slot: SlotPipeline,

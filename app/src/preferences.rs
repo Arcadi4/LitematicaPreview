@@ -575,7 +575,7 @@ pub struct Preferences {
     #[cfg(not(target_arch = "wasm32"))]
     pub auto_update: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    pub update_source: crate::update::Source,
+    pub update_source: crate::desktop::update::Source,
     #[serde(default)]
     pub world: WorldSettings,
     /// Minute of the day that lights schematics under a shader pack. Worlds use
@@ -607,7 +607,7 @@ impl Default for Preferences {
             #[cfg(not(target_arch = "wasm32"))]
             auto_update: true,
             #[cfg(not(target_arch = "wasm32"))]
-            update_source: crate::update::Source::default(),
+            update_source: crate::desktop::update::Source::default(),
             world: WorldSettings::default(),
             shader_time: DEFAULT_SHADER_TIME,
             library_folder: None,
@@ -832,7 +832,7 @@ impl Preferences {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_update_source(&mut self, source: crate::update::Source) {
+    pub fn set_update_source(&mut self, source: crate::desktop::update::Source) {
         self.update_source = source;
     }
 

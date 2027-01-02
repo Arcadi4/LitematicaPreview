@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wasm_bindgen::JsValue;
 
 use crate::formats::decode_limits;
-use crate::material_assets::THUMBNAIL_BYTES;
+use crate::ui::material_assets::THUMBNAIL_BYTES;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Shader<I> {

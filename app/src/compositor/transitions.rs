@@ -3,8 +3,10 @@ use rune::{Runtime, wgpu};
 
 use super::Blit;
 use crate::app::App;
-use crate::preferences_ui::{PREVIEW_EFFECT, PreferencesSection, PreviewChoice, PreviewPane};
-use crate::world::demo::{Preview, Sample};
+use crate::desktop::preferences_ui::{
+    PREVIEW_EFFECT, PreferencesSection, PreviewChoice, PreviewPane,
+};
+use crate::desktop::world::demo::{Preview, Sample};
 use litematica_render::context::LiveScene;
 
 fn overlaps([left, top, width, height]: [f32; 4], [x, y, w, h]: [f32; 4]) -> bool {

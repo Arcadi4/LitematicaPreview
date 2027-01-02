@@ -13,7 +13,7 @@ use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{ClipboardItem, DomException, File, FilePropertyBag, Navigator, ShareData};
 
 use super::{App, Modal, update};
-use crate::icons::Icon;
+use crate::ui::icons::Icon;
 use crate::web::io;
 use litematica_render::capture::CaptureJob;
 use litematica_render::capture::ImageFormat;

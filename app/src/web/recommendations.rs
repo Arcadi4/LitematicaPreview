@@ -11,7 +11,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{AbortController, AbortSignal, Blob, File};
 
 use crate::modrinth::{DownloadError, Loader, Project, web};
-use crate::viewer_ui::recommendations::PACK_ICON;
+use crate::ui::viewer_ui::recommendations::PACK_ICON;
 use crate::web::mesh::MAX_PACK_BYTES;
 
 #[wasm_bindgen(module = "/src/web/pack_store.js")]

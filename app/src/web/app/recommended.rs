@@ -2,10 +2,10 @@ use rune::{Cx, El, col, row, text};
 use rune_kit::{Button, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Spinner};
 
 use super::{App, Modal};
-use crate::icons::Icon;
 use crate::modrinth::{Loader, Project};
-use crate::viewer_ui::confirm::Confirm;
-use crate::viewer_ui::recommendations::{self, Entry};
+use crate::ui::icons::Icon;
+use crate::ui::viewer_ui::confirm::Confirm;
+use crate::ui::viewer_ui::recommendations::{self, Entry};
 
 pub(crate) fn dialog(
     s: &App,

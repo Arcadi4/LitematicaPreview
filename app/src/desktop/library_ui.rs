@@ -102,7 +102,7 @@ pub(crate) fn sidebar(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
             });
         }
     }
-    if let Some(hint) = &s.file_hint {
+    if let Some(hint) = s.file_hints.last() {
         hint.popup(kit, layers);
     }
     sidebar
@@ -418,7 +418,7 @@ impl FileHint {
             .gutter(8.0)
             .width(264.0)
             .open(true)
-            .on_escape(|s: &mut App, _| s.file_hint = None)
+            .on_escape(|s: &mut App, _| s.file_hints.clear())
             .child(body)
             .build_overlay(kit, layers);
     }
@@ -504,23 +504,21 @@ fn file_hint(source: &Source) -> Vec<String> {
 fn file_row(s: &App, built: El, id: &str, source: &Source) -> El {
     let id = id.to_owned();
     let source = source.clone();
-    let delay = if s.file_hint.is_some() {
-        HINT_SWITCH
-    } else {
+    let delay = if s.file_hints.is_empty() {
         HINT_DELAY
+    } else {
+        HINT_SWITCH
     };
     built
         .hover_delays(delay, HINT_LINGER)
         .on_pressing_change(|s: &mut App, pressed, _| {
             if pressed {
-                s.file_hint = None;
+                s.file_hints.clear();
             }
         })
         .on_hover_change(move |s: &mut App, inside, _| {
             if !inside {
-                if s.file_hint.as_ref().is_some_and(|h| *h.row == id) {
-                    s.file_hint = None;
-                }
+                s.file_hints.retain(|hint| *hint.row != id);
                 return;
             }
             let row: Arc<str> = Arc::from(id.as_str());
@@ -534,7 +532,7 @@ fn file_row(s: &App, built: El, id: &str, source: &Source) -> El {
                 ),
                 _ => (source.title(), None),
             };
-            s.file_hint = Some(FileHint {
+            s.file_hints.push(FileHint {
                 row: row.clone(),
                 title,
                 folder,
@@ -544,8 +542,10 @@ fn file_row(s: &App, built: El, id: &str, source: &Source) -> El {
             s.background(
                 move || Ok(file_hint(&read)),
                 move |s, result, tx| {
-                    if let Some(hint) = &mut s.file_hint
-                        && Arc::ptr_eq(&hint.row, &row)
+                    if let Some(hint) = s
+                        .file_hints
+                        .iter_mut()
+                        .find(|hint| Arc::ptr_eq(&hint.row, &row))
                         && let Ok(lines) = result
                     {
                         hint.lines = lines;
@@ -643,7 +643,7 @@ fn tree(s: &App, kit: &Kit) -> El {
     .open_on_click(true)
     .on_open(App::open_row)
     .on_menu(|s: &mut App, id, point, _| {
-        s.file_hint = None;
+        s.file_hints.clear();
         s.row_menu = (s.library.item(id).is_some() || s.library.path(id).is_some())
             .then(|| (id.to_owned(), point));
     })
@@ -867,7 +867,7 @@ mod tests {
         window.0.frame(0.45);
         assert!(window.0.find("file-preview-card").is_none());
         window.0.frame(0.06);
-        window.wait(|s| s.file_hint.as_ref().is_some_and(|h| !h.lines.is_empty()));
+        window.wait(|s| s.file_hints.last().is_some_and(|h| !h.lines.is_empty()));
         let [left, top, width, height] = window.0.presented("file-preview-card").unwrap().0;
         assert!(left > x && top <= y && width > 0.0 && height > 0.0);
         let elements = window.0.elements();
@@ -897,13 +897,20 @@ mod tests {
             window.0.frame(0.01);
             window.0.frame(seconds);
         };
-        let shown = |window: &Window| window.0.state.file_hint.as_ref().map(|h| h.row.to_string());
+        let shown = |window: &Window| window.0.state.file_hints.last().map(|h| h.row.to_string());
         rest(&mut window, "first.litematic", 0.51);
         assert_eq!(shown(&window).as_deref(), Some("first.litematic"));
         rest(&mut window, "other.nbt", 0.1);
         assert_eq!(shown(&window).as_deref(), Some("other.nbt"));
         window.0.frame(0.1);
         assert_eq!(shown(&window).as_deref(), Some("other.nbt"));
+        // Back before Rune reports that the pointer left the first file.
+        rest(&mut window, "first.litematic", 0.16);
+        rest(&mut window, "other.nbt", 0.1);
+        rest(&mut window, "first.litematic", 0.16);
+        assert_eq!(shown(&window).as_deref(), Some("first.litematic"));
+        window.0.frame(0.5);
+        assert_eq!(shown(&window).as_deref(), Some("first.litematic"));
     }
 
     #[test]
@@ -918,7 +925,7 @@ mod tests {
         window.0.pointer_move(x, y);
         window.0.frame(0.01);
         window.0.frame(1.01);
-        window.wait(|s| s.file_hint.as_ref().is_some_and(|h| !h.lines.is_empty()));
+        window.wait(|s| s.file_hints.last().is_some_and(|h| !h.lines.is_empty()));
         assert!(window.0.elements().iter().any(|el| {
             el.path.contains("/file-preview-card/") && el.text.as_deref() == Some("24 × 24 × 22")
         }));

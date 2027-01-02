@@ -449,7 +449,8 @@ pub(crate) struct App {
     pub(crate) preferences_section: preferences_ui::PreferencesSection,
     pub(crate) sidebar: rune_kit::shell::PaneState,
     pub(crate) library: Library,
-    pub(crate) file_hint: Option<crate::desktop::library_ui::FileHint>,
+    /// One for each row that Rune still counts as hovered, the newest last. Only that one shows.
+    pub(crate) file_hints: Vec<crate::desktop::library_ui::FileHint>,
     pub(crate) library_filter: Option<TextEdit>,
     pub(crate) library_menu: rune_kit::MenuState,
     pub(crate) camera_menu: rune_kit::MenuState,
@@ -625,7 +626,7 @@ impl App {
             preferences_section: preferences_ui::PreferencesSection::default(),
             sidebar: rune_kit::shell::PaneState::new(232.0).range(200.0, 440.0),
             library: Library::default(),
-            file_hint: None,
+            file_hints: Vec::new(),
             library_filter: None,
             library_menu: rune_kit::MenuState::default(),
             camera_menu: rune_kit::MenuState::new(),

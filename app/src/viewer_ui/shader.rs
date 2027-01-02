@@ -5,12 +5,12 @@ use litematica_shaderpack::types::PackError;
 use rune::{El, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, Select,
-    SelectOption, SelectState, Switch,
+    SelectOption, SelectState,
 };
 
 use crate::app::App;
 use crate::icons::Icon;
-use crate::preference_controls::{group, note, setting_row, slider, with_readout};
+use crate::preference_controls::{group, note, setting_row, slider, switch, with_readout};
 
 /// Seconds without another option change before the pack loads again.
 pub(crate) const OPTION_DELAY: f64 = 0.4;
@@ -378,7 +378,7 @@ fn setting(kit: &Kit, key: &str, label: &str, control: El) -> El {
         .color(kit.c.text_base)
         .wrap_anywhere()
         .a11y_hidden();
-    setting_row(key, copy, Some(control))
+    setting_row(key, copy, Some(control)).justify_end()
 }
 
 struct Controls<'a> {
@@ -437,13 +437,9 @@ impl Controls<'_> {
             OptionKind::Bool { .. } => {
                 let name = entry.name.clone();
                 let on = value == "true";
-                Switch::new(on)
-                    .label(label.as_ref())
-                    .hide_label()
-                    .on_toggle_tx(move |s: &mut App, tx: &mut Tx| {
-                        s.set_shader_option(&name, if on { "false" } else { "true" }, tx);
-                    })
-                    .build(kit)
+                switch(kit, &label, on, move |s, tx| {
+                    s.set_shader_option(&name, if on { "false" } else { "true" }, tx);
+                })
             }
             OptionKind::Value { allowed, .. } => {
                 if allowed.len() > 1 && options.sliders().contains(&entry.name) {

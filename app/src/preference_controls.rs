@@ -1,6 +1,6 @@
 //! Settings rows shared by the desktop preferences page and the browser dialog.
 
-use rune::{Align, El, col, el, row, text};
+use rune::{Align, El, Tx, col, el, row, text};
 use rune_kit::{ControlSize, Divider, Kit, SegmentedControl, Slider, Switch};
 
 use crate::app::App;
@@ -142,6 +142,16 @@ pub(crate) fn toggle_setting(
     checked: bool,
     toggle: impl Fn(&mut App) + 'static,
 ) -> El {
+    let control = switch(k, label, checked, move |s, _| toggle(s)).description(description);
+    setting(k, key, label, Some(description), control)
+}
+
+pub(crate) fn switch(
+    k: &Kit,
+    label: &str,
+    checked: bool,
+    toggle: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     // Rune's compact switch uses layer_04 for the off track. In the neutral light
     // theme it is white, just like the knob and the settings surface.
     let mut switch_kit;
@@ -152,13 +162,11 @@ pub(crate) fn toggle_setting(
     } else {
         k
     };
-    let control = Switch::new(checked)
+    Switch::new(checked)
         .label(label)
         .hide_label()
-        .on_toggle(toggle)
+        .on_toggle_tx(toggle)
         .build(track)
-        .description(description);
-    setting(k, key, label, Some(description), control)
 }
 
 pub(crate) fn choice<T: Copy + PartialEq + 'static, const N: usize>(

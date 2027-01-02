@@ -27,6 +27,8 @@ pub(crate) fn dialog(
     );
     Dialog::new("recommended-packs", recommendations::title(loader))
         .open(true)
+        // During Home animations Rune can leave the lower sibling holding the modal focus trap.
+        .modal(delete.is_none())
         .width(560.0)
         .fit()
         .focus_return(match loader {

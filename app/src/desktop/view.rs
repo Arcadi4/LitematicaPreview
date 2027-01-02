@@ -1,35 +1,33 @@
+mod tabs;
+mod toasts;
+
 use std::hash::Hash;
 
 use rune::{Cx, El, Tx, col, el, row, text};
 use rune_kit::shell::{
-    Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, TabItem, TabOrientation,
-    TabOverflow, TabStrip, Toolbar, toolbar_height,
+    Page as ShellPage, PaneState, SidebarRow, SidebarToggle, SplitView, Toolbar, toolbar_height,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, CopyButton, IconButton, IconButtonMetrics,
-    IconButtonVariant, Kit, Spinner, Toast, ToastRegion,
+    IconButtonVariant, Kit, Spinner,
 };
 
+use self::tabs::tabs;
+use self::toasts::toasts;
 use crate::app::{App, Page, Preview};
 use crate::desktop::packs_ui::PackKind;
 use crate::desktop::shader_packs_ui::ShaderStatus;
 use crate::desktop::source::Source;
-use crate::desktop::{
-    library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui, update,
-};
+use crate::desktop::{library_ui, packs_ui, preferences_ui, shader_packs_ui, texture_packs_ui};
 use crate::preferences::Action;
 use crate::ui::icons::Icon;
 use crate::ui::materials_ui;
+use crate::ui::motion;
 use crate::ui::viewer_ui::lighting::{dimension_menu, preview_time, world_options};
-use crate::ui::viewer_ui::{
-    caption, drop_overlay, overlay_fade, page_transition, stage_rail, toast_entry, toast_right,
-    view_options, welcome_content,
-};
+use crate::ui::viewer_ui::{caption, drop_overlay, stage_rail, view_options, welcome_content};
 use crate::ui::viewport::{self, Viewport, toolbar, viewport_overlay};
 use litematica_viewer::materials::number;
 
-/// Rune Kit's tab pill radius, so the active tab's wash sits flush in its surface.
-const TAB_RADIUS: f32 = 6.0;
 const FRAME_INSET: f32 = 8.0;
 /// Leave room for the preview toolbar and the controls beside preference labels.
 const MIN_MAIN_WIDTH: f32 = 464.0;
@@ -77,7 +75,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
     }
     .key(page_key)
-    .transition(page_transition())
+    .transition(motion::page())
     .on_key_up(App::key_up)
     .on_drop_hover(|s: &mut App, inside, _| s.dropping = inside)
     .on_drop_files(|s: &mut App, paths, _| {
@@ -318,124 +316,6 @@ fn viewer(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     viewer
 }
 
-fn tab_number(kit: &Kit, digits: String, active: bool) -> El {
-    let surface = if active {
-        rune_kit::over(kit.c.pressed, kit.c.bg_base)
-    } else {
-        kit.c.bg_base
-    };
-    // Rune lets long titles use the close button's space until hover or keyboard focus.
-    row()
-        .key("tab-number")
-        .pin(None, Some(3.0), Some(6.0), Some(3.0))
-        .pl(20.0)
-        .pr(5.0)
-        .center_y()
-        .linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [(0.0, surface.alpha(0.0)), (0.4, surface), (1.0, surface)],
-        )
-        .group_opacity(1.0, 0.0)
-        .inert()
-        .a11y_hidden()
-        .child(
-            text(digits)
-                .font(kit.ty.caption().features("'tnum' 1"))
-                .color(kit.alpha(kit.c.text_muted, 0.7)),
-        )
-}
-
-fn tabs(s: &App, cx: &mut Cx<App>, kit: &Kit) -> El {
-    let active = s.active_tab().map(|tab| tab.tab_token.as_str());
-    let (surface, edge) = (kit.c.bg_base, kit.c.border_muted);
-    let primary = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl"
-    };
-    let items = s.tabs.iter().enumerate().map(|(index, tab)| {
-        let number = index + 1;
-        let title = tab.title();
-        let close_label = t!("view.tabs.close_named", number = number, title = &title);
-        let mut item = TabItem::new(tab.tab_token.as_str(), title)
-            .help_detail(tab.location())
-            .close_label(close_label);
-        item = if tab.world.is_some() {
-            item.icon(Icon::Globe.glyph())
-        } else if let Some(image) = s.thumbnails.get(&tab.source) {
-            item.avatar(viewport::thumbnail(image, 16.0))
-        } else {
-            item.icon(Icon::Cube.glyph())
-        };
-        item.decorate(move |mut slot, _| {
-            let digits = number.to_string();
-            let selected = s.active == Some(tab.id);
-            if number <= 8 {
-                slot = slot
-                    .help_row(t!("view.tabs.select"))
-                    .help_keys([primary, &digits]);
-            }
-            if number == s.tabs.len() {
-                slot = slot
-                    .help_row(t!("view.tabs.select_last"))
-                    .help_keys([primary, "9"]);
-            }
-            if selected {
-                slot = slot
-                    .help_row(t!("view.tabs.close"))
-                    .help_keys([primary, "W"]);
-            }
-            slot.radius(TAB_RADIUS)
-                .fill(surface)
-                .border(1.0, edge)
-                .clip_rounded(TAB_RADIUS)
-                .child(tab_number(kit, digits, selected))
-        })
-    });
-    TabStrip::new("tab-strip", TabOrientation::Horizontal)
-        .tabs(items)
-        .active(active)
-        .viewport_width(cx.layout_size("tab-strip").map(|size| size[0]))
-        .overflow(TabOverflow::ShrinkThenScroll {
-            min_width: 120.0,
-            max_width: 180.0,
-            pinned_width: 36.0,
-            fade_width: 16.0,
-        })
-        .gap(4.0)
-        .row_height(28.0)
-        .close_tab_stop(true)
-        .fill(surface)
-        .close_icon(Icon::Dismiss.glyph())
-        .label(t!("view.tabs.open_previews"))
-        .on_select(|s: &mut App, id: &str, tx: &mut Tx| {
-            if let Ok(id) = id.parse::<u64>() {
-                s.activate(id, tx);
-                focus_selected_tab(s, tx);
-            }
-        })
-        .on_close(|s: &mut App, id: &str, tx: &mut Tx| {
-            if let Ok(id) = id.parse::<u64>() {
-                s.close_tab(id, tx);
-                focus_selected_tab(s, tx);
-            }
-        })
-        .build(kit)
-        .help(t!("view.tabs.next"))
-        .help_keys(["Ctrl", "Tab"])
-        .help_row(t!("view.tabs.previous"))
-        .help_keys(["Ctrl", "Shift", "Tab"])
-}
-
-/// Override the viewport focus requested by activation only for keyboard use of the strip.
-fn focus_selected_tab(s: &App, tx: &mut Tx) {
-    if tx.by_keys()
-        && let Some(id) = s.active
-    {
-        tx.focus(format!("t-{id}"), true);
-    }
-}
-
 fn welcome(s: &App, kit: &Kit) -> El {
     let hint = if s.library.count().total() > 0 {
         t!("view.welcome.choose_or_drop")
@@ -546,7 +426,7 @@ pub(crate) fn time_controls(s: &App, kit: &Kit) -> Option<El> {
 fn load_placeholder(image: &rune::Image) -> El {
     col()
         .key("load-placeholder")
-        .transition(overlay_fade())
+        .transition(motion::dissolve())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -592,6 +472,7 @@ fn stage_caption(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
             };
             caption()
                 .key("stage-caption")
+                .enter_delay(motion::INDICATOR_DELAY)
                 .child(Spinner::new().size(12.0).color(kit.c.icon_muted).build(kit))
                 .child(
                     label
@@ -653,9 +534,14 @@ fn stage_caption(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
                 .child(materials_ui::block_count(s, kit, blocks))
                 .child(caption_detail(kit, triangles))
         }
-        Preview::None => viewport_overlay(kit)
-            .key("preview-metadata")
-            .child(caption_detail(kit, t!("view.loading.preparing").into())),
+        Preview::None => col()
+            .key("preparing-caption")
+            .enter_delay(motion::INDICATOR_DELAY)
+            .child(
+                viewport_overlay(kit)
+                    .key("preview-metadata")
+                    .child(caption_detail(kit, t!("view.loading.preparing").into())),
+            ),
     }
 }
 
@@ -801,78 +687,6 @@ fn export_controls(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
                 .build(kit)
                 .key("save-image"),
         )
-}
-
-fn dismiss_update(s: &mut App) {
-    if let update::State::Available(release) = &s.update_state {
-        s.dismissed_update = Some(release.version.clone());
-    }
-}
-
-fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
-    let mut region = ToastRegion::new();
-    let mut width: f32 = 320.0;
-    if s.page == Page::Viewer && s.active.is_some() {
-        let right = toast_right(cx, 32.0);
-        width = width.min(cx.window_width() - window_sidebar(s, cx).shown_width() - right - 8.0);
-        region = region.pin(None, None, Some(right), Some(56.0));
-    }
-    if s.page == Page::Viewer && s.optimizing_textures() {
-        region = region.toast(toast_entry(
-            Toast::new("optimizing-textures", t!("packs.optimizing_textures"))
-                .width(width)
-                .wrap_title(true)
-                .build(kit),
-        ));
-    }
-    if let Some(notice) = s.notice_text() {
-        region = region.toast(toast_entry(
-            Toast::new("notice", notice)
-                .width(width)
-                .wrap_title(true)
-                .on_close(|s: &mut App| s.dismiss_notice())
-                .build(kit),
-        ));
-    }
-    if s.page == Page::Viewer && s.source_changed {
-        region = region.toast(toast_entry(
-            Toast::new("source-changed", t!("view.toast.source_changed"))
-                .width(width)
-                .action(
-                    kit,
-                    t!("view.toast.reload"),
-                    true,
-                    |s: &mut App, _: &mut Tx| {
-                        s.reload_source();
-                    },
-                )
-                .on_close(|s: &mut App| s.source_changed = false)
-                .build(kit),
-        ));
-    }
-    if s.page == Page::Viewer
-        && let update::State::Available(release) = &s.update_state
-        && s.dismissed_update.as_ref() != Some(&release.version)
-        && s.preferences.auto_update
-    {
-        region = region.toast(toast_entry(
-            Toast::new("update-available", t!("view.toast.update_available"))
-                .width(width)
-                .on_close(dismiss_update)
-                .action(
-                    kit,
-                    t!("view.toast.view_update"),
-                    true,
-                    |s: &mut App, _: &mut Tx| {
-                        dismiss_update(s);
-                        s.preferences_section = preferences_ui::PreferencesSection::Updates;
-                        s.open_page(Page::Preferences);
-                    },
-                )
-                .build(kit),
-        ));
-    }
-    region.build(kit).instant_changes()
 }
 
 /// The preferences page keeps the viewer's frame: its sections take the window's sidebar, at

@@ -17,6 +17,7 @@ use crate::desktop::source::Source;
 use crate::desktop::view::{OPEN_FOLDER_SHORTCUT, OPEN_SHORTCUT, SETTINGS_SHORTCUT};
 use crate::resources::DemoInfo;
 use crate::ui::icons::Icon;
+use crate::ui::motion;
 use crate::ui::viewport;
 
 pub(crate) const FILTER: &str = "library-filter";
@@ -160,14 +161,20 @@ fn heading(s: &App, kit: &Kit) -> El {
     let shown = library.matched();
     let mark = if filtering || shown > 0 {
         let more = if library.is_incomplete() { "+" } else { "" };
-        Some(count_pill(format!("{shown}{more}"), filtering, kit))
+        Some(
+            count_pill(format!("{shown}{more}"), filtering, kit)
+                .transition(motion::swap())
+                .instant_changes(),
+        )
     } else if library.is_scanning() {
         Some(
             Spinner::new()
                 .size(12.0)
                 .color(kit.c.icon_muted)
                 .build(kit)
-                .key("library-scanning"),
+                .key("library-scanning")
+                .transition(motion::swap())
+                .enter_delay(motion::INDICATOR_DELAY),
         )
     } else {
         None
@@ -259,6 +266,8 @@ fn filter(edit: &rune::TextEdit, kit: &Kit) -> El {
         .w_full()
         .mt(4.0)
         .key(FILTER)
+        .transition(motion::fade())
+        .enter_delay(motion::ROOM_DELAY)
 }
 
 fn library_menu(s: &App, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -637,12 +646,17 @@ fn empty(s: &App, kit: &Kit) -> El {
     } else {
         t!("browser.empty_folder")
     };
-    col().key("library-empty").px(8.0).child(
-        text(message)
-            .font(kit.ty.caption())
-            .color(kit.c.text_muted)
-            .wrap(),
-    )
+    col()
+        .key("library-empty")
+        .transition(Transition::none())
+        .instant_changes()
+        .px(8.0)
+        .child(
+            text(message)
+                .font(kit.ty.caption())
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
 }
 
 fn demo_row(s: &App, demo: DemoInfo, item: &Item, kit: &Kit) -> El {

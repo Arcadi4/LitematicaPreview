@@ -15,13 +15,14 @@ use crate::ui::icons::Icon;
 use crate::ui::information_ui;
 use crate::ui::layer_rail::RAIL_INSET;
 use crate::ui::materials_ui;
+use crate::ui::motion;
 use crate::ui::section;
+use crate::ui::side_panel;
 use crate::ui::viewer_ui::lighting;
 use crate::ui::viewer_ui::recommendations;
 use crate::ui::viewer_ui::shader::label;
 use crate::ui::viewer_ui::{
-    caption, drop_overlay, page_transition, stage_rail, toast_entry, toast_right, view_options,
-    welcome_content,
+    caption, drop_overlay, stage_rail, toast_entry, toast_right, view_options, welcome_content,
 };
 use crate::ui::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
 use crate::web::shaders::Compiled;
@@ -37,7 +38,7 @@ pub(crate) fn view(s: &App, cx: &mut Cx<App>) -> El {
     let content = if s.info.is_some() {
         stage(s, cx, &kit, &mut layers).transition(rune::Transition::none())
     } else {
-        welcome(s, &kit, cx, &mut layers).transition(page_transition())
+        welcome(s, &kit, cx, &mut layers).transition(motion::page())
     };
     let mut viewer = col()
         .key("viewer")
@@ -322,6 +323,8 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .children(collection(s, kit, layers))
         .children(s.pack_name().map(|name| {
             row()
+                .key("welcome-pack")
+                .transition(motion::surface())
                 .center_y()
                 .max_w(280.0)
                 .gap(6.0)
@@ -343,6 +346,7 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         }))
         .child(
             text(t!("web.examples.title"))
+                .key("examples-title")
                 .role("heading")
                 .level(2)
                 .font(kit.ty.small_medium)
@@ -351,6 +355,7 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .child(demos)
         .child(
             text(t!("web.welcome.privacy"))
+                .key("welcome-privacy")
                 .font(kit.ty.small)
                 .color(kit.c.text_faint),
         );
@@ -389,7 +394,7 @@ fn welcome(s: &App, kit: &Kit, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
 
 fn show_rail(s: &App, width: f32) -> bool {
     let side_by_side =
-        2.0 * CAPTION_INSET + materials_ui::PANEL_WIDTH + section::RAIL_WIDTH + RAIL_INSET;
+        2.0 * CAPTION_INSET + side_panel::PANEL_WIDTH + section::RAIL_WIDTH + RAIL_INSET;
     !s.spectator && (!(s.materials.open || s.information.open) || width >= side_by_side)
 }
 
@@ -443,7 +448,7 @@ fn stage(s: &App, cx: &Cx<App>, kit: &Kit, layers: &mut Vec<El>) -> El {
     viewport::preview(
         scene,
         col()
-            .transition(page_transition())
+            .transition(motion::page())
             .child(header(s, kit, width, layers))
             .children(lighting::preview_time(s, kit, 144.0, s.dimension())),
         rail,
@@ -892,18 +897,18 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
             ));
         }
     }
-    if io::discovering() || s.navigation.reading() {
-        region = region.toast(entry(
-            Toast::new("opening", t!("web.reading"))
-                .width(width)
-                .lead(spinner())
-                .action(kit, t!("view.loading.cancel"), false, |s: &mut App, _| {
-                    s.cancel_open()
-                }),
-        ));
+    if s.opening() {
+        let toast = Toast::new("opening", t!("web.reading"))
+            .width(width)
+            .lead(spinner())
+            .action(kit, t!("view.loading.cancel"), false, |s: &mut App, _| {
+                s.cancel_open()
+            });
+        region = region.toast(entry(toast).enter_delay(motion::INDICATOR_DELAY));
     }
     if s.shader_pending() {
-        let toast = match s.shaders.progress() {
+        let progress = s.shaders.progress();
+        let toast = match progress {
             Some((received, total)) => download(
                 "shader-download",
                 t!("web.shaders.download"),
@@ -915,12 +920,16 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
                 .wrap_title(true)
                 .lead(spinner()),
         };
-        region = region.toast(entry(toast.action(
-            kit,
-            t!("view.loading.cancel"),
-            false,
-            |s: &mut App, _| s.cancel_shader(),
-        )));
+        let toast = entry(
+            toast.action(kit, t!("view.loading.cancel"), false, |s: &mut App, _| {
+                s.cancel_shader()
+            }),
+        );
+        region = region.toast(if progress.is_some() {
+            toast
+        } else {
+            toast.enter_delay(motion::INDICATOR_DELAY)
+        });
     } else if s.loading || s.capturing {
         let status = if s.capturing {
             t!("web.preparing_image")
@@ -929,9 +938,10 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
         } else {
             t!("web.building_preview")
         };
-        region = region.toast(entry(
-            Toast::new("busy", status).width(width).lead(spinner()),
-        ));
+        region = region.toast(
+            entry(Toast::new("busy", status).width(width).lead(spinner()))
+                .enter_delay(motion::INDICATOR_DELAY),
+        );
     } else if !s.has_notice()
         && !s.spectator
         && !s.shader_menu.is_open()

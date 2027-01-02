@@ -9,6 +9,7 @@ use rune_kit::{Divider, Kit, MenuState};
 use crate::app::App;
 use crate::preferences::{Action, Preferences};
 use crate::ui::layer_rail::RAIL_INSET;
+use crate::ui::motion;
 use crate::ui::section;
 use litematica_render::camera::Camera;
 
@@ -52,7 +53,7 @@ pub(crate) trait Viewport {
             camera.fit();
         } else {
             camera.animate_fit(tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
+            motion::next_frame(tx);
         }
     }
 
@@ -66,7 +67,7 @@ pub(crate) trait Viewport {
             camera.zoom(factor);
         } else {
             camera.animate_zoom(factor, tx.clock());
-            tx.wake_after(std::time::Duration::from_millis(16));
+            motion::next_frame(tx);
         }
     }
 }

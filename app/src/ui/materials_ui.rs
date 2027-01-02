@@ -1,16 +1,14 @@
-use rune::{Align, El, GrowthSpec, Key, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonMetrics, IconButtonVariant,
-    Kit, Spinner, TextInput,
-};
+use rune::{Align, El, GrowthSpec, ScrollSpec, Tx, col, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButtonMetrics, Kit, Spinner, TextInput};
 
 use crate::app::App;
 use crate::ui::icons::Icon;
 use crate::ui::materials::{Material, Materials};
+use crate::ui::motion;
+use crate::ui::side_panel::{SidePanel, divider};
 use crate::ui::viewport;
 use litematica_viewer::materials::{Column, number, stacks};
 
-pub(crate) const PANEL_WIDTH: f32 = 332.0;
 const SCROLL: &str = "materials-scroll";
 const ROW_HEIGHT: f32 = 32.0;
 const THUMBNAIL: f32 = 20.0;
@@ -48,15 +46,11 @@ pub(crate) fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
             .inert();
     }
     let open = s.materials.open;
-    let chevron = if open {
-        kit.glyph.chevron_up
-    } else {
-        kit.glyph.chevron_down
-    };
+    let chevron = kit.glyph.chevron_down;
     Button::new(blocks.as_str())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .trailing_with(move |ink| icon(chevron, 12.0).color(ink))
+        .trailing_with(move |ink| motion::flip(icon(chevron, 12.0).color(ink), open))
         .help(t!("view.materials"))
         .expanded(open)
         .press_on_return(true)
@@ -66,70 +60,6 @@ pub(crate) fn block_count(s: &App, kit: &Kit, blocks: String) -> El {
         .label(t!("view.materials"))
         .a11y_value(blocks)
         .px(6.0)
-}
-
-/// Frame and header of a panel beside the viewport.
-pub(crate) struct SidePanel {
-    pub key: &'static str,
-    pub title: &'static str,
-    pub max_height: f32,
-    pub close_key: &'static str,
-    pub close_label: &'static str,
-    pub close: fn(&mut App, &mut Tx) -> bool,
-}
-
-impl SidePanel {
-    pub(crate) fn build(self, kit: &Kit, detail: Option<String>) -> El {
-        let close = self.close;
-        let header = row()
-            .h(44.0)
-            .pl(16.0)
-            .pr(10.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(self.title)
-                    .role("heading")
-                    .level(2)
-                    .min_w(0.0)
-                    .shrink()
-                    .truncate()
-                    .font(kit.ty.body_medium)
-                    .color(kit.c.text_base),
-            )
-            .children(detail.map(|detail| text(detail).font(kit.ty.small).color(kit.c.text_muted)))
-            .child(el().grow(1.0))
-            .child(
-                IconButton::new(Icon::Dismiss.glyph())
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(self.close_label)
-                    .help(self.close_label)
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        close(s, tx);
-                    })
-                    .build(kit)
-                    .key(self.close_key),
-            );
-        col()
-            .key(self.key)
-            .role("region")
-            .label(self.title)
-            .w(PANEL_WIDTH)
-            .max_w_full()
-            .max_h(self.max_height)
-            .shrink()
-            .min_w(0.0)
-            .min_h(0.0)
-            .radius(kit.radius.lg)
-            .fill(kit.c.bg_base)
-            .border(1.0, kit.c.border_base)
-            .hit()
-            .on_key_preview(move |s: &mut App, event, tx| {
-                matches!(event.key, Key::Escape) && close(s, tx)
-            })
-            .child(header)
-    }
 }
 
 pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
@@ -156,7 +86,9 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
         close_label: t!("materials.close"),
         close: App::close_materials,
     }
-    .build(kit, types);
+    .build(kit, types)
+    // The count can finish while the panel is still entering.
+    .instant_changes();
     let touch = kit.touch_controls();
     let body = |body: El| {
         let mut body = body.child(search(materials, kit));
@@ -183,10 +115,6 @@ pub(crate) fn panel(s: &App, kit: &Kit) -> Option<El> {
     })
 }
 
-pub(crate) fn divider(kit: &Kit) -> El {
-    el().px(14.0).child(Divider::horizontal().build(kit))
-}
-
 fn search(materials: &Materials, kit: &Kit) -> El {
     col().px(14.0).child(
         TextInput::new(&materials.search)
@@ -200,6 +128,7 @@ fn search(materials: &Materials, kit: &Kit) -> El {
             .on_edit(|s: &mut App| &mut s.materials.search)
             .on_change(|s: &mut App, tx| {
                 s.materials.filter();
+                tx.instant();
                 tx.scroll_to_instant(SCROLL, 0.0, 0.0);
             })
             .build(kit)
@@ -232,14 +161,17 @@ fn headings(materials: &Materials, widths: Widths, kit: &Kit) -> El {
                 .color(color),
         );
         if active {
-            let (arrow, direction) = if materials.list.descending {
-                (kit.glyph.chevron_down, t!("materials.descending"))
+            let direction = if materials.list.descending {
+                t!("materials.descending")
             } else {
-                (kit.glyph.chevron_up, t!("materials.ascending"))
+                t!("materials.ascending")
             };
+            let arrow = icon(kit.glyph.chevron_down, 12.0)
+                .color(color)
+                .a11y_hidden();
             cell = cell
                 .description(direction)
-                .child(icon(arrow, 12.0).color(color).a11y_hidden());
+                .child(motion::flip(arrow, !materials.list.descending));
         }
         kit.interactive(cell.radius(kit.radius.md))
             .key(key)
@@ -298,6 +230,7 @@ fn list(materials: &Materials, widths: Widths, kit: &Kit) -> El {
     col()
         .h(count as f32 * ROW_HEIGHT)
         .key("rows")
+        .instant_changes()
         .role("list")
         .w_full()
         .growth(GrowthSpec::default())
@@ -361,14 +294,22 @@ fn material_at(s: &App, index: usize) -> &Material {
 fn status(materials: &Materials, kit: &Kit) -> El {
     let mut status = row().role("status").padding(16.0).gap(8.0).center();
     let message = if materials.loading() {
-        status = status.child(Spinner::new().size(14.0).build(kit));
+        status = status
+            .key("materials-counting")
+            .transition(motion::fade())
+            .enter_delay(motion::INDICATOR_DELAY)
+            .animated_changes()
+            .child(Spinner::new().size(14.0).build(kit));
         t!("materials.counting")
-    } else if let Some(error) = materials.error() {
-        error
-    } else if materials.list.types() == 0 {
-        t!("materials.empty")
     } else {
-        t!("materials.no_matches")
+        status = status.instant_entrances();
+        if let Some(error) = materials.error() {
+            error
+        } else if materials.list.types() == 0 {
+            t!("materials.empty")
+        } else {
+            t!("materials.no_matches")
+        }
     };
     status.child(
         text(message)

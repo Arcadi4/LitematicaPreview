@@ -18,9 +18,9 @@ use uuid::Uuid;
 use crate::app::{App, Page};
 use crate::desktop::packs_ui::{self, PackKind, PackUi};
 use crate::desktop::shader_packs::{ShaderPack, ShaderPackLibrary, ShaderPackState};
+use crate::ui::motion;
 use crate::ui::preference_controls::{group, note, setting, time_label};
 use crate::ui::viewer_ui::lighting::Clock;
-use crate::ui::viewer_ui::replace;
 use crate::ui::viewer_ui::shader::{self, OPTION_DELAY};
 use litematica_render::pack::shader_host;
 
@@ -530,22 +530,38 @@ fn choice(s: &App, kit: &Kit, pack: Option<&ShaderPack>) -> El {
     let active = s.shader_packs.active == id;
     let status = if active {
         match &s.shader_status {
-            ShaderStatus::Loading => Some(packs_ui::busy(kit, t!("shaders.loading"))),
+            ShaderStatus::Loading => Some(
+                packs_ui::busy(kit, t!("shaders.loading"))
+                    .key("shader-status-loading")
+                    .enter_delay(motion::INDICATOR_DELAY),
+            ),
             ShaderStatus::Ready { .. } if s.shader_ui.paused => Some(
                 text(t!("shaders.paused"))
+                    .key("shader-status-paused")
                     .font(kit.ty.small_medium)
                     .color(kit.c.text_muted),
             ),
-            ShaderStatus::Ready { .. } => Some(packs_ui::done(kit, t!("shaders.ready"))),
+            ShaderStatus::Ready { .. } => {
+                Some(packs_ui::done(kit, t!("shaders.ready")).key("shader-status-ready"))
+            }
             ShaderStatus::Failed(_) => Some(
                 text(t!("shaders.failed"))
+                    .key("shader-status-failed")
                     .font(kit.ty.small_medium)
                     .color(kit.c.danger.fg)
                     .label(t!("shaders.failed_label", name = name)),
             ),
             ShaderStatus::Off => None,
         }
-        .map(|status| status.key("shader-status").role("status"))
+        .map(|status| {
+            row()
+                .key("shader-status")
+                .role("status")
+                .min_w(88.0)
+                .justify_end()
+                .center_y()
+                .child(status.transition(motion::swap()))
+        })
     } else {
         None
     };
@@ -559,7 +575,7 @@ fn choice(s: &App, kit: &Kit, pack: Option<&ShaderPack>) -> El {
     });
     packs_ui::card(kit)
         .key(id.as_deref().unwrap_or("built-in-lighting"))
-        .transition(replace())
+        .transition(motion::row())
         .child(
             RadioItem::new(name, active)
                 .key(choice_key(id.as_deref()))
@@ -632,7 +648,9 @@ fn removal_dialog(s: &App, kit: &Kit, pack: &ShaderPack, layers: &mut Vec<El>) {
 
 fn problems(s: &App, kit: &Kit) -> Option<El> {
     match &s.shader_status {
-        ShaderStatus::Ready { warnings } => shader::warnings(s, kit, warnings),
+        ShaderStatus::Ready { warnings } => {
+            shader::warnings(s, kit, warnings).map(|list| list.transition(motion::row()))
+        }
         ShaderStatus::Failed(error) => {
             let name = &s.active_shader_pack()?.name;
             let description = match error {
@@ -653,7 +671,8 @@ fn problems(s: &App, kit: &Kit) -> Option<El> {
                             .label(t!("shaders.retry_label", name = name)),
                     )
                     .build(kit)
-                    .key("shader-problem"),
+                    .key("shader-problem")
+                    .transition(motion::row()),
             )
         }
         ShaderStatus::Off | ShaderStatus::Loading => None,
@@ -693,7 +712,8 @@ fn preview_lighting(s: &App, kit: &Kit) -> Option<El> {
                     .key(key),
             )
             .build(kit)
-            .key("shader-projection"),
+            .key("shader-projection")
+            .transition(motion::row()),
     )
 }
 

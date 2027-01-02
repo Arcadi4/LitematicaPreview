@@ -778,7 +778,7 @@ impl App {
             changed |= camera.advance(now);
             if camera.is_animating() {
                 arrived = false;
-                tx.wake_after(std::time::Duration::from_millis(16));
+                crate::ui::motion::next_frame(tx);
             }
         }
         if arrived {
@@ -2406,6 +2406,7 @@ impl App {
                 if s.copy_epoch != epoch {
                     return;
                 }
+                tx.animated();
                 match result {
                     Ok(()) if !s.copy_from_current_preview => (),
                     Ok(()) => {

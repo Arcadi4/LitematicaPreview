@@ -82,9 +82,10 @@ pub fn run() -> Result<(), String> {
 
 pub(crate) fn update(f: impl FnOnce(&mut App) + Send + 'static) {
     HANDLE.with(|slot| {
-        slot.get()
-            .expect("viewer installed")
-            .update(move |s, _| f(s))
+        slot.get().expect("viewer installed").update(move |s, tx| {
+            f(s);
+            tx.animated();
+        })
     });
 }
 
@@ -281,6 +282,25 @@ pub(crate) enum Modal {
     Share(web_sys::ShareData),
 }
 
+/// What the work that [`App::poll`] finishes puts on screen. Progress stays out of it, because
+/// a commit that differs from the last one animates.
+#[derive(PartialEq)]
+struct Showing {
+    preview: bool,
+    opening: bool,
+    loading: bool,
+    capturing: bool,
+    download: bool,
+    download_error: bool,
+    notice: bool,
+    shader_pending: bool,
+    shader_download: bool,
+    shader_size_warning: bool,
+    reduced_shader_size: bool,
+    projects: [(bool, bool); 2],
+    materials_loading: bool,
+}
+
 pub(crate) struct App {
     pub(crate) preferences: Preferences,
     pub(crate) reduced_motion: Cell<bool>,
@@ -312,6 +332,7 @@ pub(crate) struct App {
     pub(crate) spectator: bool,
     pub(crate) movement: HashSet<(Action, FlightKey)>,
     pub(crate) last_poll: Option<f64>,
+    shown: Option<Showing>,
     pub(crate) loading: bool,
     defer_uploads: bool,
     pub(crate) download: Option<(u64, Option<u64>)>,
@@ -381,6 +402,7 @@ impl App {
             spectator: false,
             movement: HashSet::new(),
             last_poll: None,
+            shown: None,
             loading: false,
             defer_uploads: false,
             download: None,
@@ -1016,7 +1038,55 @@ impl App {
         }
     }
 
+    /// Files are being found or read, before any of them loads.
+    pub(crate) fn opening(&self) -> bool {
+        io::discovering() || self.navigation.reading()
+    }
+
+    fn showing(&self) -> Showing {
+        let shader_pending = self.shader_pending();
+        Showing {
+            preview: self.info.is_some(),
+            opening: self.opening(),
+            loading: self.loading,
+            capturing: self.capturing,
+            download: self.download.is_some(),
+            download_error: self.download_error.is_some(),
+            notice: self.notice.is_some(),
+            shader_pending,
+            shader_download: shader_pending && self.shaders.progress().is_some(),
+            shader_size_warning: self.notice.is_none() && self.shader_size_warning.is_some(),
+            reduced_shader_size: self.active_shader.is_some()
+                && !shader_pending
+                && !self.loading
+                && !self.capturing
+                && !self.has_notice()
+                && !self.spectator
+                && !self.shader_menu.is_open()
+                && self.reduced_shader_size().is_some(),
+            projects: [PackLoader::Minecraft, PackLoader::Iris].map(|loader| {
+                (
+                    self.recommendations.download(loader).is_some(),
+                    self.recommendations.error(loader).is_some(),
+                )
+            }),
+            materials_loading: self.materials.open && self.materials.loading(),
+        }
+    }
+
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let changed = self.poll_work(now, tx);
+        if changed {
+            let showing = Some(self.showing());
+            if self.shown != showing {
+                self.shown = showing;
+                tx.animated();
+            }
+        }
+        changed
+    }
+
+    fn poll_work(&mut self, now: f64, tx: &mut Tx) -> bool {
         let dt = self
             .last_poll
             .replace(now)
@@ -1028,16 +1098,19 @@ impl App {
                 tx.wake_after(Duration::from_secs_f64(left));
             } else {
                 self.dismiss();
-                tx.animated();
                 changed = true;
             }
         }
         changed |= self.camera.advance(now);
         changed |= self.poll_navigation();
-        changed |= self.recommendations.poll_library();
-        changed |= self.recommendations.poll_icons();
+        if self.recommendations.poll_library() | self.recommendations.poll_icons() {
+            if matches!(self.modal, Some(Modal::Recommended { .. })) {
+                tx.animated();
+            }
+            changed = true;
+        }
         if self.camera.is_animating() {
-            tx.wake_after(FRAME);
+            crate::ui::motion::next_frame(tx);
         }
         if self.gpu.borrow().is_none() {
             return changed;
@@ -1090,7 +1163,7 @@ impl App {
                 if let Some(scene) = scene
                     && scene.advance_terrain(dt as f32, hidden || self.reduced_motion.get())
                 {
-                    tx.wake_after(FRAME);
+                    crate::ui::motion::next_frame(tx);
                     changed = true;
                 }
             }
@@ -1224,16 +1297,12 @@ impl App {
                     ..
                 } => {
                     uploaded += batch.geometry.len();
-                    let was_home = self.info.is_none();
                     match self.attach(&mut batch) {
                         Err(error) => {
                             self.fail(Failure::Model, error);
                             return true;
                         }
                         Ok(true) => {
-                            if was_home {
-                                tx.animated();
-                            }
                             tx.wake_after(Duration::ZERO);
                             return true;
                         }

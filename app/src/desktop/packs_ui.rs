@@ -14,8 +14,9 @@ use crate::desktop::texture_packs::{TexturePack, TexturePackLibrary};
 use crate::desktop::{shader_packs_ui, texture_packs_ui};
 use crate::modrinth::{self, DownloadError, Loader, Project};
 use crate::ui::icons::Icon;
+use crate::ui::motion;
+use crate::ui::viewer_ui::drop_overlay;
 use crate::ui::viewer_ui::recommendations::{self, Entry, PACK_ICON};
-use crate::ui::viewer_ui::{drop_overlay, replace};
 use crate::ui::viewport::VIEWPORT;
 
 const MENU_WIDTH: f32 = 500.0;
@@ -158,8 +159,11 @@ impl App {
                 ..Default::default()
             }
             .filter(filter, &["zip"]),
-            move |s: &mut App, result, _| match result {
-                Ok(Some(paths)) => s.import_packs(kind, paths),
+            move |s: &mut App, result, tx| match result {
+                Ok(Some(paths)) => {
+                    tx.animated();
+                    s.import_packs(kind, paths);
+                }
                 Ok(None) => (),
                 Err(error) => s.notice = Some(error.to_string()),
             },
@@ -246,7 +250,8 @@ impl App {
         let dispatch = self.dispatch.clone();
         let progress = move |percent| {
             if let Some(dispatch) = &dispatch {
-                dispatch.update(move |s, _| s.set_download_progress(kind, project.id, percent));
+                dispatch
+                    .update(move |s, tx| s.set_download_progress(kind, project.id, percent, tx));
             }
         };
         self.background(
@@ -287,11 +292,20 @@ impl App {
         );
     }
 
-    fn set_download_progress(&mut self, kind: PackKind, id: &str, percent: u8) -> bool {
+    fn set_download_progress(
+        &mut self,
+        kind: PackKind,
+        id: &str,
+        percent: u8,
+        tx: &mut Tx,
+    ) -> bool {
         let downloads = &mut self.pack_ui_mut(kind).downloads;
         let Some(download) = downloads.iter_mut().find(|download| download.id == id) else {
             return false;
         };
+        if download.percent.is_none() || percent == 100 {
+            tx.animated();
+        }
         download.percent = Some(percent);
         true
     }
@@ -355,6 +369,7 @@ impl App {
 pub(crate) fn page(s: &App, kit: &Kit, key: &str, content: El, wrap: impl FnOnce(El) -> El) -> El {
     let scroll = col()
         .key(key)
+        .mount_whole()
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -399,7 +414,7 @@ pub(crate) fn card(kit: &Kit) -> El {
 pub(crate) fn empty(kit: &Kit, key: &str, title: &str) -> El {
     col()
         .key(key)
-        .transition(replace())
+        .transition(motion::content())
         .w_full()
         .padding(18.0)
         .gap(4.0)
@@ -513,7 +528,8 @@ pub(crate) fn toolbar(s: &App, kit: &Kit, kind: PackKind, layers: &mut Vec<El>) 
             busy(kit, copy)
                 .key("importing")
                 .role("status")
-                .transition(replace())
+                .transition(motion::fade())
+                .enter_delay(motion::INDICATOR_DELAY)
         }))
         .children((!ui.menu_open && !ui.failed.is_empty()).then(|| {
             let count = ui.failed.len();
@@ -535,7 +551,14 @@ pub(crate) fn busy(kit: &Kit, copy: &str) -> El {
     row()
         .gap(6.0)
         .center_y()
-        .child(Spinner::new().size(12.0).color(kit.c.icon_muted).build(kit))
+        .child(
+            Spinner::new()
+                .size(12.0)
+                .color(kit.c.icon_muted)
+                .build(kit)
+                .transition(motion::fade())
+                .enter_delay(motion::INDICATOR_DELAY),
+        )
         .child(text(copy).font(kit.ty.small).color(kit.c.text_muted))
 }
 
@@ -546,6 +569,7 @@ pub(crate) fn done(kit: &Kit, copy: &str) -> El {
         .child(
             icon(Icon::Checkmark.glyph(), 12.0)
                 .color(kit.c.success.fg)
+                .transition(motion::mark())
                 .a11y_hidden(),
         )
         .child(text(copy).font(kit.ty.small).color(kit.c.text_muted))
@@ -615,7 +639,7 @@ fn download_status(kit: &Kit, kind: PackKind, project: &Project, download: &Down
             )
             .child(
                 text(format!("{percent}%"))
-                    .font(kit.ty.small)
+                    .font(kit.ty.small.features("'tnum' 1"))
                     .color(kit.c.text_muted)
                     // Keeps the circle in place as digits are added.
                     .w(30.0)
@@ -654,7 +678,7 @@ fn recommendation<'a>(
             .iter()
             .find(|(id, _)| *id == project.id)
             .map(|(_, image)| image),
-        status,
+        status: status.transition(motion::swap()),
         error: error.map(|(_, error)| recommendations::failure(project, error)),
     }
 }

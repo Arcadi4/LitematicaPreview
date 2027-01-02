@@ -4,16 +4,14 @@ pub(crate) mod recommendations;
 pub(crate) mod shader;
 
 use litematica_preview_core::Liquid;
-use rune::{
-    Align, Cx, Effect, El, Spring, SpringPair, Stagger, TextStyle, Transition, Tx, col, el, icon,
-    text,
-};
+use rune::{Align, Anim, Cx, El, Stagger, TextStyle, Tx, col, el, icon, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement};
 
 use crate::app::App;
 use crate::formats;
 use crate::ui::icons::Icon;
 use crate::ui::layer_rail::section_rail;
+use crate::ui::motion;
 use crate::ui::viewport::{CAPTION_INSET, SCENE_EFFECT, VIEWPORT};
 use litematica_viewer::HiddenLiquids;
 
@@ -27,7 +25,8 @@ impl App {
         copied: rune_i18n::Key,
         failed: fn(String) -> String,
     ) {
-        tx.copy_then(text, move |s: &mut App, result, _| {
+        tx.copy_then(text, move |s: &mut App, result, tx| {
+            tx.animated();
             let error = result.err().map(|error| failed(error.to_string()));
             #[cfg(target_arch = "wasm32")]
             s.copy_result(copied, error);
@@ -39,30 +38,6 @@ impl App {
     }
 }
 
-fn instant_exit(enter: Transition) -> Transition {
-    Transition {
-        insertion: enter.insertion,
-        removal: Effect::IDENTITY,
-        pop_layout: enter.pop_layout,
-        springs: SpringPair::new(enter.springs.enter, Spring::NONE),
-    }
-}
-
-pub(crate) fn page_transition() -> Transition {
-    instant_exit(Transition::opacity().springs(SpringPair::new(
-        Spring::new(0.2, 0.0),
-        Spring::new(0.16, 0.0),
-    )))
-}
-
-fn reveal() -> Transition {
-    Transition::offset(0.0, 10.0).combined(Transition::opacity())
-}
-
-pub(crate) fn replace() -> Transition {
-    instant_exit(reveal())
-}
-
 pub(crate) fn welcome_content(
     s: &App,
     kit: &Kit,
@@ -71,7 +46,7 @@ pub(crate) fn welcome_content(
     examples: El,
     ready: bool,
 ) -> El {
-    let stagger = Stagger::new(0.05);
+    let stagger = Stagger::new(0.04);
     let enter = |item: El, index| {
         if !ready {
             // Rune skips first-frame transitions. Reserve the final layout around the live emblem.
@@ -81,7 +56,7 @@ pub(crate) fn welcome_content(
                 .a11y_hidden()
                 .inert();
         }
-        item.transition(reveal())
+        item.transition(motion::reveal())
             .enter_delay(stagger.delay(index, 5))
     };
     let title = col()
@@ -117,7 +92,7 @@ pub(crate) fn welcome_content(
         .items_center()
         .gap(20.0)
         // The emblem and preview must never occupy the same compositor slot together.
-        .child(welcome_emblem(s).transition(replace()))
+        .child(welcome_emblem(s).transition(motion::content()))
         .child(enter(title, 1))
         .child(enter(actions, 2))
         .child(enter(extensions, 3))
@@ -153,18 +128,11 @@ pub(crate) fn stage_rail(s: &App, cx: &Cx<App>, kit: &Kit) -> Option<El> {
     section_rail(s, kit, height, top, bottom)
 }
 
-pub(crate) fn overlay_fade() -> Transition {
-    Transition::opacity().springs(SpringPair::new(
-        Spring::new(0.14, 0.0),
-        Spring::new(0.10, 0.0),
-    ))
-}
-
 pub(crate) fn caption(content: El) -> El {
     content
         .shrink()
         .min_w(0.0)
-        .transition(instant_exit(overlay_fade()))
+        .transition(motion::caption())
         .instant_changes()
 }
 
@@ -179,27 +147,35 @@ pub(crate) fn toast_right(cx: &Cx<App>, inset: f32) -> f32 {
 }
 
 pub(crate) fn toast_entry(toast: El) -> El {
-    toast.transition(overlay_fade()).animated_changes()
+    toast
+        .transition(motion::toast())
+        .animated_changes()
+        // Its buttons must not slide from under the pointer when another toast comes or goes.
+        .frame_motion(Anim::INSTANT)
 }
 
 pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: Option<&str>) -> El {
-    col()
-        .key("drop-overlay")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
+    let prompt = col()
         .center()
         .gap(10.0)
-        .inert()
-        .fill(kit.alpha(kit.c.bg_base, 0.94))
+        .transition(motion::content())
         .child(
             icon(Icon::OpenFiles.glyph(), 28.0)
                 .color(kit.c.icon_muted)
                 .a11y_hidden(),
         )
         .child(text(title).font(kit.ty.body_medium).color(kit.c.text_base))
-        .children(detail.map(|line| text(line).font(kit.ty.small).color(kit.c.text_muted)))
-        .transition(overlay_fade())
+        .children(detail.map(|line| text(line).font(kit.ty.small).color(kit.c.text_muted)));
+    col()
+        .key("drop-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .inert()
+        .fill(kit.alpha(kit.c.bg_base, 0.94))
+        .child(prompt)
+        .transition(motion::fade())
 }
 
 pub(crate) fn view_options(

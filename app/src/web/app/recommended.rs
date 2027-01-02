@@ -4,6 +4,7 @@ use rune_kit::{Button, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, 
 use super::{App, Modal};
 use crate::modrinth::{Loader, Project};
 use crate::ui::icons::Icon;
+use crate::ui::motion;
 use crate::ui::viewer_ui::confirm::Confirm;
 use crate::ui::viewer_ui::recommendations::{self, Entry};
 
@@ -55,7 +56,12 @@ fn recommendation<'a>(
         .error(loader)
         .filter(|(failed, _)| failed.id == project.id);
     let status = if ui.restoring() {
-        Spinner::new().size(16.0).build(kit).a11y_hidden()
+        Spinner::new()
+            .size(16.0)
+            .build(kit)
+            .key("restoring")
+            .enter_delay(motion::INDICATOR_DELAY)
+            .a11y_hidden()
     } else if ui
         .download(loader)
         .is_some_and(|(p, _, _)| p.id == project.id)
@@ -64,6 +70,8 @@ fn recommendation<'a>(
             .size(16.0)
             .color(kit.c.icon_muted)
             .build(kit)
+            .key("downloading")
+            .enter_delay(motion::INDICATOR_DELAY)
             .role("status")
             .label(t!("packs.download.downloading_name", name = project.title))
     } else if ui.saved(project).is_some() {
@@ -75,7 +83,7 @@ fn recommendation<'a>(
     };
     Entry {
         image: ui.icon(project.id),
-        status,
+        status: status.transition(motion::swap()),
         error: error.map(|(_, error)| recommendations::failure(project, error)),
     }
 }
@@ -135,6 +143,7 @@ fn saved_status(s: &App, kit: &Kit, loader: Loader, project: &'static Project) -
         }
     };
     col()
+        .key("saved")
         .gap(4.0)
         .max_w(114.0)
         .child(status)

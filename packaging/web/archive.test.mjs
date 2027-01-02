@@ -35,9 +35,13 @@ try {
   const page = await context.newPage();
   await page.goto("http://localhost/");
   const folder = await page.evaluate(async () => {
-    const { collect } = await import("./archive.js");
+    const { collect, MAX_ITEMS } = await import("./archive.js");
     window.openFiles = (files, limit = 64 * 1024 ** 2, signal = new AbortController().signal) =>
-      collect(files, [".schematic", ".schem", ".nbt", ".mca"], [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"], limit, signal);
+      collect(files, [".schematic", ".schem", ".litematic", ".nbt", ".mca"],
+        [".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tar.bz2", ".tar.xz"], limit, signal);
+    window.openError = async files => {
+      try { (await openFiles(files)).close(); } catch (error) { return error; }
+    };
     window.readEntry = entry => entry.read(new AbortController().signal);
     const reads = [];
     const file = name => ({ name, isFile: true, file(done) {
@@ -45,7 +49,11 @@ try {
       done(new File([name], name));
     } });
     const dir = (name, ...batches) => ({ name, isDirectory: true,
-      createReader: () => ({ readEntries(done) { done(batches.shift() ?? []); } }),
+      createReader: () => ({ readEntries(done, fail) {
+        const batch = batches.shift() ?? [];
+        if (batch instanceof Error) fail(batch);
+        else done(batch);
+      } }),
     });
     const files = await openFiles([
       dir("World", [file("readme"), dir("poi", [file("r.0.0.mca")])],
@@ -56,21 +64,53 @@ try {
     const chosen = await (await readEntry(files.entries[1])).text();
     const paths = files.entries.map(entry => [entry.root, entry.path]);
     files.close();
-    return { before, reads, paths, chosen };
+    const denied = new DOMException("Denied", "NotReadableError");
+    const partial = await openFiles([
+      dir("World", [dir("part", [file("before.schem")], denied), file("after.schem")]),
+    ]);
+    const cutoff = await openFiles([
+      dir("Big", [file("first.schem")], Array(MAX_ITEMS - 3).fill(file("ignored")),
+        [file("last.schem"), file("over.schem")]),
+    ]);
+    const summarize = collection => {
+      collection.close();
+      return [collection.incomplete, collection.entries.map(entry => entry.path)];
+    };
+    return {
+      before, reads, paths, chosen, incomplete: files.incomplete,
+      partial: summarize(partial), cutoff: summarize(cutoff),
+      unreadable: await openError([dir("Denied", denied)]),
+    };
   });
   assert.deepEqual(folder, {
     before: [], reads: ["building.SCHEM"], chosen: "building.SCHEM",
     paths: [[0, "World/region/r.-1.2.mca"], [0, "World/building.SCHEM"], [1, "loose.schem"]],
+    incomplete: false, partial: [true, ["World/part/before.schem", "World/after.schem"]],
+    cutoff: [true, ["Big/first.schem", "Big/last.schem"]], unreadable: "read",
   });
   assert.deepEqual(requests, ["/archive.js"], "folder import fetched an archive decoder");
 
   const zip = await page.evaluate(async () => {
     const { ZipWriter, BlobWriter, TextReader } = await import("./zip/index-native.min.js");
-    const make = async (name, contents) => {
-      const writer = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
+    const make = async (name, contents, options) => {
+      const writer = new ZipWriter(new BlobWriter(), { useWebWorkers: false, ...options });
       for (const [path, data] of Object.entries(contents)) await writer.add(path, new TextReader(data));
       return new File([await writer.close()], name);
     };
+    const names = await make("names.zip", {
+      "gbk.schem": "legacy", "C:\\world\\塔.schem": "utf8", "/build.nbt": "absolute",
+      "/../escape.schem": "invalid", "C:\\..\\escape.schem": "invalid",
+    }, {
+      useUnicodeFileNames: false,
+      encodeText(name) {
+        // 中 encoded as GBK, without a ZIP Unicode path field.
+        if (name === "gbk.schem") return Uint8Array.of(0xd6, 0xd0, ...new TextEncoder().encode(".schem"));
+      },
+    });
+    const named = await openFiles([names]);
+    const decoded = [];
+    for (const entry of named.entries) decoded.push([entry.path, await (await readEntry(entry)).text()]);
+    named.close();
     const models = await make("two.zip", {
       "pack.mcmeta": "{}", "shaders/notes.txt": "not a pack", "ignored.zip": "bad",
       "entities/r.-1.2.mca": "not region data", "__MACOSX/._build.schem": "noise",
@@ -92,22 +132,44 @@ try {
     const packs = await openFiles([shader, texture]);
     const identified = [packs.shader?.name, packs.pack?.name, ...packs.entries.map(entry => entry.path)];
     packs.close();
-    const errors = [];
-    try { await openFiles([new File(["not a zip"], "broken.zip")]); } catch (error) { errors.push(error); }
+    const errors = [await openError([new File(["not a zip"], "broken.zip")])];
     const controller = new AbortController();
     const cancelled = openFiles([models], 8, controller.signal);
     controller.abort();
     try { await cancelled; } catch { errors.push("cancelled"); }
     values.push(await (await readEntry(active.entries[2])).text());
     active.close();
-    return { paths, values, identified, errors };
+    return { decoded, paths, values, identified, errors };
   });
   assert.deepEqual(zip, {
+    decoded: [["names.zip/中.schem", "legacy"], ["names.zip/world/塔.schem", "utf8"],
+      ["names.zip/build.nbt", "absolute"]],
     paths: [[0, "two.zip/build.schem"], [0, "two.zip/region/r.-1.2.mca"], [1, "two.zip/region/r.-1.2.mca"]],
     values: ["first", "second", "limit", "first", "second"],
     identified: ["shader.zip", "texture.zip"], errors: ["archive", "cancelled"],
   });
-  assert.ok(!requests.some(path => path.endsWith(".wasm")), "ZIP import fetched libarchive");
+  const loose = await page.evaluate(async () => {
+    const files = ["tower.litematic.gz", "tower.litematic.bz2", "tower.litematic.xz", "tower.litematic"]
+      .map(name => new File(["data"], name));
+    const collection = await openFiles(files);
+    collection.close();
+    return collection.entries.map(entry => entry.path);
+  });
+  assert.deepEqual(loose, ["tower.litematic"]);
+  assert.ok(!requests.some(path => path.endsWith(".wasm")), "ZIP or loose file fetched libarchive");
+
+  for (const [asset, name] of [
+    ["zip/index-native.min.js", "map.zip"],
+    ["lib/wasm/streamarchive.js", "map.tar"],
+    ["lib/wasm/streamarchive.wasm", "map.tar"],
+  ]) {
+    const url = `http://localhost/${asset}`;
+    await context.route(url, route => route.abort());
+    const error = await page.evaluate(name => openError([new File(["data"], name)]), name);
+    assert.equal(error, "decoder", asset);
+    await context.unroute(url);
+  }
+  assert.equal(await page.evaluate(() => openError([new File(["not a tar"], "broken.tar")])), "archive");
 
   for (const [name, encoded] of Object.entries(containers)) {
     const actual = await page.evaluate(async ({ name, encoded }) => {

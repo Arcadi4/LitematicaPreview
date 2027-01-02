@@ -91,6 +91,9 @@ jobs:
       - name: Smoke test the packaged viewer with SwiftShader
         run: xvfb-run --auto-servernum node packaging/web/smoke.mjs
 
+      - name: Test archive discovery and extraction
+        run: node packaging/web/archive.test.mjs
+
   workflow-lint:
     name: Lint workflows
     runs-on: ubuntu-latest

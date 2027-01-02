@@ -6,14 +6,20 @@ const MAX_DEPTH = 64;
 const MAX_ARCHIVES = 64;
 
 export function cleanPath(name) {
-  if (name.length > 4096 || /^(?:[\\/]|[a-z]:)|[\u0000-\u001f]/i.test(name)) return;
-  const parts = name.split(/[\\/]+/).filter(part => part && part !== ".");
+  if (name.length > 4096 || /[\u0000-\u001f]/.test(name)) return;
+  const relative = name.replace(/^[\\/]*[a-z]:/i, "");
+  const parts = relative.split(/[\\/]+/).filter(part => part && part !== ".");
   if (parts.length > MAX_DEPTH || parts.some(part => part.startsWith(".") || part === "__MACOSX")) return;
   return parts.join("/");
 }
 
 export function extension(path) {
   return path.slice(path.lastIndexOf(".")).toLowerCase();
+}
+
+function isArchive(path, archives) {
+  const lower = path.toLowerCase();
+  return archives.some(suffix => lower.endsWith(suffix));
 }
 
 export function modelPath(path, extensions) {
@@ -77,9 +83,12 @@ export async function collect(inputs, extensions, archives, limit, signal) {
   const decoder = new Decoder();
   const result = { entries: [], close: () => decoder.close() };
   let items = 0, names = 0, containers = 0;
+  let incomplete;
   function count(path) {
     names += path.length;
-    if (++items > MAX_ITEMS || names > MAX_NAMES) throw "limit";
+    // Stop the whole traversal, but keep the entries found so far. Decoder
+    // limits, in contrast, must still reject the archive.
+    if (++items > MAX_ITEMS || names > MAX_NAMES) throw "truncated";
   }
 
   function addFile(root, path, input) {
@@ -90,11 +99,18 @@ export async function collect(inputs, extensions, archives, limit, signal) {
   }
 
   async function directory(root, path, dir) {
-    const reader = dir.createReader();
+    let reader;
     for (;;) {
       signal.throwIfAborted();
-      // Chromium returns at most 100 children per call, not the full folder.
-      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      let batch;
+      try {
+        reader ??= dir.createReader();
+        // Chromium returns at most 100 children per call, not the full folder.
+        batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      } catch {
+        incomplete = "read";
+        return;
+      }
       if (!batch.length) return;
       for (const child of batch) {
         signal.throwIfAborted();
@@ -128,21 +144,29 @@ export async function collect(inputs, extensions, archives, limit, signal) {
   try {
     for (const [root, input] of inputs.entries()) {
       signal.throwIfAborted();
-      if (!input) throw "read";
+      if (!input) {
+        incomplete = "read";
+        continue;
+      }
       const relative = input.webkitRelativePath;
       const path = cleanPath(relative || input.name);
       count(relative || input.name);
       if (!path) continue;
       if (input.isDirectory) await directory(root, path, input);
       else if (relative) addFile(0, path, input); // One webkitdirectory selection.
-      else if (archives.includes(extension(path))) await archive(root, path, input);
+      else if (isArchive(path, archives)) await archive(root, path, input);
       else addFile(root, path, input);
     }
     signal.throwIfAborted();
-    if (!result.entries.some(entry => entry.archived)) decoder.close();
-    return result;
   } catch (error) {
-    decoder.close();
-    throw error;
+    if (error !== "truncated") {
+      decoder.close();
+      throw error;
+    }
+    incomplete = "limit";
   }
+  if (!result.entries.some(entry => entry.archived)) decoder.close();
+  if (incomplete && !result.entries.length && !result.pack && !result.shader) throw incomplete;
+  result.incomplete = Boolean(incomplete);
+  return result;
 }

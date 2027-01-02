@@ -11,7 +11,22 @@ async function openZip(file) {
       return super.readUint8Array(offset, size);
     }
   }
-  const reader = new ZipReader(new BoundedReader(file), { useWebWorkers: false, checkCrc32: true });
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  let gb18030;
+  const reader = new ZipReader(new BoundedReader(file), {
+    useWebWorkers: false,
+    checkCrc32: true,
+    // Validate each member with cleanPath instead of rejecting the entire ZIP.
+    filenameValidation: "tolerant",
+    decodeText(bytes) {
+      try {
+        return utf8.decode(bytes);
+      } catch {
+        gb18030 ??= new TextDecoder("gb18030");
+        return gb18030.decode(bytes);
+      }
+    },
+  });
   const members = new Map();
   return {
     async list(extensions) {
@@ -155,14 +170,8 @@ async function openStream(file) {
     async list(extensions) {
       const index = new Index(extensions);
       while (await next()) {
-        const format = wasm.UTF8ToString(wasm._sa_format_name(context));
-        if (format === "raw") {
-          // libarchive's raw fallback accepts arbitrary bytes. Only a compressed
-          // stream with a model filename (e.g. tower.schem.xz) is a candidate.
-          if (wasm._sa_filter_count(context) < 2) throw "archive";
-          index.add(file.name.slice(0, file.name.lastIndexOf(".")), null, true);
-          break;
-        }
+        // libarchive's raw fallback accepts arbitrary bytes, not just archives.
+        if (wasm.UTF8ToString(wasm._sa_format_name(context)) === "raw") throw "archive";
         const pointer = wasm._sa_entry_pathname(context) || wasm._sa_entry_pathname_raw(context);
         index.add(wasm.UTF8ToString(pointer), size(),
           wasm._sa_entry_is_file(context) && !wasm._sa_entry_hardlink_raw(context));
@@ -194,7 +203,12 @@ self.onmessage = async ({ data: { file, index, extensions, limit } }) => {
     if (file) {
       archive?.close?.();
       const zip = extension(file.name) === ".zip";
-      archive = await (zip ? openZip(file) : openStream(file));
+      // Neither decoder reads the file until list() or read().
+      try {
+        archive = await (zip ? openZip(file) : openStream(file));
+      } catch {
+        throw "decoder";
+      }
       if (zip && index) await archive.list(extensions);
     }
     const value = index ? await archive.read(index, limit) : await archive.list(extensions);

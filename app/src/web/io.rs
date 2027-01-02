@@ -271,7 +271,13 @@ fn set_filter(input: &HtmlInputElement, pack_only: bool) {
     if pack_only {
         input.set_accept(".zip");
     } else {
-        input.set_accept(&format!("{},{ARCHIVES}", formats::EXTENSIONS.join(",")));
+        // macOS pickers match only the last suffix. Discovery checks the full archive name.
+        let mut accept = formats::EXTENSIONS.join(",");
+        for suffix in ARCHIVES.split(',') {
+            accept.push(',');
+            accept.push_str(&suffix[suffix.rfind('.').unwrap()..]);
+        }
+        input.set_accept(&accept);
     }
 }
 

@@ -33,6 +33,9 @@
 - Previews use the faster graphics card on computers with two.
 - When one part of the window fails to draw, it shows an error with a Try Again button and the rest keeps working, where the app used to close.
 - Fly up with Space and down with Ctrl or Shift, even while moving forward or sideways.
+- Zoom smoothly with each notch of a mouse wheel, where the view used to jump. Flying, zooming and turning to an angle now run at your display's full refresh rate.
+- Panels, notices, lists and status labels move in and out more smoothly on desktop and on the web. Loading messages appear only when the work takes more than a moment. With Reduce Motion on, they only fade.
+- Rest the pointer on a file in the sidebar for half a second to see its details, then move down the list to compare files without waiting again.
 
 # v1.0.0-rc.4
 

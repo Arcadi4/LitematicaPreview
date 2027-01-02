@@ -59,6 +59,11 @@ pub(crate) fn run() -> Result<(), String> {
         on_key: Some(App::key),
         ..rune::AppSpec::new("Litematica Preview", (1120.0, 740.0), App::new, view::view)
     };
+    let power = if document_root().is_some_and(|root| root.has_attribute("data-low-power")) {
+        wgpu::PowerPreference::LowPower
+    } else {
+        wgpu::PowerPreference::HighPerformance
+    };
     let app = rune::App::new(spec)
         .cpu_first(rune::CpuFirst::Off)
         .modifier_keys()
@@ -68,7 +73,7 @@ pub(crate) fn run() -> Result<(), String> {
                 s.release_flight(tx);
             }
         })
-        .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
+        .gpu_power_preference(power)
         .gpu_limits(crate::compositor::shader_limits)
         .compositor(ViewerCompositor::default());
     HANDLE

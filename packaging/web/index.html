@@ -249,6 +249,9 @@
       }
 
       const text = localizeStartup();
+      const page = new URL(location.href);
+      const lowPower = page.searchParams.get("gpu") === "low-power";
+      document.documentElement.toggleAttribute("data-low-power", lowPower);
       phase.textContent = text.connecting;
       retry.onclick = () => location.reload();
 
@@ -287,6 +290,11 @@
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
         const { stage, reason } = event.detail;
+        // A discrete GPU can create buffers but fail to present the browser's canvas.
+        if (startup.isConnected && !lowPower) {
+          page.searchParams.set("gpu", "low-power");
+          retry.onclick = () => location.replace(page);
+        }
         if (stage === "init") fail("gpu", reason);
         else if (stage === "device_lost") fail("deviceLost", reason);
         else fail("graphicsFailed", reason);

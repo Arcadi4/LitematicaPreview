@@ -18,8 +18,6 @@ use crate::resources;
 use crate::source::Source;
 
 pub(crate) mod cache;
-#[path = "pack_archive.rs"]
-mod pack_archive;
 
 pub const MAX_ATLAS_SIDE: u32 = 8192;
 pub(crate) const MAX_TEXTURE_PACK_BYTES: u64 = 256 * 1024 * 1024;
@@ -160,7 +158,7 @@ pub fn vanilla_pack() -> Result<Arc<ResourcePackSource>, String> {
     // Unlike LazyLock, OnceLock lets another loader retry after a panic.
     static BASE: OnceLock<Result<Arc<ResourcePackSource>, String>> = OnceLock::new();
     BASE.get_or_init(|| {
-        pack_archive::decode(resources::VANILLA_ARCHIVE)
+        litematica_pack_archive::decode(resources::VANILLA_ARCHIVE)
             .map(ResourcePackSource::from_resource_pack)
             .map(Arc::new)
             .map_err(|error| error.to_string())
@@ -641,12 +639,20 @@ pub(crate) mod tests {
                 assert_eq!(loaded.pixels, texture.pixels, "{namespace}:{path}");
                 assert_eq!(loaded.is_animated, texture.is_animated);
                 assert_eq!(loaded.frame_count, texture.frame_count);
+                let animation = |meta: &schematic_mesher::resource_pack::AnimationMeta| {
+                    (
+                        meta.frametime,
+                        meta.interpolate,
+                        meta.frame_width,
+                        meta.frame_height,
+                        meta.frames.as_ref().map(|frames| {
+                            frames.iter().map(|f| (f.index, f.time)).collect::<Vec<_>>()
+                        }),
+                    )
+                };
                 assert_eq!(
-                    loaded.animation.as_ref().map(pack_archive::Animation::from),
-                    texture
-                        .animation
-                        .as_ref()
-                        .map(pack_archive::Animation::from),
+                    loaded.animation.as_ref().map(animation),
+                    texture.animation.as_ref().map(animation),
                     "{namespace}:{path}"
                 );
             }

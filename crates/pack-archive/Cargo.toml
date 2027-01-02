@@ -1,0 +1,15 @@
+[package]
+name = "litematica-pack-archive"
+version = "0.0.0"
+description = "Bounded encoding and decoding of Minecraft resource pack archives."
+rust-version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lz4_flex.workspace = true
+rayon.workspace = true
+schematic-mesher.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wincode.workspace = true

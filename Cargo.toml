@@ -8,6 +8,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+litematica-pack-archive = { path = "crates/pack-archive" }
 litematica-preview-core = "0.5.9"
 litematica-shaderpack = { path = "crates/shaderpack" }
 

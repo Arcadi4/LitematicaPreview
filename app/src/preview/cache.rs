@@ -8,7 +8,7 @@ use nucleation::meshing::ResourcePackSource;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{MAX_TEXTURE_PACK_BYTES, pack_archive};
+use super::MAX_TEXTURE_PACK_BYTES;
 use crate::texture_packs::TexturePackState;
 
 // Bump when the archive format or the ZIP import rules change.
@@ -78,7 +78,7 @@ pub(crate) fn load(path: &Path, zip: &[u8]) -> Option<ResourcePackSource> {
     if payload.len() != len || checksum != &Sha256::digest(&payload)[..] {
         return None;
     }
-    let pack = pack_archive::decode(&payload).ok()?;
+    let pack = litematica_pack_archive::decode(&payload).ok()?;
     Some(ResourcePackSource::from_resource_pack(pack))
 }
 
@@ -100,7 +100,7 @@ pub(crate) fn store(path: &Path, zip: &[u8], pack: &ResourcePackSource) {
     {
         return;
     }
-    let Ok(payload) = pack_archive::encode(pack.pack()) else {
+    let Ok(payload) = litematica_pack_archive::encode(pack.pack()) else {
         return;
     };
     if payload.len() + HEADER_BYTES > MAX_TEXTURE_PACK_BYTES as usize {

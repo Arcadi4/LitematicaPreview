@@ -1347,6 +1347,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "litematica-pack-archive"
+version = "0.0.0"
+dependencies = [
+ "lz4_flex",
+ "rayon",
+ "schematic-mesher",
+ "serde",
+ "serde_json",
+ "wincode",
+]
+
+[[package]]
 name = "litematica-preview"
 version = "1.0.0-rc.4"
 dependencies = [
@@ -1358,13 +1370,12 @@ dependencies = [
  "image",
  "js-sys",
  "libc",
+ "litematica-pack-archive",
  "litematica-preview-core",
  "litematica-shaderpack",
- "lz4_flex",
  "nucleation",
  "parking_lot",
  "pollster",
- "rayon",
  "rune",
  "rune-font",
  "rune-fs-watch",

@@ -18,13 +18,10 @@ path = "src/bin/perf-load.rs"
 managed-install = []
 
 [build-dependencies]
+litematica-pack-archive.workspace = true
 image.workspace = true
-lz4_flex.workspace = true
 nucleation.workspace = true
-rayon.workspace = true
 rune-i18n = { workspace = true, features = ["codegen"] }
-schematic-mesher.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 wincode.workspace = true
 winresource = { version = "0.1", default-features = false }
@@ -121,6 +118,7 @@ web-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+litematica-pack-archive.workspace = true
 rune = { workspace = true, features = [
   "aat",
   "accessibility",
@@ -138,8 +136,6 @@ semver.workspace = true
 pollster.workspace = true
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-lz4_flex.workspace = true
-rayon.workspace = true
 directories = "6"
 url = "2"
 self_update = { version = "1.3", default-features = false, features = [

@@ -40,7 +40,7 @@ struct Texture<'a, Frames> {
 }
 
 #[derive(SchemaWrite, SchemaRead, Debug, PartialEq)]
-pub(super) struct Animation<Frames = Vec<(u32, Option<u32>)>> {
+struct Animation<Frames = Vec<(u32, Option<u32>)>> {
     frametime: u32,
     interpolate: bool,
     frame_width: Option<u32>,

@@ -3,8 +3,8 @@
 //! - An entrance carries the travel or the scale. An exit only fades, and sooner.
 //! - One thing that replaces another in place moves the same way in both directions.
 //! - Only an entrance may overshoot.
-//! - An entrance moves a small control by a few points at most. Rune keeps its accessible bounds
-//!   where the entrance began until the next commit.
+//! - An entrance moves a small control by a few points at most. On the web, Rune can report
+//!   accessible bounds from mid-entrance for most of a second.
 //! - Rune drops travel, scale and blur under Reduce Motion and keeps the fades.
 
 use std::f32::consts::PI;

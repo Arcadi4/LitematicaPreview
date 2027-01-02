@@ -29,6 +29,8 @@
 
 [网页版](https://litematica.arcadia.moe/)需要支持 WebGPU 的浏览器。可以先试试**中世纪小屋**，也可以拖入文件、文件夹或压缩包（ZIP、7z、RAR、tar）。文件仅在本机处理。预览一出现就能旋转、缩放，不用等 Minecraft 材质下载完。材质就绪前，方块先用 Nucleation 提供的颜色显示。
 
+可以直接拖入 `.tar.gz`、`.tar.xz`、`.tar.bz2` 等压缩过的 tar 包。如果是 `tower.litematic.gz` 这样的文件，请先解开最外层压缩，再拖入 `tower.litematic`。
+
 用箭头或带序号的下拉菜单切换预览。如果存档的 `region/` 目录下有多个 `.mca` 文件，每个维度会合并为一项。要分别查看区域，请在**视图选项**中关闭**启用存档预览**。在**偏好设置**中可以调整渲染距离、光照、相机和外观。返回**首页**即可关闭本次打开的文件。
 
 在首页或预览界面选择 **材质 → 推荐** 或 **光影 → 推荐**。点击 **下载**，浏览器会直接从 Modrinth 下载所选的包，按 Modrinth 提供的 SHA-512 哈希值校验文件，保存到当前浏览器。下次在标有 **可用** 的包旁点击 **启用**，无需重新下载。清除网站数据会删除已保存的包。浏览器存储不可用时，下载的包仅在当前标签页中可用。本地打开的 `.zip` 文件不会保存。
@@ -165,12 +167,12 @@ just dev-web
 
 打开 <http://127.0.0.1:8080/>。WebGPU 需要安全上下文，请使用 localhost 或 HTTPS，不要直接打开 `file:` 地址。`just package-web` 只在 `target/web` 中生成静态网站，不启动服务器。
 
-构建网页版时，构建工具用 `curl` 和 `tar` 从 npm 仓库下载并解压 [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2)、[zip.js@2.39.0](https://www.npmjs.com/package/@zip.js/zip.js/v/2.39.0) 和 [streamarchive@0.2.0](https://www.npmjs.com/package/streamarchive/v/0.2.0)。每次解压前，构建工具都会用预先指定的 SHA-512 校验值核对压缩包。离线构建时，请将 `LP_ARCHIVE_DIR` 设为存放 `zip.js-2.39.0.tgz` 和 `streamarchive-0.2.0.tgz` 的目录（默认缓存在 `target/archive`）。
+构建网页版时，构建工具用 `curl` 从 npm 仓库将 [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2)、[zip.js@2.39.0](https://www.npmjs.com/package/@zip.js/zip.js/v/2.39.0) 和 [streamarchive@0.2.0](https://www.npmjs.com/package/streamarchive/v/0.2.0) 下载到 `target/npm`。每次用 `tar` 解压前，构建工具都会用预先指定的 SHA-512 校验值核对压缩包。
 
-如需离线使用编译器，请将 `LP_GLSLANG_DIR` 设为存放原始压缩包 `glslang-wasm-1.2.2.tgz` 的目录。本地压缩包也要通过相同的校验。例如，要复用上次构建的缓存，请运行：
+如需在构建时离线使用 npm 包，请将 `LP_NPM_DIR` 设为存放 `glslang-wasm-1.2.2.tgz`、`zip.js-2.39.0.tgz` 和 `streamarchive-0.2.0.tgz` 的目录。如果缺少压缩包或校验失败，构建就会停止。要复用上次构建的缓存，请运行：
 
 ```bash
-LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
+LP_NPM_DIR="$PWD/target/npm" just package-web
 ```
 
 升级 `glslang-wasm` 时，请同时更新版本号和 SHA-512 校验值，并检查 [shader-worker.js](packaging/web/shader-worker.js) 中的同步编译适配器。如果新版接口有变动，请一并更新适配器。

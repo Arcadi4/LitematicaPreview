@@ -29,6 +29,8 @@ A free desktop app that works offline, with Minecraft's textures included. It op
 
 The [web viewer](https://litematica.arcadia.moe/) needs a browser with WebGPU. Try **Medieval Cottage** or drop files, a folder or an archive (ZIP, 7z, RAR or tar) onto the viewer. Your files stay on your device. You can rotate and zoom while Minecraft's textures download. Blocks use Nucleation's colors until the textures are ready.
 
+You can drop compressed tar archives such as `.tar.gz`, `.tar.xz` and `.tar.bz2` directly. For a file such as `tower.litematic.gz`, remove the outer compression layer first and drop `tower.litematic`.
+
 Use the arrows or the numbered dropdown to switch previews. A save with multiple `.mca` files under `region/` appears as one item per dimension. Turn off **Enable Save Previews** in **View options** to inspect individual regions. **Preferences** controls render distance, lighting, camera and appearance. **Home** closes the collection.
 
 Choose **Textures → Recommended** or **Shaders → Recommended** on the home screen or in the viewer. Select **Download** to fetch a pack directly from Modrinth. The viewer checks the file against Modrinth’s SHA-512 hash and saves it in this browser. Next time, select **Use** beside an **Available** pack to apply it without downloading it again. Clearing site data removes saved packs. If browser storage is unavailable, downloads last only in the current tab. Local `.zip` files are never saved.
@@ -169,12 +171,12 @@ just dev-web
 
 Open <http://127.0.0.1:8080/>. WebGPU needs a secure context, so use localhost or HTTPS, not a `file:` URL. `just package-web` builds the static site in `target/web` without starting the server.
 
-The web build uses `curl` and `tar` to fetch [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2), [zip.js@2.39.0](https://www.npmjs.com/package/@zip.js/zip.js/v/2.39.0) and [streamarchive@0.2.0](https://www.npmjs.com/package/streamarchive/v/0.2.0) from npm. The build verifies each archive against its pinned SHA-512 digest. For offline builds, point `LP_ARCHIVE_DIR` at the directory containing `zip.js-2.39.0.tgz` and `streamarchive-0.2.0.tgz` (cached in `target/archive`).
+The web build uses `curl` to download [glslang-wasm@1.2.2](https://www.npmjs.com/package/glslang-wasm/v/1.2.2), [zip.js@2.39.0](https://www.npmjs.com/package/@zip.js/zip.js/v/2.39.0) and [streamarchive@0.2.0](https://www.npmjs.com/package/streamarchive/v/0.2.0) from npm into `target/npm`. It verifies each archive against its pinned SHA-512 digest before extracting it with `tar`.
 
-To supply the compiler offline, set `LP_GLSLANG_DIR` to a directory containing the original `glslang-wasm-1.2.2.tgz` archive. The same checksum applies. For example, to reuse a copy from a previous build:
+To build without contacting npm, set `LP_NPM_DIR` to a directory containing `glslang-wasm-1.2.2.tgz`, `zip.js-2.39.0.tgz` and `streamarchive-0.2.0.tgz`. Missing or invalid archives stop the build. To reuse the cache from a previous build:
 
 ```bash
-LP_GLSLANG_DIR="$PWD/target/glslang" just package-web
+LP_NPM_DIR="$PWD/target/npm" just package-web
 ```
 
 When upgrading `glslang-wasm`, update the pinned version and SHA-512 digest together. Check the synchronous compiler adapter in [shader-worker.js](packaging/web/shader-worker.js) against the new package and update it if the interface changed.

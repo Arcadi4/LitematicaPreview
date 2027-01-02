@@ -8,8 +8,6 @@ const COMPILER: Package = Package {
     name: "glslang-wasm",
     tarball: "glslang-wasm-1.2.2.tgz",
     integrity: "sha512-gyZsZhd3T2r8sx6TqcDWJpQo2S1o3EnIW38HzVG31mN4A9NAVAOFqcPBjLGyggb+x8nvAjE0Iu8190z5K7GEwg==",
-    offline: "LP_GLSLANG_DIR",
-    cache: "glslang",
 };
 
 pub(super) fn package(target: &Path, assets: &Path) -> Result<(String, u64)> {

@@ -12,8 +12,6 @@ pub(super) struct Package {
     pub name: &'static str,
     pub tarball: &'static str,
     pub integrity: &'static str,
-    pub offline: &'static str,
-    pub cache: &'static str,
 }
 
 impl Package {
@@ -34,7 +32,7 @@ impl Package {
     }
 
     fn verified_archive(&self, target: &Path) -> Result<PathBuf> {
-        if let Some(dir) = env::var_os(self.offline).filter(|dir| !dir.is_empty()) {
+        if let Some(dir) = env::var_os("LP_NPM_DIR").filter(|dir| !dir.is_empty()) {
             let archive = PathBuf::from(dir).join(self.tarball);
             ensure!(
                 self.matches_integrity(&archive)?,
@@ -45,7 +43,7 @@ impl Package {
             return Ok(archive);
         }
 
-        let cache = target.join(self.cache);
+        let cache = target.join("npm");
         let archive = cache.join(self.tarball);
         if archive.try_exists()? && self.matches_integrity(&archive)? {
             return Ok(archive);
@@ -78,8 +76,8 @@ impl Package {
         )
         .with_context(|| {
             format!(
-                "Downloading {} requires curl or a local copy in {}",
-                self.name, self.offline
+                "Downloading {} requires curl or a local copy of {} in LP_NPM_DIR",
+                self.name, self.tarball
             )
         })?;
         ensure!(

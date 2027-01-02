@@ -22,9 +22,9 @@ usage: cargo xtask dev-web [--port PORT]   Build and serve on 127.0.0.1:8080 (re
        cargo xtask package-web             Build static assets in target/web
 
 Builds require the wasm32-unknown-unknown target and wasm-bindgen-cli matching Cargo.lock.
-The first build downloads glslang-wasm, zip.js and streamarchive from npm with curl.
-All builds require tar. For offline builds, set LP_GLSLANG_DIR to a directory containing
-glslang-wasm-1.2.2.tgz and LP_ARCHIVE_DIR to one with zip.js-2.39.0.tgz and streamarchive-0.2.0.tgz.";
+All builds require tar. The first build uses curl to cache npm packages in target/npm.
+For offline builds, set LP_NPM_DIR to a directory containing glslang-wasm-1.2.2.tgz,
+zip.js-2.39.0.tgz and streamarchive-0.2.0.tgz.";
 
 fn help(args: &[OsString]) -> bool {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -182,8 +182,6 @@ fn package_archives(target: &Path, templates: &Path, bundle: &Path) -> Result<()
         name: "@zip.js/zip.js",
         tarball: "zip.js-2.39.0.tgz",
         integrity: "sha512-tcgVtPLoZRVNPQJO+K8/123x2Kbx62/AaqLlS/r765jthiwMwflrQNMykvXNGZ1aYhOmdepGi189yAfqGXt0Gw==",
-        offline: "LP_ARCHIVE_DIR",
-        cache: "archive",
     }
     .extract(
         target,
@@ -194,8 +192,6 @@ fn package_archives(target: &Path, templates: &Path, bundle: &Path) -> Result<()
         name: "streamarchive",
         tarball: "streamarchive-0.2.0.tgz",
         integrity: "sha512-k+/Yt36bAavcI7aGhNcamAmKBKWz4Ic9uqEep1lAjM7QjsqlHIY/Iw8wOy/X8F8shZLe5t/1zUpMVbVJhXWVIQ==",
-        offline: "LP_ARCHIVE_DIR",
-        cache: "archive",
     }
     .extract(
         target,

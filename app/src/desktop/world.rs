@@ -27,7 +27,7 @@ use crate::desktop::preview::{self, PackLayer, PackRules};
 use crate::desktop::source::{Source, World};
 use crate::region::{REGION_CHUNKS, region_coord, region_focus, saved_focus};
 use crate::resources;
-use litematica_render::camera::Frustum;
+use litematica_render::camera::{Camera, FrameCamera};
 use litematica_render::context::LiveScene;
 use litematica_render::settings::WorldSettings;
 use litematica_render::terrain::{
@@ -177,7 +177,31 @@ pub(crate) struct View {
     pub focus: [f64; 3],
     pub eye: [f64; 3],
     pub forward: [f32; 3],
-    pub frustum: Frustum,
+    /// Free flight, where the focus is the eye or a point ahead of it.
+    pub flight: bool,
+    pub hidden: HiddenLiquids,
+    /// Projects source coordinates as drawn, and holds the cut.
+    pub frame: FrameCamera,
+}
+
+impl View {
+    /// Builds the matrices, so only call this for a view that will be used.
+    pub(crate) fn from_camera(camera: &Camera, flight: bool) -> Self {
+        Self {
+            focus: camera.focus(),
+            eye: camera.eye64(),
+            forward: camera.forward(),
+            flight,
+            hidden: camera.hidden_liquids(),
+            frame: camera.frame_camera(false),
+        }
+    }
+
+    /// The highest layer a cut leaves visible.
+    fn ceiling(&self) -> Option<i32> {
+        let [_, high, cut, _] = self.frame.section;
+        (cut > 0.0).then_some(high as i32)
+    }
 }
 
 pub(crate) struct Streamer {
@@ -516,10 +540,28 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
         info_dirty |= was_paused;
         if settings_dirty || view_dirty {
             let radius = settings.block_radius();
-            let resident = |(x, z)| session.core.is_resident((x, 0, z));
             let whole = searching && !seen_geometry;
-            nearest = planner::plan(&view, planned_focus, radius, whole, resident);
-            admission.retarget(&nearest, settings_dirty, resident);
+            let ceiling = view.ceiling();
+            // Only this thread writes heights, so a long read does not hold up the window.
+            let heights = session.heights.read();
+            nearest = planner::plan(
+                &view,
+                planned_focus,
+                radius,
+                whole,
+                |(x, z)| session.core.is_resident((x, 0, z)),
+                |(x, z)| {
+                    let centre = |p: i32| (f64::from(p) + 0.5) * f64::from(WIDTH);
+                    heights.surface_y(centre(x), centre(z), ceiling, view.hidden)
+                },
+            );
+            drop(heights);
+            admission.retarget(
+                &nearest,
+                focus_column(view.focus),
+                settings_dirty,
+                session.core.resident(),
+            );
             planned_focus = view.focus;
             session.heights.write().set_bounds(view.focus, radius);
             reconcile_due = true;
@@ -536,7 +578,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 upload(state, None, &victims, &mut update, &check)?;
                 info_dirty = true;
             }
-            reconcile_due = resident_bytes(&session) > budget && admission.order.len() > 1;
+            reconcile_due = resident_bytes(&session) > budget && session.core.resident().len() > 1;
             if reconcile_due {
                 continue;
             }
@@ -555,7 +597,6 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     let coord = batch
                         .chunk_coord
                         .expect("region batches have a grid coordinate");
-                    admission.loaded(coord);
                     // Terrain batching consumes the packed vertices. Decode outside
                     // the shared lock and publish only after the upload succeeds.
                     let surface = Tile::extract(coord, &batch);
@@ -570,10 +611,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                     seen_geometry = true;
                     info_dirty = true;
                 }
-                Ok(RegionStep::Empty(coord)) => {
-                    admission.loaded(coord);
-                    info_dirty = true;
-                }
+                Ok(RegionStep::Empty(_)) => info_dirty = true,
                 Ok(RegionStep::Idle) => break,
                 Err(error) => {
                     if cancel.load(Ordering::Relaxed) {
@@ -583,7 +621,7 @@ fn stream(state: &State, commands: &Receiver<Command>, cancel: &AtomicBool) -> R
                 }
             }
             if resident_bytes(&session) > budget
-                && (admission.limit > 1 || admission.order.len() > 1)
+                && (admission.limit > 1 || session.core.resident().len() > 1)
             {
                 reconcile_due = true;
                 break;
@@ -625,8 +663,8 @@ fn apply_command(
 ) -> bool {
     match command {
         Command::View(next) => {
-            // Zoom, aspect and projection can change the frustum without
-            // moving the focus or turning the camera.
+            // Zoom, aspect, projection, a cut and hidden liquids can change
+            // the plan without moving the focus or turning the camera.
             *view = next;
             *view_dirty = true;
             false
@@ -760,36 +798,44 @@ fn maybe_info(
     true
 }
 
+/// Fits the plan to the budget. Loads follow the plan's order and releases reverse it, so the
+/// resident part of a connected plan shrinks from its rim.
 #[derive(Default)]
 struct Admission {
     limit: usize,
     capacity: Option<usize>,
     cursor: usize,
     requests: Vec<Coord>,
-    order: Vec<Column>,
+    /// Resident columns outside the plan, farthest from the focus last.
+    cached: Vec<Column>,
 }
 
 impl Admission {
     fn retarget(
         &mut self,
         nearest: &[Column],
+        (cx, cz): Column,
         settings_changed: bool,
-        resident: impl Fn(Column) -> bool,
+        resident: &[Coord],
     ) {
+        let admitted = self.capacity.unwrap_or(0);
+        let mut displaced = false;
+        let mut cached: HashSet<Column> = resident.iter().map(|&(x, _, z)| (x, z)).collect();
+        for (rank, column) in nearest.iter().enumerate() {
+            displaced |= !cached.remove(column) && rank < admitted;
+        }
+        self.cached.clear();
+        self.cached.extend(cached);
+        self.cached.sort_unstable_by_key(|&(x, z)| {
+            let (dx, dz) = (i64::from(x - cx), i64::from(z - cz));
+            (dx * dx + dz * dz, x, z)
+        });
         // A slight turn must not retry the first column that didn't fit.
         // Reconsider the budget when new terrain displaces the admitted set.
-        if settings_changed
-            || self
-                .capacity
-                .is_some_and(|cap| nearest.iter().take(cap).any(|&column| !resident(column)))
-        {
+        if settings_changed || displaced {
             self.capacity = None;
         }
         self.limit = self.capacity.unwrap_or(nearest.len()).min(nearest.len());
-    }
-
-    fn loaded(&mut self, (x, _, z): Coord) {
-        self.order.push((x, z));
     }
 
     fn trim(&mut self, session: &Resident<'_>, nearest: &[Column], budget: usize) -> Vec<Coord> {
@@ -815,37 +861,24 @@ impl Admission {
         mut excess: usize,
         size: impl Fn(Coord) -> Option<usize>,
     ) -> Vec<Coord> {
-        let admitted = &nearest[..self.limit];
-        let wanted: HashSet<_> = admitted.iter().copied().collect();
         let mut releases = Vec::new();
-        let mut drop_column = |(x, z): Column| {
+        while excess > 0 {
+            // Only reduce the visible area after exhausting the off-view cache.
+            let (x, z) = if let Some(column) = self.cached.pop() {
+                column
+            } else if self.limit > 1 {
+                self.limit -= 1;
+                self.capacity = Some(self.limit);
+                nearest[self.limit]
+            } else {
+                break;
+            };
             let coord = (x, 0, z);
             if let Some(bytes) = size(coord) {
                 excess = excess.saturating_sub(bytes);
                 releases.push(coord);
             }
-            excess == 0
-        };
-        let mut removed = HashSet::new();
-        let mut enough = false;
-        for &column in &self.order {
-            if !wanted.contains(&column) {
-                removed.insert(column);
-                if drop_column(column) {
-                    enough = true;
-                    break;
-                }
-            }
         }
-        // Only reduce the visible radius after exhausting the off-view cache.
-        while !enough && self.limit > 1 {
-            self.limit -= 1;
-            self.capacity = Some(self.limit);
-            let column = nearest[self.limit];
-            removed.insert(column);
-            enough = drop_column(column);
-        }
-        self.order.retain(|column| !removed.contains(column));
         releases
     }
 
@@ -1028,22 +1061,78 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn eviction_is_fifo_outside_the_view_then_farthest_first_inside() {
-        let mut admission = Admission {
-            limit: 2,
-            ..Admission::default()
-        };
-        let nearest = [(0, 0), (1, 0)];
-        for x in [0, 4, 3, 1] {
-            admission.loaded((x, 0, 0));
+    /// Every column within four of `focus`, in rings around it.
+    fn rings((cx, cz): Column) -> Vec<Column> {
+        let mut plan: Vec<Column> = (-4..=4)
+            .flat_map(|x| (-4..=4).map(move |z| (cx + x, cz + z)))
+            .collect();
+        plan.sort_unstable_by_key(|&(x, z)| ((x - cx).pow(2) + (z - cz).pow(2), x, z));
+        plan
+    }
+
+    /// Streams `plan` to rest with space for `room` columns of equal size. Returns the number
+    /// of loads and every released column.
+    fn settle(
+        admission: &mut Admission,
+        resident: &mut Vec<Coord>,
+        plan: &[Column],
+        focus: Column,
+        room: usize,
+    ) -> (usize, Vec<Coord>) {
+        admission.retarget(plan, focus, false, resident);
+        let mut loads = 0;
+        let mut released = Vec::new();
+        loop {
+            admission.cursor = 0;
+            let window = admission.next_window(plan, 0, |c| resident.contains(&c));
+            let Some(&[next, ..]) = window else {
+                return (loads, released);
+            };
+            resident.push(next);
+            loads += 1;
+            let excess = resident.len().saturating_sub(room);
+            let victims = admission.evict(plan, excess, |c| resident.contains(&c).then_some(1));
+            resident.retain(|c| !victims.contains(c));
+            released.extend(victims);
         }
+    }
+
+    #[test]
+    fn panning_at_the_budget_moves_the_rim_without_opening_holes() {
+        const ROOM: usize = 25;
+        let mut admission = Admission::default();
+        let mut resident: Vec<Coord> = Vec::new();
+        let mut last = (0, 0);
+        for focus in [(0, 0), (1, 0), (3, 0), (3, 2), (-1, 1), (20, 0)] {
+            let plan = rings(focus);
+            let wanted: Vec<Coord> = plan[..ROOM].iter().map(|&(x, z)| (x, 0, z)).collect();
+            let missing = wanted.iter().filter(|c| !resident.contains(c)).count();
+            let (loads, released) = settle(&mut admission, &mut resident, &plan, focus, ROOM);
+            assert_eq!(resident.len(), ROOM);
+            assert!(wanted.iter().all(|c| resident.contains(c)), "{focus:?}");
+            assert!(released.iter().all(|c| !wanted.contains(c)), "{focus:?}");
+            assert!(loads <= missing + 1, "{loads} loads for {missing} columns");
+            last = focus;
+        }
+        // Zooming in and back out finds the same columns resident.
+        let plan = rings(last);
+        for plan in [&plan[..9], &plan[..]] {
+            let (loads, released) = settle(&mut admission, &mut resident, plan, last, ROOM);
+            assert_eq!((loads, released.len()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn eviction_peels_the_cache_from_outside_before_the_end_of_the_plan() {
+        let mut admission = Admission::default();
+        let nearest = [(0, 0), (1, 0)];
+        let resident = [-3, 0, 1, 2, 4].map(|x| (x, 0, 0));
+        admission.retarget(&nearest, (0, 0), false, &resident);
         let size = |_| Some(20);
         assert_eq!(admission.evict(&nearest, 1, size), [(4, 0, 0)]);
-        assert_eq!(admission.order, [(0, 0), (3, 0), (1, 0)]);
-        let released = admission.evict(&nearest, 21, size);
-        assert_eq!(released, [(3, 0, 0), (1, 0, 0)]);
-        assert_eq!(admission.order, [(0, 0)]);
+        assert_eq!(admission.evict(&nearest, 21, size), [(-3, 0, 0), (2, 0, 0)]);
+        assert_eq!(admission.limit, 2);
+        assert_eq!(admission.evict(&nearest, 1, size), [(1, 0, 0)]);
         assert_eq!(admission.limit, 1);
     }
 
@@ -1051,15 +1140,12 @@ mod tests {
     fn a_column_larger_than_the_budget_stays_visible() {
         let nearest = [(0, 0), (1, 0)];
         let mut admission = Admission::default();
-        admission.retarget(&nearest, false, |_| false);
-        admission.loaded((0, 0, 0));
-        admission.loaded((1, 0, 0));
+        admission.retarget(&nearest, (0, 0), false, &[]);
         let budget = 64 << 20;
         let column_bytes = 72 << 20;
         let excess = 2 * column_bytes - budget;
         let released = admission.evict(&nearest, excess, |_| Some(column_bytes));
         assert_eq!(released, [(1, 0, 0)]);
-        assert_eq!(admission.order, [(0, 0)]);
         assert_eq!(admission.limit, 1);
     }
 
@@ -1067,22 +1153,23 @@ mod tests {
     fn a_small_turn_does_not_reload_the_column_that_exceeded_the_budget() {
         let mut admission = Admission::default();
         let nearest = [(0, 0), (1, 0), (2, 0)];
-        admission.retarget(&nearest, false, |_| false);
-        for x in 0..3 {
-            admission.loaded((x, 0, 0));
-        }
+        admission.retarget(&nearest, (0, 0), false, &[]);
         assert_eq!(admission.evict(&nearest, 1, |_| Some(20)), [(2, 0, 0)]);
-        admission.retarget(&nearest, false, |(x, _)| x < 2);
+        let resident = [(0, 0, 0), (1, 0, 0)];
+        let turned = [(1, 0), (0, 0), (2, 0)];
+        admission.retarget(&turned, (0, 0), false, &resident);
         assert!(
             admission
-                .next_window(&nearest, 0, |(x, _, _)| x < 2)
+                .next_window(&turned, 0, |c| resident.contains(&c))
                 .is_none()
         );
         let moved = [(2, 0), (1, 0), (0, 0)];
-        admission.retarget(&moved, false, |(x, _)| x < 2);
+        admission.retarget(&moved, (2, 0), false, &resident);
         admission.cursor = 0;
         assert_eq!(
-            admission.next_window(&moved, 0, |(x, _, _)| x < 2).unwrap(),
+            admission
+                .next_window(&moved, 0, |c| resident.contains(&c))
+                .unwrap(),
             [(2, 0, 0)]
         );
     }
@@ -1091,11 +1178,12 @@ mod tests {
     fn view_changes_keep_the_pending_window_unless_priorities_change() {
         let mut admission = Admission::default();
         let nearest = [(0, 0), (1, 0), (2, 0)];
-        admission.retarget(&nearest, false, |_| false);
+        admission.retarget(&nearest, (0, 0), false, &[]);
         admission.next_window(&nearest, 0, |_| false).unwrap();
         admission.cursor = 0;
+        let resident = [(0, 0, 0)];
         let extended = [(0, 0), (1, 0), (2, 0), (3, 0)];
-        admission.retarget(&extended, false, |_| false);
+        admission.retarget(&extended, (0, 0), false, &resident);
         assert!(admission.next_window(&extended, 2, |c| c.0 == 0).is_none());
         assert_eq!(
             admission.next_window(&extended, 0, |_| false).unwrap(),
@@ -1103,7 +1191,7 @@ mod tests {
         );
         admission.cursor = 0;
         let turned = [(0, 0), (-1, 0)];
-        admission.retarget(&turned, false, |_| false);
+        admission.retarget(&turned, (0, 0), false, &resident);
         assert_eq!(
             admission.next_window(&turned, 1, |c| c.0 == 0).unwrap(),
             [(-1, 0, 0)]

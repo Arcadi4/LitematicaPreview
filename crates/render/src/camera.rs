@@ -107,6 +107,11 @@ impl FrameCamera {
         }
         bytes
     }
+
+    /// Source-space planes for culling against what this frame shows.
+    pub fn frustum(&self) -> Frustum {
+        Frustum::from_view_projection(&self.view_projection, self.offset)
+    }
 }
 
 /// Visibility slack in world units for the extracted planes.
@@ -590,8 +595,7 @@ impl Camera {
     /// Source-space planes for culling batch bounds, which are reported in
     /// source coordinates.
     pub fn frustum(&self) -> Frustum {
-        let frame = self.frame_camera(false);
-        Frustum::from_view_projection(&frame.view_projection, frame.offset)
+        self.frame_camera(false).frustum()
     }
 
     /// Tangent of half the current vertical field of view.

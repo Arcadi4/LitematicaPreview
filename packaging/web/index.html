@@ -249,8 +249,16 @@
       }
 
       const text = localizeStartup();
+      // Remove the startup retry and its cache once Chromium fixes https://issues.chromium.org/issues/486562072.
+      const gpuKey = "litematica-preview.low-power-browser";
       const page = new URL(location.href);
-      const lowPower = page.searchParams.get("gpu") === "low-power";
+      const requestedLowPower = page.searchParams.get("gpu") === "low-power";
+      let lowPower = requestedLowPower;
+      try {
+        lowPower ||= localStorage.getItem(gpuKey) === navigator.userAgent;
+      } catch (error) {
+        if (error.name !== "SecurityError") throw error;
+      }
       document.documentElement.toggleAttribute("data-low-power", lowPower);
       phase.textContent = text.connecting;
       retry.onclick = () => location.reload();
@@ -285,20 +293,33 @@
       function present() {
         clearTimeout(timer);
         startup.remove();
+        if (requestedLowPower) {
+          try {
+            localStorage.setItem(gpuKey, navigator.userAgent);
+          } catch (error) {
+            if (error.name !== "SecurityError" && error.name !== "QuotaExceededError") throw error;
+          }
+          page.searchParams.delete("gpu");
+          history.replaceState(history.state, "", page);
+        }
       }
       window.addEventListener("runepresent", present, { once: true });
       window.addEventListener("runegpufallback", event => {
         event.preventDefault();
         const { stage, reason } = event.detail;
-        // A discrete GPU can create buffers but fail to present the browser's canvas.
-        if (startup.isConnected && !lowPower) {
-          page.searchParams.set("gpu", "low-power");
-          retry.onclick = () => location.replace(page);
+        if (startup.isConnected && !startup.classList.contains("failed")) {
+          if (lowPower && !requestedLowPower) localStorage.removeItem(gpuKey);
+          if (!lowPower) {
+            window.removeEventListener("runepresent", present);
+            page.searchParams.set("gpu", "low-power");
+            location.replace(page);
+            return;
+          }
         }
         if (stage === "init") fail("gpu", reason);
         else if (stage === "device_lost") fail("deviceLost", reason);
         else fail("graphicsFailed", reason);
-      });
+      }, { once: true });
       window.addEventListener("runepanic", event => {
         event.preventDefault();
         fail("stopped", event.detail.message);

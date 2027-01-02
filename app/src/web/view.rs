@@ -3,7 +3,7 @@
 use rune::{Cx, El, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    MenuState, Placement, Spinner, Toast, ToastRegion,
+    MenuState, Placement, Spinner, Toast,
 };
 
 use crate::app::{App, Modal, Notice, export, pack_controls, recommended};
@@ -22,7 +22,8 @@ use crate::ui::viewer_ui::lighting;
 use crate::ui::viewer_ui::recommendations;
 use crate::ui::viewer_ui::shader::label;
 use crate::ui::viewer_ui::{
-    caption, drop_overlay, stage_rail, toast_entry, toast_right, view_options, welcome_content,
+    caption, drop_overlay, stage_rail, toast_entry, toast_region, toast_right, view_options,
+    welcome_content,
 };
 use crate::ui::viewport::{self, CAPTION_INSET, toolbar, viewport_overlay};
 use crate::web::shaders::Compiled;
@@ -816,7 +817,7 @@ fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
     } else {
         56.0
     };
-    let mut region = ToastRegion::new().pin(None, None, Some(right), Some(bottom));
+    let mut region = toast_region(right, bottom, width);
     let entry = |toast: Toast| toast_entry(toast.build(kit));
     let alert = |key: &str, message: &str| {
         Toast::new(key, message)

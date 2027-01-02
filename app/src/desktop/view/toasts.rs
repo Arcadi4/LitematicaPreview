@@ -1,10 +1,10 @@
 use rune::{Cx, El, Tx};
-use rune_kit::{Kit, Toast, ToastRegion};
+use rune_kit::{Kit, Toast};
 
 use super::window_sidebar;
 use crate::app::{App, Page};
 use crate::desktop::{preferences_ui, update};
-use crate::ui::viewer_ui::{toast_entry, toast_right};
+use crate::ui::viewer_ui::{toast_entry, toast_region, toast_right};
 
 fn dismiss_update(s: &mut App) {
     if let update::State::Available(release) = &s.update_state {
@@ -13,13 +13,13 @@ fn dismiss_update(s: &mut App) {
 }
 
 pub(super) fn toasts(s: &App, cx: &Cx<App>, kit: &Kit) -> El {
-    let mut region = ToastRegion::new();
-    let mut width: f32 = 320.0;
+    let (mut right, mut bottom, mut width) = (32.0, 48.0, 320.0_f32);
     if s.page == Page::Viewer && s.active.is_some() {
-        let right = toast_right(cx, 32.0);
+        right = toast_right(cx, 32.0);
+        bottom = 56.0;
         width = width.min(cx.window_width() - window_sidebar(s, cx).shown_width() - right - 8.0);
-        region = region.pin(None, None, Some(right), Some(56.0));
     }
+    let mut region = toast_region(right, bottom, width);
     if s.page == Page::Viewer && s.optimizing_textures() {
         region = region.toast(toast_entry(
             Toast::new("optimizing-textures", t!("packs.optimizing_textures"))

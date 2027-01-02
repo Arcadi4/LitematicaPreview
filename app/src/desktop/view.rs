@@ -750,8 +750,39 @@ fn back(kit: &Kit) -> El {
 mod tests {
     use super::*;
     use rune::Key;
-    use rune::{Env, KeyEvent, Mods, Runtime};
+    use rune::{Env, KeyEvent, Mods, Runtime, WheelEvent};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_leaving_notice_stays_in_place_and_never_blocks_the_page() {
+        let section = preferences_ui::PreferencesSection::Controls;
+        let mut app = App::new();
+        app.page = Page::Preferences;
+        app.preferences_section = section;
+        app.notice = Some("Could not save the preferences.".into());
+        let mut rt = Runtime::new(app, view, (1120.0, 480.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (shown, _) = rt.presented("notice").expect("notice");
+        let (page, _) = rt.presented(section.key()).expect("controls");
+
+        let above = [shown[0] + shown[2] * 0.5, shown[1] - 80.0];
+        assert!(above[0] < page[0] + page[2], "the notice covers the page");
+        rt.wheel_event(WheelEvent::new(0.0, -48.0).at(above[0], above[1]));
+        rt.frame(0.5);
+        let (scrolled, _) = rt.presented(section.key()).expect("controls");
+        assert!(scrolled[1] < page[1], "the page scrolls above the notice");
+
+        rt.update(|s, tx| {
+            s.dismiss_notice();
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        let (leaving, opacity) = rt.presented("notice").expect("the notice fades out");
+        assert_eq!(leaving, shown);
+        assert!(opacity < 1.0);
+    }
 
     #[test]
     fn keyboard_selection_and_close_keep_focus_in_the_tab_strip() {

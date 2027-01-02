@@ -4,8 +4,10 @@ pub(crate) mod recommendations;
 pub(crate) mod shader;
 
 use litematica_preview_core::Liquid;
-use rune::{Align, Anim, Cx, El, Stagger, TextStyle, Tx, col, el, icon, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement};
+use rune::{Align, Anim, Cx, El, Stagger, TextStyle, Tx, col, el, icon, spacer, text};
+use rune_kit::{
+    ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, ToastRegion,
+};
 
 use crate::app::App;
 use crate::formats;
@@ -136,9 +138,12 @@ pub(crate) fn caption(content: El) -> El {
         .instant_changes()
 }
 
+const TOAST_SPACE: &str = "toast-space";
+const TOAST_GAP: f32 = 12.0;
+
 pub(crate) fn toast_right(cx: &Cx<App>, inset: f32) -> f32 {
     if let Some((left, bottom)) = cx.layout_with("section-rail", |r| (r[0], r[1] + r[3]))
-        && let Some(top) = cx.layout_with("toast-region", |r| r[1])
+        && let Some(top) = cx.layout_with(TOAST_SPACE, |r| r[1] + r[3] + TOAST_GAP)
         && top < bottom + CAPTION_INSET
     {
         return cx.window_width() - left + CAPTION_INSET;
@@ -152,6 +157,15 @@ pub(crate) fn toast_entry(toast: El) -> El {
         .animated_changes()
         // Its buttons must not slide from under the pointer when another toast comes or goes.
         .frame_motion(Anim::INSTANT)
+}
+
+/// Fills the window above its toasts. A toast leaves from its place in the region, so a region
+/// that shrinks with its toasts would carry it away.
+pub(crate) fn toast_region(right: f32, bottom: f32, width: f32) -> ToastRegion {
+    ToastRegion::new()
+        .pin(None, Some(0.0), Some(right), Some(bottom))
+        .gap(TOAST_GAP)
+        .toast(spacer().key(TOAST_SPACE).w(width))
 }
 
 pub(crate) fn drop_overlay(kit: &Kit, title: &str, detail: Option<&str>) -> El {
